@@ -1,33 +1,35 @@
 use super::{InvocationScope, ProviderError};
 
-/// Track the adapter call independently of dispatch, host collection, and event consumption.
+/// Track the adapter call independently of dispatch, host collection, and event
+/// consumption.
 #[derive(Clone, Default)]
 pub(crate) enum NativeInterrupt {
-    /// No adapter call has started.
-    #[default]
-    NotStarted,
-    /// The adapter call awaits an answer.
-    Pending {
-        scope: InvocationScope,
-        started_at: tokio::time::Instant,
-    },
-    /// The adapter answered for this invocation.
-    Answered {
-        scope: InvocationScope,
-        result: Result<(), ProviderError>,
-    },
+  /// No adapter call has started.
+  #[default]
+  NotStarted,
+  /// The adapter call awaits an answer.
+  Pending {
+    scope: InvocationScope,
+    started_at: tokio::time::Instant,
+  },
+  /// The adapter answered for this invocation.
+  Answered {
+    scope: InvocationScope,
+    result: Result<(), ProviderError>,
+  },
 }
 
-/// Determine whether a failed interrupt response implicates its address or receipt.
+/// Determine whether a failed interrupt response implicates its address or
+/// receipt.
 pub(crate) fn interrupt_ownership_failure(error: &ProviderError) -> bool {
-    match error.outcome() {
-        ProviderError::Execution(_) => true,
-        ProviderError::Failure { failure, .. } => matches!(
-            failure.kind(),
-            forge_provider_api::ProviderErrorKind::WrongInvocation
-                | forge_provider_api::ProviderErrorKind::SessionMissing
-                | forge_provider_api::ProviderErrorKind::BindingClosed
-        ),
-        _ => false,
-    }
+  match error.outcome() {
+    ProviderError::Execution(_) => true,
+    ProviderError::Failure { failure, .. } => matches!(
+      failure.kind(),
+      forge_provider_api::ProviderErrorKind::WrongInvocation
+        | forge_provider_api::ProviderErrorKind::SessionMissing
+        | forge_provider_api::ProviderErrorKind::BindingClosed
+    ),
+    _ => false,
+  }
 }

@@ -1,57 +1,57 @@
-use std::fmt;
-use std::sync::Arc;
-
-use serde::{
+use {
+  serde::{
     Deserialize, Deserializer, Serialize, Serializer, de,
     ser::{self, SerializeStruct},
+  },
+  serde_json::{Value, value::RawValue},
+  std::{fmt, sync::Arc},
 };
-use serde_json::{Value, value::RawValue};
 
 fn splice_object_field(
-    raw: &RawValue,
-    key: &str,
-    value_json: &str,
+  raw: &RawValue,
+  key: &str,
+  value_json: &str,
 ) -> serde_json::Result<Box<RawValue>> {
-    let trimmed = raw.get().trim();
-    let needle = format!("\"{key}\"");
-    if trimmed.starts_with('{') && trimmed.ends_with('}') && !trimmed.contains(&needle) {
-        let inner = trimmed[1..trimmed.len() - 1].trim();
-        let mut combined =
-            String::with_capacity(trimmed.len() + needle.len() + value_json.len() + 3);
-        combined.push('{');
-        if !inner.is_empty() {
-            combined.push_str(inner);
-            combined.push(',');
-        }
-        combined.push_str(&needle);
-        combined.push(':');
-        combined.push_str(value_json);
-        combined.push('}');
-        return RawValue::from_string(combined);
+  let trimmed = raw.get().trim();
+  let needle = format!("\"{key}\"");
+  if trimmed.starts_with('{') && trimmed.ends_with('}') && !trimmed.contains(&needle) {
+    let inner = trimmed[1..trimmed.len() - 1].trim();
+    let mut combined = String::with_capacity(trimmed.len() + needle.len() + value_json.len() + 3);
+    combined.push('{');
+    if !inner.is_empty() {
+      combined.push_str(inner);
+      combined.push(',');
     }
-    let mut parsed: Value = serde_json::from_str(trimmed)?;
-    parsed[key] = serde_json::from_str(value_json)?;
-    serde_json::value::to_raw_value(&parsed)
+    combined.push_str(&needle);
+    combined.push(':');
+    combined.push_str(value_json);
+    combined.push('}');
+    return RawValue::from_string(combined);
+  }
+  let mut parsed: Value = serde_json::from_str(trimmed)?;
+  parsed[key] = serde_json::from_str(value_json)?;
+  serde_json::value::to_raw_value(&parsed)
 }
 
-/// Encode an event payload and check it against the event contract, the only check in the host.
+/// Encode an event payload and check it against the event contract, the only
+/// check in the host.
 fn event_payload(
-    channel: &str,
-    event: &str,
-    payload: impl Serialize,
+  channel: &str,
+  event: &str,
+  payload: impl Serialize,
 ) -> serde_json::Result<Box<RawValue>> {
-    let payload = serde_json::value::to_raw_value(&payload)?;
-    crate::contract::validate_raw(channel, event, &payload).map_err(ser::Error::custom)?;
-    Ok(payload)
+  let payload = serde_json::value::to_raw_value(&payload)?;
+  crate::contract::validate_raw(channel, event, &payload).map_err(ser::Error::custom)?;
+  Ok(payload)
 }
 
 /// Carries a method and payload without importing the owning feature.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Request {
-    pub id: u64,
-    pub method: String,
-    #[serde(default)]
-    pub params: Value,
+  pub id: u64,
+  pub method: String,
+  #[serde(default)]
+  pub params: Value,
 }
 
 /// Carries exactly one successful result or structured failure for a request.
@@ -59,398 +59,405 @@ pub struct Request {
 /// Clones share the outcome. Each response carries its own request ID.
 #[derive(Clone, Debug)]
 pub struct Response {
-    pub id: u64,
-    outcome: Arc<Result<Box<RawValue>, ProtocolError>>,
+  pub id: u64,
+  outcome: Arc<Result<Box<RawValue>, ProtocolError>>,
 }
 
 /// Preserves a stable failure code and optional recovery metadata.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProtocolError {
-    pub code: String,
-    pub message: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    data: Option<Value>,
+  pub code: String,
+  pub message: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  data: Option<Value>,
 }
 
 /// Associates an asynchronous feature event with its owning session.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionEvent {
-    pub session_id: String,
-    pub event: String,
-    pub(crate) payload: Box<RawValue>,
+  pub session_id: String,
+  pub event: String,
+  pub(crate) payload: Box<RawValue>,
 }
 
 impl PartialEq for SessionEvent {
-    fn eq(&self, other: &Self) -> bool {
-        self.session_id == other.session_id
-            && self.event == other.event
-            && (self.payload.get() == other.payload.get()
-                || serde_json::from_str::<Value>(self.payload.get()).ok()
-                    == serde_json::from_str::<Value>(other.payload.get()).ok())
-    }
+  fn eq(&self, other: &Self) -> bool {
+    self.session_id == other.session_id
+      && self.event == other.event
+      && (self.payload.get() == other.payload.get()
+        || serde_json::from_str::<Value>(self.payload.get()).ok()
+          == serde_json::from_str::<Value>(other.payload.get()).ok())
+  }
 }
 
 impl Eq for SessionEvent {}
 
-/// Correlates host feature progress with its active request without requiring a Harness session.
+/// Correlates host feature progress with its active request without requiring a
+/// Harness session.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RequestEvent {
-    pub request_id: u64,
-    pub event: String,
-    pub(crate) payload: Box<RawValue>,
+  pub request_id: u64,
+  pub event: String,
+  pub(crate) payload: Box<RawValue>,
 }
 
-/// Routes document updates independently of request responses and Harness sessions.
+/// Routes document updates independently of request responses and Harness
+/// sessions.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct DocumentEvent {
-    pub(crate) document: String,
-    pub(crate) event: String,
-    pub(crate) payload: Box<RawValue>,
+  pub(crate) document: String,
+  pub(crate) event: String,
+  pub(crate) payload: Box<RawValue>,
 }
 
 /// Distinguishes correlated responses from unsolicited session events.
 #[derive(Clone, Debug)]
 pub enum Message {
-    Response(Response),
-    Event(SessionEvent),
-    RequestEvent(RequestEvent),
-    DocumentEvent(DocumentEvent),
+  Response(Response),
+  Event(SessionEvent),
+  RequestEvent(RequestEvent),
+  DocumentEvent(DocumentEvent),
 }
 
 impl<'de> Deserialize<'de> for Message {
-    fn deserialize<D: Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
-        // Serde's untagged enum buffer discards the JSON slices needed by RawValue.
-        let frame = MessageFields::deserialize(input)?;
-        match (frame.id, frame.session_id, frame.request_id, frame.document) {
-            (Some(id), None, None, None) if frame.event.is_none() && frame.payload.is_none() => {
-                let outcome = match (frame.result, frame.error) {
-                    (Some(result), None) => Ok(result),
-                    (None, Some(error)) => Err(error),
-                    _ => return Err(de::Error::custom("expected exactly one response outcome")),
-                };
-                Ok(Self::Response(Response {
-                    id,
-                    outcome: Arc::new(outcome),
-                }))
-            }
-            route if frame.result.is_none() && frame.error.is_none() => {
-                let event = frame
-                    .event
-                    .ok_or_else(|| de::Error::missing_field("event"))?;
-                let payload = frame
-                    .payload
-                    .ok_or_else(|| de::Error::missing_field("payload"))?;
-                match route {
-                    (None, Some(session_id), None, None) => Ok(Self::Event(SessionEvent {
-                        session_id,
-                        event,
-                        payload,
-                    })),
-                    (None, None, Some(request_id), None) => Ok(Self::RequestEvent(RequestEvent {
-                        request_id,
-                        event,
-                        payload,
-                    })),
-                    (None, None, None, Some(document)) => Ok(Self::DocumentEvent(DocumentEvent {
-                        document,
-                        event,
-                        payload,
-                    })),
-                    _ => Err(de::Error::custom("expected exactly one event owner")),
-                }
-            }
-            _ => Err(de::Error::custom("invalid message fields")),
+  fn deserialize<D: Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
+    // Serde's untagged enum buffer discards the JSON slices needed by RawValue.
+    let frame = MessageFields::deserialize(input)?;
+    match (frame.id, frame.session_id, frame.request_id, frame.document) {
+      (Some(id), None, None, None) if frame.event.is_none() && frame.payload.is_none() => {
+        let outcome = match (frame.result, frame.error) {
+          (Some(result), None) => Ok(result),
+          (None, Some(error)) => Err(error),
+          _ => return Err(de::Error::custom("expected exactly one response outcome")),
+        };
+        Ok(Self::Response(Response {
+          id,
+          outcome: Arc::new(outcome),
+        }))
+      },
+      route if frame.result.is_none() && frame.error.is_none() => {
+        let event = frame
+          .event
+          .ok_or_else(|| de::Error::missing_field("event"))?;
+        let payload = frame
+          .payload
+          .ok_or_else(|| de::Error::missing_field("payload"))?;
+        match route {
+          (None, Some(session_id), None, None) => Ok(Self::Event(SessionEvent {
+            session_id,
+            event,
+            payload,
+          })),
+          (None, None, Some(request_id), None) => Ok(Self::RequestEvent(RequestEvent {
+            request_id,
+            event,
+            payload,
+          })),
+          (None, None, None, Some(document)) => Ok(Self::DocumentEvent(DocumentEvent {
+            document,
+            event,
+            payload,
+          })),
+          _ => Err(de::Error::custom("expected exactly one event owner")),
         }
+      },
+      _ => Err(de::Error::custom("invalid message fields")),
     }
+  }
 }
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct MessageFields {
-    #[serde(deserialize_with = "present")]
-    id: Option<u64>,
-    #[serde(deserialize_with = "present")]
-    result: Option<Box<RawValue>>,
-    #[serde(deserialize_with = "present")]
-    error: Option<ProtocolError>,
-    #[serde(deserialize_with = "present")]
-    session_id: Option<String>,
-    #[serde(deserialize_with = "present")]
-    request_id: Option<u64>,
-    #[serde(deserialize_with = "present")]
-    document: Option<String>,
-    #[serde(deserialize_with = "present")]
-    event: Option<String>,
-    #[serde(deserialize_with = "present")]
-    payload: Option<Box<RawValue>>,
+  #[serde(deserialize_with = "present")]
+  id: Option<u64>,
+  #[serde(deserialize_with = "present")]
+  result: Option<Box<RawValue>>,
+  #[serde(deserialize_with = "present")]
+  error: Option<ProtocolError>,
+  #[serde(deserialize_with = "present")]
+  session_id: Option<String>,
+  #[serde(deserialize_with = "present")]
+  request_id: Option<u64>,
+  #[serde(deserialize_with = "present")]
+  document: Option<String>,
+  #[serde(deserialize_with = "present")]
+  event: Option<String>,
+  #[serde(deserialize_with = "present")]
+  payload: Option<Box<RawValue>>,
 }
 
 // A JSON null is a valid result or payload, distinct from a missing field.
 fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
-    input: D,
+  input: D,
 ) -> Result<Option<T>, D::Error> {
-    T::deserialize(input).map(Some)
+  T::deserialize(input).map(Some)
 }
 
 impl Serialize for Message {
-    fn serialize<Serialization: Serializer>(
-        &self,
-        serializer: Serialization,
-    ) -> Result<Serialization::Ok, Serialization::Error> {
-        match self {
-            Self::Response(response) => response.serialize(serializer),
-            Self::Event(event) => event.serialize(serializer),
-            Self::RequestEvent(event) => event.serialize(serializer),
-            Self::DocumentEvent(event) => event.serialize(serializer),
-        }
+  fn serialize<Serialization: Serializer>(
+    &self,
+    serializer: Serialization,
+  ) -> Result<Serialization::Ok, Serialization::Error> {
+    match self {
+      Self::Response(response) => response.serialize(serializer),
+      Self::Event(event) => event.serialize(serializer),
+      Self::RequestEvent(event) => event.serialize(serializer),
+      Self::DocumentEvent(event) => event.serialize(serializer),
     }
+  }
 }
 
 impl Request {
-    /// Strip routing metadata before the method handler validates its arguments.
-    pub fn take_command<T: serde::de::DeserializeOwned>(
-        &mut self,
-    ) -> serde_json::Result<Option<T>> {
-        self.params
-            .as_object_mut()
-            .and_then(|fields| fields.remove("_command"))
-            .map(serde_json::from_value)
-            .transpose()
-    }
+  /// Strip routing metadata before the method handler validates its arguments.
+  pub fn take_command<T: serde::de::DeserializeOwned>(&mut self) -> serde_json::Result<Option<T>> {
+    self
+      .params
+      .as_object_mut()
+      .and_then(|fields| fields.remove("_command"))
+      .map(serde_json::from_value)
+      .transpose()
+  }
 
-    /// Leave an explicitly supplied identity, including an invalid one, for handler validation.
-    pub fn supply_operation_id(&mut self, id: &str) -> serde_json::Result<()> {
-        let fields = self.params.as_object_mut().ok_or_else(|| {
-            <serde_json::Error as serde::de::Error>::custom("command parameters must be an object")
-        })?;
-        fields.entry("operation_id").or_insert_with(|| id.into());
-        Ok(())
-    }
+  /// Leave an explicitly supplied identity, including an invalid one, for
+  /// handler validation.
+  pub fn supply_operation_id(&mut self, id: &str) -> serde_json::Result<()> {
+    let fields = self.params.as_object_mut().ok_or_else(|| {
+      <serde_json::Error as serde::de::Error>::custom("command parameters must be an object")
+    })?;
+    fields.entry("operation_id").or_insert_with(|| id.into());
+    Ok(())
+  }
 
-    /// Encode parameters once when a caller selects the method at runtime.
-    pub fn new(
-        id: u64,
-        method: impl Into<String>,
-        params: impl Serialize,
-    ) -> serde_json::Result<Self> {
-        Ok(Self {
-            id,
-            method: method.into(),
-            params: serde_json::to_value(params)?,
-        })
-    }
+  /// Encode parameters once when a caller selects the method at runtime.
+  pub fn new(
+    id: u64,
+    method: impl Into<String>,
+    params: impl Serialize,
+  ) -> serde_json::Result<Self> {
+    Ok(Self {
+      id,
+      method: method.into(),
+      params: serde_json::to_value(params)?,
+    })
+  }
 
-    /// Borrow the request while decoding a method-specific input.
-    pub fn decode_params<'a, T: Deserialize<'a>>(&'a self) -> serde_json::Result<T> {
-        T::deserialize(&self.params)
-    }
+  /// Borrow the request while decoding a method-specific input.
+  pub fn decode_params<'a, T: Deserialize<'a>>(&'a self) -> serde_json::Result<T> {
+    T::deserialize(&self.params)
+  }
 
-    /// Move owned parameters out while retaining request metadata for routing.
-    pub fn take_params<T: serde::de::DeserializeOwned>(&mut self) -> serde_json::Result<T> {
-        serde_json::from_value(self.params.take())
-    }
+  /// Move owned parameters out while retaining request metadata for routing.
+  pub fn take_params<T: serde::de::DeserializeOwned>(&mut self) -> serde_json::Result<T> {
+    serde_json::from_value(self.params.take())
+  }
 }
 
 impl RequestEvent {
-    pub fn decode_payload<'a, T: Deserialize<'a>>(&'a self) -> serde_json::Result<T> {
-        serde_json::from_str(self.payload.get())
-    }
+  pub fn decode_payload<'a, T: Deserialize<'a>>(&'a self) -> serde_json::Result<T> {
+    serde_json::from_str(self.payload.get())
+  }
 
-    /// Encode a request event, or fail when its payload breaks the event contract.
-    pub fn new(
-        request_id: u64,
-        event: crate::contract::RequestEventName,
-        payload: impl Serialize,
-    ) -> serde_json::Result<Self> {
-        Ok(Self {
-            request_id,
-            event: event.as_str().into(),
-            payload: event_payload("request", event.as_str(), payload)?,
-        })
-    }
+  /// Encode a request event, or fail when its payload breaks the event
+  /// contract.
+  pub fn new(
+    request_id: u64,
+    event: crate::contract::RequestEventName,
+    payload: impl Serialize,
+  ) -> serde_json::Result<Self> {
+    Ok(Self {
+      request_id,
+      event: event.as_str().into(),
+      payload: event_payload("request", event.as_str(), payload)?,
+    })
+  }
 }
 
 impl DocumentEvent {
-    /// Encode a document event, or fail when its payload breaks the event contract.
-    pub fn new(
-        document: String,
-        event: crate::contract::DocumentEventName,
-        payload: impl Serialize,
-    ) -> serde_json::Result<Self> {
-        Ok(Self {
-            document,
-            event: event.as_str().into(),
-            payload: event_payload("document", event.as_str(), payload)?,
-        })
-    }
+  /// Encode a document event, or fail when its payload breaks the event
+  /// contract.
+  pub fn new(
+    document: String,
+    event: crate::contract::DocumentEventName,
+    payload: impl Serialize,
+  ) -> serde_json::Result<Self> {
+    Ok(Self {
+      document,
+      event: event.as_str().into(),
+      payload: event_payload("document", event.as_str(), payload)?,
+    })
+  }
 }
 
 impl SessionEvent {
-    pub fn decode_payload<'a, T: Deserialize<'a>>(&'a self) -> serde_json::Result<T> {
-        serde_json::from_str(self.payload.get())
-    }
+  pub fn decode_payload<'a, T: Deserialize<'a>>(&'a self) -> serde_json::Result<T> {
+    serde_json::from_str(self.payload.get())
+  }
 
-    /// Encode a session event, or fail when its payload breaks the event contract.
-    pub fn new(
-        session_id: String,
-        event: crate::contract::SessionEventName,
-        payload: impl Serialize,
-    ) -> serde_json::Result<Self> {
-        Ok(Self {
-            session_id,
-            event: event.as_str().into(),
-            payload: event_payload("session", event.as_str(), payload)?,
-        })
-    }
+  /// Encode a session event, or fail when its payload breaks the event
+  /// contract.
+  pub fn new(
+    session_id: String,
+    event: crate::contract::SessionEventName,
+    payload: impl Serialize,
+  ) -> serde_json::Result<Self> {
+    Ok(Self {
+      session_id,
+      event: event.as_str().into(),
+      payload: event_payload("session", event.as_str(), payload)?,
+    })
+  }
 
-    /// Attach the session epoch and sequence used by the editor to order events.
-    pub fn stamp_event_cursor(&mut self, cursor: impl Serialize) -> serde_json::Result<()> {
-        let encoded = serde_json::to_string(&cursor)?;
-        self.payload = splice_object_field(&self.payload, "_live_publication", &encoded)?;
-        Ok(())
-    }
+  /// Attach the session epoch and sequence used by the editor to order events.
+  pub fn stamp_event_cursor(&mut self, cursor: impl Serialize) -> serde_json::Result<()> {
+    let encoded = serde_json::to_string(&cursor)?;
+    self.payload = splice_object_field(&self.payload, "_live_publication", &encoded)?;
+    Ok(())
+  }
 }
 
 impl ProtocolError {
-    /// Create an error without recovery metadata.
-    pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
-        Self {
-            code: code.into(),
-            message: message.into(),
-            data: None,
-        }
+  /// Create an error without recovery metadata.
+  pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+    Self {
+      code: code.into(),
+      message: message.into(),
+      data: None,
     }
+  }
 
-    /// Attach typed recovery details to this error.
-    pub(crate) fn with_details(mut self, details: impl Serialize) -> serde_json::Result<Self> {
-        self.data = Some(serde_json::to_value(details)?);
-        Ok(self)
-    }
+  /// Attach typed recovery details to this error.
+  pub(crate) fn with_details(mut self, details: impl Serialize) -> serde_json::Result<Self> {
+    self.data = Some(serde_json::to_value(details)?);
+    Ok(self)
+  }
 
-    /// Decode the recovery details associated with this error code.
-    pub fn details<'a, T: Deserialize<'a>>(&'a self) -> serde_json::Result<Option<T>> {
-        self.data.as_ref().map(T::deserialize).transpose()
-    }
+  /// Decode the recovery details associated with this error code.
+  pub fn details<'a, T: Deserialize<'a>>(&'a self) -> serde_json::Result<Option<T>> {
+    self.data.as_ref().map(T::deserialize).transpose()
+  }
 }
 
 impl Response {
-    /// Encode a successful payload, including an explicit JSON null result.
-    pub fn success<Payload: Serialize>(id: u64, result: Payload) -> serde_json::Result<Self> {
-        Ok(Self {
-            id,
-            outcome: Arc::new(Ok(serde_json::value::to_raw_value(&result)?)),
-        })
-    }
+  /// Encode a successful payload, including an explicit JSON null result.
+  pub fn success<Payload: Serialize>(id: u64, result: Payload) -> serde_json::Result<Self> {
+    Ok(Self {
+      id,
+      outcome: Arc::new(Ok(serde_json::value::to_raw_value(&result)?)),
+    })
+  }
 
-    /// Create a terminal failure without recovery metadata.
-    pub fn failure(id: u64, code: impl Into<String>, message: impl Into<String>) -> Self {
-        Self {
-            id,
-            outcome: Arc::new(Err(ProtocolError::new(code, message))),
-        }
+  /// Create a terminal failure without recovery metadata.
+  pub fn failure(id: u64, code: impl Into<String>, message: impl Into<String>) -> Self {
+    Self {
+      id,
+      outcome: Arc::new(Err(ProtocolError::new(code, message))),
     }
+  }
 
-    /// Encode typed recovery details at the RPC boundary.
-    pub fn failure_with_details(
-        id: u64,
-        code: impl Into<String>,
-        message: impl Into<String>,
-        details: impl Serialize,
-    ) -> serde_json::Result<Self> {
-        Ok(Self {
-            id,
-            outcome: Arc::new(Err(ProtocolError::new(code, message).with_details(details)?)),
-        })
-    }
+  /// Encode typed recovery details at the RPC boundary.
+  pub fn failure_with_details(
+    id: u64,
+    code: impl Into<String>,
+    message: impl Into<String>,
+    details: impl Serialize,
+  ) -> serde_json::Result<Self> {
+    Ok(Self {
+      id,
+      outcome: Arc::new(Err(ProtocolError::new(code, message).with_details(details)?)),
+    })
+  }
 
-    pub fn is_success(&self) -> bool {
-        self.outcome.is_ok()
-    }
+  pub fn is_success(&self) -> bool {
+    self.outcome.is_ok()
+  }
 
-    /// Borrow the successful payload without consuming the response.
-    pub fn result(&self) -> Option<&RawValue> {
-        self.outcome.as_ref().as_ref().ok().map(|raw| raw.as_ref())
-    }
+  /// Borrow the successful payload without consuming the response.
+  pub fn result(&self) -> Option<&RawValue> {
+    self.outcome.as_ref().as_ref().ok().map(|raw| raw.as_ref())
+  }
 
-    /// Decode the success payload, preserving a successful unit reply.
-    pub fn decode_result<'a, T: Deserialize<'a>>(&'a self) -> serde_json::Result<Option<T>> {
-        self.result()
-            .map(|raw| serde_json::from_str(raw.get()))
-            .transpose()
-    }
+  /// Decode the success payload, preserving a successful unit reply.
+  pub fn decode_result<'a, T: Deserialize<'a>>(&'a self) -> serde_json::Result<Option<T>> {
+    self
+      .result()
+      .map(|raw| serde_json::from_str(raw.get()))
+      .transpose()
+  }
 
-    /// Borrow the structured failure without consuming the response.
-    pub fn error(&self) -> Option<&ProtocolError> {
-        self.outcome.as_ref().as_ref().err()
-    }
+  /// Borrow the structured failure without consuming the response.
+  pub fn error(&self) -> Option<&ProtocolError> {
+    self.outcome.as_ref().as_ref().err()
+  }
 }
 
 impl Serialize for Response {
-    fn serialize<Serialization: Serializer>(
-        &self,
-        serializer: Serialization,
-    ) -> Result<Serialization::Ok, Serialization::Error> {
-        let mut record = serializer.serialize_struct("Response", 2)?;
-        record.serialize_field("id", &self.id)?;
-        match self.outcome.as_ref() {
-            Ok(result) => record.serialize_field("result", result)?,
-            Err(error) => record.serialize_field("error", error)?,
-        }
-        record.end()
+  fn serialize<Serialization: Serializer>(
+    &self,
+    serializer: Serialization,
+  ) -> Result<Serialization::Ok, Serialization::Error> {
+    let mut record = serializer.serialize_struct("Response", 2)?;
+    record.serialize_field("id", &self.id)?;
+    match self.outcome.as_ref() {
+      Ok(result) => record.serialize_field("result", result)?,
+      Err(error) => record.serialize_field("error", error)?,
     }
+    record.end()
+  }
 }
 
 impl<'input> Deserialize<'input> for Response {
-    fn deserialize<Deserialization: Deserializer<'input>>(
-        deserializer: Deserialization,
-    ) -> Result<Self, Deserialization::Error> {
-        deserializer.deserialize_struct("Response", &["id", "result", "error"], ResponseVisitor)
-    }
+  fn deserialize<Deserialization: Deserializer<'input>>(
+    deserializer: Deserialization,
+  ) -> Result<Self, Deserialization::Error> {
+    deserializer.deserialize_struct("Response", &["id", "result", "error"], ResponseVisitor)
+  }
 }
 
 struct ResponseVisitor;
 
 impl<'input> de::Visitor<'input> for ResponseVisitor {
-    type Value = Response;
+  type Value = Response;
 
-    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-        formatter.write_str("a request id and exactly one result or structured error")
-    }
+  fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+    formatter.write_str("a request id and exactly one result or structured error")
+  }
 
-    fn visit_map<Mapping: de::MapAccess<'input>>(
-        self,
-        mut mapping: Mapping,
-    ) -> Result<Response, Mapping::Error> {
-        let mut id = None;
-        let mut outcome = None;
-        while let Some(field) = mapping.next_key::<String>()? {
-            match field.as_str() {
-                "id" => {
-                    if id.is_some() {
-                        return Err(de::Error::duplicate_field("id"));
-                    }
-                    id = Some(mapping.next_value()?);
-                }
-                "result" | "error" => {
-                    if outcome.is_some() {
-                        return Err(de::Error::custom("response contains multiple outcomes"));
-                    }
-                    outcome = Some(if field == "result" {
-                        Ok(mapping.next_value()?)
-                    } else {
-                        Err(mapping.next_value()?)
-                    });
-                }
-                _ => return Err(de::Error::unknown_field(&field, &["id", "result", "error"])),
-            }
-        }
-        Ok(Response {
-            id: id.ok_or_else(|| de::Error::missing_field("id"))?,
-            outcome: Arc::new(outcome.ok_or_else(|| de::Error::custom("response has no outcome"))?),
-        })
+  fn visit_map<Mapping: de::MapAccess<'input>>(
+    self,
+    mut mapping: Mapping,
+  ) -> Result<Response, Mapping::Error> {
+    let mut id = None;
+    let mut outcome = None;
+    while let Some(field) = mapping.next_key::<String>()? {
+      match field.as_str() {
+        "id" => {
+          if id.is_some() {
+            return Err(de::Error::duplicate_field("id"));
+          }
+          id = Some(mapping.next_value()?);
+        },
+        "result" | "error" => {
+          if outcome.is_some() {
+            return Err(de::Error::custom("response contains multiple outcomes"));
+          }
+          outcome = Some(if field == "result" {
+            Ok(mapping.next_value()?)
+          }
+          else {
+            Err(mapping.next_value()?)
+          });
+        },
+        _ => return Err(de::Error::unknown_field(&field, &["id", "result", "error"])),
+      }
     }
+    Ok(Response {
+      id: id.ok_or_else(|| de::Error::missing_field("id"))?,
+      outcome: Arc::new(outcome.ok_or_else(|| de::Error::custom("response has no outcome"))?),
+    })
+  }
 }

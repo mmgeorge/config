@@ -1,15 +1,20 @@
 //! Cache captured source text and declaration analysis for plan revisions.
 
-use super::FunctionBody;
-use crate::error::Result;
-use forge_syntax::source::{Representation, SourceError, SourceVersion};
-use forge_syntax::syntax::{
-    DeclarationAnalysis, DeclarationComment, DeclarationContract, DeclarationIndex, SourceProvider,
-};
-use std::{
+use {
+  super::FunctionBody,
+  crate::error::Result,
+  forge_syntax::{
+    source::{Representation, SourceError, SourceVersion},
+    syntax::{
+      DeclarationAnalysis, DeclarationComment, DeclarationContract, DeclarationIndex,
+      SourceProvider,
+    },
+  },
+  std::{
     collections::{BTreeMap, VecDeque},
     future::Future,
     sync::{Arc, Mutex},
+  },
 };
 
 tokio::task_local! {
@@ -21,312 +26,316 @@ pub const CAPACITY: usize = 512;
 
 #[derive(Default)]
 pub struct PlanAnalysisCache {
-    pub(crate) presentations: super::calls::PresentationCache,
-    pub(crate) resolution: crate::declaration::ResolutionCache,
-    analysis: Mutex<AnalysisStore>,
-    runtime: Option<Arc<forge_syntax::syntax::SourceAnalysis>>,
-    inputs: Mutex<Entries<SourceText, Arc<CachedSource>>>,
+  pub(crate) presentations: super::calls::PresentationCache,
+  pub(crate) resolution: crate::declaration::ResolutionCache,
+  analysis: Mutex<AnalysisStore>,
+  runtime: Option<Arc<forge_syntax::syntax::SourceAnalysis>>,
+  inputs: Mutex<Entries<SourceText, Arc<CachedSource>>>,
 }
 
 #[derive(Clone, Eq, PartialEq, Ord, PartialOrd)]
 struct SourceText(Arc<String>);
 
 impl std::borrow::Borrow<str> for SourceText {
-    fn borrow(&self) -> &str {
-        &self.0
-    }
+  fn borrow(&self) -> &str {
+    &self.0
+  }
 }
 
 /// Shared source bytes and any parsed trees built without the syntax runtime.
 pub struct CachedSource {
-    text: SourceText,
-    version: Result<SourceVersion, SourceError>,
-    local: Mutex<Vec<Arc<forge_syntax::syntax::ParsedSource>>>,
+  text: SourceText,
+  version: Result<SourceVersion, SourceError>,
+  local: Mutex<Vec<Arc<forge_syntax::syntax::ParsedSource>>>,
 }
 
 impl CachedSource {
-    /// Borrow the exact bytes retained for a captured source.
-    pub fn text(&self) -> &str {
-        &self.text.0
-    }
+  /// Borrow the exact bytes retained for a captured source.
+  pub fn text(&self) -> &str {
+    &self.text.0
+  }
 }
 
 impl SourceProvider for PlanAnalysisCache {
-    fn budget(&self) -> forge_syntax::workers::WorkBudget {
-        super::resolution_deadline::ResolutionDeadline::budget()
-    }
+  fn budget(&self) -> forge_syntax::workers::WorkBudget {
+    super::resolution_deadline::ResolutionDeadline::budget()
+  }
 
-    fn acquire(
-        &self,
-        language: forge_syntax::syntax::SyntaxLanguage,
-        text: &str,
-    ) -> Result<Arc<forge_syntax::syntax::ParsedSource>, forge_syntax::syntax::SyntaxError> {
-        use forge_syntax::syntax::{ParsedSource, SyntaxError};
-        let budget = self.budget();
-        budget.check().map_err(|_| SyntaxError::Deadline)?;
-        let input = self.cache_source(text);
-        let version = input.version.clone().map_err(SyntaxError::from)?;
-        if let Some(runtime) = &self.runtime {
-            return runtime.parse_inline(version, language, &budget);
-        }
-        // Standalone plan stores have no runtime or worker pool.
-        if let Some(root) = input
-            .local
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|root| root.language() == language)
-        {
-            return Ok(root.clone());
-        }
-        let root = ParsedSource::standalone(version, language, &budget)?;
-        input.local.lock().unwrap().push(root.clone());
-        Ok(root)
+  fn acquire(
+    &self,
+    language: forge_syntax::syntax::SyntaxLanguage,
+    text: &str,
+  ) -> Result<Arc<forge_syntax::syntax::ParsedSource>, forge_syntax::syntax::SyntaxError> {
+    use forge_syntax::syntax::{ParsedSource, SyntaxError};
+    let budget = self.budget();
+    budget.check().map_err(|_| SyntaxError::Deadline)?;
+    let input = self.cache_source(text);
+    let version = input.version.clone().map_err(SyntaxError::from)?;
+    if let Some(runtime) = &self.runtime {
+      return runtime.parse_inline(version, language, &budget);
     }
+    // Standalone plan stores have no runtime or worker pool.
+    if let Some(root) = input
+      .local
+      .lock()
+      .unwrap()
+      .iter()
+      .find(|root| root.language() == language)
+    {
+      return Ok(root.clone());
+    }
+    let root = ParsedSource::standalone(version, language, &budget)?;
+    input.local.lock().unwrap().push(root.clone());
+    Ok(root)
+  }
 }
 
 impl PlanAnalysisCache {
-    /// Add the entries retained by this plan analysis cache.
-    pub fn account(&self, counts: &mut PlanCacheCounts) {
-        counts.presentations += self.presentations.entry_count();
-        counts.resolvers += self.resolution.entry_count();
-        counts.analyses += self
-            .analysis
-            .lock()
-            .expect("analysis cache poisoned")
-            .order
-            .len();
-        counts.inputs += self
-            .inputs
-            .lock()
-            .expect("input cache poisoned")
-            .values
-            .len();
-    }
+  /// Add the entries retained by this plan analysis cache.
+  pub fn account(&self, counts: &mut PlanCacheCounts) {
+    counts.presentations += self.presentations.entry_count();
+    counts.resolvers += self.resolution.entry_count();
+    counts.analyses += self
+      .analysis
+      .lock()
+      .expect("analysis cache poisoned")
+      .order
+      .len();
+    counts.inputs += self
+      .inputs
+      .lock()
+      .expect("input cache poisoned")
+      .values
+      .len();
+  }
 
-    pub fn new(runtime: Option<Arc<forge_syntax::syntax::SourceAnalysis>>) -> Self {
-        Self {
-            runtime,
-            ..Self::default()
-        }
+  pub fn new(runtime: Option<Arc<forge_syntax::syntax::SourceAnalysis>>) -> Self {
+    Self {
+      runtime,
+      ..Self::default()
     }
+  }
 
-    pub async fn scope<T>(self: Arc<Self>, work: impl Future<Output = T>) -> T {
-        forge_syntax::syntax::INPUTS
-            .scope(self.clone(), ACTIVE.scope(self, work))
-            .await
-    }
+  pub async fn scope<T>(self: Arc<Self>, work: impl Future<Output = T>) -> T {
+    forge_syntax::syntax::INPUTS
+      .scope(self.clone(), ACTIVE.scope(self, work))
+      .await
+  }
 
-    pub fn run<T>(self: Arc<Self>, work: impl FnOnce() -> T) -> T {
-        forge_syntax::syntax::INPUTS.sync_scope(self.clone(), || ACTIVE.sync_scope(self, work))
-    }
+  pub fn run<T>(self: Arc<Self>, work: impl FnOnce() -> T) -> T {
+    forge_syntax::syntax::INPUTS.sync_scope(self.clone(), || ACTIVE.sync_scope(self, work))
+  }
 
-    /// Reuse the exact source bytes across analysis and repeated plan reads.
-    pub fn cache_source(&self, text: &str) -> Arc<CachedSource> {
-        if let Some(input) = self.inputs.lock().unwrap().values.get(text) {
-            return input.clone();
-        }
-        let key = SourceText(Arc::new(text.to_owned()));
-        let value = Arc::new(CachedSource {
-            version: SourceVersion::from_shared(key.0.clone(), Representation::Raw),
-            text: key.clone(),
-            local: Mutex::default(),
-        });
-        let mut inputs = self.inputs.lock().unwrap();
-        if let Some(existing) = inputs.values.get(text) {
-            return existing.clone();
-        }
-        inputs.insert(key, value.clone());
-        value
+  /// Reuse the exact source bytes across analysis and repeated plan reads.
+  pub fn cache_source(&self, text: &str) -> Arc<CachedSource> {
+    if let Some(input) = self.inputs.lock().unwrap().values.get(text) {
+      return input.clone();
     }
+    let key = SourceText(Arc::new(text.to_owned()));
+    let value = Arc::new(CachedSource {
+      version: SourceVersion::from_shared(key.0.clone(), Representation::Raw),
+      text: key.clone(),
+      local: Mutex::default(),
+    });
+    let mut inputs = self.inputs.lock().unwrap();
+    if let Some(existing) = inputs.values.get(text) {
+      return existing.clone();
+    }
+    inputs.insert(key, value.clone());
+    value
+  }
 }
 pub(crate) use forge_syntax::syntax::{Callables, Indexed, Positions};
 
 #[derive(Default)]
 struct DeclarationResults {
-    proposal: once_cell::sync::OnceCell<(String, Vec<FunctionBody>)>,
-    exposure: Mutex<Option<Arc<super::conformance::Exposure>>>,
+  proposal: once_cell::sync::OnceCell<(String, Vec<FunctionBody>)>,
+  exposure: Mutex<Option<Arc<super::conformance::Exposure>>>,
 }
 
-/// Look up borrowed text without allocating a copy on every hit. The same path can
-/// have simultaneous baseline, proposal and workspace versions.
+/// Look up borrowed text without allocating a copy on every hit. The same path
+/// can have simultaneous baseline, proposal and workspace versions.
 #[derive(Default)]
 struct AnalysisStore {
-    paths: BTreeMap<String, BTreeMap<SourceText, Arc<DeclarationResults>>>,
-    order: VecDeque<(String, SourceText)>,
+  paths: BTreeMap<String, BTreeMap<SourceText, Arc<DeclarationResults>>>,
+  order: VecDeque<(String, SourceText)>,
 }
 
 impl AnalysisStore {
-    fn entry(&mut self, path: &str, text: SourceText) -> Arc<DeclarationResults> {
-        if let Some(value) = self
-            .paths
-            .get(path)
-            .and_then(|versions| versions.get(&text))
-        {
-            return value.clone();
-        }
-        let value = Arc::new(DeclarationResults::default());
-        self.paths
-            .entry(path.into())
-            .or_default()
-            .insert(text.clone(), value.clone());
-        self.order.push_back((path.into(), text));
-        if self.order.len() > CAPACITY
-            && let Some((path, text)) = self.order.pop_front()
-            && let Some(versions) = self.paths.get_mut(&path)
-        {
-            versions.remove(&text);
-            if versions.is_empty() {
-                self.paths.remove(&path);
-            }
-        }
-        value
+  fn entry(&mut self, path: &str, text: SourceText) -> Arc<DeclarationResults> {
+    if let Some(value) = self
+      .paths
+      .get(path)
+      .and_then(|versions| versions.get(&text))
+    {
+      return value.clone();
     }
+    let value = Arc::new(DeclarationResults::default());
+    self
+      .paths
+      .entry(path.into())
+      .or_default()
+      .insert(text.clone(), value.clone());
+    self.order.push_back((path.into(), text));
+    if self.order.len() > CAPACITY
+      && let Some((path, text)) = self.order.pop_front()
+      && let Some(versions) = self.paths.get_mut(&path)
+    {
+      versions.remove(&text);
+      if versions.is_empty() {
+        self.paths.remove(&path);
+      }
+    }
+    value
+  }
 }
 
 struct Entries<K, V> {
-    values: BTreeMap<K, V>,
-    order: VecDeque<K>,
+  values: BTreeMap<K, V>,
+  order: VecDeque<K>,
 }
 
 impl<K, V> Default for Entries<K, V> {
-    fn default() -> Self {
-        Self {
-            values: BTreeMap::new(),
-            order: VecDeque::new(),
-        }
+  fn default() -> Self {
+    Self {
+      values: BTreeMap::new(),
+      order: VecDeque::new(),
     }
+  }
 }
 
 impl<K: Ord + Clone, V> Entries<K, V> {
-    fn insert(&mut self, key: K, value: V) {
-        if self.values.insert(key.clone(), value).is_none() {
-            self.order.push_back(key);
-            if self.order.len() > CAPACITY
-                && let Some(old) = self.order.pop_front()
-            {
-                self.values.remove(&old);
-            }
-        }
+  fn insert(&mut self, key: K, value: V) {
+    if self.values.insert(key.clone(), value).is_none() {
+      self.order.push_back(key);
+      if self.order.len() > CAPACITY
+        && let Some(old) = self.order.pop_front()
+      {
+        self.values.remove(&old);
+      }
     }
+  }
 }
 
 pub(crate) fn exposure(
-    path: &str,
-    text: &str,
-    current: impl FnOnce(&super::conformance::Exposure) -> Result<bool>,
-    build: impl FnOnce() -> Result<super::conformance::Exposure>,
+  path: &str,
+  text: &str,
+  current: impl FnOnce(&super::conformance::Exposure) -> Result<bool>,
+  build: impl FnOnce() -> Result<super::conformance::Exposure>,
 ) -> Result<Arc<super::conformance::Exposure>> {
-    let Some(cache) = active() else {
-        return build().map(Arc::new);
-    };
-    let source = cache.cache_source(text);
-    let entry = cache
-        .analysis
-        .lock()
-        .ok()
-        .map(|mut store| store.entry(path, source.text.clone()));
-    let Some(entry) = entry else {
-        return build().map(Arc::new);
-    };
-    let previous = entry.exposure.lock().ok().and_then(|slot| slot.clone());
-    if let Some(previous) = previous
-        && current(&previous)?
-    {
-        return Ok(previous);
-    }
-    let value = Arc::new(build()?);
-    if let Ok(mut slot) = entry.exposure.lock() {
-        *slot = Some(value.clone());
-    }
-    Ok(value)
+  let Some(cache) = active()
+  else {
+    return build().map(Arc::new);
+  };
+  let source = cache.cache_source(text);
+  let entry = cache
+    .analysis
+    .lock()
+    .ok()
+    .map(|mut store| store.entry(path, source.text.clone()));
+  let Some(entry) = entry
+  else {
+    return build().map(Arc::new);
+  };
+  let previous = entry.exposure.lock().ok().and_then(|slot| slot.clone());
+  if let Some(previous) = previous
+    && current(&previous)?
+  {
+    return Ok(previous);
+  }
+  let value = Arc::new(build()?);
+  if let Ok(mut slot) = entry.exposure.lock() {
+    *slot = Some(value.clone());
+  }
+  Ok(value)
 }
 
 pub fn active() -> Option<Arc<PlanAnalysisCache>> {
-    ACTIVE.try_with(Arc::clone).ok()
+  ACTIVE.try_with(Arc::clone).ok()
 }
 
 pub(crate) fn worker<T>(work: impl FnOnce() -> T) -> impl FnOnce() -> T {
-    let cache = active();
-    move || match cache {
-        Some(cache) => cache.run(work),
-        None => work(),
-    }
+  let cache = active();
+  move || match cache {
+    Some(cache) => cache.run(work),
+    None => work(),
+  }
 }
 
 pub(crate) fn indexed(path: &str, text: &str) -> Result<Arc<Indexed>> {
-    analyze(path, text, |analysis| analysis.indexed())
-        .map_err(|error| error.context(format!("index {path}")))
+  analyze(path, text, |analysis| analysis.indexed())
+    .map_err(|error| error.context(format!("index {path}")))
 }
 
 pub fn index(path: &str, text: &str) -> Result<Arc<DeclarationIndex>> {
-    Ok(indexed(path, text)?.index.clone())
+  Ok(indexed(path, text)?.index.clone())
 }
 
 pub fn overview(path: &str, source: &str) -> Result<Arc<String>> {
-    analyze(path, source, |analysis| analysis.overview())
+  analyze(path, source, |analysis| analysis.overview())
 }
 
 pub(crate) fn formatted(path: &str, source: &str, width: usize) -> Result<String> {
-    let text = overview(path, source)?;
-    analyze(path, &text, |analysis| analysis.formatted(width))
-        .map(|text| (*text).clone())
-        .map_err(|error| error.context(format!("format captured declarations for {path}")))
+  let text = overview(path, source)?;
+  analyze(path, &text, |analysis| analysis.formatted(width))
+    .map(|text| (*text).clone())
+    .map_err(|error| error.context(format!("format captured declarations for {path}")))
 }
 
 pub fn contract(path: &str, text: &str) -> Result<Arc<DeclarationContract>> {
-    analyze(path, text, |analysis| analysis.contract())
+  analyze(path, text, |analysis| analysis.contract())
 }
 
 pub(crate) fn validated(path: &str, text: &str) -> Result<String> {
-    analyze(path, text, |analysis| analysis.declarations()).map(|text| (*text).clone())
+  analyze(path, text, |analysis| analysis.declarations()).map(|text| (*text).clone())
 }
 
 pub(crate) fn proposal(
-    path: &str,
-    text: &str,
-    parse: impl FnOnce() -> Result<(String, Vec<FunctionBody>)>,
+  path: &str,
+  text: &str,
+  parse: impl FnOnce() -> Result<(String, Vec<FunctionBody>)>,
 ) -> Result<(String, Vec<FunctionBody>)> {
-    let Some(cache) = active() else {
-        return parse();
-    };
-    let input = cache.cache_source(text);
-    let entry = cache
-        .analysis
-        .lock()
-        .unwrap()
-        .entry(path, input.text.clone());
-    let value = entry.proposal.get_or_try_init(|| parse());
-    value.cloned()
+  let Some(cache) = active()
+  else {
+    return parse();
+  };
+  let input = cache.cache_source(text);
+  let entry = cache
+    .analysis
+    .lock()
+    .unwrap()
+    .entry(path, input.text.clone());
+  let value = entry.proposal.get_or_try_init(|| parse());
+  value.cloned()
 }
 
 pub fn callables(path: &str, text: &str) -> Result<Arc<Callables>> {
-    analyze(path, text, |analysis| analysis.callables())
+  analyze(path, text, |analysis| analysis.callables())
 }
 
 pub fn comments(path: &str, text: &str) -> Result<Arc<Vec<DeclarationComment>>> {
-    analyze(path, text, |analysis| analysis.comments())
+  analyze(path, text, |analysis| analysis.comments())
 }
 
 fn analyze<T>(
-    path: &str,
-    text: &str,
-    build: impl FnOnce(&DeclarationAnalysis) -> Result<Arc<T>, forge_syntax::syntax::SyntaxError>,
+  path: &str,
+  text: &str,
+  build: impl FnOnce(&DeclarationAnalysis) -> Result<Arc<T>, forge_syntax::syntax::SyntaxError>,
 ) -> Result<Arc<T>> {
-    let result = DeclarationAnalysis::for_input(path, text).and_then(|analysis| build(&analysis));
-    super::resolution_deadline::ResolutionDeadline::check()?;
-    result.map_err(Into::into)
+  let result = DeclarationAnalysis::for_input(path, text).and_then(|analysis| build(&analysis));
+  super::resolution_deadline::ResolutionDeadline::check()?;
+  result.map_err(Into::into)
 }
 
 /// Cached plan entries across live sessions.
 #[derive(Default, serde::Serialize)]
 pub struct PlanCacheCounts {
-    pub(crate) presentations: usize,
-    pub(crate) resolvers: usize,
-    pub(crate) analyses: usize,
-    pub(crate) inputs: usize,
-    pub drafts: usize,
-    pub objects: usize,
+  pub(crate) presentations: usize,
+  pub(crate) resolvers: usize,
+  pub(crate) analyses: usize,
+  pub(crate) inputs: usize,
+  pub drafts: usize,
+  pub objects: usize,
 }
 #[cfg(test)]
 mod tests;

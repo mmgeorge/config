@@ -16,18 +16,17 @@ pub mod worktree;
 pub mod write_queue;
 pub mod writer;
 
-pub use identity::RepositoryIdentity;
-pub use identity::RepositoryPath;
-pub use identity::WorktreeId;
-pub use identity::discover_identity;
-pub use identity::resolve_argument;
-pub use identity::validate_path;
+pub use identity::{
+  RepositoryIdentity, RepositoryPath, WorktreeId, discover_identity, resolve_argument,
+  validate_path,
+};
 pub mod command;
 
 #[cfg(test)]
 extern crate self as forge_git;
-/// In-process fixture repositories for tests. Other crates enable the `test-fixtures` feature in
-/// their dev-dependencies instead of launching `git` to prepare repositories.
+/// In-process fixture repositories for tests. Other crates enable the
+/// `test-fixtures` feature in their dev-dependencies instead of launching `git`
+/// to prepare repositories.
 #[cfg(any(test, feature = "test-fixtures"))]
 pub mod test_support;
 

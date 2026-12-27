@@ -8,6 +8,8 @@ Harness supplies a working plan, a frozen revision or a completed report. `forge
 
 Analysis can finish after another revision opens. Before publishing a result the host checks that the document and revision still match the request. Neovim applies document patches only when their base matches the local revision. A fenced block whose parser fails keeps plain styling, and the reply carries the reason for the editor to show as a notice.
 
+Neovim sends Mermaid blocks to the host for rendering. It supplies terminal grid dimensions for inline images and requests natural dimensions for browser previews. The host reserves each render in request order so a cancellation can reach it before the blocking worker starts. The worker returns PNG data through the editor connection. Closing the view cancels its outstanding render and discards late results. [Editor diagrams](../../lua/forge/views/plan_review/diagrams.lua) · [Host renderer](../../rust/crates/forge-host/src/plan_flow_image.rs)
+
 ## File comparisons
 
 PlanReview prepares one comparison per loaded file in a revision. For a matched callable with no captured body, it splits an authored `Change` into old and new pseudocode. Each side keeps its own signature and shares context with the other side. Shared lines and elisions anchor the comparison so identical statements in separate excerpts cannot pair. The [diff engine](diff-presentation.md) computes line and token changes across the resulting files.

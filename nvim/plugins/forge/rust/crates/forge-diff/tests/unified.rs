@@ -1,97 +1,103 @@
-use forge_diff::source::DocumentPair;
-use std::io::Write;
-use std::process::{Command, Stdio};
-
-use forge_diff::{write_file_header, write_unified};
-use forge_syntax::source::{Representation, SourceVersion};
+use {
+  forge_diff::{source::DocumentPair, write_file_header, write_unified},
+  forge_syntax::source::{Representation, SourceVersion},
+  std::{
+    io::Write,
+    process::{Command, Stdio},
+  },
+};
 
 fn unified_patch(before: &str, after: &str) -> Vec<u8> {
-    let diff = DocumentPair::Both(
-        SourceVersion::new(before.as_bytes().to_vec(), Representation::Raw).unwrap(),
-        SourceVersion::new(after.as_bytes().to_vec(), Representation::Raw).unwrap(),
-    )
-    .exact();
-    let mut patch = Vec::new();
-    write_file_header("a/source name 雪.txt", "b/source name 雪.txt", &mut patch).unwrap();
+  let diff = DocumentPair::Both(
+    SourceVersion::new(before.as_bytes().to_vec(), Representation::Raw).unwrap(),
+    SourceVersion::new(after.as_bytes().to_vec(), Representation::Raw).unwrap(),
+  )
+  .exact();
+  let mut patch = Vec::new();
+  write_file_header("a/source name 雪.txt", "b/source name 雪.txt", &mut patch).unwrap();
+  if before.is_empty() {
+    patch.extend_from_slice(b"new file mode 100644\n");
+  }
+  else if after.is_empty() {
+    patch.extend_from_slice(b"deleted file mode 100644\n");
+  }
+  write_unified(
+    &diff,
     if before.is_empty() {
-        patch.extend_from_slice(b"new file mode 100644\n");
-    } else if after.is_empty() {
-        patch.extend_from_slice(b"deleted file mode 100644\n");
+      "/dev/null"
     }
-    write_unified(
-        &diff,
-        if before.is_empty() {
-            "/dev/null"
-        } else {
-            "a/source name 雪.txt"
-        },
-        if after.is_empty() {
-            "/dev/null"
-        } else {
-            "b/source name 雪.txt"
-        },
-        3,
-        &mut patch,
-    )
-    .unwrap();
-    patch
+    else {
+      "a/source name 雪.txt"
+    },
+    if after.is_empty() {
+      "/dev/null"
+    }
+    else {
+      "b/source name 雪.txt"
+    },
+    3,
+    &mut patch,
+  )
+  .unwrap();
+  patch
 }
 
 fn git_apply(root: &std::path::Path, patch: &[u8], reverse: bool) {
-    let mut command = Command::new("git");
-    command.arg("apply").arg("--whitespace=nowarn");
-    if reverse {
-        command.arg("--reverse");
-    }
-    let mut child = command
-        .current_dir(root)
-        .stdin(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child.stdin.take().unwrap().write_all(patch).unwrap();
-    let output = child.wait_with_output().unwrap();
-    assert!(
-        output.status.success(),
-        "reverse={reverse}: {}\n{}",
-        String::from_utf8_lossy(&output.stderr),
-        String::from_utf8_lossy(patch)
-    );
+  let mut command = Command::new("git");
+  command.arg("apply").arg("--whitespace=nowarn");
+  if reverse {
+    command.arg("--reverse");
+  }
+  let mut child = command
+    .current_dir(root)
+    .stdin(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .unwrap();
+  child.stdin.take().unwrap().write_all(patch).unwrap();
+  let output = child.wait_with_output().unwrap();
+  assert!(
+    output.status.success(),
+    "reverse={reverse}: {}\n{}",
+    String::from_utf8_lossy(&output.stderr),
+    String::from_utf8_lossy(patch)
+  );
 }
 
 #[test]
 fn git_applies_and_reverses_exact_unified_bytes_including_crlf_and_missing_newlines() {
-    let separated_old = (0..30)
-        .map(|line| format!("line {line}\n"))
-        .collect::<String>();
-    let separated_new = separated_old
-        .replace("line 5\n", "changed five\n")
-        .replace("line 25\n", "changed twenty-five\n");
-    let large_old = "old line\n".repeat(1500);
-    let large_new = "new line\n".repeat(1500);
-    for (before, after) in [
-        ("old\n", "new\n"),
-        ("old\r\nstable\r\nlast", "new\r\nstable\r\nlast"),
-        ("before", "after\n"),
-        ("", "added\n"),
-        ("removed", ""),
-        (separated_old.as_str(), separated_new.as_str()),
-        (large_old.as_str(), large_new.as_str()),
-    ] {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("source name 雪.txt");
-        if !before.is_empty() {
-            std::fs::write(&path, before).unwrap();
-        }
-        let patch = unified_patch(before, after);
-        for reverse in [false, true] {
-            git_apply(directory.path(), &patch, reverse);
-            let expected = if reverse { before } else { after };
-            if expected.is_empty() {
-                assert!(!path.exists());
-            } else {
-                assert_eq!(std::fs::read(&path).unwrap(), expected.as_bytes());
-            }
-        }
+  let separated_old = (0..30)
+    .map(|line| format!("line {line}\n"))
+    .collect::<String>();
+  let separated_new = separated_old
+    .replace("line 5\n", "changed five\n")
+    .replace("line 25\n", "changed twenty-five\n");
+  let large_old = "old line\n".repeat(1500);
+  let large_new = "new line\n".repeat(1500);
+  for (before, after) in [
+    ("old\n", "new\n"),
+    ("old\r\nstable\r\nlast", "new\r\nstable\r\nlast"),
+    ("before", "after\n"),
+    ("", "added\n"),
+    ("removed", ""),
+    (separated_old.as_str(), separated_new.as_str()),
+    (large_old.as_str(), large_new.as_str()),
+  ] {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("source name 雪.txt");
+    if !before.is_empty() {
+      std::fs::write(&path, before).unwrap();
     }
+    let patch = unified_patch(before, after);
+    for reverse in [false, true] {
+      git_apply(directory.path(), &patch, reverse);
+      let expected = if reverse { before } else { after };
+      if expected.is_empty() {
+        assert!(!path.exists());
+      }
+      else {
+        assert_eq!(std::fs::read(&path).unwrap(), expected.as_bytes());
+      }
+    }
+  }
 }

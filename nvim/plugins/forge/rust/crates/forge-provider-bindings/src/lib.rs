@@ -1,4 +1,5 @@
-//! Retain native provider generation, operation and input ownership for the host.
+//! Retain native provider generation, operation and input ownership for the
+//! host.
 
 pub mod binding;
 pub mod binding_events;

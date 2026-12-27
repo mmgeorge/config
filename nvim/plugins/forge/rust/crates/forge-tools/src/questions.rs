@@ -1,7 +1,8 @@
-use crate::ToolDefinition;
-use crate::schema::input_schema;
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use {
+  crate::{ToolDefinition, schema::input_schema},
+  schemars::JsonSchema,
+  serde::{Deserialize, Serialize},
+};
 
 pub const ASK: &str = "question_ask";
 pub const REPLY: &str = "question_reply";
@@ -11,77 +12,79 @@ pub const WITHDRAW: &str = "question_withdraw";
 #[derive(Deserialize, Serialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct Ask {
-    /// Wait for answers only when an important decision blocks progress. Otherwise return IDs immediately and continue work.
-    #[serde(default)]
-    pub wait: bool,
-    #[schemars(length(min = 1))]
-    pub questions: Vec<Draft>,
+  /// Wait for answers only when an important decision blocks progress.
+  /// Otherwise return IDs immediately and continue work.
+  #[serde(default)]
+  pub wait: bool,
+  #[schemars(length(min = 1))]
+  pub questions: Vec<Draft>,
 }
 
 #[derive(Deserialize, Serialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct Draft {
-    pub header: String,
-    pub question: String,
-    pub options: Vec<QuestionOption>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "bool")]
-    pub allow_freeform: Option<bool>,
+  pub header: String,
+  pub question: String,
+  pub options: Vec<QuestionOption>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[schemars(with = "bool")]
+  pub allow_freeform: Option<bool>,
 }
 
 #[derive(Deserialize, Serialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct QuestionOption {
-    pub label: String,
-    /// Mark the option you recommend, if any. Keep the label free of recommendation markers.
-    #[serde(default)]
-    pub recommended: bool,
-    pub description: String,
+  pub label: String,
+  /// Mark the option you recommend, if any. Keep the label free of
+  /// recommendation markers.
+  #[serde(default)]
+  pub recommended: bool,
+  pub description: String,
 }
 
 #[derive(Deserialize, Serialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct Reply {
-    pub question_id: String,
-    #[schemars(range(min = 1))]
-    pub revision: u64,
-    pub message_id: String,
-    pub text: String,
+  pub question_id: String,
+  #[schemars(range(min = 1))]
+  pub revision: u64,
+  pub message_id: String,
+  pub text: String,
 }
 
 #[derive(Deserialize, Serialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct Revise {
-    pub question_id: String,
-    #[schemars(range(min = 1))]
-    pub revision: u64,
-    pub draft: Draft,
+  pub question_id: String,
+  #[schemars(range(min = 1))]
+  pub revision: u64,
+  pub draft: Draft,
 }
 
 #[derive(Deserialize, Serialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct Withdraw {
-    pub question_id: String,
-    #[schemars(range(min = 1))]
-    pub revision: u64,
-    pub reason: String,
+  pub question_id: String,
+  #[schemars(range(min = 1))]
+  pub revision: u64,
+  pub reason: String,
 }
 
 /// List the questions tools in presentation order.
 pub fn definitions() -> Vec<ToolDefinition> {
-    vec![ask(), reply(), revise(), withdraw()]
+  vec![ask(), reply(), revise(), withdraw()]
 }
 
 /// Identify a tool owned by the questions family.
 pub fn is_tool(name: &str) -> bool {
-    [ASK, REPLY, REVISE, WITHDRAW].contains(&name)
+  [ASK, REPLY, REVISE, WITHDRAW].contains(&name)
 }
 
 /// Describe the question_ask tool and its accepted inputs.
 fn ask() -> ToolDefinition {
-    ToolDefinition {
-        name: ASK,
-        description: "Ask the user one or more concise, self-contained questions for missing information, preferences, \
+  ToolDefinition {
+    name: ASK,
+    description: "Ask the user one or more concise, self-contained questions for missing information, preferences, \
                 constraints, clarification, or approval. Respect requests not to ask questions. By default, \
                 returns Harness-generated question_ids immediately without ending the turn; keep working while \
                 answers arrive asynchronously as new user messages. Set wait:true only for important decisions \
@@ -91,49 +94,49 @@ fn ask() -> ToolDefinition {
                 Never invent IDs or treat recommended choices or assumptions as user answers. \
                 New questions have revision 1. Use the returned question IDs with question_reply, \
                 question_revise, or question_withdraw.",
-        input_schema: plan_question_input_schema(),
-    }
+    input_schema: plan_question_input_schema(),
+  }
 }
 
 /// Build the waiting and asynchronous question input schema.
 pub(crate) fn plan_question_input_schema() -> schemars::Schema {
-    input_schema::<Ask>()
+  input_schema::<Ask>()
 }
 
 /// Describe the question_reply tool and its accepted inputs.
 fn reply() -> ToolDefinition {
-    ToolDefinition {
-        name: REPLY,
-        description: "Reply to an explicit clarification message on a Harness question using its existing question_id, \
+  ToolDefinition {
+    name: REPLY,
+    description: "Reply to an explicit clarification message on a Harness question using its existing question_id, \
                 revision, and message_id. This explains the question without resolving it. Only the user can \
                 submit an answer.",
-        input_schema: input_schema::<Reply>(),
-    }
+    input_schema: input_schema::<Reply>(),
+  }
 }
 
 /// Describe the question_revise tool and its accepted inputs.
 fn revise() -> ToolDefinition {
-    ToolDefinition {
-        name: REVISE,
-        description: "Revise a pending question's wording or choices using its existing question_id and revision. \
+  ToolDefinition {
+    name: REVISE,
+    description: "Revise a pending question's wording or choices using its existing question_id and revision. \
                 Preserve its waiting behavior and discussion. Do not revise an answered question or invent a new \
                 ID.",
-        input_schema: input_schema::<Revise>(),
-    }
+    input_schema: input_schema::<Revise>(),
+  }
 }
 
 /// Describe the question_withdraw tool and its accepted inputs.
 fn withdraw() -> ToolDefinition {
-    ToolDefinition {
-        name: WITHDRAW,
-        description: "Withdraw currently pending Harness questions only when no material user decision remains. Never \
+  ToolDefinition {
+    name: WITHDRAW,
+    description: "Withdraw currently pending Harness questions only when no material user decision remains. Never \
                 call this while continuing a planning-feedback turn because Harness already resolved that \
                 question set.",
-        input_schema: question_withdraw_input_schema(),
-    }
+    input_schema: question_withdraw_input_schema(),
+  }
 }
 
 /// Build the pending-question withdrawal input schema.
 pub(crate) fn question_withdraw_input_schema() -> schemars::Schema {
-    input_schema::<Withdraw>()
+  input_schema::<Withdraw>()
 }

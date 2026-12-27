@@ -5,25 +5,26 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskKind {
-    /// Creates a reviewable design.
-    Plan,
-    /// Implements an accepted design through its verification gates.
-    Implement,
-    /// Continues toward an explicit objective.
-    Goal,
+  /// Creates a reviewable design.
+  Plan,
+  /// Implements an accepted design through its verification gates.
+  Implement,
+  /// Continues toward an explicit objective.
+  Goal,
 }
 
 /// Describe the workflow's current phase without exposing mutation authority.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskPhase {
-    Draft,
-    Review,
-    Implement,
-    Work,
+  Draft,
+  Review,
+  Implement,
+  Work,
 }
 
-/// Identifies one admitted task contract, independently of exchange and provider identities.
+/// Identifies one admitted task contract, independently of exchange and
+/// provider identities.
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(transparent)]
 pub struct TaskRevision(String);
@@ -34,25 +35,25 @@ pub struct TaskRevision(String);
 pub struct TaskId(String);
 
 impl TaskId {
-    /// Create a distinct identity for a newly installed task.
-    pub fn fresh() -> Self {
-        Self(uuid::Uuid::new_v4().to_string())
-    }
+  /// Create a distinct identity for a newly installed task.
+  pub fn fresh() -> Self {
+    Self(uuid::Uuid::new_v4().to_string())
+  }
 
-    /// Get the stable serialized task identity.
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
+  /// Get the stable serialized task identity.
+  pub fn as_str(&self) -> &str {
+    &self.0
+  }
 }
 
 impl TaskRevision {
-    pub fn fresh() -> Self {
-        Self(uuid::Uuid::new_v4().to_string())
-    }
+  pub fn fresh() -> Self {
+    Self(uuid::Uuid::new_v4().to_string())
+  }
 
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
+  pub fn as_str(&self) -> &str {
+    &self.0
+  }
 }
 
 /// Identifies a task-generated provider input across send retries.
@@ -61,35 +62,38 @@ impl TaskRevision {
 pub struct TaskInputId(String);
 
 impl TaskInputId {
-    /// Create a distinct identity for one task-generated input.
-    pub fn fresh() -> Self {
-        Self(uuid::Uuid::new_v4().to_string())
-    }
-    /// Get the opaque input identity for persistence and correlation.
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
+  /// Create a distinct identity for one task-generated input.
+  pub fn fresh() -> Self {
+    Self(uuid::Uuid::new_v4().to_string())
+  }
+
+  /// Get the opaque input identity for persistence and correlation.
+  pub fn as_str(&self) -> &str {
+    &self.0
+  }
 }
 
 impl TryFrom<String> for TaskInputId {
-    type Error = TaskInputIdentityError;
-    /// Reject empty task input IDs at the history boundary.
-    fn try_from(value: String) -> std::result::Result<Self, Self::Error> {
-        if value.trim().is_empty() {
-            return Err(TaskInputIdentityError);
-        }
-        Ok(Self(value))
+  type Error = TaskInputIdentityError;
+
+  /// Reject empty task input IDs at the history boundary.
+  fn try_from(value: String) -> std::result::Result<Self, Self::Error> {
+    if value.trim().is_empty() {
+      return Err(TaskInputIdentityError);
     }
+    Ok(Self(value))
+  }
 }
 
 impl From<TaskInputId> for String {
-    /// Persist an already-validated input identity without changing its spelling.
-    fn from(value: TaskInputId) -> Self {
-        value.0
-    }
+  /// Persist an already-validated input identity without changing its spelling.
+  fn from(value: TaskInputId) -> Self {
+    value.0
+  }
 }
 
-/// Reject an empty task-generated input identity without retaining arbitrary supplied text.
+/// Reject an empty task-generated input identity without retaining arbitrary
+/// supplied text.
 #[derive(Debug, thiserror::Error)]
 #[error("task input identity must be nonempty")]
 pub struct TaskInputIdentityError;
@@ -97,63 +101,67 @@ pub struct TaskInputIdentityError;
 /// Orders completed root turns without retaining prior exchanges in task state.
 #[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct TaskTurnId {
-    pub exchange_ordinal: u64,
-    pub turn_ordinal: usize,
+  pub exchange_ordinal: u64,
+  pub turn_ordinal: usize,
 }
 
 /// Final task result displayed in the transcript.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct TaskOutcome {
-    pub id: TaskId,
-    pub kind: TaskKind,
-    pub title: String,
-    pub state: TaskOutcomeState,
-    pub summary: String,
+  pub id: TaskId,
+  pub kind: TaskKind,
+  pub title: String,
+  pub state: TaskOutcomeState,
+  pub summary: String,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskOutcomeState {
-    Complete,
-    Cancelled,
+  Complete,
+  Cancelled,
 }
 
-/// Record the task an exchange starts, independently of the text that announces it.
+/// Record the task an exchange starts, independently of the text that announces
+/// it.
 #[derive(Clone, Debug, serde::Deserialize, Eq, PartialEq, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskStart {
-    pub kind: TaskKind,
-    pub title: String,
+  pub kind: TaskKind,
+  pub title: String,
 }
 
 impl TaskStart {
-    /// Name the task start in the form every provider receives ahead of the task's input.
-    pub fn heading(&self) -> String {
-        let label = match self.kind {
-            TaskKind::Goal => "Goal",
-            TaskKind::Plan => "Plan",
-            TaskKind::Implement => "Execution",
-        };
-        format!("{label} started: {}", self.title)
-    }
+  /// Name the task start in the form every provider receives ahead of the
+  /// task's input.
+  pub fn heading(&self) -> String {
+    let label = match self.kind {
+      TaskKind::Goal => "Goal",
+      TaskKind::Plan => "Plan",
+      TaskKind::Implement => "Execution",
+    };
+    format!("{label} started: {}", self.title)
+  }
 }
 impl TaskOutcome {
-    /// Use the same result heading and summary in the timeline and the saved task notice.
-    pub fn summary_text(&self) -> String {
-        let label = match self.kind {
-            TaskKind::Goal => "Goal",
-            TaskKind::Plan => "Plan",
-            TaskKind::Implement => "Execution",
-        };
-        let state = match self.state {
-            TaskOutcomeState::Complete => "completed",
-            TaskOutcomeState::Cancelled => "cleared",
-        };
-        let summary = if self.summary.is_empty() {
-            String::new()
-        } else {
-            format!("\n{}", self.summary)
-        };
-        format!("{label} {state}: {}{summary}", self.title)
+  /// Use the same result heading and summary in the timeline and the saved task
+  /// notice.
+  pub fn summary_text(&self) -> String {
+    let label = match self.kind {
+      TaskKind::Goal => "Goal",
+      TaskKind::Plan => "Plan",
+      TaskKind::Implement => "Execution",
+    };
+    let state = match self.state {
+      TaskOutcomeState::Complete => "completed",
+      TaskOutcomeState::Cancelled => "cleared",
+    };
+    let summary = if self.summary.is_empty() {
+      String::new()
     }
+    else {
+      format!("\n{}", self.summary)
+    };
+    format!("{label} {state}: {}{summary}", self.title)
+  }
 }

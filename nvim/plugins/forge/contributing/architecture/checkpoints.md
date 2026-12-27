@@ -36,7 +36,9 @@ Versioned Harness storage retains Git objects independently of the source reposi
 
 Historical comparisons load checkpoints from the exchange that owns them, not from the session's current worktree. The manifests retain their original capture paths even when the session moves.
 
-Session deletion records a tombstone. Explicit pruning requires exclusive access to the version. It follows surviving history, tasks, plans and recovery records before reclaiming unreferenced objects. An interrupted sweep rebuilds its marks on retry.
+Session deletion records a tombstone. The editor requests pruning explicitly over RPC. The host tries to acquire an exclusive lease on each recognized obsolete version before removing it and reports busy versions separately. Newer versions stay available to the builds that own them.
+
+The current-version sweep requires an exclusive version lease from the start of the scan through the last deletion. It follows surviving history, tasks, plans and recovery records before reclaiming unreferenced objects. A live owner can write an object before publishing its reference, so the host defers the sweep while an owner holds a shared lease. An interrupted sweep rebuilds its marks on retry. [Pruning](../../rust/crates/forge-harness/src/history/pruning.rs)
 
 ## Restoration
 

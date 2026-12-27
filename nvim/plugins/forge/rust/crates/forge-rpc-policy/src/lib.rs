@@ -8,45 +8,48 @@ use serde::Deserialize;
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionContext {
-    /// Session context is forbidden for this service-owned operation.
-    None,
-    /// Explicit session context is permitted but omission is independent of sessions.
-    Optional,
-    /// A nonempty session identity is required before dispatch.
-    Required,
+  /// Session context is forbidden for this service-owned operation.
+  None,
+  /// Explicit session context is permitted but omission is independent of
+  /// sessions.
+  Optional,
+  /// A nonempty session identity is required before dispatch.
+  Required,
 }
 
 /// Access to a locally open session required by the operation.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionAccess {
-    /// The method can run without opening a session.
-    #[default]
-    None,
-    /// The session must already be open.
-    Required,
-    /// The method may open a session.
-    Acquire,
+  /// The method can run without opening a session.
+  #[default]
+  None,
+  /// The session must already be open.
+  Required,
+  /// The method may open a session.
+  Acquire,
 }
 
-/// Minimum service initialization completed before sending an application request.
+/// Minimum service initialization completed before sending an application
+/// request.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum Readiness {
-    /// The host has negotiated the current wire version.
-    Host,
-    /// Shared runtime and storage are ready, without implicitly opening a session.
-    Runtime,
+  /// The host has negotiated the current wire version.
+  Host,
+  /// Shared runtime and storage are ready, without implicitly opening a
+  /// session.
+  Runtime,
 }
 
 /// Selects the connection's concurrent-request admission category.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum Admission {
-    /// Shares ordinary capacity while preserving the reserved control allowance.
-    Ordinary,
-    /// May use capacity reserved for lifecycle and coordination requests.
-    Control,
+  /// Shares ordinary capacity while preserving the reserved control allowance.
+  Ordinary,
+  /// May use capacity reserved for lifecycle and coordination requests.
+  Control,
 }
 
 /// Transport requirements from the shared method list.
@@ -56,36 +59,36 @@ pub enum Admission {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct MethodPolicy {
-    /// Whether the request must include a session ID.
-    pub session_context: SessionContext,
-    /// Whether the method needs an open session or can open one, derived from the method name.
-    #[serde(skip)]
-    pub session_access: SessionAccess,
-    /// Minimum initialized service stage.
-    pub readiness: Readiness,
-    /// Concurrent-request capacity category.
-    pub admission: Admission,
-    /// Whether the host admits the request in the order the client sent it within its session.
-    #[serde(default)]
-    pub ordered: bool,
+  /// Whether the request must include a session ID.
+  pub session_context: SessionContext,
+  /// Whether the method needs an open session or can open one, derived from the
+  /// method name.
+  #[serde(skip)]
+  pub session_access: SessionAccess,
+  /// Minimum initialized service stage.
+  pub readiness: Readiness,
+  /// Concurrent-request capacity category.
+  pub admission: Admission,
+  /// Whether the host admits the request in the order the client sent it within
+  /// its session.
+  #[serde(default)]
+  pub ordered: bool,
 }
 
 impl MethodPolicy {
-    /// Validate session-context presence without opening or selecting a session.
-    ///
-    /// Returns an error for missing required context, whitespace-only identities,
-    /// or context supplied to an independent operation. Resource existence and
-    /// authorization remain the owning service's responsibility.
-    pub fn validate_session(self, session_id: Option<&str>) -> Result<(), String> {
-        if session_id.is_some_and(|value| value.trim().is_empty()) {
-            return Err("session_id must be a nonempty identifier".into());
-        }
-        match (self.session_context, session_id) {
-            (SessionContext::Required, None) => {
-                Err("method requires an explicit session_id".into())
-            }
-            (SessionContext::None, Some(_)) => Err("method does not accept session_id".into()),
-            _ => Ok(()),
-        }
+  /// Validate session-context presence without opening or selecting a session.
+  ///
+  /// Returns an error for missing required context, whitespace-only identities,
+  /// or context supplied to an independent operation. Resource existence and
+  /// authorization remain the owning service's responsibility.
+  pub fn validate_session(self, session_id: Option<&str>) -> Result<(), String> {
+    if session_id.is_some_and(|value| value.trim().is_empty()) {
+      return Err("session_id must be a nonempty identifier".into());
     }
+    match (self.session_context, session_id) {
+      (SessionContext::Required, None) => Err("method requires an explicit session_id".into()),
+      (SessionContext::None, Some(_)) => Err("method does not accept session_id".into()),
+      _ => Ok(()),
+    }
+  }
 }

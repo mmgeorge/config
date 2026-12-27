@@ -1,8 +1,9 @@
 //! Opaque identities and independent monotonic counters.
 
-use serde::{Deserialize, Serialize};
-
-use crate::{ContractError, MAX_COUNTER};
+use {
+  crate::{ContractError, MAX_COUNTER},
+  serde::{Deserialize, Serialize},
+};
 
 macro_rules! identity {
     ($($name:ident),+ $(,)?) => {$(
@@ -47,9 +48,4 @@ macro_rules! counter {
 }
 
 identity!(DocumentId, BlockId, TargetId, RegionId, FoldId, ViewId);
-counter!(
-    DocumentRevision,
-    InputSequence,
-    EditSequence,
-    RegionRevision
-);
+counter!(DocumentRevision, InputSequence, EditSequence, RegionRevision);

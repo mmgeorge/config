@@ -1,99 +1,106 @@
-use std::fs::{self, File, TryLockError};
-use std::path::Path;
-
-use crate::error::{Context, GithubError, Result, ensure};
+use {
+  crate::error::{Context, GithubError, Result, ensure},
+  std::{
+    fs::{self, File, TryLockError},
+    path::Path,
+  },
+};
 
 /// A repository lease shared by cooperating Forge processes.
 ///
-/// The persistent lock file is a sibling of the cache directory. Callers must not remove it after
-/// releasing ownership, because another process can already hold a descriptor to that file.
+/// The persistent lock file is a sibling of the cache directory. Callers must
+/// not remove it after releasing ownership, because another process can already
+/// hold a descriptor to that file.
 #[derive(Debug)]
 pub struct RepositoryLease {
-    _file: File,
+  _file: File,
 }
 
-/// Retains deletion exclusion and exclusive ownership of one repository refresh category.
+/// Retains deletion exclusion and exclusive ownership of one repository refresh
+/// category.
 #[derive(Debug)]
 pub struct RepositoryRefreshLease {
-    _refresh: RepositoryLease,
-    _operation: RepositoryLease,
+  _refresh: RepositoryLease,
+  _operation: RepositoryLease,
 }
 
 impl RepositoryLease {
-    /// Acquires shared operation ownership without waiting for a deleting repository.
-    pub fn operation(directory: &Path) -> Result<Self> {
-        Self::acquire(directory, false, ".forge-issues.lock")
-    }
+  /// Acquires shared operation ownership without waiting for a deleting
+  /// repository.
+  pub fn operation(directory: &Path) -> Result<Self> {
+    Self::acquire(directory, false, ".forge-issues.lock")
+  }
 
-    /// Acquires exclusive deletion ownership, returning Busy while operations retain leases.
-    pub fn deletion(directory: &Path) -> Result<Self> {
-        Self::acquire(directory, true, ".forge-issues.lock")
-    }
+  /// Acquires exclusive deletion ownership, returning Busy while operations
+  /// retain leases.
+  pub fn deletion(directory: &Path) -> Result<Self> {
+    Self::acquire(directory, true, ".forge-issues.lock")
+  }
 
-    /// Excludes another cooperating sync while allowing short detail and state transactions.
-    pub fn sync(directory: &Path) -> Result<RepositoryRefreshLease> {
-        let operation = Self::operation(directory)?;
-        let sync = Self::acquire(directory, true, ".forge-issue-sync.lock")?;
-        Ok(RepositoryRefreshLease {
-            _refresh: sync,
-            _operation: operation,
-        })
-    }
+  /// Excludes another cooperating sync while allowing short detail and state
+  /// transactions.
+  pub fn sync(directory: &Path) -> Result<RepositoryRefreshLease> {
+    let operation = Self::operation(directory)?;
+    let sync = Self::acquire(directory, true, ".forge-issue-sync.lock")?;
+    Ok(RepositoryRefreshLease {
+      _refresh: sync,
+      _operation: operation,
+    })
+  }
 
-    /// Excludes another metadata refresh without blocking issue sync or detail reads.
-    pub fn metadata(directory: &Path) -> Result<RepositoryRefreshLease> {
-        let operation = Self::operation(directory)?;
-        let refresh = Self::acquire(directory, true, ".forge-metadata.lock")?;
-        Ok(RepositoryRefreshLease {
-            _refresh: refresh,
-            _operation: operation,
-        })
-    }
+  /// Excludes another metadata refresh without blocking issue sync or detail
+  /// reads.
+  pub fn metadata(directory: &Path) -> Result<RepositoryRefreshLease> {
+    let operation = Self::operation(directory)?;
+    let refresh = Self::acquire(directory, true, ".forge-metadata.lock")?;
+    Ok(RepositoryRefreshLease {
+      _refresh: refresh,
+      _operation: operation,
+    })
+  }
 
-    fn acquire(directory: &Path, exclusive: bool, suffix: &str) -> Result<Self> {
-        let absolute = std::path::absolute(directory)?;
-        let name = absolute
-            .file_name()
-            .context("repository cache directory needs a name")?;
-        let parent = absolute
-            .parent()
-            .context("repository cache directory needs a parent")?;
-        fs::create_dir_all(parent)?;
-        let parent = fs::canonicalize(parent)?;
-        let directory = parent.join(name);
-        if let Ok(metadata) = fs::symlink_metadata(&directory) {
-            ensure!(
-                !metadata.file_type().is_symlink(),
-                "repository cache directory must not be a symlink"
-            );
-            ensure!(
-                metadata.is_dir(),
-                "repository cache path must be a directory"
-            );
-        }
-        let mut lock_name = std::ffi::OsString::from(".");
-        lock_name.push(name);
-        lock_name.push(suffix);
-        let file = File::options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(parent.join(lock_name))
-            .context("open repository operation lease")?;
-        let outcome = if exclusive {
-            file.try_lock()
-        } else {
-            file.try_lock_shared()
-        };
-        match outcome {
-            Ok(()) => Ok(Self { _file: file }),
-            Err(TryLockError::WouldBlock) => Err(GithubError::Invalid(
-                "Busy: repository issue storage is in use".to_owned(),
-            )),
-            Err(TryLockError::Error(failure)) => {
-                Err(failure).context("acquire repository operation lease")
-            }
-        }
+  fn acquire(directory: &Path, exclusive: bool, suffix: &str) -> Result<Self> {
+    let absolute = std::path::absolute(directory)?;
+    let name = absolute
+      .file_name()
+      .context("repository cache directory needs a name")?;
+    let parent = absolute
+      .parent()
+      .context("repository cache directory needs a parent")?;
+    fs::create_dir_all(parent)?;
+    let parent = fs::canonicalize(parent)?;
+    let directory = parent.join(name);
+    if let Ok(metadata) = fs::symlink_metadata(&directory) {
+      ensure!(
+        !metadata.file_type().is_symlink(),
+        "repository cache directory must not be a symlink"
+      );
+      ensure!(metadata.is_dir(), "repository cache path must be a directory");
     }
+    let mut lock_name = std::ffi::OsString::from(".");
+    lock_name.push(name);
+    lock_name.push(suffix);
+    let file = File::options()
+      .read(true)
+      .write(true)
+      .create(true)
+      .truncate(false)
+      .open(parent.join(lock_name))
+      .context("open repository operation lease")?;
+    let outcome = if exclusive {
+      file.try_lock()
+    }
+    else {
+      file.try_lock_shared()
+    };
+    match outcome {
+      Ok(()) => Ok(Self { _file: file }),
+      Err(TryLockError::WouldBlock) => {
+        Err(GithubError::Invalid("Busy: repository issue storage is in use".to_owned()))
+      },
+      Err(TryLockError::Error(failure)) => {
+        Err(failure).context("acquire repository operation lease")
+      },
+    }
+  }
 }

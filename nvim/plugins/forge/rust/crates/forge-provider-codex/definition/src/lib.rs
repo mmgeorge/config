@@ -2,43 +2,47 @@
 
 mod features;
 
-use forge_provider_api::catalog::ResourceScope::{Global, Workspace};
-use forge_provider_api::discovery::{AgentFormat, NativeSources};
-use forge_provider_api::{
+use {
+  forge_provider_api::{
     ProviderCapability, ProviderIntegration,
     approval::ApprovalMode,
     capability::{
-        CapabilityApplication::{Idle, Immediate, ReopenSession},
-        CapabilityId, CapabilityRestriction, FeatureLimitation, Support,
+      CapabilityApplication::{Idle, Immediate, ReopenSession},
+      CapabilityId, CapabilityRestriction, FeatureLimitation, Support,
     },
-    catalog::CatalogCapability,
+    catalog::{
+      CatalogCapability,
+      ResourceScope::{Global, Workspace},
+    },
     compaction::CompactionCapability,
+    discovery::{AgentFormat, NativeSources},
     registration::{ProviderDefinition, ProviderFactory, UtilityGenerationDefaults},
+  },
+  std::path::Path,
 };
-use std::path::Path;
 
 /// Describe this transport's observable limits without starting a provider.
 pub fn capability_report(
-    manifest: forge_provider_api::CapabilityManifest,
-    binding: Option<&forge_provider_api::BindingId>,
-    native_agents: bool,
+  manifest: forge_provider_api::CapabilityManifest,
+  binding: Option<&forge_provider_api::BindingId>,
+  native_agents: bool,
 ) -> forge_provider_api::CapabilityManifest {
-    use forge_provider_api::capability::{
-        Capability, CapabilityId as Id, CapabilityMethod as Method,
-        CapabilityRestriction as Restriction, UnavailableReason as Reason,
-    };
-    let role_preference = |id| {
-        let mut preference = Capability::limited(
+  use forge_provider_api::capability::{
+    Capability, CapabilityId as Id, CapabilityMethod as Method,
+    CapabilityRestriction as Restriction, UnavailableReason as Reason,
+  };
+  let role_preference = |id| {
+    let mut preference = Capability::limited(
             id,
             Method::TemporaryConfiguration,
             Restriction::CustomRoleFiles,
             "Applies to custom roles with a unique name and a matching role file.",
         )
         .with_workaround("Forge writes the preference to a private copy of the role configuration when opening or resuming with agents enabled.");
-        preference.application = ReopenSession;
-        preference
-    };
-    let mut report = manifest.report(
+    preference.application = ReopenSession;
+    preference
+  };
+  let mut report = manifest.report(
         binding,
         "App Server V2",
         [
@@ -110,177 +114,171 @@ pub fn capability_report(
             ),
         ],
     );
-    if native_agents {
-        for (id, explanation, workaround) in [
-            (
-                Id::NativeSpawn,
-                "Codex can launch children while Main continues working.",
-                None,
-            ),
-            (
-                Id::ChildToolInheritance,
-                "Children inherit the entire list of registered Forge tools.",
-                None,
-            ),
-            (
-                Id::ChildCallerIdentity,
-                "Requests without a known child identity are rejected.",
-                Some("Forge checks the thread and turn on each tool request."),
-            ),
-            (
-                Id::ChildActivity,
-                "Forge shows live child messages and tool activity.",
-                Some("Forge matches live events to the child thread and turn."),
-            ),
-            (
-                Id::ChildApproval,
-                "Forge handles the approval requests Codex forwards.",
-                None,
-            ),
-            (
-                Id::ChildEditAttribution,
-                "Shell changes may have no author.",
-                Some("Forge matches file-change events to the child thread and turn."),
-            ),
-        ] {
-            if let Some(entry) = report.capability.iter_mut().find(|entry| entry.id == id) {
-                entry.support = Support::Supported;
-                entry.unavailable = None;
-                entry.explanation = Some(explanation.to_owned());
-                if let Some(workaround) = workaround {
-                    entry.method = Method::EventCorrelation;
-                    entry.workaround = Some(workaround.to_owned());
-                }
-            }
+  if native_agents {
+    for (id, explanation, workaround) in [
+      (Id::NativeSpawn, "Codex can launch children while Main continues working.", None),
+      (
+        Id::ChildToolInheritance,
+        "Children inherit the entire list of registered Forge tools.",
+        None,
+      ),
+      (
+        Id::ChildCallerIdentity,
+        "Requests without a known child identity are rejected.",
+        Some("Forge checks the thread and turn on each tool request."),
+      ),
+      (
+        Id::ChildActivity,
+        "Forge shows live child messages and tool activity.",
+        Some("Forge matches live events to the child thread and turn."),
+      ),
+      (Id::ChildApproval, "Forge handles the approval requests Codex forwards.", None),
+      (
+        Id::ChildEditAttribution,
+        "Shell changes may have no author.",
+        Some("Forge matches file-change events to the child thread and turn."),
+      ),
+    ] {
+      if let Some(entry) = report.capability.iter_mut().find(|entry| entry.id == id) {
+        entry.support = Support::Supported;
+        entry.unavailable = None;
+        entry.explanation = Some(explanation.to_owned());
+        if let Some(workaround) = workaround {
+          entry.method = Method::EventCorrelation;
+          entry.workaround = Some(workaround.to_owned());
         }
+      }
     }
-    report
+  }
+  report
 }
 
 /// Bind this adapter's declaration to the factory supplied by the caller.
 pub const fn definition(create: ProviderFactory) -> ProviderDefinition {
-    ProviderDefinition {
-        id: "codex",
-        features: features::FEATURES,
-        label: "Codex CLI",
-        detail: "OpenAI Codex app-server",
-        selectable: true,
-        command: &["codex", "app-server"],
-        utility_generation: Some(UtilityGenerationDefaults {
-            model: "gpt-6-luna",
-            reasoning_effort: "low",
-        }),
-        capability,
-        native_sources,
-        allocation: forge_provider_api::registration::ProviderAllocation::Shared,
-        create,
-    }
+  ProviderDefinition {
+    id: "codex",
+    features: features::FEATURES,
+    label: "Codex CLI",
+    detail: "OpenAI Codex app-server",
+    selectable: true,
+    command: &["codex", "app-server"],
+    utility_generation: Some(UtilityGenerationDefaults {
+      model: "gpt-6-luna",
+      reasoning_effort: "low",
+    }),
+    capability,
+    native_sources,
+    allocation: forge_provider_api::registration::ProviderAllocation::Shared,
+    create,
+  }
 }
 
 /// Locate native definitions without constructing the provider.
 fn native_sources(workspace: &Path) -> NativeSources {
-    let mut sources = NativeSources {
-        agent_format: Some(AgentFormat::Toml),
-        ..NativeSources::default()
-    };
-    let home = std::env::home_dir();
-    if let Some(directory) = &home {
-        sources
-            .skills
-            .push((directory.join(".agents/skills"), Global));
-    }
-    if let Some(directory) = NativeSources::configured_directory("CODEX_HOME")
-        .or_else(|| home.map(|root| root.join(".codex")))
-    {
-        sources.include(&directory, Global, "config.toml");
-    }
-    for directory in NativeSources::workspace_layers(workspace) {
-        sources
-            .skills
-            .push((directory.join(".agents/skills"), Workspace));
-        sources
-            .agents
-            .push((directory.join(".codex/agents"), Workspace));
-        sources
-            .mcp
-            .push((directory.join(".codex/config.toml"), Workspace));
-    }
+  let mut sources = NativeSources {
+    agent_format: Some(AgentFormat::Toml),
+    ..NativeSources::default()
+  };
+  let home = std::env::home_dir();
+  if let Some(directory) = &home {
     sources
+      .skills
+      .push((directory.join(".agents/skills"), Global));
+  }
+  if let Some(directory) = NativeSources::configured_directory("CODEX_HOME")
+    .or_else(|| home.map(|root| root.join(".codex")))
+  {
+    sources.include(&directory, Global, "config.toml");
+  }
+  for directory in NativeSources::workspace_layers(workspace) {
+    sources
+      .skills
+      .push((directory.join(".agents/skills"), Workspace));
+    sources
+      .agents
+      .push((directory.join(".codex/agents"), Workspace));
+    sources
+      .mcp
+      .push((directory.join(".codex/config.toml"), Workspace));
+  }
+  sources
 }
 
 /// Declare support before any runtime restrictions apply.
 fn capability() -> ProviderCapability {
-    let approvals = vec![ApprovalMode::Ask, ApprovalMode::Deny, ApprovalMode::Allow];
-    let catalog = CatalogCapability {
-        skill: true,
-        mcp: true,
-    };
-    ProviderCapability {
-        integration: ProviderIntegration {
-            isolated_generation: true,
-            terminal_termination: true,
-            native_agent_suppression: true,
-            native_delegation: true,
-            mcp_runtime_status: true,
-            mcp_tool_catalog: true,
-            native_resources: true,
-            context_channel: forge_provider_api::forge::ContextChannel::DeveloperMessage,
-            isolation_modes: if cfg!(windows) {
-                vec![
+  let approvals = vec![ApprovalMode::Ask, ApprovalMode::Deny, ApprovalMode::Allow];
+  let catalog = CatalogCapability {
+    skill: true,
+    mcp: true,
+  };
+  ProviderCapability {
+    integration: ProviderIntegration {
+      isolated_generation: true,
+      terminal_termination: true,
+      native_agent_suppression: true,
+      native_delegation: true,
+      mcp_runtime_status: true,
+      mcp_tool_catalog: true,
+      native_resources: true,
+      context_channel: forge_provider_api::forge::ContextChannel::DeveloperMessage,
+      isolation_modes: if cfg!(windows) {
+        vec![
                     forge_provider_api::model::IsolationMode { id: "elevated".into(), label: "Elevated".into(), description: "Dedicated low-privilege users and filesystem ACLs. Setup needs admin approval; sandboxed commands do not run as administrator.".into() },
                     forge_provider_api::model::IsolationMode { id: "unelevated".into(), label: "Unelevated".into(), description: "Restricted token for the current user without admin setup. Weaker network isolation; denied-read paths are unsupported.".into() },
                     forge_provider_api::model::IsolationMode { id: "mxc".into(), label: "MXC".into(), description: "Prefer Microsoft Execution Containers where supported; falls back to Elevated. Child processes stop when the command exits.".into() },
                 ]
-            } else {
-                Vec::new()
-            },
-            // Update turn defaults on the live thread. Replace the writer for launch-time resources.
-            applications: vec![
-                (CapabilityId::ModelSelection, Idle),
-                (CapabilityId::EffortSelection, Idle),
-                (CapabilityId::FastMode, Idle),
-                (CapabilityId::UltrafastMode, Idle),
-                (CapabilityId::FilesystemAccess, Idle),
-                (CapabilityId::OsSandbox, Idle),
-                (CapabilityId::IsolationMode, ReopenSession),
-                (CapabilityId::NativeAgentSuppression, ReopenSession),
-                (CapabilityId::SkillMutation, ReopenSession),
-                (CapabilityId::McpMutation, ReopenSession),
-                (CapabilityId::McpDefinition, ReopenSession),
-            ],
-            limitations: vec![FeatureLimitation {
-                id: CapabilityId::FilesystemAccess,
-                support: Support::Limited {
-                    restrictions: vec![
-                        CapabilityRestriction::PermissionCallbacksOnly,
-                        CapabilityRestriction::UnconfinedReads,
-                    ],
-                },
-            }],
-            ..Default::default()
+      }
+      else {
+        Vec::new()
+      },
+      // Update turn defaults on the live thread. Replace the writer for
+      // launch-time resources.
+      applications: vec![
+        (CapabilityId::ModelSelection, Idle),
+        (CapabilityId::EffortSelection, Idle),
+        (CapabilityId::FastMode, Idle),
+        (CapabilityId::UltrafastMode, Idle),
+        (CapabilityId::FilesystemAccess, Idle),
+        (CapabilityId::OsSandbox, Idle),
+        (CapabilityId::IsolationMode, ReopenSession),
+        (CapabilityId::NativeAgentSuppression, ReopenSession),
+        (CapabilityId::SkillMutation, ReopenSession),
+        (CapabilityId::McpMutation, ReopenSession),
+        (CapabilityId::McpDefinition, ReopenSession),
+      ],
+      limitations: vec![FeatureLimitation {
+        id: CapabilityId::FilesystemAccess,
+        support: Support::Limited {
+          restrictions: vec![
+            CapabilityRestriction::PermissionCallbacksOnly,
+            CapabilityRestriction::UnconfinedReads,
+          ],
         },
-        os_sandbox: true,
-        native_fork: true,
-        live_fork: true,
-        native_compact: true,
-        compaction: CompactionCapability {
-            lifecycle: true,
-            background: false,
-            summary: false,
-            metrics: false,
-        },
-        native_steer: true,
-        native_thread_rewind: true,
-        thread_rewind_requires_checkpoint: false,
-        thread_rewind_stops_at_compaction: false,
-        model_selection: true,
-        effort_selection: true,
-        fast_mode: true,
-        ultrafast_mode: true,
-        permission_control: true,
-        background_terminals: true,
-        approval_mode_list: approvals,
-        agent: Default::default(),
-        catalog,
-    }
+      }],
+      ..Default::default()
+    },
+    os_sandbox: true,
+    native_fork: true,
+    live_fork: true,
+    native_compact: true,
+    compaction: CompactionCapability {
+      lifecycle: true,
+      background: false,
+      summary: false,
+      metrics: false,
+    },
+    native_steer: true,
+    native_thread_rewind: true,
+    thread_rewind_requires_checkpoint: false,
+    thread_rewind_stops_at_compaction: false,
+    model_selection: true,
+    effort_selection: true,
+    fast_mode: true,
+    ultrafast_mode: true,
+    permission_control: true,
+    background_terminals: true,
+    approval_mode_list: approvals,
+    agent: Default::default(),
+    catalog,
+  }
 }

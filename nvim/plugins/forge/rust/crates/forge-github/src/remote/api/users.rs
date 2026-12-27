@@ -1,74 +1,74 @@
-use std::collections::BTreeMap;
-
-use super::{ApiRequest, GithubClient, append_diagnostic, diagnostic, remote_result};
-use crate::metadata::{RepositoryUser, RepositoryUsers, validate_user};
-use crate::model::GithubRepositoryId;
-use crate::remote::{RemoteError, RemoteFailureKind};
+use {
+  super::{ApiRequest, GithubClient, append_diagnostic, diagnostic, remote_result},
+  crate::{
+    metadata::{RepositoryUser, RepositoryUsers, validate_user},
+    model::GithubRepositoryId,
+    remote::{RemoteError, RemoteFailureKind},
+  },
+  std::collections::BTreeMap,
+};
 
 pub(super) async fn read_users(
-    client: &GithubClient,
-    repository: GithubRepositoryId,
+  client: &GithubClient,
+  repository: GithubRepositoryId,
 ) -> Result<RepositoryUsers, RemoteError> {
-    let mut user_map: BTreeMap<String, RepositoryUser> = BTreeMap::new();
-    let mut failure = Vec::new();
-    let mut successful = 0;
-    for source in ["contributors", "collaborators"] {
-        let request = ApiRequest::get(
-            repository.hostname(),
-            format!(
-                "repos/{}/{source}?per_page=100",
-                repository.repository_name()
-            ),
-        );
-        match remote_result(client.pages(request).await).and_then(validate_pages) {
-            Ok(users) => {
-                successful += 1;
-                for user in users {
-                    let key = user.login.to_lowercase();
-                    if let Some(existing) = user_map.get_mut(&key) {
-                        if existing.name.is_none() {
-                            existing.name = user.name;
-                        }
-                    } else {
-                        user_map.insert(key, user);
-                    }
-                }
+  let mut user_map: BTreeMap<String, RepositoryUser> = BTreeMap::new();
+  let mut failure = Vec::new();
+  let mut successful = 0;
+  for source in ["contributors", "collaborators"] {
+    let request = ApiRequest::get(
+      repository.hostname(),
+      format!("repos/{}/{source}?per_page=100", repository.repository_name()),
+    );
+    match remote_result(client.pages(request).await).and_then(validate_pages) {
+      Ok(users) => {
+        successful += 1;
+        for user in users {
+          let key = user.login.to_lowercase();
+          if let Some(existing) = user_map.get_mut(&key) {
+            if existing.name.is_none() {
+              existing.name = user.name;
             }
-            Err(mut error) => {
-                error.message = diagnostic(&format!("{source}: {}", error.message));
-                failure.push(error);
-            }
+          }
+          else {
+            user_map.insert(key, user);
+          }
         }
+      },
+      Err(mut error) => {
+        error.message = diagnostic(&format!("{source}: {}", error.message));
+        failure.push(error);
+      },
     }
-    if successful == 0 {
-        let mut combined = failure.remove(0);
-        for error in failure {
-            append_diagnostic(&mut combined.message, &error.to_string());
-        }
-        return Err(combined);
+  }
+  if successful == 0 {
+    let mut combined = failure.remove(0);
+    for error in failure {
+      append_diagnostic(&mut combined.message, &error.to_string());
     }
-    Ok(RepositoryUsers {
-        contributors: user_map.into_values().collect(),
-        failure,
-    })
+    return Err(combined);
+  }
+  Ok(RepositoryUsers {
+    contributors: user_map.into_values().collect(),
+    failure,
+  })
 }
 
 fn validate_pages(pages: Vec<Vec<RepositoryUser>>) -> Result<Vec<RepositoryUser>, RemoteError> {
-    let mut users = Vec::new();
-    for page in pages {
-        for user in page {
-            validate_user(&user)
-                .map_err(|failure| invalid(&failure.to_string()).with_source(failure))?;
-            users.push(user);
-        }
+  let mut users = Vec::new();
+  for page in pages {
+    for user in page {
+      validate_user(&user).map_err(|failure| invalid(&failure.to_string()).with_source(failure))?;
+      users.push(user);
     }
-    Ok(users)
+  }
+  Ok(users)
 }
 
 fn invalid(message: &str) -> RemoteError {
-    RemoteError {
-        source: None,
-        kind: RemoteFailureKind::InvalidResponse,
-        message: diagnostic(message),
-    }
+  RemoteError {
+    source: None,
+    kind: RemoteFailureKind::InvalidResponse,
+    message: diagnostic(message),
+  }
 }

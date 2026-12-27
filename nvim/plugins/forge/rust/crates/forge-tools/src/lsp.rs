@@ -1,7 +1,9 @@
-use crate::ToolDefinition;
-use crate::schema::{
+use crate::{
+  ToolDefinition,
+  schema::{
     Schema, boolean, choices, input_schema, integer, nonempty, strict_object_input_schema,
     unique_list,
+  },
 };
 pub mod rename;
 pub mod request;
@@ -21,273 +23,255 @@ pub const STATUS: &str = "lsp_status";
 pub const SYMBOLS: &str = "lsp_symbols";
 pub const WORKSPACE_LIST: &str = "lsp_workspace_list";
 
-/// Toolset name shared by every source-navigation tool; `toolsets` tests keep it in step.
+/// Toolset name shared by every source-navigation tool; `toolsets` tests keep
+/// it in step.
 pub(crate) const TOOLSET: &str = "lsp_*";
 
 /// List source-navigation tools.
 pub fn definitions() -> Vec<ToolDefinition> {
-    let mut tools = vec![
-        overview(),
-        symbols(),
-        source_symbols(),
-        workspace_list(),
-        definition(),
-        context(),
-        references(),
-        calls(),
-        paths(),
-        diagnostics(),
-        status(),
-    ];
-    tools.extend(rename());
-    tools
+  let mut tools = vec![
+    overview(),
+    symbols(),
+    source_symbols(),
+    workspace_list(),
+    definition(),
+    context(),
+    references(),
+    calls(),
+    paths(),
+    diagnostics(),
+    status(),
+  ];
+  tools.extend(rename());
+  tools
 }
 /// Identify a source-navigation tool.
 pub fn is_tool(name: &str) -> bool {
-    is_mutation(name) || query_operation(name).is_some()
+  is_mutation(name) || query_operation(name).is_some()
 }
 
 /// Bind query operations to the same names used for registration and admission.
 pub(crate) fn query_operation(name: &str) -> Option<request::Operation> {
-    use request::Operation;
+  use request::Operation;
 
-    Some(match name {
-        OVERVIEW => Operation::Overview,
-        SYMBOLS => Operation::Symbols,
-        SOURCE_SYMBOLS => Operation::SourceSymbols,
-        WORKSPACE_LIST => Operation::WorkspaceList,
-        DEFINITION => Operation::Definition,
-        CONTEXT => Operation::Context,
-        REFERENCES => Operation::References,
-        CALLS => Operation::Calls,
-        PATHS => Operation::Paths,
-        DIAGNOSTICS => Operation::Diagnostics,
-        STATUS => Operation::Status,
-        _ => return None,
-    })
+  Some(match name {
+    OVERVIEW => Operation::Overview,
+    SYMBOLS => Operation::Symbols,
+    SOURCE_SYMBOLS => Operation::SourceSymbols,
+    WORKSPACE_LIST => Operation::WorkspaceList,
+    DEFINITION => Operation::Definition,
+    CONTEXT => Operation::Context,
+    REFERENCES => Operation::References,
+    CALLS => Operation::Calls,
+    PATHS => Operation::Paths,
+    DIAGNOSTICS => Operation::Diagnostics,
+    STATUS => Operation::Status,
+    _ => return None,
+  })
 }
 
 /// Describe calls queries and their accepted inputs.
 fn calls() -> ToolDefinition {
-    let (mut properties, mut required) = schema::base_schema("calls");
-    let fields = &mut properties;
-    fields.insert("direction", choices(&["incoming", "outgoing"], None));
-    required.push("direction");
-    ToolDefinition {
-        name: CALLS,
-        description: "Find one level of incoming callers or outgoing callees. Returns a symbol tree with aligned \
+  let (mut properties, mut required) = schema::base_schema("calls");
+  let fields = &mut properties;
+  fields.insert("direction", choices(&["incoming", "outgoing"], None));
+  required.push("direction");
+  ToolDefinition {
+    name: CALLS,
+    description: "Find one level of incoming callers or outgoing callees. Returns a symbol tree with aligned \
                 definition locations. The root is the selected symbol. Incoming children call the root. The root \
                 calls outgoing children.",
-        input_schema: strict_object_input_schema(properties, &required).into_schema(),
-    }
+    input_schema: strict_object_input_schema(properties, &required).into_schema(),
+  }
 }
 
 /// Describe context queries and their accepted inputs.
 fn context() -> ToolDefinition {
-    let (mut properties, required) = schema::base_schema("context");
-    let fields = &mut properties;
-    fields.insert(
-        "include",
-        unique_list(
-            choices(
-                &["references", "callers", "callees", "implementations"],
-                None,
-            ),
-            4,
-        )
-        .describe("Optional related signatures, at most five per relation, sharing the budget."),
-    );
-    fields.insert(
-        "start_line",
-        integer(Some(1), None, None)
-            .describe("Continue at returned next_line, preserving the original target position."),
-    );
-    ToolDefinition {
-        name: CONTEXT,
-        description: "Read the containing declaration, source docs, and full body within token_budget. Optional \
+  let (mut properties, required) = schema::base_schema("context");
+  let fields = &mut properties;
+  fields.insert(
+    "include",
+    unique_list(choices(&["references", "callers", "callees", "implementations"], None), 4)
+      .describe("Optional related signatures, at most five per relation, sharing the budget."),
+  );
+  fields.insert(
+    "start_line",
+    integer(Some(1), None, None)
+      .describe("Continue at returned next_line, preserving the original target position."),
+  );
+  ToolDefinition {
+    name: CONTEXT,
+    description: "Read the containing declaration, source docs, and full body within token_budget. Optional \
                 semantic relationships are signature summaries. Live unsaved source is included.",
-        input_schema: strict_object_input_schema(properties, &required).into_schema(),
-    }
+    input_schema: strict_object_input_schema(properties, &required).into_schema(),
+  }
 }
 
 /// Describe definition queries and their accepted inputs.
 fn definition() -> ToolDefinition {
-    let (mut properties, required) = schema::base_schema("definition");
-    let fields = &mut properties;
-    fields.insert(
-        "kind",
-        choices(
-            &["definition", "type", "implementation"],
-            Some("definition"),
-        ),
-    );
-    ToolDefinition {
-        name: DEFINITION,
-        description: "Find a symbol's definition, its type declaration, or its implementations. Use a symbol name or \
+  let (mut properties, required) = schema::base_schema("definition");
+  let fields = &mut properties;
+  fields.insert("kind", choices(&["definition", "type", "implementation"], Some("definition")));
+  ToolDefinition {
+    name: DEFINITION,
+    description: "Find a symbol's definition, its type declaration, or its implementations. Use a symbol name or \
                 source position. Name lookup selects a declaration, while a position resolves that occurrence.",
-        input_schema: strict_object_input_schema(properties, &required).into_schema(),
-    }
+    input_schema: strict_object_input_schema(properties, &required).into_schema(),
+  }
 }
 
 /// Describe diagnostics queries and their accepted inputs.
 fn diagnostics() -> ToolDefinition {
-    let (mut properties, required) = schema::base_schema("diagnostics");
-    let fields = &mut properties;
-    fields.insert(
-        "severity",
-        choices(
-            &["all", "error", "warning", "information", "hint"],
-            Some("all"),
-        ),
-    );
-    ToolDefinition {
-        name: DIAGNOSTICS,
-        description: "Use after edits for fast diagnostic checks. Refresh the named file, or changed files in the \
+  let (mut properties, required) = schema::base_schema("diagnostics");
+  let fields = &mut properties;
+  fields.insert(
+    "severity",
+    choices(&["all", "error", "warning", "information", "hint"], Some("all")),
+  );
+  ToolDefinition {
+    name: DIAGNOSTICS,
+    description: "Use after edits for fast diagnostic checks. Refresh the named file, or changed files in the \
                 selected workspace, then return all matching push and pull diagnostics from its language server. \
                 Reports errors, warnings, information, and hints; request failures are explicit.",
-        input_schema: strict_object_input_schema(properties, &required).into_schema(),
-    }
+    input_schema: strict_object_input_schema(properties, &required).into_schema(),
+  }
 }
 
 /// Describe overview queries and their accepted inputs.
 fn overview() -> ToolDefinition {
-    let (mut properties, required) = schema::base_schema("overview");
-    let fields = &mut properties;
-    fields.insert("declaration_depth", integer(Some(1), Some(8), Some(2)));
-    ToolDefinition {
-        name: OVERVIEW,
-        description: "Map public declarations, members, and methods under a directory. Tree-sitter supplies source \
+  let (mut properties, required) = schema::base_schema("overview");
+  let fields = &mut properties;
+  fields.insert("declaration_depth", integer(Some(1), Some(8), Some(2)));
+  ToolDefinition {
+    name: OVERVIEW,
+    description: "Map public declarations, members, and methods under a directory. Tree-sitter supplies source \
                 structure. Reuse returned positions with context and semantic tools.",
-        input_schema: strict_object_input_schema(properties, &required).into_schema(),
-    }
+    input_schema: strict_object_input_schema(properties, &required).into_schema(),
+  }
 }
 
 /// Describe paths queries and their accepted inputs.
 fn paths() -> ToolDefinition {
-    let (mut properties, mut required) = schema::base_schema("paths");
-    let fields = &mut properties;
-    let target = Schema::Generated(input_schema::<request::TargetWire>());
-    fields.remove("path");
-    fields.insert("from", target.clone());
-    fields.insert("to", target);
-    fields.insert(
-        "max_depth",
-        integer(Some(1), Some(8), Some(5)).describe("Maximum call edges in a returned path."),
-    );
-    fields.insert("max_paths", integer(Some(1), Some(10), Some(3)));
-    fields.insert(
-        "max_requests",
-        integer(Some(2), Some(128), Some(64)).describe(
-            "Maximum native LSP requests for the entire search, including endpoint lookup.",
-        ),
-    );
-    required.extend(["from", "to"]);
-    ToolDefinition {
-        name: PATHS,
-        description: "Find bounded static call paths from one symbol to another. Returns complete aligned symbol trees. \
+  let (mut properties, mut required) = schema::base_schema("paths");
+  let fields = &mut properties;
+  let target = Schema::Generated(input_schema::<request::TargetWire>());
+  fields.remove("path");
+  fields.insert("from", target.clone());
+  fields.insert("to", target);
+  fields.insert(
+    "max_depth",
+    integer(Some(1), Some(8), Some(5)).describe("Maximum call edges in a returned path."),
+  );
+  fields.insert("max_paths", integer(Some(1), Some(10), Some(3)));
+  fields.insert(
+    "max_requests",
+    integer(Some(2), Some(128), Some(64))
+      .describe("Maximum native LSP requests for the entire search, including endpoint lookup."),
+  );
+  required.extend(["from", "to"]);
+  ToolDefinition {
+    name: PATHS,
+    description: "Find bounded static call paths from one symbol to another. Returns complete aligned symbol trees. \
                 Cycles are excluded. Partial searches are explicit. This does not prove runtime reachability.",
-        input_schema: strict_object_input_schema(properties, &required).into_schema(),
-    }
+    input_schema: strict_object_input_schema(properties, &required).into_schema(),
+  }
 }
 
 /// Describe references queries and their accepted inputs.
 fn references() -> ToolDefinition {
-    let (mut properties, required) = schema::base_schema("references");
-    let fields = &mut properties;
-    fields.insert("include_declaration", boolean(Some(false)));
-    ToolDefinition {
-        name: REFERENCES,
-        description: "Find semantic uses, grouped by file and enclosing signature, with one source line before and \
+  let (mut properties, required) = schema::base_schema("references");
+  let fields = &mut properties;
+  fields.insert("include_declaration", boolean(Some(false)));
+  ToolDefinition {
+    name: REFERENCES,
+    description: "Find semantic uses, grouped by file and enclosing signature, with one source line before and \
                 after each occurrence. Matching rows use >.",
-        input_schema: strict_object_input_schema(properties, &required).into_schema(),
-    }
+    input_schema: strict_object_input_schema(properties, &required).into_schema(),
+  }
 }
 
-/// Describe symbol and resource renames without exposing arbitrary server commands.
+/// Describe symbol and resource renames without exposing arbitrary server
+/// commands.
 fn rename() -> Vec<ToolDefinition> {
-    let (mut fields, _) = schema::base_schema("definition");
-    fields.remove("limit");
-    fields.remove("offset");
-    fields.remove("token_budget");
-    fields.insert("new_name", nonempty());
-    vec![
-        ToolDefinition {
-            name: SYMBOL,
-            description: "Rename a symbol using its language server. Accepts the same exact target selectors as lsp_definition. Applies all returned text and file operations to disk. Needs write permission for every changed file, like any file edit, and may wait for the user's approval. Fails on denied access or unsaved affected buffers.",
-            input_schema: strict_object_input_schema(fields, &["workspace", "new_name"])
-                .into_schema(),
-        },
-        ToolDefinition {
-            name: FILE,
-            description: "Move a file or directory and update references using language servers. Requires willRenameFiles support, a vacant destination, write permission for every changed file, and clean affected buffers. May wait for the user's approval. No plain filesystem fallback.",
-            input_schema: strict_object_input_schema(
-                [
-                    ("workspace", schema::workspace_schema()),
-                    ("old_path", nonempty()),
-                    ("new_path", nonempty()),
-                ],
-                &["workspace", "old_path", "new_path"],
-            )
-            .into_schema(),
-        },
-    ]
+  let (mut fields, _) = schema::base_schema("definition");
+  fields.remove("limit");
+  fields.remove("offset");
+  fields.remove("token_budget");
+  fields.insert("new_name", nonempty());
+  vec![
+    ToolDefinition {
+      name: SYMBOL,
+      description: "Rename a symbol using its language server. Accepts the same exact target selectors as lsp_definition. Applies all returned text and file operations to disk. Needs write permission for every changed file, like any file edit, and may wait for the user's approval. Fails on denied access or unsaved affected buffers.",
+      input_schema: strict_object_input_schema(fields, &["workspace", "new_name"]).into_schema(),
+    },
+    ToolDefinition {
+      name: FILE,
+      description: "Move a file or directory and update references using language servers. Requires willRenameFiles support, a vacant destination, write permission for every changed file, and clean affected buffers. May wait for the user's approval. No plain filesystem fallback.",
+      input_schema: strict_object_input_schema(
+        [
+          ("workspace", schema::workspace_schema()),
+          ("old_path", nonempty()),
+          ("new_path", nonempty()),
+        ],
+        &["workspace", "old_path", "new_path"],
+      )
+      .into_schema(),
+    },
+  ]
 }
 /// Identify workspace-mutating LSP tools independently of read-only queries.
 pub fn is_mutation(name: &str) -> bool {
-    matches!(name, SYMBOL | FILE)
+  matches!(name, SYMBOL | FILE)
 }
 /// Describe source_symbols queries and their accepted inputs.
 fn source_symbols() -> ToolDefinition {
-    let (mut properties, required) = schema::base_schema("source_symbols");
-    properties.remove("scope");
-    let fields = &mut properties;
-    fields.insert(
-        "query",
-        nonempty().describe("Optional source declaration name filter."),
-    );
-    ToolDefinition {
-        name: SOURCE_SYMBOLS,
-        description: "Search parsed source declarations without starting an LSP.",
-        input_schema: strict_object_input_schema(properties, &required).into_schema(),
-    }
+  let (mut properties, required) = schema::base_schema("source_symbols");
+  properties.remove("scope");
+  let fields = &mut properties;
+  fields.insert("query", nonempty().describe("Optional source declaration name filter."));
+  ToolDefinition {
+    name: SOURCE_SYMBOLS,
+    description: "Search parsed source declarations without starting an LSP.",
+    input_schema: strict_object_input_schema(properties, &required).into_schema(),
+  }
 }
 
 /// Describe status queries and their accepted inputs.
 fn status() -> ToolDefinition {
-    let (properties, required) = schema::base_schema("status");
+  let (properties, required) = schema::base_schema("status");
 
-    ToolDefinition {
-        name: STATUS,
-        description: "Inspect project language servers, roots, readiness, and supported capabilities. Normal queries \
+  ToolDefinition {
+    name: STATUS,
+    description: "Inspect project language servers, roots, readiness, and supported capabilities. Normal queries \
                 already wait for initialization.",
-        input_schema: strict_object_input_schema(properties, &required).into_schema(),
-    }
+    input_schema: strict_object_input_schema(properties, &required).into_schema(),
+  }
 }
 
 /// Describe symbols queries and their accepted inputs.
 fn symbols() -> ToolDefinition {
-    let (mut properties, mut required) = schema::base_schema("symbols");
-    required.push("query");
-    let fields = &mut properties;
-    fields.insert(
-        "query",
-        nonempty().describe("Symbol name query sent to the single selected workspace LSP."),
-    );
-    ToolDefinition {
-        name: SYMBOLS,
-        description: "Search one manifest-selected language server for symbols. Returns signatures, hierarchy, and reusable \
+  let (mut properties, mut required) = schema::base_schema("symbols");
+  required.push("query");
+  let fields = &mut properties;
+  fields.insert(
+    "query",
+    nonempty().describe("Symbol name query sent to the single selected workspace LSP."),
+  );
+  ToolDefinition {
+    name: SYMBOLS,
+    description: "Search one manifest-selected language server for symbols. Returns signatures, hierarchy, and reusable \
                 identifier positions, without bodies.",
-        input_schema: strict_object_input_schema(properties, &required).into_schema(),
-    }
+    input_schema: strict_object_input_schema(properties, &required).into_schema(),
+  }
 }
 
 /// Describe workspace_list queries and their accepted inputs.
 fn workspace_list() -> ToolDefinition {
-    let (properties, required) = schema::base_schema("workspace_list");
+  let (properties, required) = schema::base_schema("workspace_list");
 
-    ToolDefinition {
-        name: WORKSPACE_LIST,
-        description: "List authorized project directories and language keys (rust, typescript, lua) for workspace selection without starting language servers.",
-        input_schema: strict_object_input_schema(properties, &required).into_schema(),
-    }
+  ToolDefinition {
+    name: WORKSPACE_LIST,
+    description: "List authorized project directories and language keys (rust, typescript, lua) for workspace selection without starting language servers.",
+    input_schema: strict_object_input_schema(properties, &required).into_schema(),
+  }
 }

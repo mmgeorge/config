@@ -4,30 +4,31 @@ use serde::Serialize;
 #[derive(Debug, thiserror::Error)]
 #[error("session not found: {session_id}")]
 pub struct SessionNotFoundError {
-    pub(crate) session_id: String,
+  pub(crate) session_id: String,
 }
 
 impl SessionNotFoundError {
-    /// Distinguish a missing session from a failed read.
-    pub(crate) fn require<T>(session: Option<T>, session_id: &str) -> Result<T, Self> {
-        session.ok_or_else(|| Self {
-            session_id: session_id.to_owned(),
-        })
-    }
+  /// Distinguish a missing session from a failed read.
+  pub(crate) fn require<T>(session: Option<T>, session_id: &str) -> Result<T, Self> {
+    session.ok_or_else(|| Self {
+      session_id: session_id.to_owned(),
+    })
+  }
 }
 
 /// Refuse work addressed to a missing or closing local session.
 #[derive(Debug, thiserror::Error)]
 pub enum SessionUnavailableError {
-    /// The local registry has no entry for the session.
-    #[error("Harness session is not owned by this host. Resume it before using it.")]
-    Absent,
-    /// The session is finishing its existing work.
-    #[error("Harness session is closing")]
-    Closing,
+  /// The local registry has no entry for the session.
+  #[error("Harness session is not owned by this host. Resume it before using it.")]
+  Absent,
+  /// The session is finishing its existing work.
+  #[error("Harness session is closing")]
+  Closing,
 }
 
-/// Refuse a prompt before provider work begins. The queue keeps the reason for the caller.
+/// Refuse a prompt before provider work begins. The queue keeps the reason for
+/// the caller.
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 pub struct PromptRejectedError(pub(crate) String);
@@ -36,8 +37,8 @@ pub struct PromptRejectedError(pub(crate) String);
 #[derive(Clone, Debug, Serialize, thiserror::Error)]
 #[error("session is controlled by another editor instance")]
 pub struct SessionLeaseConflictError {
-    /// Identity of the session held by the other owner.
-    pub(crate) session_id: String,
+  /// Identity of the session held by the other owner.
+  pub(crate) session_id: String,
 }
 
 /// The selected task changed before its control operation completed.

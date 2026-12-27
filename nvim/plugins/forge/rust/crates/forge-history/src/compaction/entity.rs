@@ -1,29 +1,30 @@
 //! Persist one native compaction under its admitted owner.
 
-use crate::Result;
-use crate::ensure;
-use forge_exchange::timeline::compaction::{compaction_context_tokens, compaction_detail};
-use forge_provider_api::{Compaction, CompactionState, ProviderErrorKind, ProviderPhase};
-use rusqlite::{Connection, OptionalExtension, Row, params};
-
-use super::super::{
-    activity::StreamRange,
-    identity::{read_optional_id, row_id},
-    state_code::StateCode,
+use {
+  super::{
+    super::{
+      activity::StreamRange,
+      identity::{read_optional_id, row_id},
+      state_code::StateCode,
+    },
+    CompactionConflictError, Scope,
+  },
+  crate::{Result, ensure},
+  forge_exchange::timeline::compaction::{compaction_context_tokens, compaction_detail},
+  forge_provider_api::{Compaction, CompactionState, ProviderErrorKind, ProviderPhase},
+  rusqlite::{Connection, OptionalExtension, Row, params},
+  sha2::{Digest, Sha256},
 };
-use super::CompactionConflictError;
-use super::Scope;
-use sha2::{Digest, Sha256};
 
 /// Address one saved compaction without reading its content.
 pub(super) struct Retained {
-    pub(super) id: i64,
-    pub(super) item_id: String,
-    pub(super) exchange_id: Option<String>,
-    pub(super) turn_id: Option<String>,
-    pub(super) display_at_ms: i64,
-    pub(super) compaction: Compaction,
-    pub(super) summary: Option<StreamRange>,
+  pub(super) id: i64,
+  pub(super) item_id: String,
+  pub(super) exchange_id: Option<String>,
+  pub(super) turn_id: Option<String>,
+  pub(super) display_at_ms: i64,
+  pub(super) compaction: Compaction,
+  pub(super) summary: Option<StreamRange>,
 }
 
 /// Select the columns required to reconstruct an addressed compaction.
@@ -33,67 +34,69 @@ pub(super) const COLUMNS: &str = "item_id, exchange_id, turn_id, display_at_ms,
 
 /// Load the row by the provider operation identity.
 pub(super) fn get(
-    connection: &Connection,
-    session_id: &str,
-    thread_id: &str,
-    operation_id: &str,
+  connection: &Connection,
+  session_id: &str,
+  thread_id: &str,
+  operation_id: &str,
 ) -> Result<Option<Retained>> {
-    let sql = format!(
-        "SELECT {COLUMNS} FROM compaction WHERE session_id = ?1
+  let sql = format!(
+    "SELECT {COLUMNS} FROM compaction WHERE session_id = ?1
          AND provider_thread_id = ?2 AND provider_operation_id = ?3"
-    );
-    Ok(connection
-        .prepare_cached(&sql)?
-        .query_row(params![session_id, thread_id, operation_id], decode)
-        .optional()?)
+  );
+  Ok(
+    connection
+      .prepare_cached(&sql)?
+      .query_row(params![session_id, thread_id, operation_id], decode)
+      .optional()?,
+  )
 }
 
 /// Decode lifecycle evidence independently of the generated summary.
 pub(super) fn decode(row: &Row<'_>) -> rusqlite::Result<Retained> {
-    let result = serde_json::from_str(&row.get::<_, String>(10)?).map_err(|error| {
-        rusqlite::Error::FromSqlConversionFailure(10, rusqlite::types::Type::Text, Box::new(error))
-    })?;
-    let summary = row
-        .get::<_, Option<String>>(11)?
-        .map(|stream_id| {
-            Ok::<_, rusqlite::Error>(StreamRange {
-                stream_id,
-                end_byte: row.get(12)?,
-            })
-        })
-        .transpose()?;
-    Ok(Retained {
-        id: row.get(13)?,
-        item_id: row.get(0)?,
-        exchange_id: read_optional_id(row, 1)?,
-        turn_id: read_optional_id(row, 2)?,
-        display_at_ms: row.get(3)?,
-        compaction: Compaction {
-            id: row.get(4)?,
-            thread_id: row.get(5)?,
-            state: row.get::<_, StateCode<CompactionState>>(6)?.0,
-            manual: row.get(7)?,
-            started_at_ms: row.get(8)?,
-            completed_at_ms: row.get(9)?,
-            result,
-        },
-        summary,
+  let result = serde_json::from_str(&row.get::<_, String>(10)?).map_err(|error| {
+    rusqlite::Error::FromSqlConversionFailure(10, rusqlite::types::Type::Text, Box::new(error))
+  })?;
+  let summary = row
+    .get::<_, Option<String>>(11)?
+    .map(|stream_id| {
+      Ok::<_, rusqlite::Error>(StreamRange {
+        stream_id,
+        end_byte: row.get(12)?,
+      })
     })
+    .transpose()?;
+  Ok(Retained {
+    id: row.get(13)?,
+    item_id: row.get(0)?,
+    exchange_id: read_optional_id(row, 1)?,
+    turn_id: read_optional_id(row, 2)?,
+    display_at_ms: row.get(3)?,
+    compaction: Compaction {
+      id: row.get(4)?,
+      thread_id: row.get(5)?,
+      state: row.get::<_, StateCode<CompactionState>>(6)?.0,
+      manual: row.get(7)?,
+      started_at_ms: row.get(8)?,
+      completed_at_ms: row.get(9)?,
+      result,
+    },
+    summary,
+  })
 }
 
 /// Open the immutable owner association and initial timeline position.
 pub(super) fn open(
-    connection: &Connection,
-    scope: Scope<'_>,
-    item_id: &str,
-    compaction: &Compaction,
-    event_at_ms: i64,
-    turn_restarted: bool,
+  connection: &Connection,
+  scope: Scope<'_>,
+  item_id: &str,
+  compaction: &Compaction,
+  event_at_ms: i64,
+  turn_restarted: bool,
 ) -> Result<i64> {
-    validate(connection, compaction)?;
-    let facts = CompactionColumns::encode(scope, item_id, None, compaction)?;
-    let (tokens_before, tokens_after) = facts.context_tokens.unzip();
-    let changed = connection.execute(
+  validate(connection, compaction)?;
+  let facts = CompactionColumns::encode(scope, item_id, None, compaction)?;
+  let (tokens_before, tokens_after) = facts.context_tokens.unzip();
+  let changed = connection.execute(
         "INSERT INTO compaction (session_id, exchange_id, turn_id, item_id,
             provider_thread_id, provider_operation_id, display_at_ms, observed_at_ms,
             started_at_ms, completed_at_ms, state, manual, turn_restarted, result_json, visible,
@@ -128,31 +131,32 @@ pub(super) fn open(
             facts.summary.as_ref().map(|body| &body.1),
         ],
     )?;
-    ensure!(changed == 1, CompactionConflictError);
-    Ok(connection.last_insert_rowid())
+  ensure!(changed == 1, CompactionConflictError);
+  Ok(connection.last_insert_rowid())
 }
 
-/// Update the addressed row using the exact lifecycle predecessor supplied by its owner.
+/// Update the addressed row using the exact lifecycle predecessor supplied by
+/// its owner.
 pub(super) fn update(
-    connection: &Connection,
-    scope: Scope<'_>,
-    previous: &Compaction,
-    compaction: &Compaction,
-    event_at_ms: i64,
-    turn_restarted: bool,
+  connection: &Connection,
+  scope: Scope<'_>,
+  previous: &Compaction,
+  compaction: &Compaction,
+  event_at_ms: i64,
+  turn_restarted: bool,
 ) -> Result<()> {
-    validate(connection, compaction)?;
-    ensure!(
-        previous.thread_id == compaction.thread_id && previous.id == compaction.id,
-        "compaction changed its native identity"
-    );
-    if previous == compaction && !turn_restarted {
-        return Ok(());
-    }
-    let stream_key = format!("{}:{}", compaction.thread_id, compaction.id);
-    let facts = CompactionColumns::encode(scope, &stream_key, Some(previous), compaction)?;
-    let (tokens_before, tokens_after) = facts.context_tokens.unzip();
-    let changed = connection.execute(
+  validate(connection, compaction)?;
+  ensure!(
+    previous.thread_id == compaction.thread_id && previous.id == compaction.id,
+    "compaction changed its native identity"
+  );
+  if previous == compaction && !turn_restarted {
+    return Ok(());
+  }
+  let stream_key = format!("{}:{}", compaction.thread_id, compaction.id);
+  let facts = CompactionColumns::encode(scope, &stream_key, Some(previous), compaction)?;
+  let (tokens_before, tokens_after) = facts.context_tokens.unzip();
+  let changed = connection.execute(
         "UPDATE compaction SET observed_at_ms = MAX(observed_at_ms, ?5), started_at_ms = ?6,
             completed_at_ms = ?7, state = ?8, manual = ?9, turn_restarted = MAX(turn_restarted, ?10),
             result_json = ?11, visible = ?12, context_tokens_before = ?13, context_tokens_after = ?14,
@@ -177,91 +181,81 @@ pub(super) fn update(
             facts.summary.as_ref().map(|body| &body.1),
         ],
     )?;
-    ensure!(
-        changed == 1,
-        "compaction changed its original owner or lifecycle"
-    );
-    Ok(())
+  ensure!(changed == 1, "compaction changed its original owner or lifecycle");
+  Ok(())
 }
 
 struct CompactionColumns {
-    result_json: String,
-    visible: bool,
-    context_tokens: Option<(u64, u64)>,
-    provider_explanation: Option<String>,
-    detail: Option<(StreamRange, String)>,
-    summary: Option<(StreamRange, String)>,
+  result_json: String,
+  visible: bool,
+  context_tokens: Option<(u64, u64)>,
+  provider_explanation: Option<String>,
+  detail: Option<(StreamRange, String)>,
+  summary: Option<(StreamRange, String)>,
 }
 
 impl CompactionColumns {
-    fn encode(
-        scope: Scope<'_>,
-        stream_key: &str,
-        previous: Option<&Compaction>,
-        compaction: &Compaction,
-    ) -> Result<Self> {
-        let mut result = compaction.result.clone();
-        let summary = result.summary_content.take();
-        let summary = if previous
-            .and_then(|previous| previous.result.summary_content.as_ref())
-            .is_none()
-        {
-            retain_text(scope.session_id, stream_key, "summary", summary)
-        } else {
-            None
-        };
-        Ok(Self {
-            result_json: serde_json::to_string(&result)?,
-            visible: scope.exchange_id.is_none()
-                || compaction.state != CompactionState::Unconfirmed
-                || !result.error.is_some_and(|error| {
-                    error.kind() == ProviderErrorKind::Cancelled
-                        && error.phase() == ProviderPhase::Interruption
-                }),
-            context_tokens: compaction_context_tokens(compaction),
-            provider_explanation: result
-                .provider_explanation
-                .as_ref()
-                .map(ToString::to_string),
-            detail: retain_text(
-                scope.session_id,
-                stream_key,
-                "detail",
-                compaction_detail(compaction),
-            ),
-            summary,
-        })
+  fn encode(
+    scope: Scope<'_>,
+    stream_key: &str,
+    previous: Option<&Compaction>,
+    compaction: &Compaction,
+  ) -> Result<Self> {
+    let mut result = compaction.result.clone();
+    let summary = result.summary_content.take();
+    let summary = if previous
+      .and_then(|previous| previous.result.summary_content.as_ref())
+      .is_none()
+    {
+      retain_text(scope.session_id, stream_key, "summary", summary)
     }
+    else {
+      None
+    };
+    Ok(Self {
+      result_json: serde_json::to_string(&result)?,
+      visible: scope.exchange_id.is_none()
+        || compaction.state != CompactionState::Unconfirmed
+        || !result.error.is_some_and(|error| {
+          error.kind() == ProviderErrorKind::Cancelled
+            && error.phase() == ProviderPhase::Interruption
+        }),
+      context_tokens: compaction_context_tokens(compaction),
+      provider_explanation: result
+        .provider_explanation
+        .as_ref()
+        .map(ToString::to_string),
+      detail: retain_text(scope.session_id, stream_key, "detail", compaction_detail(compaction)),
+      summary,
+    })
+  }
 }
 
 fn retain_text(
-    session_id: &str,
-    item_id: &str,
-    role: &str,
-    text: Option<String>,
+  session_id: &str,
+  item_id: &str,
+  role: &str,
+  text: Option<String>,
 ) -> Option<(StreamRange, String)> {
-    let text = text?;
-    let stream_id = format!(
-        "compaction-{role}:{session_id}:{item_id}:{}",
-        hex::encode(Sha256::digest(text.as_bytes())),
-    );
-    Some((
-        StreamRange {
-            stream_id,
-            end_byte: text.len(),
-        },
-        text,
-    ))
+  let text = text?;
+  let stream_id = format!(
+    "compaction-{role}:{session_id}:{item_id}:{}",
+    hex::encode(Sha256::digest(text.as_bytes())),
+  );
+  Some((
+    StreamRange {
+      stream_id,
+      end_byte: text.len(),
+    },
+    text,
+  ))
 }
 
 fn validate(connection: &Connection, compaction: &Compaction) -> Result<()> {
-    ensure!(
-        !connection.is_autocommit(),
-        "compaction evidence requires a transaction"
-    );
-    ensure!(
-        !compaction.id.trim().is_empty() && !compaction.thread_id.trim().is_empty(),
-        "compaction has no native identity"
-    );
-    Ok(())
+  ensure!(!connection.is_autocommit(), "compaction evidence requires a transaction");
+  ensure!(
+    !compaction.id.trim().is_empty() && !compaction.thread_id.trim().is_empty(),
+    "compaction has no native identity"
+  );
+  Ok(())
 }

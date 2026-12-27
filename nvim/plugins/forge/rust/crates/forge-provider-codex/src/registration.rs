@@ -1,25 +1,24 @@
 //! Bind the native adapter to its declaration.
 
-use forge_provider_api::{
+use {
+  forge_provider_api::{
     ProviderError, ProviderLaunch,
     registration::{ProviderDefinition, ProviderInstance, ProviderResources},
+  },
+  std::{path::PathBuf, sync::Arc},
 };
-use std::{path::PathBuf, sync::Arc};
 
 /// Construct this adapter with the same declaration used for discovery.
 pub const REGISTRATION: ProviderDefinition = forge_provider_codex_definition::definition(create);
 
 /// Construct the owner without opening a thread.
 fn create(
-    launch: ProviderLaunch,
-    _runtime_root: PathBuf,
-    resources: ProviderResources,
+  launch: ProviderLaunch,
+  _runtime_root: PathBuf,
+  resources: ProviderResources,
 ) -> Result<ProviderInstance, ProviderError> {
-    Ok(ProviderInstance {
-        test_control: None,
-        adapter: Arc::new(super::provider::CodexProvider::with_resources(
-            launch.command,
-            resources,
-        )?),
-    })
+  Ok(ProviderInstance {
+    test_control: None,
+    adapter: Arc::new(super::provider::CodexProvider::with_resources(launch.command, resources)?),
+  })
 }

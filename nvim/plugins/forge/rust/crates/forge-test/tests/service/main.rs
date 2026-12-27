@@ -22,7 +22,7 @@ mod tasks;
 mod transcript;
 mod workflows;
 
-use forge_test::client::Client;
 use forge_test::{
-    descriptor, initialize, provider::MockProvider, service, service_with, settled, with_models,
+  client::Client, descriptor, initialize, provider::MockProvider, service, service_with, settled,
+  with_models,
 };

@@ -4,15 +4,17 @@ Neovim runs one local Rust host per editor process. Neovim owns windows, input a
 
 ## Executable
 
-The [executable](../../rust/src/lib.rs) selects the command and sets up tracing. Its default command, `forge editor`, calls `forge_host::serve` to run a `Server` with one stdio `Connection`. The server keeps the runtime services, request tasks and status subscription. The connection holds the reader, writer and receive credit through shutdown. The CLI also accepts `forge nvim`. History maintenance, diagram rendering and MCP run independently of the editor connection. [Server](../../rust/crates/forge-host/src/server.rs)
+The executable starts tracing and serves one editor connection over standard input and output. The server keeps the runtime services, request tasks and Status subscription. The connection holds the reader, writer and receive credit through shutdown. [Executable](../../rust/src/main.rs) · [Server](../../rust/crates/forge-host/src/server.rs)
 
 Concurrent callers share one startup attempt. The [builder](../../lua/forge/builder.lua) locates the executable and acquires a lease. On Windows the lease pins an immutable cached copy so Cargo can replace the build output. The [client](../../lua/forge/client.lua) releases the lease if startup was cancelled, launch fails or the process exits. It starts the handshake as soon as the process launches and releases waiting callers when initialization succeeds or fails.
 
-A running host also holds a lease on its versioned state directory. Settings and permissions live outside that directory.
+Opening Harness storage acquires a lease on its versioned state directory. The server can handle host requests before opening that storage. Settings and permissions live outside the leased directory.
 
 ## Handshake and validation
 
 The host embeds [the wire version](../../forge/protocol-version.txt) at compile time. Lua reads it from the same runtime tree as the [shared method and event contract](../../forge/protocol_contract.json). A mismatch ends initialization with `protocol_mismatch` before any feature opens.
+
+The editor supplies its history data root and Status diagnostic options during the handshake. Diagram rendering and history pruning run on blocking workers and use the same editor connection for their results. Both operations can run before Harness initialization. [Handshake](../../rust/crates/forge-host/src/server/handshake.rs) · [Routing](../../rust/crates/forge-host/src/router.rs)
 
 The handshake includes the registered providers and the default provider. Neovim merges these descriptors with its configuration and retains the registry for the host process. Harness initialization resolves the saved provider preference when the editor requests it, so the first attachment needs no separate provider lookup. One Harness operation starts the session, attaches the requested view and sends the reply. It reads the event position before the snapshot, so the editor still receives every change the snapshot missed. [Initialization](../../rust/crates/forge-harness/src/harness/sessions.rs)
 

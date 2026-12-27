@@ -1,4 +1,5 @@
-//! Render and navigate immutable planning revisions. Harness supplies the saved review storage.
+//! Render and navigate immutable planning revisions. Harness supplies the saved
+//! review storage.
 
 use forge_plan::*;
 pub mod design_review;
@@ -22,33 +23,36 @@ pub mod revision;
 mod test_summary;
 mod workspace_definition;
 
-pub use render::{PlanNavigationIndex, RenderedPlan};
-pub use review_annotation::ReviewAnnotation;
-pub use workspace_definition::{DefinitionLocation, WorkspaceDefinition};
+pub use {
+  render::{PlanNavigationIndex, RenderedPlan},
+  review_annotation::ReviewAnnotation,
+  workspace_definition::{DefinitionLocation, WorkspaceDefinition},
+};
 
 #[cfg(test)]
 mod fixture;
 
-/// Render the default review of a validated authoring fixture at a specific width.
+/// Render the default review of a validated authoring fixture at a specific
+/// width.
 #[cfg(feature = "test-fixtures")]
 pub fn render_fixture(
-    document: &PlanDocument,
-    width: &forge_buffer::width::WidthProfile,
+  document: &PlanDocument,
+  width: &forge_buffer::width::WidthProfile,
 ) -> crate::error::Result<(
-    Vec<forge_buffer::block::BufferBlock>,
-    std::collections::HashMap<forge_buffer::identity::TargetId, PlanNavigationAnchor>,
+  Vec<forge_buffer::block::BufferBlock>,
+  std::collections::HashMap<forge_buffer::identity::TargetId, PlanNavigationAnchor>,
 )> {
-    design_review::render_blocks(
-        document,
-        width,
-        &Default::default(),
-        None,
-        design_review::ReviewSelection {
-            filter: Default::default(),
-            revealed: &Default::default(),
-            body: None,
-        },
-    )
+  design_review::render_blocks(
+    document,
+    width,
+    &Default::default(),
+    None,
+    design_review::ReviewSelection {
+      filter: Default::default(),
+      revealed: &Default::default(),
+      body: None,
+    },
+  )
 }
 
 pub mod error;

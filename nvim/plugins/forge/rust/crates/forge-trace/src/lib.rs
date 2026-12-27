@@ -1,4 +1,5 @@
-//! Share one ordered diagnostic writer across leases for each canonical data root.
+//! Share one ordered diagnostic writer across leases for each canonical data
+//! root.
 
 mod inspection;
 mod level;
@@ -7,8 +8,10 @@ mod store;
 mod subscriber;
 mod writer;
 
-pub use inspection::InspectionRecord;
-pub use level::LogLevel;
-pub use store::TraceStore;
-pub use subscriber::install;
-pub use writer::{TraceError, TraceResult, TraceStorage};
+pub use {
+  inspection::InspectionRecord,
+  level::LogLevel,
+  store::TraceStore,
+  subscriber::install,
+  writer::{TraceError, TraceResult, TraceStorage},
+};

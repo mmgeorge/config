@@ -1,134 +1,141 @@
-use std::collections::{HashMap, HashSet};
+use {
+  crate::events::decode::{NativeAddress, NativeAgentLifecycle},
+  std::collections::{HashMap, HashSet},
+};
 
-use crate::events::decode::{NativeAddress, NativeAgentLifecycle};
-
-/// Track child ownership only after Codex reports a trusted parent relationship.
+/// Track child ownership only after Codex reports a trusted parent
+/// relationship.
 #[derive(Default)]
 pub(crate) struct DescendantTracker {
-    active_turn_by_thread: HashMap<String, Option<String>>,
-    owned_thread: HashSet<String>,
-    child_turn: HashMap<String, ChildTurn>,
+  active_turn_by_thread: HashMap<String, Option<String>>,
+  owned_thread: HashSet<String>,
+  child_turn: HashMap<String, ChildTurn>,
 }
 
 enum ChildTurn {
-    Active(String),
-    Completed(String),
+  Active(String),
+  Completed(String),
 }
 
 impl ChildTurn {
-    fn id(&self) -> &str {
-        match self {
-            Self::Active(id) | Self::Completed(id) => id,
-        }
+  fn id(&self) -> &str {
+    match self {
+      Self::Active(id) | Self::Completed(id) => id,
     }
+  }
 }
 
 impl DescendantTracker {
-    /// Retain early turns but admit a child only through an explicit trusted relationship.
-    pub(crate) fn record_lifecycle(
-        &mut self,
-        method: &str,
-        params: &NativeAddress<'_>,
-        lifecycle_list: Vec<NativeAgentLifecycle>,
-        parent_thread: &str,
-    ) {
-        let thread_id = params.thread.text();
-        let turn_id = params.turn_field().text();
-        if let (Some(thread), Some(turn)) = (thread_id, turn_id)
-            && thread != parent_thread
+  /// Retain early turns but admit a child only through an explicit trusted
+  /// relationship.
+  pub(crate) fn record_lifecycle(
+    &mut self,
+    method: &str,
+    params: &NativeAddress<'_>,
+    lifecycle_list: Vec<NativeAgentLifecycle>,
+    parent_thread: &str,
+  ) {
+    let thread_id = params.thread.text();
+    let turn_id = params.turn_field().text();
+    if let (Some(thread), Some(turn)) = (thread_id, turn_id)
+      && thread != parent_thread
+    {
+      match method {
+        "turn/started" => {
+          self
+            .child_turn
+            .insert(thread.into(), ChildTurn::Active(turn.into()));
+        },
+        "turn/completed"
+          if self
+            .child_turn
+            .get(thread)
+            .is_none_or(|old| old.id() == turn) =>
         {
-            match method {
-                "turn/started" => {
-                    self.child_turn
-                        .insert(thread.into(), ChildTurn::Active(turn.into()));
-                }
-                "turn/completed"
-                    if self
-                        .child_turn
-                        .get(thread)
-                        .is_none_or(|old| old.id() == turn) =>
-                {
-                    self.child_turn
-                        .insert(thread.into(), ChildTurn::Completed(turn.into()));
-                }
-                _ => {}
-            }
-        }
-
-        for lifecycle in lifecycle_list {
-            if matches!(
-                lifecycle.status,
-                super::decode::NativeAgentStatus::Interacted
-            ) {
-                continue;
-            }
-            if !lifecycle
-                .parent_thread_id
-                .as_deref()
-                .is_some_and(|parent| parent == parent_thread || self.owned_thread.contains(parent))
-            {
-                continue;
-            }
-            let Some(thread) = lifecycle.provider_thread_id else {
-                continue;
-            };
-            if thread == parent_thread {
-                continue;
-            }
-            let resumes = lifecycle.status.is_active()
-                && lifecycle
-                    .tool
-                    .is_some_and(crate::events::decode::CollabAgentTool::resumes_child);
-            if lifecycle.starts_child || resumes {
-                self.owned_thread.insert(thread.clone());
-            }
-            if !self.owned_thread.contains(&thread) {
-                continue;
-            }
-            if lifecycle.status.is_active() {
-                match self.child_turn.get(&thread) {
-                    Some(ChildTurn::Active(turn)) => {
-                        self.active_turn_by_thread
-                            .insert(thread, Some(turn.clone()));
-                    }
-                    Some(ChildTurn::Completed(_)) if resumes => {
-                        self.active_turn_by_thread.insert(thread, None);
-                    }
-                    Some(ChildTurn::Completed(_)) => {
-                        self.active_turn_by_thread.remove(&thread);
-                    }
-                    None => {
-                        self.active_turn_by_thread.entry(thread).or_default();
-                    }
-                }
-            } else {
-                self.active_turn_by_thread.remove(&thread);
-            }
-        }
-
-        if method == "turn/started"
-            && let (Some(thread), Some(turn)) = (thread_id, turn_id)
-            && thread != parent_thread
-            && self.owned_thread.contains(thread)
-        {
-            self.active_turn_by_thread
-                .insert(thread.into(), Some(turn.into()));
-        }
-        if method == "turn/completed"
-            && let Some(thread) = thread_id.filter(|thread| *thread != parent_thread)
-            && self
-                .active_turn_by_thread
-                .get(thread)
-                .is_some_and(|active| active.as_deref().is_none_or(|turn| Some(turn) == turn_id))
-        {
-            self.active_turn_by_thread.remove(thread);
-        }
+          self
+            .child_turn
+            .insert(thread.into(), ChildTurn::Completed(turn.into()));
+        },
+        _ => {},
+      }
     }
 
-    pub(crate) fn active_turns(&self) -> Vec<(String, Option<String>)> {
-        self.active_turn_by_thread
-            .iter()
-            .map(|(thread, turn)| (thread.clone(), turn.clone()))
-            .collect()
+    for lifecycle in lifecycle_list {
+      if matches!(lifecycle.status, super::decode::NativeAgentStatus::Interacted) {
+        continue;
+      }
+      if !lifecycle
+        .parent_thread_id
+        .as_deref()
+        .is_some_and(|parent| parent == parent_thread || self.owned_thread.contains(parent))
+      {
+        continue;
+      }
+      let Some(thread) = lifecycle.provider_thread_id
+      else {
+        continue;
+      };
+      if thread == parent_thread {
+        continue;
+      }
+      let resumes = lifecycle.status.is_active()
+        && lifecycle
+          .tool
+          .is_some_and(crate::events::decode::CollabAgentTool::resumes_child);
+      if lifecycle.starts_child || resumes {
+        self.owned_thread.insert(thread.clone());
+      }
+      if !self.owned_thread.contains(&thread) {
+        continue;
+      }
+      if lifecycle.status.is_active() {
+        match self.child_turn.get(&thread) {
+          Some(ChildTurn::Active(turn)) => {
+            self
+              .active_turn_by_thread
+              .insert(thread, Some(turn.clone()));
+          },
+          Some(ChildTurn::Completed(_)) if resumes => {
+            self.active_turn_by_thread.insert(thread, None);
+          },
+          Some(ChildTurn::Completed(_)) => {
+            self.active_turn_by_thread.remove(&thread);
+          },
+          None => {
+            self.active_turn_by_thread.entry(thread).or_default();
+          },
+        }
+      }
+      else {
+        self.active_turn_by_thread.remove(&thread);
+      }
     }
+
+    if method == "turn/started"
+      && let (Some(thread), Some(turn)) = (thread_id, turn_id)
+      && thread != parent_thread
+      && self.owned_thread.contains(thread)
+    {
+      self
+        .active_turn_by_thread
+        .insert(thread.into(), Some(turn.into()));
+    }
+    if method == "turn/completed"
+      && let Some(thread) = thread_id.filter(|thread| *thread != parent_thread)
+      && self
+        .active_turn_by_thread
+        .get(thread)
+        .is_some_and(|active| active.as_deref().is_none_or(|turn| Some(turn) == turn_id))
+    {
+      self.active_turn_by_thread.remove(thread);
+    }
+  }
+
+  pub(crate) fn active_turns(&self) -> Vec<(String, Option<String>)> {
+    self
+      .active_turn_by_thread
+      .iter()
+      .map(|(thread, turn)| (thread.clone(), turn.clone()))
+      .collect()
+  }
 }

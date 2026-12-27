@@ -1,20 +1,16 @@
-use clap::Parser;
-use forge::Command;
+use forge_host::Context;
 
-#[derive(Parser)]
-#[command(name = "forge")]
-struct Argument {
-    /// Skip display line statistics to measure status startup without source acquisition.
-    #[arg(long, global = true)]
-    diagnostic_skip_line_stats: bool,
-    #[command(subcommand)]
-    command: Option<Command>,
-}
+fn main() -> forge_host::Result<()> {
+  forge_trace::install()?;
+  // Turn cleanup polls large provider futures.
+  // The Windows default stack can overflow.
+  let executor = tokio::runtime::Builder::new_multi_thread()
+    .thread_stack_size(8 * 1024 * 1024)
+    .enable_all()
+    .build()
+    .context("create Forge executor")?;
 
-fn main() -> Result<(), forge::HostError> {
-    let argument = Argument::parse();
-    forge::run(
-        argument.command.unwrap_or(Command::Editor),
-        argument.diagnostic_skip_line_stats,
-    )
+  let result = executor.block_on(forge_host::serve());
+  executor.shutdown_timeout(forge_host::SHUTDOWN_DEADLINE);
+  result
 }

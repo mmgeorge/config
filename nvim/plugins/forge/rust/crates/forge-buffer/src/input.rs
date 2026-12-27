@@ -1,38 +1,39 @@
 //! View-scoped input identifies a block target without parsing generated text.
 
-use serde::{Deserialize, Serialize};
-
-use crate::ContractError;
-use crate::block::TextPosition;
-use crate::identity::{BlockId, DocumentId, DocumentRevision, InputSequence, TargetId, ViewId};
+use {
+  crate::{
+    ContractError,
+    block::TextPosition,
+    identity::{BlockId, DocumentId, DocumentRevision, InputSequence, TargetId, ViewId},
+  },
+  serde::{Deserialize, Serialize},
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DocumentInput {
-    pub document: DocumentId,
-    pub revision: DocumentRevision,
-    pub view: ViewId,
-    pub sequence: InputSequence,
-    pub action: String,
-    pub block: BlockId,
-    pub position: TextPosition,
-    pub target: Option<TargetId>,
+  pub document: DocumentId,
+  pub revision: DocumentRevision,
+  pub view: ViewId,
+  pub sequence: InputSequence,
+  pub action: String,
+  pub block: BlockId,
+  pub position: TextPosition,
+  pub target: Option<TargetId>,
 }
 
 impl DocumentInput {
-    pub fn validate(&self) -> Result<(), ContractError> {
-        self.document.validate()?;
-        self.revision.validate()?;
-        self.view.validate()?;
-        self.sequence.validate()?;
-        self.block.validate()?;
-        if let Some(target) = &self.target {
-            target.validate()?;
-        }
-        if self.action.is_empty() || self.action.chars().any(char::is_control) {
-            return Err(ContractError(
-                "input action must be nonempty and contain no controls",
-            ));
-        }
-        Ok(())
+  pub fn validate(&self) -> Result<(), ContractError> {
+    self.document.validate()?;
+    self.revision.validate()?;
+    self.view.validate()?;
+    self.sequence.validate()?;
+    self.block.validate()?;
+    if let Some(target) = &self.target {
+      target.validate()?;
     }
+    if self.action.is_empty() || self.action.chars().any(char::is_control) {
+      return Err(ContractError("input action must be nonempty and contain no controls"));
+    }
+    Ok(())
+  }
 }

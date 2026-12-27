@@ -28,7 +28,7 @@ Use `check_definition_list` for supported operations and selectors and
 Start one invocation with:
 
 ```json
-{"check":"rust-format","operation":"check","select":{"type":"file","path":"nvim/plugins/forge/rust/src/lib.rs"}}
+{"check":"rust-format","operation":"check","select":{"type":"file","path":"nvim/plugins/forge/rust/src/main.rs"}}
 ```
 
 `all`, `file`, `package`, `case`, and `filter` are separate selectors.

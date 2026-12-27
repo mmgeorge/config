@@ -1,237 +1,239 @@
-use forge_buffer::block::TextPosition;
-use forge_buffer::{
+use {
+  forge_buffer::{
+    block::TextPosition,
     identity::{DocumentId, InputSequence, ViewId},
     input::DocumentInput,
     patch::BufferSnapshot,
-};
-use forge_diff::engine::DiffEngine;
-use forge_diff::source::DocumentPair;
-use forge_git::{
+  },
+  forge_diff::{engine::DiffEngine, source::DocumentPair},
+  forge_git::{
     store::RepositoryStore,
     test_support::{init_repository, stage_and_commit},
+  },
+  forge_source_view::{error::Result, source_document::SourceDocumentService},
+  forge_syntax::{source::SourceVersion, syntax::SourceAnalysis},
+  std::sync::Arc,
 };
-use forge_source_view::error::Result;
-use forge_source_view::source_document::SourceDocumentService;
-use forge_syntax::{source::SourceVersion, syntax::SourceAnalysis};
-use std::sync::Arc;
 
 fn saved_documents() -> (SourceDocumentService, Arc<DiffEngine>, Arc<SourceAnalysis>) {
-    let store = Arc::new(RepositoryStore::default());
-    let syntax = forge_syntax::syntax::SourceAnalysis::new(std::sync::Arc::new(
-        forge_syntax::workers::AnalysisPool::new(forge_syntax::workers::PoolLimits {
-            workers: 2,
-            jobs: 2,
-        }),
-    ));
-    let diff = forge_diff::engine::DiffEngine::new(
-        std::sync::Arc::new(forge_diff::cache::AnalysisStore::new(Default::default())),
-        syntax.clone(),
-        syntax.pool(),
-    );
-    let service = SourceDocumentService::new(store, diff.clone(), syntax.clone());
-    (service, diff, syntax)
+  let store = Arc::new(RepositoryStore::default());
+  let syntax = forge_syntax::syntax::SourceAnalysis::new(std::sync::Arc::new(
+    forge_syntax::workers::AnalysisPool::new(forge_syntax::workers::PoolLimits {
+      workers: 2,
+      jobs: 2,
+    }),
+  ));
+  let diff = forge_diff::engine::DiffEngine::new(
+    std::sync::Arc::new(forge_diff::cache::AnalysisStore::new(Default::default())),
+    syntax.clone(),
+    syntax.pool(),
+  );
+  let service = SourceDocumentService::new(store, diff.clone(), syntax.clone());
+  (service, diff, syntax)
 }
 
 fn control(frame: &BufferSnapshot, sequence: u64, action: &str) -> DocumentInput {
-    DocumentInput {
-        document: frame.document.clone(),
-        revision: frame.revision,
-        view: ViewId("saved-control-view".into()),
-        sequence: InputSequence(sequence),
-        action: action.into(),
-        block: frame.block[0].id.clone(),
-        position: TextPosition { row: 0, column: 0 },
-        target: None,
-    }
+  DocumentInput {
+    document: frame.document.clone(),
+    revision: frame.revision,
+    view: ViewId("saved-control-view".into()),
+    sequence: InputSequence(sequence),
+    action: action.into(),
+    block: frame.block[0].id.clone(),
+    position: TextPosition { row: 0, column: 0 },
+    target: None,
+  }
 }
 
 #[tokio::test]
 async fn before_after_explains_invisible_final_newline_edits() -> Result<()> {
-    for (before, after, note) in [
-        ("{}\n", "{}", "Final newline removed"),
-        ("{}", "{}\r\n", "Final newline added"),
-    ] {
-        let directory = tempfile::tempdir()?;
-        std::fs::write(directory.path().join("case.before.json"), before)?;
-        std::fs::write(directory.path().join("case.after.json"), after)?;
-        let (service, _, _) = saved_documents();
-        let opened = service
-            .open_before_after(DocumentId("eof".into()), directory.path().to_owned(), false)
-            .await?;
-        assert!(
-            opened
-                .snapshot
-                .block
-                .iter()
-                .flat_map(|block| block.text.wire_rows())
-                .any(|row| row == note)
-        );
-        assert_eq!(
-            opened
-                .snapshot
-                .block
-                .iter()
-                .flat_map(|block| block.text.wire_rows())
-                .filter(|row| *row == "{}")
-                .count(),
-            1
-        );
-        assert!(
-            !opened
-                .snapshot
-                .block
-                .iter()
-                .flat_map(|block| &block.metadata.visible_decoration)
-                .any(|mark| mark.capture == "ForgeInlineRemovedText")
-        );
-    }
-    Ok(())
+  for (before, after, note) in [
+    ("{}\n", "{}", "Final newline removed"),
+    ("{}", "{}\r\n", "Final newline added"),
+  ] {
+    let directory = tempfile::tempdir()?;
+    std::fs::write(directory.path().join("case.before.json"), before)?;
+    std::fs::write(directory.path().join("case.after.json"), after)?;
+    let (service, ..) = saved_documents();
+    let opened = service
+      .open_before_after(DocumentId("eof".into()), directory.path().to_owned(), false)
+      .await?;
+    assert!(
+      opened
+        .snapshot
+        .block
+        .iter()
+        .flat_map(|block| block.text.wire_rows())
+        .any(|row| row == note)
+    );
+    assert_eq!(
+      opened
+        .snapshot
+        .block
+        .iter()
+        .flat_map(|block| block.text.wire_rows())
+        .filter(|row| *row == "{}")
+        .count(),
+      1
+    );
+    assert!(
+      !opened
+        .snapshot
+        .block
+        .iter()
+        .flat_map(|block| &block.metadata.visible_decoration)
+        .any(|mark| mark.capture == "ForgeInlineRemovedText")
+    );
+  }
+  Ok(())
 }
 
 #[tokio::test]
 async fn before_after_strikes_only_the_replaced_value_and_recombines() -> Result<()> {
-    let directory = tempfile::tempdir()?;
-    std::fs::write(directory.path().join("case.before.txt"), "color = blue\n")?;
-    std::fs::write(directory.path().join("case.after.txt"), "color = green\n")?;
-    let (service, _, _) = saved_documents();
-    let id = DocumentId("inline-pair".into());
-    let opened = service
-        .open_before_after(id.clone(), directory.path().to_owned(), false)
-        .await?;
-    let frame = opened.snapshot;
-    let row = frame
-        .block
-        .iter()
-        .find(|block| block.text.wire_rows().contains(&"color = green".into()))
-        .unwrap();
-    let removed: Vec<_> = row
-        .metadata
-        .gutter
-        .iter()
-        .filter(|g| g.chunk[0].capture == "ForgeInlineRemovedText")
-        .map(|g| (g.position.column, g.chunk[0].text.as_str()))
-        .collect();
-    assert_eq!(removed, [(8, "blue")]);
-    let mut split = control(&frame, 1, "toggle_replacement");
-    split.block = row.id.clone();
-    service.demand(split).await?;
-    let separate = service.snapshot(&id).await?;
-    let original = separate
-        .block
-        .iter()
-        .find(|block| block.text.wire_rows().contains(&"color = blue".into()))
-        .unwrap();
-    let mut combine = control(&separate, 2, "toggle_replacement");
-    combine.block = original.metadata.replacement_target.clone().unwrap();
-    service.demand(combine).await?;
-    assert_eq!(service.snapshot(&id).await?.block, frame.block);
-    Ok(())
+  let directory = tempfile::tempdir()?;
+  std::fs::write(directory.path().join("case.before.txt"), "color = blue\n")?;
+  std::fs::write(directory.path().join("case.after.txt"), "color = green\n")?;
+  let (service, ..) = saved_documents();
+  let id = DocumentId("inline-pair".into());
+  let opened = service
+    .open_before_after(id.clone(), directory.path().to_owned(), false)
+    .await?;
+  let frame = opened.snapshot;
+  let row = frame
+    .block
+    .iter()
+    .find(|block| block.text.wire_rows().contains(&"color = green".into()))
+    .unwrap();
+  let removed: Vec<_> = row
+    .metadata
+    .gutter
+    .iter()
+    .filter(|g| g.chunk[0].capture == "ForgeInlineRemovedText")
+    .map(|g| (g.position.column, g.chunk[0].text.as_str()))
+    .collect();
+  assert_eq!(removed, [(8, "blue")]);
+  let mut split = control(&frame, 1, "toggle_replacement");
+  split.block = row.id.clone();
+  service.demand(split).await?;
+  let separate = service.snapshot(&id).await?;
+  let original = separate
+    .block
+    .iter()
+    .find(|block| block.text.wire_rows().contains(&"color = blue".into()))
+    .unwrap();
+  let mut combine = control(&separate, 2, "toggle_replacement");
+  combine.block = original.metadata.replacement_target.clone().unwrap();
+  service.demand(combine).await?;
+  assert_eq!(service.snapshot(&id).await?.block, frame.block);
+  Ok(())
 }
 
 #[tokio::test]
 async fn before_after_discovers_and_opens_nested_pairs_independently() -> Result<()> {
-    let directory = tempfile::tempdir()?;
-    let root = directory.path();
-    for name in ["a", "b", ".git"] {
-        std::fs::create_dir(root.join(name))?;
-    }
-    for (path, text) in [
-        ("a/case.before.txt", "old label\n"),
-        ("a/case.after.txt", "new label\n"),
-        ("b/case.before", "early arrival\n"),
-        ("b/case.after", "late arrival\n"),
-        ("b/orphan.before.txt", "unpaired\n"),
-        (".git/ignored.before", "old metadata\n"),
-        (".git/ignored.after", "new metadata\n"),
-    ] {
-        std::fs::write(root.join(path), text)?;
-    }
-    let (service, _, _) = saved_documents();
-    let id = DocumentId("before-after".into());
-    let opened = service
-        .open_before_after(id.clone(), root.to_path_buf(), true)
-        .await?;
-    assert!(opened.diff_view.unwrap().hide_rename_references);
-    let headings = opened
-        .snapshot
-        .block
-        .iter()
-        .filter(|block| !block.metadata.section.is_empty())
-        .collect::<Vec<_>>();
-    assert_eq!(headings.len(), 2);
-    assert!(
-        headings[0]
-            .text
-            .wire_rows()
-            .join("")
-            .contains("a/case.before.txt")
-    );
-    assert!(
-        headings[1]
-            .text
-            .wire_rows()
-            .join("")
-            .contains("b/case.after")
-    );
-    assert!(headings[0].metadata.section[0].open);
-    assert!(!headings[1].metadata.section[0].open);
-    let mut expand = control(&opened.snapshot, 1, "source_expand");
-    expand.block = headings[1].id.clone();
-    service.demand(expand).await?;
-    let snapshot = service.snapshot(&id).await?;
-    assert!(
-        snapshot
-            .block
-            .iter()
-            .flat_map(|block| &block.metadata.source_lines)
-            .any(|line| line.path == "b/case.after" && line.line == 1)
-    );
-    assert!(
-        snapshot
-            .block
-            .iter()
-            .flat_map(|block| block.text.wire_rows())
-            .any(|line| line.contains("late arrival"))
-    );
-    Ok(())
+  let directory = tempfile::tempdir()?;
+  let root = directory.path();
+  for name in ["a", "b", ".git"] {
+    std::fs::create_dir(root.join(name))?;
+  }
+  for (path, text) in [
+    ("a/case.before.txt", "old label\n"),
+    ("a/case.after.txt", "new label\n"),
+    ("b/case.before", "early arrival\n"),
+    ("b/case.after", "late arrival\n"),
+    ("b/orphan.before.txt", "unpaired\n"),
+    (".git/ignored.before", "old metadata\n"),
+    (".git/ignored.after", "new metadata\n"),
+  ] {
+    std::fs::write(root.join(path), text)?;
+  }
+  let (service, ..) = saved_documents();
+  let id = DocumentId("before-after".into());
+  let opened = service
+    .open_before_after(id.clone(), root.to_path_buf(), true)
+    .await?;
+  assert!(opened.diff_view.unwrap().hide_rename_references);
+  let headings = opened
+    .snapshot
+    .block
+    .iter()
+    .filter(|block| !block.metadata.section.is_empty())
+    .collect::<Vec<_>>();
+  assert_eq!(headings.len(), 2);
+  assert!(
+    headings[0]
+      .text
+      .wire_rows()
+      .join("")
+      .contains("a/case.before.txt")
+  );
+  assert!(
+    headings[1]
+      .text
+      .wire_rows()
+      .join("")
+      .contains("b/case.after")
+  );
+  assert!(headings[0].metadata.section[0].open);
+  assert!(!headings[1].metadata.section[0].open);
+  let mut expand = control(&opened.snapshot, 1, "source_expand");
+  expand.block = headings[1].id.clone();
+  service.demand(expand).await?;
+  let snapshot = service.snapshot(&id).await?;
+  assert!(
+    snapshot
+      .block
+      .iter()
+      .flat_map(|block| &block.metadata.source_lines)
+      .any(|line| line.path == "b/case.after" && line.line == 1)
+  );
+  assert!(
+    snapshot
+      .block
+      .iter()
+      .flat_map(|block| block.text.wire_rows())
+      .any(|line| line.contains("late arrival"))
+  );
+  Ok(())
 }
 
 #[tokio::test]
 async fn saved_patch_preserves_exact_code_rows_for_navigation() -> Result<()> {
-    use forge_diff::saved_source::SavedDiffSource;
-    let (service, _, _) = saved_documents();
-    let source = SavedDiffSource {
-        text: Arc::new(
-            "--- a/old.txt\n+++ b/file.txt\n@@ -8,3 +7,3 @@\n-blue\n+\tgreen  \n }\n tail\n".into(),
-        ),
-        file: Vec::new(),
-        diagnostic: None,
-    };
-    let snapshot = service
-        .open_saved_diff(DocumentId("saved-jump".into()), "Patch".into(), source)
-        .await?
-        .snapshot;
-    let block = snapshot
-        .block
-        .iter()
-        .find(|block| !block.metadata.source_lines.is_empty())
-        .expect("mapped patch");
-    assert_eq!(block.text.row(4), Some("+\tgreen  "));
-    forge_test_support::protocol::assert_matches_recording(
-        "saved-diff-lines.json",
-        &block.metadata.source_lines,
-    );
-    Ok(())
+  use forge_diff::saved_source::SavedDiffSource;
+  let (service, ..) = saved_documents();
+  let source = SavedDiffSource {
+    text: Arc::new(
+      "--- a/old.txt\n+++ b/file.txt\n@@ -8,3 +7,3 @@\n-blue\n+\tgreen  \n }\n tail\n".into(),
+    ),
+    file: Vec::new(),
+    diagnostic: None,
+  };
+  let snapshot = service
+    .open_saved_diff(DocumentId("saved-jump".into()), "Patch".into(), source)
+    .await?
+    .snapshot;
+  let block = snapshot
+    .block
+    .iter()
+    .find(|block| !block.metadata.source_lines.is_empty())
+    .expect("mapped patch");
+  assert_eq!(block.text.row(4), Some("+\tgreen  "));
+  forge_test_support::protocol::assert_matches_recording(
+    "saved-diff-lines.json",
+    &block.metadata.source_lines,
+  );
+  Ok(())
 }
 
 #[tokio::test]
 async fn saved_gaps_reject_replayed_or_retired_requests() -> Result<()> {
-    use forge_diff::saved_source::{SavedDiffSource, SavedFileSource};
-    use forge_syntax::source::Representation;
-    let (service, _, _) = saved_documents();
-    let id = DocumentId("captured-gap".into());
-    let middle = (1..=36).map(|i| format!("row {i}\n")).collect::<String>();
-    let source = SavedDiffSource {
+  use {
+    forge_diff::saved_source::{SavedDiffSource, SavedFileSource},
+    forge_syntax::source::Representation,
+  };
+  let (service, ..) = saved_documents();
+  let id = DocumentId("captured-gap".into());
+  let middle = (1..=36).map(|i| format!("row {i}\n")).collect::<String>();
+  let source = SavedDiffSource {
         text: Arc::new("diff --git a/file.txt b/file.txt\n--- a/file.txt\n+++ b/file.txt\n@@ -1 +1 @@\n-old\n+new\n@@ -38 +38 @@\n-end\n+last\n".into()),
         file: vec![SavedFileSource {
             old_path: Some("file.txt".into()), new_path: Some("file.txt".into()),
@@ -242,208 +244,190 @@ async fn saved_gaps_reject_replayed_or_retired_requests() -> Result<()> {
         }],
         diagnostic: None,
     };
-    let initial = service
-        .open_saved_diff(id.clone(), "Snapshot".into(), source)
-        .await?
-        .snapshot;
-    let select = |frame: &BufferSnapshot, sequence, direction: &str, count| {
-        let block = frame
-            .block
-            .iter()
-            .find(|block| !block.metadata.gaps.is_empty())
-            .expect("captured interval");
-        let gap = &block.metadata.gaps[0];
-        assert_eq!(gap.remaining, count);
-        let mut request = control(
-            frame,
-            sequence,
-            &format!("source_gap:{direction}:{count}:{}", gap.id),
-        );
-        request.block = block.id.clone();
-        request
-    };
-    let first = select(&initial, 1, "down", 36);
-    assert!(service.demand(first.clone()).await?.patch.is_some());
-    let next = service.snapshot(&id).await?;
-    assert!(next.block.iter().any(|block| {
-        block.metadata.source_lines.iter().any(|line| {
-            line.path == "file.txt" && line.line == 2 && block.text.row(line.row) == Some("row 1")
-        })
-    }));
-    assert!(service.demand(first.clone()).await.is_err());
-    assert!(service.demand(select(&next, 1, "up", 26)).await.is_err());
-    let mut stale = first;
-    stale.revision = next.revision;
-    stale.sequence = InputSequence(2);
-    assert!(service.demand(stale).await.is_err());
-    assert_eq!(service.snapshot(&id).await?.block, next.block);
-    service.demand(select(&next, 3, "up", 26)).await?;
-    let frame = service.snapshot(&id).await?;
-    let last = select(&frame, 4, "down", 16);
-    assert!(service.close(&id));
-    assert!(service.demand(last).await.is_err());
-    Ok(())
+  let initial = service
+    .open_saved_diff(id.clone(), "Snapshot".into(), source)
+    .await?
+    .snapshot;
+  let select = |frame: &BufferSnapshot, sequence, direction: &str, count| {
+    let block = frame
+      .block
+      .iter()
+      .find(|block| !block.metadata.gaps.is_empty())
+      .expect("captured interval");
+    let gap = &block.metadata.gaps[0];
+    assert_eq!(gap.remaining, count);
+    let mut request =
+      control(frame, sequence, &format!("source_gap:{direction}:{count}:{}", gap.id));
+    request.block = block.id.clone();
+    request
+  };
+  let first = select(&initial, 1, "down", 36);
+  assert!(service.demand(first.clone()).await?.patch.is_some());
+  let next = service.snapshot(&id).await?;
+  assert!(next.block.iter().any(|block| {
+    block.metadata.source_lines.iter().any(|line| {
+      line.path == "file.txt" && line.line == 2 && block.text.row(line.row) == Some("row 1")
+    })
+  }));
+  assert!(service.demand(first.clone()).await.is_err());
+  assert!(service.demand(select(&next, 1, "up", 26)).await.is_err());
+  let mut stale = first;
+  stale.revision = next.revision;
+  stale.sequence = InputSequence(2);
+  assert!(service.demand(stale).await.is_err());
+  assert_eq!(service.snapshot(&id).await?.block, next.block);
+  service.demand(select(&next, 3, "up", 26)).await?;
+  let frame = service.snapshot(&id).await?;
+  let last = select(&frame, 4, "down", 16);
+  assert!(service.close(&id));
+  assert!(service.demand(last).await.is_err());
+  Ok(())
 }
 
 #[tokio::test]
 async fn historical_markdown_keeps_original_rows() -> Result<()> {
-    let (service, _, _) = saved_documents();
-    let literal = "# Historical heading\n\n**bold** [label](relative.md)\n";
-    let repository = tempfile::tempdir()?;
-    init_repository(repository.path());
-    std::fs::write(repository.path().join("README.md"), literal)?;
-    stage_and_commit(repository.path(), &["README.md"], "Add README");
-    let opened = service
-        .open(
-            DocumentId("historical-markdown".into()),
-            repository.path().to_path_buf(),
-            "HEAD".into(),
-            b"README.md".to_vec(),
-        )
-        .await?;
-    let block = &opened.snapshot.block[0];
-    assert_eq!(block.text.wire_rows(), literal.lines().collect::<Vec<_>>());
-    assert!(!block.metadata.visible_decoration.is_empty());
-    assert!(block.metadata.conceal.is_empty());
-    assert!(block.metadata.source_overlay.is_empty());
-    Ok(())
+  let (service, ..) = saved_documents();
+  let literal = "# Historical heading\n\n**bold** [label](relative.md)\n";
+  let repository = tempfile::tempdir()?;
+  init_repository(repository.path());
+  std::fs::write(repository.path().join("README.md"), literal)?;
+  stage_and_commit(repository.path(), &["README.md"], "Add README");
+  let opened = service
+    .open(
+      DocumentId("historical-markdown".into()),
+      repository.path().to_path_buf(),
+      "HEAD".into(),
+      b"README.md".to_vec(),
+    )
+    .await?;
+  let block = &opened.snapshot.block[0];
+  assert_eq!(block.text.wire_rows(), literal.lines().collect::<Vec<_>>());
+  assert!(!block.metadata.visible_decoration.is_empty());
+  assert!(block.metadata.conceal.is_empty());
+  assert!(block.metadata.source_overlay.is_empty());
+  Ok(())
 }
 
 #[tokio::test]
 async fn saved_diff_controls_preserve_unclassified_patch_and_independent_options() -> Result<()> {
-    use forge_diff::DiffVisibility;
-    use forge_diff_view::view::DiffPresentation;
-    let (service, diff, syntax) = saved_documents();
-    let id = DocumentId("saved-control".into());
-    let text = "--- a/source.rs\n+++ b/source.rs\n@@ -20 +20 @@\n-before();\n+after();\n";
-    let opened =
-        service.open_diff_text(id.clone(), "Saved diff".into(), text.as_bytes().to_vec())?;
+  use {forge_diff::DiffVisibility, forge_diff_view::view::DiffPresentation};
+  let (service, diff, syntax) = saved_documents();
+  let id = DocumentId("saved-control".into());
+  let text = "--- a/source.rs\n+++ b/source.rs\n@@ -20 +20 @@\n-before();\n+after();\n";
+  let opened = service.open_diff_text(id.clone(), "Saved diff".into(), text.as_bytes().to_vec())?;
+  assert_eq!(opened.diff_view.unwrap().presentation, DiffPresentation::Full);
+  assert_eq!(opened.diff_view.unwrap().visibility, DiffVisibility::All);
+  #[derive(serde::Serialize)]
+  struct SavedControls {
+    initial: forge_source_view::source_document::SourceOpen,
+    transition: Vec<ControlChange>,
+  }
+  #[derive(serde::Serialize)]
+  struct ControlChange {
+    action: &'static str,
+    reply: forge_source_view::source_document::SourceDocumentUpdate,
+    expected: BufferSnapshot,
+  }
+  let mut transition: Vec<ControlChange> = Vec::new();
+  use {
+    DiffPresentation::{Full, Semantic},
+    DiffVisibility::{All, Public},
+  };
+  for (sequence, (action, presentation, visibility)) in [
+    ("toggle_presentation", Semantic, All),
+    ("toggle_visibility", Semantic, Public),
+    ("toggle_presentation", Full, Public),
+    ("toggle_visibility", Full, All),
+  ]
+  .into_iter()
+  .enumerate()
+  {
+    let update = service
+      .demand(control(
+        transition
+          .last()
+          .map_or(&opened.snapshot, |previous| &previous.expected),
+        sequence as u64 + 1,
+        action,
+      ))
+      .await?;
+    if let Some(patch) = &update.patch {
+      patch.validate()?;
+    }
+    let frame = service.snapshot(&id).await?;
+    let raw = frame
+      .block
+      .iter()
+      .filter(|block| block.id.0 != "source:diff:fallback")
+      .flat_map(|block| block.text.wire_rows())
+      .collect::<Vec<_>>()
+      .join("\n")
+      + "\n";
+    assert_eq!(raw, text);
     assert_eq!(
-        opened.diff_view.unwrap().presentation,
-        DiffPresentation::Full
+      frame
+        .block
+        .iter()
+        .any(|block| block.id.0 == "source:diff:fallback"),
+      presentation != Full || visibility != All
     );
-    assert_eq!(opened.diff_view.unwrap().visibility, DiffVisibility::All);
-    #[derive(serde::Serialize)]
-    struct SavedControls {
-        initial: forge_source_view::source_document::SourceOpen,
-        transition: Vec<ControlChange>,
-    }
-    #[derive(serde::Serialize)]
-    struct ControlChange {
-        action: &'static str,
-        reply: forge_source_view::source_document::SourceDocumentUpdate,
-        expected: BufferSnapshot,
-    }
-    let mut transition: Vec<ControlChange> = Vec::new();
-    use DiffPresentation::{Full, Semantic};
-    use DiffVisibility::{All, Public};
-    for (sequence, (action, presentation, visibility)) in [
-        ("toggle_presentation", Semantic, All),
-        ("toggle_visibility", Semantic, Public),
-        ("toggle_presentation", Full, Public),
-        ("toggle_visibility", Full, All),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let update = service
-            .demand(control(
-                transition
-                    .last()
-                    .map_or(&opened.snapshot, |previous| &previous.expected),
-                sequence as u64 + 1,
-                action,
-            ))
-            .await?;
-        if let Some(patch) = &update.patch {
-            patch.validate()?;
-        }
-        let frame = service.snapshot(&id).await?;
-        let raw = frame
-            .block
-            .iter()
-            .filter(|block| block.id.0 != "source:diff:fallback")
-            .flat_map(|block| block.text.wire_rows())
-            .collect::<Vec<_>>()
-            .join("\n")
-            + "\n";
-        assert_eq!(raw, text);
-        assert_eq!(
-            frame
-                .block
-                .iter()
-                .any(|block| block.id.0 == "source:diff:fallback"),
-            presentation != Full || visibility != All
-        );
-        let recovered = service.snapshot_state(&id).await?;
-        assert_eq!(recovered.snapshot, frame);
-        assert_eq!(recovered.diff_view, update.diff_view);
-        assert_eq!(recovered.more, update.more);
-        let options = update.diff_view.unwrap();
-        assert_eq!(options.presentation, presentation);
-        assert_eq!(options.visibility, visibility);
-        transition.push(ControlChange {
-            action,
-            reply: update,
-            expected: frame,
-        });
-    }
-    assert_eq!(syntax.usage().active_jobs, 0);
-    assert_eq!(diff.usage().pool.admitted_jobs, 0);
-    forge_test_support::protocol::assert_matches_recording(
-        "saved-diff-controls.json",
-        &SavedControls {
-            initial: opened,
-            transition,
-        },
-    );
-    Ok(())
+    let recovered = service.snapshot_state(&id).await?;
+    assert_eq!(recovered.snapshot, frame);
+    assert_eq!(recovered.diff_view, update.diff_view);
+    assert_eq!(recovered.more, update.more);
+    let options = update.diff_view.unwrap();
+    assert_eq!(options.presentation, presentation);
+    assert_eq!(options.visibility, visibility);
+    transition.push(ControlChange {
+      action,
+      reply: update,
+      expected: frame,
+    });
+  }
+  assert_eq!(syntax.usage().active_jobs, 0);
+  assert_eq!(diff.usage().pool.admitted_jobs, 0);
+  forge_test_support::protocol::assert_matches_recording(
+    "saved-diff-controls.json",
+    &SavedControls {
+      initial: opened,
+      transition,
+    },
+  );
+  Ok(())
 }
 
 #[tokio::test]
 async fn empty_diff_can_change_visibility_without_starting_analysis() -> Result<()> {
-    use forge_diff::DiffVisibility;
-    let (service, diff, syntax) = saved_documents();
-    let empty = service.open_diff_text(
-        DocumentId("empty-control".into()),
-        "Empty diff".into(),
-        Vec::new(),
-    )?;
-    assert_eq!(
-        empty.snapshot.block[0].text.row(0),
-        Some("No changed files")
-    );
-    let empty_control = service
-        .demand(control(&empty.snapshot, 1, "toggle_visibility"))
-        .await?;
-    assert_eq!(
-        empty_control.diff_view.unwrap().visibility,
-        DiffVisibility::Public
-    );
-    assert_eq!(syntax.usage().active_jobs, 0);
-    assert_eq!(diff.usage().pool.admitted_jobs, 0);
-    Ok(())
+  use forge_diff::DiffVisibility;
+  let (service, diff, syntax) = saved_documents();
+  let empty =
+    service.open_diff_text(DocumentId("empty-control".into()), "Empty diff".into(), Vec::new())?;
+  assert_eq!(empty.snapshot.block[0].text.row(0), Some("No changed files"));
+  let empty_control = service
+    .demand(control(&empty.snapshot, 1, "toggle_visibility"))
+    .await?;
+  assert_eq!(empty_control.diff_view.unwrap().visibility, DiffVisibility::Public);
+  assert_eq!(syntax.usage().active_jobs, 0);
+  assert_eq!(diff.usage().pool.admitted_jobs, 0);
+  Ok(())
 }
 
 #[tokio::test]
 async fn plain_text_rejects_diff_controls_without_mutating_the_snapshot() -> Result<()> {
-    let (service, diff, syntax) = saved_documents();
-    let plain = service.open_text(
-        DocumentId("plain-control".into()),
-        "plain".into(),
-        b"retained text".to_vec(),
-    )?;
-    assert!(
-        service
-            .demand(control(&plain.snapshot, 1, "toggle_presentation"))
-            .await
-            .is_err()
-    );
-    assert_eq!(
-        service.snapshot(&plain.snapshot.document).await?,
-        plain.snapshot
-    );
-    assert_eq!(syntax.usage().active_jobs, 0);
-    assert_eq!(diff.usage().pool.admitted_jobs, 0);
-    Ok(())
+  let (service, diff, syntax) = saved_documents();
+  let plain = service.open_text(
+    DocumentId("plain-control".into()),
+    "plain".into(),
+    b"retained text".to_vec(),
+  )?;
+  assert!(
+    service
+      .demand(control(&plain.snapshot, 1, "toggle_presentation"))
+      .await
+      .is_err()
+  );
+  assert_eq!(service.snapshot(&plain.snapshot.document).await?, plain.snapshot);
+  assert_eq!(syntax.usage().active_jobs, 0);
+  assert_eq!(diff.usage().pool.admitted_jobs, 0);
+  Ok(())
 }

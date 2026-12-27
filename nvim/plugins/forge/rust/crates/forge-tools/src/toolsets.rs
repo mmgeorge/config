@@ -1,116 +1,127 @@
-//! Host toolsets the user or environment can switch on and off during a conversation.
+//! Host toolsets the user or environment can switch on and off during a
+//! conversation.
 //!
-//! Each toolset is named by the prefix its tools share, or by its single tool, so the model can
-//! map a tool to the `Toolsets` line of the `permissions` context section without reading every
-//! description. Tool descriptions and every rejection read their requirement from [`requirement`],
+//! Each toolset is named by the prefix its tools share, or by its single tool,
+//! so the model can map a tool to the `Toolsets` line of the `permissions`
+//! context section without reading every description. Tool descriptions and
+//! every rejection read their requirement from [`requirement`],
 //! and the permissions section summarizes the invocation's actual catalog.
 
-use super::ToolDefinition;
-use std::collections::HashMap;
-use std::sync::{LazyLock, Mutex};
+use {
+  super::ToolDefinition,
+  std::{
+    collections::HashMap,
+    sync::{LazyLock, Mutex},
+  },
+};
 
-/// LSP navigation and rename tools, which follow the LSP setting and language-server availability.
+/// LSP navigation and rename tools, which follow the LSP setting and
+/// language-server availability.
 pub(crate) const LSP: &str = super::lsp::TOOLSET;
-/// Session history inspection tools; `harness_config` stays available without them.
+/// Session history inspection tools; `harness_config` stays available without
+/// them.
 pub(crate) const HARNESS_SESSION: &str = super::session::TOOLSET;
-/// Check configuration editing, which only the user can enable with `/checks edit on`.
+/// Check configuration editing, which only the user can enable with `/checks
+/// edit on`.
 pub const CHECK_DEFINITION_EDIT: &str = super::checks::DEFINITION_EDIT;
 
 /// Report whether `name` belongs to the toolset named by `toolset`.
 fn member(toolset: &str, name: &str) -> bool {
-    match toolset.strip_suffix('*') {
-        Some(prefix) => name.starts_with(prefix),
-        None => name == toolset,
-    }
+  match toolset.strip_suffix('*') {
+    Some(prefix) => name.starts_with(prefix),
+    None => name == toolset,
+  }
 }
 
-/// List the toolsets for the `Toolsets` line of the permissions section for one turn.
+/// List the toolsets for the `Toolsets` line of the permissions section for one
+/// turn.
 pub fn list(tools: &[ToolDefinition]) -> Vec<forge_provider_api::forge::Toolset> {
-    let mut sets = Vec::new();
-    for name in [LSP, HARNESS_SESSION, CHECK_DEFINITION_EDIT] {
-        let enabled = tools.iter().any(|tool| member(name, tool.name));
-        sets.push(forge_provider_api::forge::Toolset {
-            name: name.into(),
-            enabled,
-        });
+  let mut sets = Vec::new();
+  for name in [LSP, HARNESS_SESSION, CHECK_DEFINITION_EDIT] {
+    let enabled = tools.iter().any(|tool| member(name, tool.name));
+    sets.push(forge_provider_api::forge::Toolset {
+      name: name.into(),
+      enabled,
+    });
+  }
+  for family in ["plan_*", "goal_*"] {
+    let start = sets.len();
+    for tool in tools.iter().filter(|tool| member(family, tool.name)) {
+      sets.push(forge_provider_api::forge::Toolset {
+        name: tool.name.into(),
+        enabled: true,
+      });
     }
-    for family in ["plan_*", "goal_*"] {
-        let start = sets.len();
-        for tool in tools.iter().filter(|tool| member(family, tool.name)) {
-            sets.push(forge_provider_api::forge::Toolset {
-                name: tool.name.into(),
-                enabled: true,
-            });
-        }
-        if sets.len() == start {
-            sets.push(forge_provider_api::forge::Toolset {
-                name: family.into(),
-                enabled: false,
-            });
-        }
+    if sets.len() == start {
+      sets.push(forge_provider_api::forge::Toolset {
+        name: family.into(),
+        enabled: false,
+      });
     }
-    sets
+  }
+  sets
 }
 
-/// Describe when a tool is available, or `None` when it has no toolset or task requirement.
+/// Describe when a tool is available, or `None` when it has no toolset or task
+/// requirement.
 pub(crate) fn requirement(name: &str) -> Option<&'static str> {
-    if member(LSP, name) {
-        return Some(
-            "Part of the lsp_* toolset, available when the Toolsets line in <permissions> lists lsp_* on.",
-        );
-    }
-    if member(HARNESS_SESSION, name) {
-        return Some(
-            "Part of the harness_session_* toolset, available when the Toolsets line in <permissions> lists harness_session_* on; harness_config stays available without it.",
-        );
-    }
-    if member(CHECK_DEFINITION_EDIT, name) {
-        return Some(
-            "Available when the Toolsets line in <permissions> lists check_definition_edit on; only the user can turn it on, with /checks edit on.",
-        );
-    }
-    Some(match name {
-        "origin_message" => {
-            "Available only in an aside session, which a standing <aside> section identifies."
-        }
-        "plan_capture_file" | "plan_status" | "plan_submit" => {
-            "Available during Plan and Implement."
-        }
-        "plan_complete" => "Available during Implement.",
-        "goal_status" | "goal_blocked" => "Available during Goal and Implement.",
-        "goal_complete" => "Available during <task kind=\"goal\">.",
-        _ => return None,
-    })
+  if member(LSP, name) {
+    return Some(
+      "Part of the lsp_* toolset, available when the Toolsets line in <permissions> lists lsp_* on.",
+    );
+  }
+  if member(HARNESS_SESSION, name) {
+    return Some(
+      "Part of the harness_session_* toolset, available when the Toolsets line in <permissions> lists harness_session_* on; harness_config stays available without it.",
+    );
+  }
+  if member(CHECK_DEFINITION_EDIT, name) {
+    return Some(
+      "Available when the Toolsets line in <permissions> lists check_definition_edit on; only the user can turn it on, with /checks edit on.",
+    );
+  }
+  Some(match name {
+    "origin_message" => {
+      "Available only in an aside session, which a standing <aside> section identifies."
+    },
+    "plan_capture_file" | "plan_status" | "plan_submit" => "Available during Plan and Implement.",
+    "plan_complete" => "Available during Implement.",
+    "goal_status" | "goal_blocked" => "Available during Goal and Implement.",
+    "goal_complete" => "Available during <task kind=\"goal\">.",
+    _ => return None,
+  })
 }
 
-/// Explain why a tool cannot be called in this turn, naming the rule that enables it.
+/// Explain why a tool cannot be called in this turn, naming the rule that
+/// enables it.
 pub fn unavailable_reason(name: &str) -> String {
-    match requirement(name) {
-        Some(requirement) => format!("`{name}` is not available in this turn. {requirement}"),
-        None => format!("`{name}` is not available in this turn."),
-    }
+  match requirement(name) {
+    Some(requirement) => format!("`{name}` is not available in this turn. {requirement}"),
+    None => format!("`{name}` is not available in this turn."),
+  }
 }
 
 /// Append a tool's availability requirement to its advertised description.
 ///
-/// Descriptions are `'static`, so each combined text is created once per distinct description
-/// and reused for the life of the process.
+/// Descriptions are `'static`, so each combined text is created once per
+/// distinct description and reused for the life of the process.
 pub fn with_requirement(mut definition: ToolDefinition) -> ToolDefinition {
-    static DESCRIPTIONS: LazyLock<Mutex<HashMap<(&'static str, &'static str), &'static str>>> =
-        LazyLock::new(Default::default);
-    let Some(requirement) = requirement(definition.name) else {
-        return definition;
-    };
-    if definition.description.ends_with(requirement) {
-        return definition;
-    }
-    let mut descriptions = DESCRIPTIONS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    definition.description = descriptions
-        .entry((definition.name, definition.description))
-        .or_insert_with(|| {
-            Box::leak(format!("{} {requirement}", definition.description).into_boxed_str())
-        });
-    definition
+  static DESCRIPTIONS: LazyLock<Mutex<HashMap<(&'static str, &'static str), &'static str>>> =
+    LazyLock::new(Default::default);
+  let Some(requirement) = requirement(definition.name)
+  else {
+    return definition;
+  };
+  if definition.description.ends_with(requirement) {
+    return definition;
+  }
+  let mut descriptions = DESCRIPTIONS
+    .lock()
+    .unwrap_or_else(std::sync::PoisonError::into_inner);
+  definition.description = descriptions
+    .entry((definition.name, definition.description))
+    .or_insert_with(|| {
+      Box::leak(format!("{} {requirement}", definition.description).into_boxed_str())
+    });
+  definition
 }

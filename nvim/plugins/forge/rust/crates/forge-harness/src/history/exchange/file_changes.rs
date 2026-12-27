@@ -1,88 +1,76 @@
-use super::super::checkpoint::EditsSummary;
-use super::ExchangeKey;
-use crate::error::{Context, Result, ensure};
-use crate::history::objects::ObjectStore;
-use forge_exchange::change::ProviderDiffBuilder;
-use forge_exchange::{Exchange, HistoryDisposition, HostFileChange};
-use forge_history::{exchange::file_changes, exchange_summary};
-use forge_thread_identity::ThreadScope;
-use rusqlite::Connection;
+use {
+  super::{super::checkpoint::EditsSummary, ExchangeKey},
+  crate::{
+    error::{Context, Result, ensure},
+    history::objects::ObjectStore,
+  },
+  forge_exchange::{Exchange, HistoryDisposition, HostFileChange, change::ProviderDiffBuilder},
+  forge_history::{exchange::file_changes, exchange_summary},
+  forge_thread_identity::ThreadScope,
+  rusqlite::Connection,
+};
 
-/// Commit one prepared host callback under its original invocation and exchange.
+/// Commit one prepared host callback under its original invocation and
+/// exchange.
 pub(in crate::history) fn record(
-    connection: &Connection,
-    objects: &ObjectStore,
-    exchange: &Exchange,
-    position: usize,
-    occurred_at_ms: i64,
+  connection: &Connection,
+  objects: &ObjectStore,
+  exchange: &Exchange,
+  position: usize,
+  occurred_at_ms: i64,
 ) -> Result<()> {
-    if exchange.is_finished() {
-        file_changes::require_current(connection, exchange)?;
-    }
-    write(connection, objects, exchange, position, occurred_at_ms)?;
-    if exchange.is_finished() {
-        exchange_summary::refresh_closed(
-            connection,
-            ExchangeKey {
-                session_id: &exchange.session_id,
-                exchange_id: &exchange.id,
-            },
-        )?;
-    }
-    Ok(())
+  if exchange.is_finished() {
+    file_changes::require_current(connection, exchange)?;
+  }
+  write(connection, objects, exchange, position, occurred_at_ms)?;
+  if exchange.is_finished() {
+    exchange_summary::refresh_closed(connection, ExchangeKey {
+      session_id: &exchange.session_id,
+      exchange_id: &exchange.id,
+    })?;
+  }
+  Ok(())
 }
 
 /// Write a prepared host callback as part of an exchange close transaction.
 pub(in crate::history) fn write(
-    connection: &Connection,
-    objects: &ObjectStore,
-    exchange: &Exchange,
-    position: usize,
-    occurred_at_ms: i64,
+  connection: &Connection,
+  objects: &ObjectStore,
+  exchange: &Exchange,
+  position: usize,
+  occurred_at_ms: i64,
 ) -> Result<()> {
-    ensure!(
-        !connection.is_autocommit(),
-        "host file effect requires a transaction"
-    );
-    let change = exchange
-        .host_file_changes
-        .get(position)
-        .context("missing staged host file change")?;
-    let thread = change.scope.thread();
-    ensure!(
-        thread.session_id().as_str() == exchange.session_id
-            && thread.agent_id().as_str() == exchange.agent_id
-            && change.scope.exchange_id.as_str() == exchange.id
-            && exchange.disposition() == HistoryDisposition::Current,
-        "host file effect crosses original exchange ownership"
-    );
-    file_changes::write(
-        connection,
-        objects,
-        exchange,
-        position,
-        occurred_at_ms,
-        heading,
-    )
+  ensure!(!connection.is_autocommit(), "host file effect requires a transaction");
+  let change = exchange
+    .host_file_changes
+    .get(position)
+    .context("missing staged host file change")?;
+  let thread = change.scope.thread();
+  ensure!(
+    thread.session_id().as_str() == exchange.session_id
+      && thread.agent_id().as_str() == exchange.agent_id
+      && change.scope.exchange_id.as_str() == exchange.id
+      && exchange.disposition() == HistoryDisposition::Current,
+    "host file effect crosses original exchange ownership"
+  );
+  file_changes::write(connection, objects, exchange, position, occurred_at_ms, heading)
     .map_err(crate::HarnessError::from)
 }
 
 fn heading(change: &HostFileChange) -> Option<String> {
-    let patch = ProviderDiffBuilder::build_changes(&change.changes)?;
-    match super::super::checkpoint::summarize_patch(&patch) {
-        EditsSummary::Compared {
-            files,
-            additions,
-            deletions,
-        } if files != 0 => {
-            let unit = if files == 1 { "file" } else { "files" };
-            Some(format!(
-                "Host file changes {files} {unit} +{additions} -{deletions}"
-            ))
-        }
-        EditsSummary::Unavailable { reason, .. } => {
-            Some(format!("Host file changes: preview unavailable ({reason})"))
-        }
-        EditsSummary::Compared { .. } => None,
-    }
+  let patch = ProviderDiffBuilder::build_changes(&change.changes)?;
+  match super::super::checkpoint::summarize_patch(&patch) {
+    EditsSummary::Compared {
+      files,
+      additions,
+      deletions,
+    } if files != 0 => {
+      let unit = if files == 1 { "file" } else { "files" };
+      Some(format!("Host file changes {files} {unit} +{additions} -{deletions}"))
+    },
+    EditsSummary::Unavailable { reason, .. } => {
+      Some(format!("Host file changes: preview unavailable ({reason})"))
+    },
+    EditsSummary::Compared { .. } => None,
+  }
 }

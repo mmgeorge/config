@@ -1,47 +1,51 @@
-//! Preserve the saved implementation and its evidence across history connections.
+//! Preserve the saved implementation and its evidence across history
+//! connections.
 #![allow(
-    clippy::disallowed_methods,
-    reason = "the fixture owns each history writer and checks recovery through a new connection"
+  clippy::disallowed_methods,
+  reason = "the fixture owns each history writer and checks recovery through a new connection"
 )]
 
-use super::fixtures::{draft, implementation, session};
-use forge_harness::error::Result;
-use forge_harness::history::HistoryStore;
+use {
+  super::fixtures::{draft, implementation, session},
+  forge_harness::{error::Result, history::HistoryStore},
+};
 
 #[test]
 fn implementation_update_saves_without_rereading_the_previous_record() -> Result<()> {
-    use forge_harness::plan::PlanExecutionState;
-    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+  use {
+    forge_harness::plan::PlanExecutionState,
+    rusqlite::hooks::{AuthAction, AuthContext, Authorization},
+  };
 
-    let root = tempfile::tempdir()?;
-    let mut history = HistoryStore::open(root.path())?;
-    history.save_session(&session("session", ".")?)?;
-    history.save_plan(&draft("plan", "session")?)?;
-    drop(history);
-    let mut connection =
-        rusqlite::Connection::open(forge_harness::history::state::database(root.path()))?;
-    connection.flush_prepared_statement_cache();
-    connection.authorizer(Some(|context: AuthContext<'_>| match context.action {
-        AuthAction::Select => Authorization::Deny,
-        _ => Authorization::Allow,
-    }))?;
+  let root = tempfile::tempdir()?;
+  let mut history = HistoryStore::open(root.path())?;
+  history.save_session(&session("session", ".")?)?;
+  history.save_plan(&draft("plan", "session")?)?;
+  drop(history);
+  let mut connection =
+    rusqlite::Connection::open(forge_harness::history::state::database(root.path()))?;
+  connection.flush_prepared_statement_cache();
+  connection.authorizer(Some(|context: AuthContext<'_>| match context.action {
+    AuthAction::Select => Authorization::Deny,
+    _ => Authorization::Allow,
+  }))?;
 
-    let original = implementation("session", "plan")?;
-    let mut completed = original.clone();
-    completed.state = PlanExecutionState::Complete;
-    completed.completed_at_ms = Some(4);
-    completed
-        .findings
-        .push("Verified the accepted workflow".into());
-    let transaction = connection.transaction()?;
-    forge_history::plan::execution_record::commit(&transaction, &original, None)?;
-    forge_history::plan::execution_record::commit(&transaction, &completed, Some(&original))?;
-    transaction.commit()?;
+  let original = implementation("session", "plan")?;
+  let mut completed = original.clone();
+  completed.state = PlanExecutionState::Complete;
+  completed.completed_at_ms = Some(4);
+  completed
+    .findings
+    .push("Verified the accepted workflow".into());
+  let transaction = connection.transaction()?;
+  forge_history::plan::execution_record::commit(&transaction, &original, None)?;
+  forge_history::plan::execution_record::commit(&transaction, &completed, Some(&original))?;
+  transaction.commit()?;
 
-    connection.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
-    let saved = forge_history::plan::execution_record::get(&connection, &original.id)?.unwrap();
-    assert_eq!(saved.state, PlanExecutionState::Complete);
-    assert_eq!(saved.completed_at_ms, Some(4));
-    assert_eq!(saved.findings, completed.findings);
-    Ok(())
+  connection.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
+  let saved = forge_history::plan::execution_record::get(&connection, &original.id)?.unwrap();
+  assert_eq!(saved.state, PlanExecutionState::Complete);
+  assert_eq!(saved.completed_at_ms, Some(4));
+  assert_eq!(saved.findings, completed.findings);
+  Ok(())
 }

@@ -1,222 +1,219 @@
-//! Reachability of saved entity rows and their artifacts under session deletion.
+//! Reachability of saved entity rows and their artifacts under session
+//! deletion.
 
-use std::collections::{BTreeSet, VecDeque};
+use {
+  super::super::{artifact::record::ArtifactId, fork_lineage},
+  crate::{Context, Result, ensure},
+  rusqlite::{Connection, types::FromSql},
+  std::collections::{BTreeSet, VecDeque},
+};
 
-use crate::ensure;
-use crate::{Context, Result};
-use rusqlite::{Connection, types::FromSql};
-
-use super::super::{artifact::record::ArtifactId, fork_lineage};
-
-/// Identify the history to keep after applying a set of eligible session tombstones.
+/// Identify the history to keep after applying a set of eligible session
+/// tombstones.
 #[derive(Default)]
 pub struct RetainedHistory {
-    pub(crate) sessions: BTreeSet<String>,
-    pub exchanges: BTreeSet<i64>,
-    pub(crate) turns: BTreeSet<i64>,
-    pub(crate) prompts: BTreeSet<i64>,
-    pub(crate) checks: BTreeSet<String>,
-    pub(crate) plans: BTreeSet<String>,
-    pub(crate) plan_revisions: BTreeSet<(String, u32)>,
-    pub(crate) notices: BTreeSet<i64>,
-    pub(crate) compactions: BTreeSet<i64>,
-    pub(crate) checkpoints: BTreeSet<String>,
-    pub(crate) artifacts: BTreeSet<ArtifactId>,
+  pub(crate) sessions: BTreeSet<String>,
+  pub exchanges: BTreeSet<i64>,
+  pub(crate) turns: BTreeSet<i64>,
+  pub(crate) prompts: BTreeSet<i64>,
+  pub(crate) checks: BTreeSet<String>,
+  pub(crate) plans: BTreeSet<String>,
+  pub(crate) plan_revisions: BTreeSet<(String, u32)>,
+  pub(crate) notices: BTreeSet<i64>,
+  pub(crate) compactions: BTreeSet<i64>,
+  pub(crate) checkpoints: BTreeSet<String>,
+  pub(crate) artifacts: BTreeSet<ArtifactId>,
 }
 
 #[derive(Default)]
 struct PendingHistory {
-    sessions: VecDeque<String>,
-    exchanges: VecDeque<i64>,
-    plans: VecDeque<String>,
-    prompts: VecDeque<i64>,
-    notices: VecDeque<i64>,
-    compactions: VecDeque<i64>,
+  sessions: VecDeque<String>,
+  exchanges: VecDeque<i64>,
+  plans: VecDeque<String>,
+  prompts: VecDeque<i64>,
+  notices: VecDeque<i64>,
+  compactions: VecDeque<i64>,
 }
 
 /// Visit all display and operational evidence reached by retained history.
 pub fn retained_history(
-    connection: &Connection,
-    deleting: &BTreeSet<String>,
-    task_checkpoints: fn(&str, &mut BTreeSet<String>) -> Result<()>,
+  connection: &Connection,
+  deleting: &BTreeSet<String>,
+  task_checkpoints: fn(&str, &mut BTreeSet<String>) -> Result<()>,
 ) -> Result<RetainedHistory> {
-    ensure!(
-        !connection.is_autocommit(),
-        "history reachability requires a stable transaction"
-    );
-    let mut history = RetainedHistory::default();
-    let mut pending = PendingHistory::default();
-    let mut roots = connection.prepare("SELECT id, deleted FROM session")?;
-    let mut rows = roots.query([])?;
-    while let Some(row) = rows.next()? {
-        let id: String = row.get(0)?;
-        let deleted: bool = row.get(1)?;
-        if !deleted || !deleting.contains(&id) {
-            pending.sessions.push_back(id.clone());
-            pending.exchanges.extend(values::<i64>(
-                connection,
-                "SELECT id FROM exchange WHERE session_id = ?1",
-                [&id],
-            )?);
-            pending.notices.extend(values::<i64>(
-                connection,
-                "SELECT id FROM notice WHERE session_id = ?1 AND exchange_id IS NULL",
-                [&id],
-            )?);
-            pending.compactions.extend(values::<i64>(
-                connection,
-                "SELECT id FROM compaction WHERE session_id = ?1 AND exchange_id IS NULL",
-                [&id],
-            )?);
-            pending.prompts.extend(values::<i64>(
-                connection,
-                "SELECT id FROM prompt WHERE session_id = ?1",
-                [&id],
-            )?);
-            pending.plans.extend(values::<String>(
-                connection,
-                "SELECT id FROM plan WHERE session_id = ?1",
-                [&id],
-            )?);
-        }
+  ensure!(
+    !connection.is_autocommit(),
+    "history reachability requires a stable transaction"
+  );
+  let mut history = RetainedHistory::default();
+  let mut pending = PendingHistory::default();
+  let mut roots = connection.prepare("SELECT id, deleted FROM session")?;
+  let mut rows = roots.query([])?;
+  while let Some(row) = rows.next()? {
+    let id: String = row.get(0)?;
+    let deleted: bool = row.get(1)?;
+    if !deleted || !deleting.contains(&id) {
+      pending.sessions.push_back(id.clone());
+      pending.exchanges.extend(values::<i64>(
+        connection,
+        "SELECT id FROM exchange WHERE session_id = ?1",
+        [&id],
+      )?);
+      pending.notices.extend(values::<i64>(
+        connection,
+        "SELECT id FROM notice WHERE session_id = ?1 AND exchange_id IS NULL",
+        [&id],
+      )?);
+      pending.compactions.extend(values::<i64>(
+        connection,
+        "SELECT id FROM compaction WHERE session_id = ?1 AND exchange_id IS NULL",
+        [&id],
+      )?);
+      pending.prompts.extend(values::<i64>(
+        connection,
+        "SELECT id FROM prompt WHERE session_id = ?1",
+        [&id],
+      )?);
+      pending.plans.extend(values::<String>(
+        connection,
+        "SELECT id FROM plan WHERE session_id = ?1",
+        [&id],
+      )?);
     }
+  }
 
-    // Follow references that still reach rows in a tombstoned session.
-    loop {
-        if let Some(id) = pending.sessions.pop_front() {
-            if history.sessions.insert(id.clone()) {
-                retain_session(
-                    connection,
-                    &mut history,
-                    &mut pending,
-                    &id,
-                    task_checkpoints,
-                )?;
-            }
-        } else if let Some(id) = pending.exchanges.pop_front() {
-            if history.exchanges.insert(id) {
-                retain_exchange(connection, &mut history, &mut pending, id)?;
-            }
-        } else if let Some(id) = pending.plans.pop_front() {
-            if history.plans.insert(id.clone()) {
-                retain_plan(connection, &mut history, &mut pending, &id)?;
-            }
-        } else if let Some(id) = pending.prompts.pop_front() {
-            if history.prompts.insert(id) {
-                let session: String = connection.query_row(
-                    "SELECT session_id FROM prompt WHERE id = ?1",
-                    [id],
-                    |row| row.get(0),
-                )?;
-                pending.sessions.push_back(session);
-            }
-        } else if let Some(id) = pending.notices.pop_front() {
-            if history.notices.insert(id) {
-                let (session, plan, revision, artifact): (String, Option<String>, Option<u32>, Option<ArtifactId>) =
-                    connection.query_row(
-                        "SELECT session_id, plan_id, plan_revision, artifact_id FROM notice WHERE id = ?1",
-                        [id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-                    )?;
-                pending.sessions.push_back(session);
-                if let Some((plan, revision)) = plan.as_ref().zip(revision) {
-                    history.plan_revisions.insert((plan.clone(), revision));
-                }
-                pending.plans.extend(plan);
-                history.artifacts.extend(artifact);
-            }
-        } else if let Some(id) = pending.compactions.pop_front() {
-            if history.compactions.insert(id) {
-                let session: String = connection.query_row(
-                    "SELECT session_id FROM compaction WHERE id = ?1",
-                    [id],
-                    |row| row.get(0),
-                )?;
-                pending.sessions.push_back(session);
-            }
-        } else {
-            break;
+  // Follow references that still reach rows in a tombstoned session.
+  loop {
+    if let Some(id) = pending.sessions.pop_front() {
+      if history.sessions.insert(id.clone()) {
+        retain_session(connection, &mut history, &mut pending, &id, task_checkpoints)?;
+      }
+    }
+    else if let Some(id) = pending.exchanges.pop_front() {
+      if history.exchanges.insert(id) {
+        retain_exchange(connection, &mut history, &mut pending, id)?;
+      }
+    }
+    else if let Some(id) = pending.plans.pop_front() {
+      if history.plans.insert(id.clone()) {
+        retain_plan(connection, &mut history, &mut pending, &id)?;
+      }
+    }
+    else if let Some(id) = pending.prompts.pop_front() {
+      if history.prompts.insert(id) {
+        let session: String =
+          connection
+            .query_row("SELECT session_id FROM prompt WHERE id = ?1", [id], |row| row.get(0))?;
+        pending.sessions.push_back(session);
+      }
+    }
+    else if let Some(id) = pending.notices.pop_front() {
+      if history.notices.insert(id) {
+        let (session, plan, revision, artifact): (
+          String,
+          Option<String>,
+          Option<u32>,
+          Option<ArtifactId>,
+        ) = connection.query_row(
+          "SELECT session_id, plan_id, plan_revision, artifact_id FROM notice WHERE id = ?1",
+          [id],
+          |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )?;
+        pending.sessions.push_back(session);
+        if let Some((plan, revision)) = plan.as_ref().zip(revision) {
+          history.plan_revisions.insert((plan.clone(), revision));
         }
+        pending.plans.extend(plan);
+        history.artifacts.extend(artifact);
+      }
     }
-    for id in &history.checkpoints {
-        let artifact_id = connection
-            .query_row(
-                "SELECT manifest_artifact_id FROM checkpoint WHERE id = ?1",
-                [id],
-                |row| row.get(0),
-            )
-            .with_context(|| format!("retained checkpoint {id} has no artifact reference"))?;
-        history.artifacts.insert(artifact_id);
+    else if let Some(id) = pending.compactions.pop_front() {
+      if history.compactions.insert(id) {
+        let session: String =
+          connection
+            .query_row("SELECT session_id FROM compaction WHERE id = ?1", [id], |row| row.get(0))?;
+        pending.sessions.push_back(session);
+      }
     }
-    Ok(history)
+    else {
+      break;
+    }
+  }
+  for id in &history.checkpoints {
+    let artifact_id = connection
+      .query_row("SELECT manifest_artifact_id FROM checkpoint WHERE id = ?1", [id], |row| {
+        row.get(0)
+      })
+      .with_context(|| format!("retained checkpoint {id} has no artifact reference"))?;
+    history.artifacts.insert(artifact_id);
+  }
+  Ok(history)
 }
 
 fn retain_plan(
-    connection: &Connection,
-    history: &mut RetainedHistory,
-    pending: &mut PendingHistory,
-    id: &str,
+  connection: &Connection,
+  history: &mut RetainedHistory,
+  pending: &mut PendingHistory,
+  id: &str,
 ) -> Result<()> {
-    let session =
-        connection.query_row("SELECT session_id FROM plan WHERE id = ?1", [id], |row| {
-            row.get::<_, String>(0)
-        })?;
-    pending.sessions.push_back(session);
-    history.checkpoints.extend(values::<String>(
-        connection,
-        "SELECT baseline_checkpoint_id FROM plan_execution
+  let session = connection
+    .query_row("SELECT session_id FROM plan WHERE id = ?1", [id], |row| row.get::<_, String>(0))?;
+  pending.sessions.push_back(session);
+  history.checkpoints.extend(values::<String>(
+    connection,
+    "SELECT baseline_checkpoint_id FROM plan_execution
          WHERE plan_id = ?1 AND baseline_checkpoint_id IS NOT NULL",
-        [id],
-    )?);
-    Ok(())
+    [id],
+  )?);
+  Ok(())
 }
 
 fn retain_session(
-    connection: &Connection,
-    history: &mut RetainedHistory,
-    pending: &mut PendingHistory,
-    id: &str,
-    task_checkpoints: fn(&str, &mut BTreeSet<String>) -> Result<()>,
+  connection: &Connection,
+  history: &mut RetainedHistory,
+  pending: &mut PendingHistory,
+  id: &str,
+  task_checkpoints: fn(&str, &mut BTreeSet<String>) -> Result<()>,
 ) -> Result<()> {
-    let (parent, task): (Option<String>, Option<String>) = connection.query_row(
-        "SELECT parent_id, task FROM session WHERE id = ?1",
-        [id],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
-    pending.sessions.extend(parent);
-    pending.exchanges.extend(values::<i64>(
-        connection,
-        "SELECT turn.exchange_id FROM session JOIN turn ON turn.id = session.source_turn_id
+  let (parent, task): (Option<String>, Option<String>) =
+    connection.query_row("SELECT parent_id, task FROM session WHERE id = ?1", [id], |row| {
+      Ok((row.get(0)?, row.get(1)?))
+    })?;
+  pending.sessions.extend(parent);
+  pending.exchanges.extend(values::<i64>(
+    connection,
+    "SELECT turn.exchange_id FROM session JOIN turn ON turn.id = session.source_turn_id
          WHERE session.id = ?1",
-        [id],
-    )?);
-    pending
-        .exchanges
-        .extend(fork_lineage::inherited_exchange_ids(connection, id)?);
-    if let Some(task) = task {
-        task_checkpoints(&task, &mut history.checkpoints)
-            .with_context(|| format!("decode retained task for {id}"))?;
-    }
-    Ok(())
+    [id],
+  )?);
+  pending
+    .exchanges
+    .extend(fork_lineage::inherited_exchange_ids(connection, id)?);
+  if let Some(task) = task {
+    task_checkpoints(&task, &mut history.checkpoints)
+      .with_context(|| format!("decode retained task for {id}"))?;
+  }
+  Ok(())
 }
 
 fn retain_exchange(
-    connection: &Connection,
-    history: &mut RetainedHistory,
-    pending: &mut PendingHistory,
-    id: i64,
+  connection: &Connection,
+  history: &mut RetainedHistory,
+  pending: &mut PendingHistory,
+  id: i64,
 ) -> Result<()> {
-    let (session, prompt): (String, Option<i64>) = connection
-        .query_row(
-            "SELECT session_id, opening_prompt_id
+  let (session, prompt): (String, Option<i64>) = connection
+    .query_row(
+      "SELECT session_id, opening_prompt_id
              FROM exchange WHERE id = ?1",
-            [id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .with_context(|| format!("retained exchange {id} is missing"))?;
-    pending.sessions.push_back(session);
-    pending.prompts.extend(prompt);
+      [id],
+      |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .with_context(|| format!("retained exchange {id} is missing"))?;
+  pending.sessions.push_back(session);
+  pending.prompts.extend(prompt);
 
-    pending.exchanges.extend(values::<i64>(
+  pending.exchanges.extend(values::<i64>(
         connection,
         "SELECT question.exchange_id FROM exchange JOIN question
                ON question.id = exchange.opening_question_id WHERE exchange.id = ?1
@@ -227,80 +224,80 @@ fn retain_exchange(
                ON question_message.question_id = question.id WHERE question_message.exchange_id = ?1",
         [id],
     )?);
-    pending.prompts.extend(values::<i64>(
+  pending.prompts.extend(values::<i64>(
         connection,
         "SELECT prompt_id FROM steer WHERE exchange_id = ?1
          UNION SELECT authored_prompt_id FROM turn WHERE exchange_id = ?1 AND authored_prompt_id IS NOT NULL",
         [id],
     )?);
-    history.checks.extend(values::<String>(
-        connection,
-        "SELECT id FROM \"check\" WHERE exchange_id = ?1",
-        [id],
-    )?);
-    history.artifacts.extend(values::<ArtifactId>(
+  history.checks.extend(values::<String>(
+    connection,
+    "SELECT id FROM \"check\" WHERE exchange_id = ?1",
+    [id],
+  )?);
+  history.artifacts.extend(values::<ArtifactId>(
         connection, "SELECT result_artifact_id FROM \"check\" WHERE exchange_id = ?1 AND result_artifact_id IS NOT NULL", [id],
     )?);
-    history.checkpoints.extend(values::<String>(
+  history.checkpoints.extend(values::<String>(
         connection,
         "SELECT baseline_checkpoint_id FROM exchange WHERE id = ?1 AND baseline_checkpoint_id IS NOT NULL
          UNION SELECT closing_checkpoint_id FROM exchange WHERE id = ?1 AND closing_checkpoint_id IS NOT NULL",
         [id],
     )?);
-    pending.notices.extend(values::<i64>(
-        connection,
-        "SELECT id FROM notice WHERE exchange_id = ?1",
-        [id],
-    )?);
-    pending.compactions.extend(values::<i64>(
-        connection,
-        "SELECT id FROM compaction WHERE exchange_id = ?1",
-        [id],
-    )?);
-    history.turns.extend(values::<i64>(
-        connection,
-        "SELECT id FROM turn WHERE exchange_id = ?1",
-        [id],
-    )?);
-    Ok(())
+  pending.notices.extend(values::<i64>(
+    connection,
+    "SELECT id FROM notice WHERE exchange_id = ?1",
+    [id],
+  )?);
+  pending.compactions.extend(values::<i64>(
+    connection,
+    "SELECT id FROM compaction WHERE exchange_id = ?1",
+    [id],
+  )?);
+  history
+    .turns
+    .extend(values::<i64>(connection, "SELECT id FROM turn WHERE exchange_id = ?1", [id])?);
+  Ok(())
 }
 
 fn values<T: FromSql>(
-    connection: &Connection,
-    sql: &str,
-    parameters: impl rusqlite::Params,
+  connection: &Connection,
+  sql: &str,
+  parameters: impl rusqlite::Params,
 ) -> Result<Vec<T>> {
-    let mut statement = connection.prepare_cached(sql)?;
-    Ok(statement
-        .query_map(parameters, |row| row.get(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?)
+  let mut statement = connection.prepare_cached(sql)?;
+  Ok(
+    statement
+      .query_map(parameters, |row| row.get(0))?
+      .collect::<rusqlite::Result<Vec<_>>>()?,
+  )
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+  use super::*;
 
-    fn retained_history(
-        connection: &Connection,
-        deleting: &BTreeSet<String>,
-    ) -> Result<RetainedHistory> {
-        super::retained_history(connection, deleting, |_, _| {
-            unreachable!("fixture sessions have no tasks")
-        })
-    }
-    use crate::{
-        artifact::record::{artifact_get, artifact_put},
-        notice::{self, NoticeKind, NoticeLocation, NoticeRowWrite},
-        retention::prune::prune_reachable,
-    };
+  fn retained_history(
+    connection: &Connection,
+    deleting: &BTreeSet<String>,
+  ) -> Result<RetainedHistory> {
+    super::retained_history(connection, deleting, |_, _| {
+      unreachable!("fixture sessions have no tasks")
+    })
+  }
+  use crate::{
+    artifact::record::{artifact_get, artifact_put},
+    notice::{self, NoticeKind, NoticeLocation, NoticeRowWrite},
+    retention::prune::prune_reachable,
+  };
 
-    #[test]
-    fn deleted_owner_releases_only_its_artifact_row_and_text() -> Result<()> {
-        let mut connection = crate::tests::history_database()?;
-        let directory = tempfile::tempdir()?;
-        let objects = crate::objects::open(directory.path())?;
-        let transaction = connection.transaction()?;
-        transaction.execute_batch(
+  #[test]
+  fn deleted_owner_releases_only_its_artifact_row_and_text() -> Result<()> {
+    let mut connection = crate::tests::history_database()?;
+    let directory = tempfile::tempdir()?;
+    let objects = crate::objects::open(directory.path())?;
+    let transaction = connection.transaction()?;
+    transaction.execute_batch(
             "INSERT INTO session (id, workspace_path, name, session_type, provider, settings,
                                   deleted, created_at_ms, updated_at_ms)
              VALUES ('dead', '.', 'Dead', 0, 'mock', '{}', 1, 1, 1),
@@ -309,44 +306,41 @@ mod tests {
              VALUES (1, 1, 'dead', 'prompt-dead', 2, 'aa'), (2, 1, 'live', 'prompt-live', 2, 'bb');
              INSERT INTO attachment (prompt_id, ordinal, path) VALUES (1, 0, '/source');",
         )?;
-        let first = artifact_put(&transaction, &objects, b"shared body")?;
-        let second = artifact_put(&transaction, &objects, b"shared body")?;
-        for (session_id, artifact_id) in [("dead", first.id), ("live", second.id)] {
-            notice::insert_row(
-                &transaction,
-                NoticeRowWrite {
-                    location: NoticeLocation::Session(session_id),
-                    item_id: None,
-                    detail_json: None,
-                    display_at_ms: 4,
-                    heading: "Host files",
-                    body: None,
-                    kind: NoticeKind::HostFileChange(artifact_id),
-                },
-            )?;
-        }
-        let history = retained_history(&transaction, &["dead".into()].into())?;
-        prune_reachable(&transaction, &history)?;
-        transaction.commit()?;
-        assert!(artifact_get(&connection, first.id)?.is_none());
-        assert_eq!(
-            artifact_get(&connection, second.id)?
-                .unwrap()
-                .read(&objects, None)?,
-            b"shared body"
-        );
-        let texts = values::<String>(&connection, "SELECT authored_text FROM prompt", [])?;
-        assert_eq!(texts, ["bb"]);
-        assert!(values::<i64>(&connection, "SELECT prompt_id FROM attachment", [])?.is_empty());
-        Ok(())
+    let first = artifact_put(&transaction, &objects, b"shared body")?;
+    let second = artifact_put(&transaction, &objects, b"shared body")?;
+    for (session_id, artifact_id) in [("dead", first.id), ("live", second.id)] {
+      notice::insert_row(&transaction, NoticeRowWrite {
+        location: NoticeLocation::Session(session_id),
+        item_id: None,
+        detail_json: None,
+        display_at_ms: 4,
+        heading: "Host files",
+        body: None,
+        kind: NoticeKind::HostFileChange(artifact_id),
+      })?;
     }
+    let history = retained_history(&transaction, &["dead".into()].into())?;
+    prune_reachable(&transaction, &history)?;
+    transaction.commit()?;
+    assert!(artifact_get(&connection, first.id)?.is_none());
+    assert_eq!(
+      artifact_get(&connection, second.id)?
+        .unwrap()
+        .read(&objects, None)?,
+      b"shared body"
+    );
+    let texts = values::<String>(&connection, "SELECT authored_text FROM prompt", [])?;
+    assert_eq!(texts, ["bb"]);
+    assert!(values::<i64>(&connection, "SELECT prompt_id FROM attachment", [])?.is_empty());
+    Ok(())
+  }
 
-    #[test]
-    fn fork_retains_its_inherited_prefix_until_deleted() -> Result<()> {
-        let mut connection = crate::tests::history_database()?;
-        let transaction = connection.transaction()?;
-        transaction.execute_batch(
-            "INSERT INTO session (id, workspace_path, name, session_type, parent_id, provider, settings,
+  #[test]
+  fn fork_retains_its_inherited_prefix_until_deleted() -> Result<()> {
+    let mut connection = crate::tests::history_database()?;
+    let transaction = connection.transaction()?;
+    transaction.execute_batch(
+      "INSERT INTO session (id, workspace_path, name, session_type, parent_id, provider, settings,
                                   deleted, created_at_ms, updated_at_ms)
              VALUES ('source', '.', 'Deleted source', 0, NULL, 'mock', '{}', 1, 1, 1),
                     ('fork', '.', 'Live fork', 5, 'source', 'mock', '{}', 0, 3, 3);
@@ -362,37 +356,34 @@ mod tests {
              INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms, finished_at_ms)
              VALUES (1, 2, 'mock', 2, 2, 3);
              UPDATE session SET source_turn_id = 1 WHERE id = 'fork';",
-        )?;
-        let deleting = ["source".into()].into();
-        let copied = retained_history(&transaction, &deleting)?;
-        assert_eq!(copied.exchanges, [1, 2].into());
-        assert_eq!(copied.turns, [1].into());
-        assert!(copied.artifacts.is_empty());
-        assert!(
-            copied.sessions.contains("source"),
-            "the parent remains addressable"
-        );
+    )?;
+    let deleting = ["source".into()].into();
+    let copied = retained_history(&transaction, &deleting)?;
+    assert_eq!(copied.exchanges, [1, 2].into());
+    assert_eq!(copied.turns, [1].into());
+    assert!(copied.artifacts.is_empty());
+    assert!(copied.sessions.contains("source"), "the parent remains addressable");
 
-        transaction.execute("UPDATE session SET deleted = 1 WHERE id = 'fork'", [])?;
-        let deleted = retained_history(&transaction, &["source".into(), "fork".into()].into())?;
-        assert!(deleted.exchanges.is_empty());
-        assert!(deleted.turns.is_empty());
-        transaction.commit()?;
-        Ok(())
-    }
+    transaction.execute("UPDATE session SET deleted = 1 WHERE id = 'fork'", [])?;
+    let deleted = retained_history(&transaction, &["source".into(), "fork".into()].into())?;
+    assert!(deleted.exchanges.is_empty());
+    assert!(deleted.turns.is_empty());
+    transaction.commit()?;
+    Ok(())
+  }
 
-    #[test]
-    fn retains_admitted_input_identity_and_exchange_checkpoint() -> Result<()> {
-        let mut connection = crate::tests::history_database()?;
-        let directory = tempfile::tempdir()?;
-        let objects = crate::objects::open(directory.path())?;
-        let transaction = connection.transaction()?;
-        let manifest = artifact_put(&transaction, &objects, b"checkpoint manifest")?;
-        transaction.execute(
-            "INSERT INTO checkpoint (id, manifest_artifact_id) VALUES ('checkpoint', ?1)",
-            [manifest.id],
-        )?;
-        transaction.execute_batch(
+  #[test]
+  fn retains_admitted_input_identity_and_exchange_checkpoint() -> Result<()> {
+    let mut connection = crate::tests::history_database()?;
+    let directory = tempfile::tempdir()?;
+    let objects = crate::objects::open(directory.path())?;
+    let transaction = connection.transaction()?;
+    let manifest = artifact_put(&transaction, &objects, b"checkpoint manifest")?;
+    transaction
+      .execute("INSERT INTO checkpoint (id, manifest_artifact_id) VALUES ('checkpoint', ?1)", [
+        manifest.id,
+      ])?;
+    transaction.execute_batch(
             "INSERT INTO session (id, workspace_path, name, session_type, provider, settings,
                                   deleted, created_at_ms, updated_at_ms)
              VALUES ('live', '.', 'Live', 0, 'mock', '{}', 0, 1, 1);
@@ -405,15 +396,12 @@ mod tests {
                                admitted_input_id)
              VALUES (1, 1, 'mock', 2, 1, 2, 'i');",
         )?;
-        let retained = retained_history(&transaction, &BTreeSet::new())?;
-        prune_reachable(&transaction, &retained)?;
-        transaction.commit()?;
+    let retained = retained_history(&transaction, &BTreeSet::new())?;
+    prune_reachable(&transaction, &retained)?;
+    transaction.commit()?;
 
-        assert_eq!(
-            values::<String>(&connection, "SELECT admitted_input_id FROM turn", [])?,
-            ["i"]
-        );
-        assert!(artifact_get(&connection, manifest.id)?.is_some());
-        Ok(())
-    }
+    assert_eq!(values::<String>(&connection, "SELECT admitted_input_id FROM turn", [])?, ["i"]);
+    assert!(artifact_get(&connection, manifest.id)?.is_some());
+    Ok(())
+  }
 }

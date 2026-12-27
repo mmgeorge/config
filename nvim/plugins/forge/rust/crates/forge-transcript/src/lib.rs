@@ -35,7 +35,9 @@ mod transcript;
 pub mod update;
 
 pub mod error;
-pub use error::TranscriptError;
-pub use input_rows::{PendingInputRows, PresentedInput};
 pub(crate) use transcript::InlineOutputChange;
-pub use transcript::{NodePage, PromptNavigation, SavedNode, Transcript};
+pub use {
+  error::TranscriptError,
+  input_rows::{PendingInputRows, PresentedInput},
+  transcript::{NodePage, PromptNavigation, SavedNode, Transcript},
+};

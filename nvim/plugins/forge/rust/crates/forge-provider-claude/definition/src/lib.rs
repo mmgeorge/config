@@ -2,33 +2,36 @@
 
 mod features;
 
-use forge_provider_api::catalog::ResourceScope::{Global, Workspace};
-use forge_provider_api::discovery::{AgentFormat, NativeSources};
-use forge_provider_api::{
+use {
+  forge_provider_api::{
     ProviderCapability, ProviderIntegration,
     approval::ApprovalMode,
     capability::{
-        CapabilityApplication::{Idle, RestartProcess},
-        CapabilityId,
+      CapabilityApplication::{Idle, RestartProcess},
+      CapabilityId,
     },
-    catalog::CatalogCapability,
+    catalog::{
+      CatalogCapability,
+      ResourceScope::{Global, Workspace},
+    },
     compaction::CompactionCapability,
+    discovery::{AgentFormat, NativeSources},
     registration::{ProviderDefinition, ProviderFactory, UtilityGenerationDefaults},
+  },
+  std::path::Path,
 };
-use std::path::Path;
 
 /// Describe this transport's observable limits without starting a provider.
 pub fn capability_report(
-    manifest: forge_provider_api::CapabilityManifest,
-    binding: Option<&forge_provider_api::BindingId>,
-    native_agents: bool,
+  manifest: forge_provider_api::CapabilityManifest,
+  binding: Option<&forge_provider_api::BindingId>,
+  native_agents: bool,
 ) -> forge_provider_api::CapabilityManifest {
-    use forge_provider_api::capability::{
-        Capability, CapabilityApplication as Application, CapabilityId as Id,
-        CapabilityMethod as Method, CapabilityRestriction as Restriction,
-        UnavailableReason as Reason,
-    };
-    manifest.report(
+  use forge_provider_api::capability::{
+    Capability, CapabilityApplication as Application, CapabilityId as Id,
+    CapabilityMethod as Method, CapabilityRestriction as Restriction, UnavailableReason as Reason,
+  };
+  manifest.report(
         binding,
         "Stream JSON",
         [
@@ -138,94 +141,98 @@ pub fn capability_report(
 
 /// Bind this adapter's declaration to the factory supplied by the caller.
 pub const fn definition(create: ProviderFactory) -> ProviderDefinition {
-    ProviderDefinition {
-        id: "claude",
-        features: features::FEATURES,
-        label: "Claude Code",
-        detail: "Claude Code stream-json CLI",
-        selectable: true,
-        command: &["claude"],
-        utility_generation: Some(UtilityGenerationDefaults {
-            model: "haiku",
-            reasoning_effort: "low",
-        }),
-        capability,
-        native_sources,
-        allocation: forge_provider_api::registration::ProviderAllocation::Dedicated,
-        create,
-    }
+  ProviderDefinition {
+    id: "claude",
+    features: features::FEATURES,
+    label: "Claude Code",
+    detail: "Claude Code stream-json CLI",
+    selectable: true,
+    command: &["claude"],
+    utility_generation: Some(UtilityGenerationDefaults {
+      model: "haiku",
+      reasoning_effort: "low",
+    }),
+    capability,
+    native_sources,
+    allocation: forge_provider_api::registration::ProviderAllocation::Dedicated,
+    create,
+  }
 }
 
 /// Locate native definitions without constructing the provider.
 fn native_sources(workspace: &Path) -> NativeSources {
-    let mut sources = NativeSources {
-        agent_format: Some(AgentFormat::Markdown),
-        ..NativeSources::default()
-    };
-    if let Some(directory) = NativeSources::configured_directory("CLAUDE_CONFIG_DIR") {
-        sources.include(&directory, Global, ".claude.json");
-    } else if let Some(home) = std::env::home_dir() {
-        sources.skills.push((home.join(".claude/skills"), Global));
-        sources.agents.push((home.join(".claude/agents"), Global));
-        sources.mcp.push((home.join(".claude.json"), Global));
-    }
-    for directory in NativeSources::workspace_layers(workspace) {
-        sources
-            .skills
-            .push((directory.join(".claude/skills"), Workspace));
-        sources
-            .agents
-            .push((directory.join(".claude/agents"), Workspace));
-        sources.mcp.push((directory.join(".mcp.json"), Workspace));
-    }
+  let mut sources = NativeSources {
+    agent_format: Some(AgentFormat::Markdown),
+    ..NativeSources::default()
+  };
+  if let Some(directory) = NativeSources::configured_directory("CLAUDE_CONFIG_DIR") {
+    sources.include(&directory, Global, ".claude.json");
+  }
+  else if let Some(home) = std::env::home_dir() {
+    sources.skills.push((home.join(".claude/skills"), Global));
+    sources.agents.push((home.join(".claude/agents"), Global));
+    sources.mcp.push((home.join(".claude.json"), Global));
+  }
+  for directory in NativeSources::workspace_layers(workspace) {
     sources
+      .skills
+      .push((directory.join(".claude/skills"), Workspace));
+    sources
+      .agents
+      .push((directory.join(".claude/agents"), Workspace));
+    sources.mcp.push((directory.join(".mcp.json"), Workspace));
+  }
+  sources
 }
 
 /// Declare support before any runtime restrictions apply.
 fn capability() -> ProviderCapability {
-    let approvals = vec![ApprovalMode::Ask, ApprovalMode::Deny, ApprovalMode::Allow];
-    let catalog = CatalogCapability {
-        skill: true,
-        mcp: true,
-    };
-    ProviderCapability {
-        integration: ProviderIntegration {
-            isolated_generation: true,
-            native_agent_suppression: true,
-            native_delegation: true,
-            mcp_runtime_status: true,
-            mcp_tool_catalog: true,
-            native_resources: true,
-            // Claude resumes its history in a new CLI process with the selected resources.
-            applications: vec![
-                (CapabilityId::NativeAgentSuppression, RestartProcess),
-                (CapabilityId::SkillMutation, RestartProcess),
-                (CapabilityId::McpMutation, RestartProcess),
-                (CapabilityId::McpDefinition, Idle),
-            ],
-            ..Default::default()
-        },
-        native_fork: true,
-        live_fork: true,
-        native_compact: true,
-        compaction: CompactionCapability {
-            lifecycle: true,
-            background: false,
-            summary: true,
-            metrics: true,
-        },
-        native_steer: true,
-        native_thread_rewind: true,
-        // The CLI resumes only at a transcript entry, so it cannot rewind past every turn.
-        thread_rewind_requires_checkpoint: true,
-        // A compaction boundary starts a new transcript chain, and the CLI resumes only at an
-        // entry of the chain it loads, so no entry before the boundary can be resumed.
-        thread_rewind_stops_at_compaction: true,
-        model_selection: true,
-        effort_selection: true,
-        permission_control: true,
-        approval_mode_list: approvals,
-        catalog,
-        ..Default::default()
-    }
+  let approvals = vec![ApprovalMode::Ask, ApprovalMode::Deny, ApprovalMode::Allow];
+  let catalog = CatalogCapability {
+    skill: true,
+    mcp: true,
+  };
+  ProviderCapability {
+    integration: ProviderIntegration {
+      isolated_generation: true,
+      native_agent_suppression: true,
+      native_delegation: true,
+      mcp_runtime_status: true,
+      mcp_tool_catalog: true,
+      native_resources: true,
+      // Claude resumes its history in a new CLI process with the selected
+      // resources.
+      applications: vec![
+        (CapabilityId::NativeAgentSuppression, RestartProcess),
+        (CapabilityId::SkillMutation, RestartProcess),
+        (CapabilityId::McpMutation, RestartProcess),
+        (CapabilityId::McpDefinition, Idle),
+      ],
+      ..Default::default()
+    },
+    native_fork: true,
+    live_fork: true,
+    native_compact: true,
+    compaction: CompactionCapability {
+      lifecycle: true,
+      background: false,
+      summary: true,
+      metrics: true,
+    },
+    native_steer: true,
+    native_thread_rewind: true,
+    // The CLI resumes only at a transcript entry, so it cannot rewind past
+    // every turn.
+    thread_rewind_requires_checkpoint: true,
+    // A compaction boundary starts a new transcript chain, and the CLI resumes
+    // only at an entry of the chain it loads, so no entry before the boundary
+    // can be resumed.
+    thread_rewind_stops_at_compaction: true,
+    model_selection: true,
+    effort_selection: true,
+    permission_control: true,
+    approval_mode_list: approvals,
+    catalog,
+    ..Default::default()
+  }
 }

@@ -1,12 +1,14 @@
-//! Validate project check definitions and compute selections independently of execution.
+//! Validate project check definitions and compute selections independently of
+//! execution.
 
 #[derive(Clone, Copy, Debug, Default, serde::Deserialize, Eq, PartialEq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
-/// Selects the interpreter for accepted local checks independently of provider tools.
+/// Selects the interpreter for accepted local checks independently of provider
+/// tools.
 pub enum CheckShell {
-    #[default]
-    System,
-    Nushell,
+  #[default]
+  System,
+  Nushell,
 }
 
 pub mod adapter;
@@ -19,14 +21,11 @@ mod output;
 pub mod preview;
 pub mod request;
 pub mod results;
-pub use output::LiveCheckOutput;
-pub use output::OutputFormat;
-pub use output::OutputStream;
-
-pub use config::CheckCategory;
-pub use config::CheckState;
-pub use config::ConfigSnapshot;
-pub use preview::CheckPreview;
+pub use {
+  config::{CheckCategory, CheckState, ConfigSnapshot},
+  output::{LiveCheckOutput, OutputFormat, OutputStream},
+  preview::CheckPreview,
+};
 
 pub mod error;
 pub use error::CheckError;

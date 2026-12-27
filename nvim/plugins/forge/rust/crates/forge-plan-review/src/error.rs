@@ -3,93 +3,93 @@
 /// Preserve the failure type while adding operation details for diagnostics.
 #[derive(Debug, thiserror::Error)]
 pub enum PlanReviewError {
-    /// The host callback failed while applying this operation.
-    #[error("{0}")]
-    Callback(#[source] Box<dyn std::error::Error + Send + Sync>),
-    /// The operation rejected its input or current state.
-    #[error("{0}")]
-    Rejected(String),
-    /// The operation failed with a more specific cause.
-    #[error("{message}")]
-    Context { message: String, source: Box<Self> },
-    #[error("{0}")]
-    Io(#[from] std::io::Error),
-    #[error("{0}")]
-    Json(#[from] serde_json::Error),
-    #[error("{0}")]
-    TryFromInt(#[from] std::num::TryFromIntError),
-    #[error("{0}")]
-    Contract(#[from] forge_buffer::ContractError),
-    #[error("{0}")]
-    Join(#[from] tokio::task::JoinError),
-    #[error("{0}")]
-    Plan(#[source] Box<forge_plan::PlanError>),
-    /// A source version could not be created or compared.
-    #[error("{0}")]
-    Source(#[from] forge_syntax::source::SourceError),
-    /// Syntax decorations could not be prepared for review.
-    #[error("{0}")]
-    Decoration(#[from] forge_diff_view::code::CodeDecorationError),
-    /// A review source was not valid UTF-8.
-    #[error("{0}")]
-    Utf8(#[from] std::string::FromUtf8Error),
-    /// A numeric review field was invalid.
-    #[error("{0}")]
-    ParseInt(#[from] std::num::ParseIntError),
-    /// A review check could not be resolved.
-    #[error("{0}")]
-    Check(#[from] forge_checks::CheckError),
-    /// Syntax analysis failed while rendering a declaration or code reference.
-    #[error("{0}")]
-    Syntax(#[from] forge_syntax::syntax::SyntaxError),
-    /// A shared review resource lock was poisoned.
-    #[error("{0}")]
-    Poisoned(&'static str),
+  /// The host callback failed while applying this operation.
+  #[error("{0}")]
+  Callback(#[source] Box<dyn std::error::Error + Send + Sync>),
+  /// The operation rejected its input or current state.
+  #[error("{0}")]
+  Rejected(String),
+  /// The operation failed with a more specific cause.
+  #[error("{message}")]
+  Context { message: String, source: Box<Self> },
+  #[error("{0}")]
+  Io(#[from] std::io::Error),
+  #[error("{0}")]
+  Json(#[from] serde_json::Error),
+  #[error("{0}")]
+  TryFromInt(#[from] std::num::TryFromIntError),
+  #[error("{0}")]
+  Contract(#[from] forge_buffer::ContractError),
+  #[error("{0}")]
+  Join(#[from] tokio::task::JoinError),
+  #[error("{0}")]
+  Plan(#[source] Box<forge_plan::PlanError>),
+  /// A source version could not be created or compared.
+  #[error("{0}")]
+  Source(#[from] forge_syntax::source::SourceError),
+  /// Syntax decorations could not be prepared for review.
+  #[error("{0}")]
+  Decoration(#[from] forge_diff_view::code::CodeDecorationError),
+  /// A review source was not valid UTF-8.
+  #[error("{0}")]
+  Utf8(#[from] std::string::FromUtf8Error),
+  /// A numeric review field was invalid.
+  #[error("{0}")]
+  ParseInt(#[from] std::num::ParseIntError),
+  /// A review check could not be resolved.
+  #[error("{0}")]
+  Check(#[from] forge_checks::CheckError),
+  /// Syntax analysis failed while rendering a declaration or code reference.
+  #[error("{0}")]
+  Syntax(#[from] forge_syntax::syntax::SyntaxError),
+  /// A shared review resource lock was poisoned.
+  #[error("{0}")]
+  Poisoned(&'static str),
 }
 
 /// Use the boundary error unless the operation has a narrower failure contract.
 pub type Result<T, E = PlanReviewError> = std::result::Result<T, E>;
 
 impl PlanReviewError {
-    /// Attach diagnostic context without changing the recovery decision.
-    pub fn context(self, message: impl Into<String>) -> Self {
-        Self::Context {
-            message: message.into(),
-            source: Box::new(self),
-        }
+  /// Attach diagnostic context without changing the recovery decision.
+  pub fn context(self, message: impl Into<String>) -> Self {
+    Self::Context {
+      message: message.into(),
+      source: Box::new(self),
     }
+  }
 }
 
 impl From<forge_plan::PlanError> for PlanReviewError {
-    fn from(source: forge_plan::PlanError) -> Self {
-        Self::Plan(Box::new(source))
-    }
+  fn from(source: forge_plan::PlanError) -> Self {
+    Self::Plan(Box::new(source))
+  }
 }
 
 /// Record the operation that failed or the required value that was absent.
 pub trait Context<T> {
-    /// Describe the failed operation.
-    fn context(self, message: impl Into<String>) -> Result<T>
-    where
-        Self: Sized,
-    {
-        self.with_context(|| message)
-    }
+  /// Describe the failed operation.
+  fn context(self, message: impl Into<String>) -> Result<T>
+  where
+    Self: Sized,
+  {
+    self.with_context(|| message)
+  }
 
-    /// Build the description only on failure.
-    fn with_context<M: Into<String>>(self, message: impl FnOnce() -> M) -> Result<T>;
+  /// Build the description only on failure.
+  fn with_context<M: Into<String>>(self, message: impl FnOnce() -> M) -> Result<T>;
 }
 
 impl<T, E: Into<PlanReviewError>> Context<T> for Result<T, E> {
-    fn with_context<M: Into<String>>(self, message: impl FnOnce() -> M) -> Result<T> {
-        self.map_err(|error| error.into().context(message()))
-    }
+  fn with_context<M: Into<String>>(self, message: impl FnOnce() -> M) -> Result<T> {
+    self.map_err(|error| error.into().context(message()))
+  }
 }
 
 impl<T> Context<T> for Option<T> {
-    fn with_context<M: Into<String>>(self, message: impl FnOnce() -> M) -> Result<T> {
-        self.ok_or_else(|| PlanReviewError::Rejected(message().into()))
-    }
+  fn with_context<M: Into<String>>(self, message: impl FnOnce() -> M) -> Result<T> {
+    self.ok_or_else(|| PlanReviewError::Rejected(message().into()))
+  }
 }
 
 macro_rules! bail {
@@ -109,5 +109,4 @@ macro_rules! ensure {
     };
 }
 
-pub(crate) use bail;
-pub(crate) use ensure;
+pub(crate) use {bail, ensure};

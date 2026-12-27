@@ -1,181 +1,173 @@
-use super::record::{SavedCheck as CheckRecord, runs_in_order};
-use super::*;
+use super::{
+  record::{SavedCheck as CheckRecord, runs_in_order},
+  *,
+};
 
 const EXCHANGE: ExchangeKey<'static> = ExchangeKey {
-    session_id: "root",
-    exchange_id: "1",
+  session_id: "root",
+  exchange_id: "1",
 };
 
 #[test]
 fn committed_run_keeps_its_exchange_and_structured_result_without_raw_output() -> Result<()> {
-    let directory = tempfile::tempdir()?;
-    let objects = crate::objects::open(directory.path())?;
-    let mut connection = fixture()?;
-    let mut run = forge_exchange::test_support::check_run(
-        "run",
-        EXCHANGE.session_id,
-        EXCHANGE.exchange_id,
-        1,
-    );
-    run.state = CheckState::Running;
-    let mut command = forge_exchange::test_support::command_check("lint");
-    command.state = CheckState::Running;
-    command.started_at_ms = Some(1);
-    command.live_output = forge_checks::LiveCheckOutput::new();
-    let output = b"lint failed\n";
-    command.live_output.stdout(output, true);
-    command.output_bytes = output.len() as u64;
-    run.commands.push(command);
-    runtime::admit_check(&mut connection, &objects, &run)?;
-    assert_eq!(outstanding(&connection, EXCHANGE)?.len(), 1);
+  let directory = tempfile::tempdir()?;
+  let objects = crate::objects::open(directory.path())?;
+  let mut connection = fixture()?;
+  let mut run =
+    forge_exchange::test_support::check_run("run", EXCHANGE.session_id, EXCHANGE.exchange_id, 1);
+  run.state = CheckState::Running;
+  let mut command = forge_exchange::test_support::command_check("lint");
+  command.state = CheckState::Running;
+  command.started_at_ms = Some(1);
+  command.live_output = forge_checks::LiveCheckOutput::new();
+  let output = b"lint failed\n";
+  command.live_output.stdout(output, true);
+  command.output_bytes = output.len() as u64;
+  run.commands.push(command);
+  runtime::admit_check(&mut connection, &objects, &run)?;
+  assert_eq!(outstanding(&connection, EXCHANGE)?.len(), 1);
 
-    run.state = CheckState::Failed;
-    run.completed_at_ms = Some(2);
-    run.commands[0].state = CheckState::Failed;
-    run.commands[0].completed_at_ms = Some(2);
-    run.commands[0].exit_code = Some(1);
-    assert_eq!(
-        runtime::history(&connection, &objects, "root")?[0].state,
-        CheckState::Running
-    );
-    assert!(runtime::finish_check(&mut connection, &objects, &run, false)?.is_none());
-    assert!(outstanding(&connection, EXCHANGE)?.is_empty());
-    assert!(runtime::history(&connection, &objects, "other")?.is_empty());
-    let retained = runtime::history(&connection, &objects, "root")?;
-    assert_eq!(
-        retained[0].placement.exchange_id(),
-        Some(EXCHANGE.exchange_id)
-    );
-    assert_eq!(retained[0].state, CheckState::Failed);
-    assert_eq!(retained[0].commands[0].exit_code, Some(1));
-    assert_eq!(retained[0].commands[0].output_bytes, 12);
-    assert!(
-        retained[0].commands[0]
-            .live_output
-            .display(|_, _| ())
-            .is_none()
-    );
-    Ok(())
+  run.state = CheckState::Failed;
+  run.completed_at_ms = Some(2);
+  run.commands[0].state = CheckState::Failed;
+  run.commands[0].completed_at_ms = Some(2);
+  run.commands[0].exit_code = Some(1);
+  assert_eq!(runtime::history(&connection, &objects, "root")?[0].state, CheckState::Running);
+  assert!(runtime::finish_check(&mut connection, &objects, &run, false)?.is_none());
+  assert!(outstanding(&connection, EXCHANGE)?.is_empty());
+  assert!(runtime::history(&connection, &objects, "other")?.is_empty());
+  let retained = runtime::history(&connection, &objects, "root")?;
+  assert_eq!(retained[0].placement.exchange_id(), Some(EXCHANGE.exchange_id));
+  assert_eq!(retained[0].state, CheckState::Failed);
+  assert_eq!(retained[0].commands[0].exit_code, Some(1));
+  assert_eq!(retained[0].commands[0].output_bytes, 12);
+  assert!(
+    retained[0].commands[0]
+      .live_output
+      .display(|_, _| ())
+      .is_none()
+  );
+  Ok(())
 }
 
 #[test]
 fn finished_check_keeps_its_first_result() -> Result<()> {
-    let mut connection = fixture()?;
-    let transaction = connection.transaction()?;
-    let check = CheckKey {
-        exchange: EXCHANGE,
-        check_id: "run",
-    };
-    check.admit(&transaction, 1, "lint")?;
-    check.start(&transaction, 2)?;
-    assert_eq!(outstanding(&transaction, EXCHANGE)?.len(), 1);
-    let artifact = result_artifact(&transaction)?;
-    check.finish(&transaction, 5, CheckState::Failed, Some(1), None, artifact)?;
-    assert!(outstanding(&transaction, EXCHANGE)?.is_empty());
-    check.finish(&transaction, 6, CheckState::Failed, Some(1), None, artifact)?;
-    assert!(
-        check
-            .finish(&transaction, 6, CheckState::Failed, Some(0), None, artifact)
-            .is_err()
-    );
-    check.admit(&transaction, 7, "lint")?;
-    check.start(&transaction, 7)?;
-    transaction.commit()?;
+  let mut connection = fixture()?;
+  let transaction = connection.transaction()?;
+  let check = CheckKey {
+    exchange: EXCHANGE,
+    check_id: "run",
+  };
+  check.admit(&transaction, 1, "lint")?;
+  check.start(&transaction, 2)?;
+  assert_eq!(outstanding(&transaction, EXCHANGE)?.len(), 1);
+  let artifact = result_artifact(&transaction)?;
+  check.finish(&transaction, 5, CheckState::Failed, Some(1), None, artifact)?;
+  assert!(outstanding(&transaction, EXCHANGE)?.is_empty());
+  check.finish(&transaction, 6, CheckState::Failed, Some(1), None, artifact)?;
+  assert!(
+    check
+      .finish(&transaction, 6, CheckState::Failed, Some(0), None, artifact)
+      .is_err()
+  );
+  check.admit(&transaction, 7, "lint")?;
+  check.start(&transaction, 7)?;
+  transaction.commit()?;
 
-    assert_eq!(
-        check.current(&connection)?,
-        Some(CheckRecord {
-            id: "run".into(),
-            name: "lint".into(),
-            state: CheckState::Failed,
-            admitted_at_ms: 1,
-            started_at_ms: Some(2),
-            exit_code: Some(1),
-            result: Some(record::FinishedCheck {
-                finished_at_ms: 5,
-                artifact_id: artifact
-            }),
-        })
-    );
-    Ok(())
+  assert_eq!(
+    check.current(&connection)?,
+    Some(CheckRecord {
+      id: "run".into(),
+      name: "lint".into(),
+      state: CheckState::Failed,
+      admitted_at_ms: 1,
+      started_at_ms: Some(2),
+      exit_code: Some(1),
+      result: Some(record::FinishedCheck {
+        finished_at_ms: 5,
+        artifact_id: artifact
+      }),
+    })
+  );
+  Ok(())
 }
 
 #[test]
 fn retries_and_history_preserve_exchange_ownership_and_run_identity() -> Result<()> {
-    let mut connection = fixture()?;
-    let transaction = connection.transaction()?;
-    let original = CheckKey {
-        exchange: EXCHANGE,
-        check_id: "run-z",
-    };
-    let repeated_definition = CheckKey {
-        exchange: EXCHANGE,
-        check_id: "run-a",
-    };
-    let other_exchange = ExchangeKey {
-        session_id: "other",
-        exchange_id: "2",
-    };
-    let other = CheckKey {
-        exchange: other_exchange,
-        ..original
-    };
-    let wrong_session = CheckKey {
-        exchange: ExchangeKey {
-            session_id: "other",
-            ..EXCHANGE
-        },
-        ..original
-    };
+  let mut connection = fixture()?;
+  let transaction = connection.transaction()?;
+  let original = CheckKey {
+    exchange: EXCHANGE,
+    check_id: "run-z",
+  };
+  let repeated_definition = CheckKey {
+    exchange: EXCHANGE,
+    check_id: "run-a",
+  };
+  let other_exchange = ExchangeKey {
+    session_id: "other",
+    exchange_id: "2",
+  };
+  let other = CheckKey {
+    exchange: other_exchange,
+    ..original
+  };
+  let wrong_session = CheckKey {
+    exchange: ExchangeKey {
+      session_id: "other",
+      ..EXCHANGE
+    },
+    ..original
+  };
 
-    assert!(original.start(&transaction, 0).is_err());
-    original.admit(&transaction, 1, "lint")?;
-    repeated_definition.admit(&transaction, 2, "lint")?;
-    assert!(original.admit(&transaction, 3, "format").is_err());
-    assert!(other.admit(&transaction, 3, "lint").is_err());
-    assert!(other.start(&transaction, 3).is_err());
-    assert!(wrong_session.current(&transaction)?.is_none());
-    assert!(other.current(&transaction)?.is_none());
-    assert!(outstanding(&transaction, other_exchange)?.is_empty());
-    assert_eq!(
-        runs_in_order(&transaction, EXCHANGE)?
-            .into_iter()
-            .map(|run| run.id)
-            .collect::<Vec<_>>(),
-        ["run-z", "run-a"]
-    );
-    Ok(())
+  assert!(original.start(&transaction, 0).is_err());
+  original.admit(&transaction, 1, "lint")?;
+  repeated_definition.admit(&transaction, 2, "lint")?;
+  assert!(original.admit(&transaction, 3, "format").is_err());
+  assert!(other.admit(&transaction, 3, "lint").is_err());
+  assert!(other.start(&transaction, 3).is_err());
+  assert!(wrong_session.current(&transaction)?.is_none());
+  assert!(other.current(&transaction)?.is_none());
+  assert!(outstanding(&transaction, other_exchange)?.is_empty());
+  assert_eq!(
+    runs_in_order(&transaction, EXCHANGE)?
+      .into_iter()
+      .map(|run| run.id)
+      .collect::<Vec<_>>(),
+    ["run-z", "run-a"]
+  );
+  Ok(())
 }
 
 /// Read the checks that have not finished.
 fn outstanding(connection: &Connection, key: ExchangeKey<'_>) -> Result<Vec<CheckRecord>> {
-    let mut runs = runs_in_order(connection, key)?;
-    runs.retain(|run| matches!(run.state, CheckState::Pending | CheckState::Running));
-    Ok(runs)
+  let mut runs = runs_in_order(connection, key)?;
+  runs.retain(|run| matches!(run.state, CheckState::Pending | CheckState::Running));
+  Ok(runs)
 }
 
 fn fixture() -> Result<Connection> {
-    let connection = crate::tests::history_database()?;
-    connection.execute_batch(
+  let connection = crate::tests::history_database()?;
+  connection.execute_batch(
         "INSERT INTO session (id, workspace_path, name, session_type, provider, settings, deleted, created_at_ms, updated_at_ms)
          VALUES ('root', '/workspace', 'Root', 0, 'mock', '{}', 0, 0, 0),
                 ('other', '/other', 'Other', 0, 'mock', '{}', 0, 0, 0);",
     )?;
-    connection.execute_batch(
+  connection.execute_batch(
         "SAVEPOINT fixture_exchange;
              INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind, workspace_path)
              VALUES (1, 'root', 1, 0, 0, '/workspace'), (2, 'other', 1, 0, 0, '/workspace');
              INSERT INTO exchange_summary (exchange_id) VALUES (1), (2);
              RELEASE fixture_exchange;",
     )?;
-    Ok(connection)
+  Ok(connection)
 }
 
 fn result_artifact(connection: &Connection) -> Result<ArtifactId> {
-    Ok(connection.query_row(
-        "INSERT INTO artifact (storage_kind, object_key, byte_length)
+  Ok(connection.query_row(
+    "INSERT INTO artifact (storage_kind, object_key, byte_length)
          VALUES ('object', 'result-fixture', 0) RETURNING id",
-        [],
-        |row| row.get(0),
-    )?)
+    [],
+    |row| row.get(0),
+  )?)
 }

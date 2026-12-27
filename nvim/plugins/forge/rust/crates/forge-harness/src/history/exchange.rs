@@ -18,35 +18,35 @@ pub(crate) mod writes;
 
 #[cfg(test)]
 pub(super) trait ExchangeFixture {
-    /// Read the saved decision for a close that still owes its checkpoint.
-    fn finalization_outcome(self, connection: &Connection) -> Result<Option<ExchangeOutcome>>;
+  /// Read the saved decision for a close that still owes its checkpoint.
+  fn finalization_outcome(self, connection: &Connection) -> Result<Option<ExchangeOutcome>>;
 
-    /// Read the addressed exchange's current history disposition.
-    fn disposition(self, connection: &Connection) -> Result<HistoryDisposition>;
+  /// Read the addressed exchange's current history disposition.
+  fn disposition(self, connection: &Connection) -> Result<HistoryDisposition>;
 }
 
 #[cfg(test)]
 impl ExchangeFixture for ExchangeKey<'_> {
-    /// Read the saved decision for a close that still owes its checkpoint.
-    fn finalization_outcome(self, connection: &Connection) -> Result<Option<ExchangeOutcome>> {
-        let intent: Option<String> = connection.query_row(
-            "SELECT close_intent_json FROM exchange WHERE session_id = ?1 AND id = ?2",
-            params![self.session_id, row_id(self.exchange_id)?],
-            |row| row.get(0),
-        )?;
-        let intent = intent
-            .as_deref()
-            .map(serde_json::from_str::<crate::history::ExchangeCloseIntent>)
-            .transpose()?;
-        Ok(intent.map(|intent| intent.outcome))
-    }
+  /// Read the saved decision for a close that still owes its checkpoint.
+  fn finalization_outcome(self, connection: &Connection) -> Result<Option<ExchangeOutcome>> {
+    let intent: Option<String> = connection.query_row(
+      "SELECT close_intent_json FROM exchange WHERE session_id = ?1 AND id = ?2",
+      params![self.session_id, row_id(self.exchange_id)?],
+      |row| row.get(0),
+    )?;
+    let intent = intent
+      .as_deref()
+      .map(serde_json::from_str::<crate::history::ExchangeCloseIntent>)
+      .transpose()?;
+    Ok(intent.map(|intent| intent.outcome))
+  }
 
-    /// Read the addressed exchange's current history disposition.
-    fn disposition(self, connection: &Connection) -> Result<HistoryDisposition> {
-        Ok(connection.query_row(
-            "SELECT history_disposition FROM exchange WHERE session_id = ?1 AND id = ?2",
-            params![self.session_id, row_id(self.exchange_id)?],
-            |row| Ok(row.get::<_, StateCode<HistoryDisposition>>(0)?.0),
-        )?)
-    }
+  /// Read the addressed exchange's current history disposition.
+  fn disposition(self, connection: &Connection) -> Result<HistoryDisposition> {
+    Ok(connection.query_row(
+      "SELECT history_disposition FROM exchange WHERE session_id = ?1 AND id = ?2",
+      params![self.session_id, row_id(self.exchange_id)?],
+      |row| Ok(row.get::<_, StateCode<HistoryDisposition>>(0)?.0),
+    )?)
+  }
 }

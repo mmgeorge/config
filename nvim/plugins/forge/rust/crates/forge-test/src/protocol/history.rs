@@ -1,17 +1,19 @@
 //! Saved history and provider usage queries.
-use forge_harness::protocol::history::PlanChoice;
-use forge_harness::session::ExchangeState;
-use forge_history::performance::ModelPerformance;
-use forge_protocol::RpcRequest;
-use serde::{Deserialize, Serialize};
+use {
+  forge_harness::{protocol::history::PlanChoice, session::ExchangeState},
+  forge_history::performance::ModelPerformance,
+  forge_protocol::RpcRequest,
+  serde::{Deserialize, Serialize},
+};
 
 /// Read the median timings for models used in the session.
 #[derive(Serialize)]
 pub struct SessionPerformance {}
 
 impl RpcRequest for SessionPerformance {
-    const METHOD: &'static str = "session.performance.get";
-    type Response = Vec<ModelPerformance>;
+  type Response = Vec<ModelPerformance>;
+
+  const METHOD: &'static str = "session.performance.get";
 }
 
 /// List visible exchange boundaries for the undo picker.
@@ -19,17 +21,18 @@ impl RpcRequest for SessionPerformance {
 pub struct ListExchanges {}
 
 impl RpcRequest for ListExchanges {
-    const METHOD: &'static str = "session.exchange.list";
-    type Response = Vec<ExchangeChoice>;
+  type Response = Vec<ExchangeChoice>;
+
+  const METHOD: &'static str = "session.exchange.list";
 }
 
 /// Identity and recovery state of a selectable exchange.
 #[derive(Debug, Deserialize)]
 pub struct ExchangeChoice {
-    pub id: String,
-    pub state: ExchangeState,
-    pub prompt: String,
-    pub task_command: Option<String>,
+  pub id: String,
+  pub state: ExchangeState,
+  pub prompt: String,
+  pub task_command: Option<String>,
 }
 
 /// List plans in the saved conversation.
@@ -37,8 +40,9 @@ pub struct ExchangeChoice {
 pub struct ListPlans {}
 
 impl RpcRequest for ListPlans {
-    const METHOD: &'static str = "session.plan.list";
-    type Response = Vec<PlanChoice>;
+  type Response = Vec<PlanChoice>;
+
+  const METHOD: &'static str = "session.plan.list";
 }
 
 /// Read usage reported by the active provider.
@@ -46,8 +50,9 @@ impl RpcRequest for ListPlans {
 pub struct ProviderUsage {}
 
 impl RpcRequest for ProviderUsage {
-    const METHOD: &'static str = "session.active.provider.usage.get";
-    type Response = Option<forge_provider_api::usage::ProviderUsage>;
+  type Response = Option<forge_provider_api::usage::ProviderUsage>;
+
+  const METHOD: &'static str = "session.active.provider.usage.get";
 }
 
 /// Read the context panel for the active session.
@@ -56,12 +61,13 @@ impl RpcRequest for ProviderUsage {
 pub struct InspectContext {}
 
 impl RpcRequest for InspectContext {
-    const METHOD: &'static str = "session.active.provider.context.get";
-    type Response = ContextIdentity;
+  type Response = ContextIdentity;
+
+  const METHOD: &'static str = "session.active.provider.context.get";
 }
 
 /// Session that owns the inspected context.
 #[derive(Deserialize)]
 pub struct ContextIdentity {
-    pub session_id: String,
+  pub session_id: String,
 }

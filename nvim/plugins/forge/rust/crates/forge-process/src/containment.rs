@@ -1,226 +1,238 @@
 //! Own a process tree independently of its launcher's PID.
 
-use std::io;
-
-use crate::process_tree::ProcessIdentity;
+use {crate::process_tree::ProcessIdentity, std::io};
 
 /// Retain an operation's containment before any child may execute.
 #[derive(Debug)]
 pub struct ProcessContainment {
-    #[cfg(windows)]
-    handle: std::os::windows::io::OwnedHandle,
+  #[cfg(windows)]
+  handle: std::os::windows::io::OwnedHandle,
 }
 
 impl ProcessContainment {
-    /// Create an empty container that ends its processes when dropped.
-    pub fn create() -> io::Result<Self> {
-        #[cfg(windows)]
-        {
-            windows::create()
-        }
-        #[cfg(not(windows))]
-        {
-            Ok(Self {})
-        }
+  /// Create an empty container that ends its processes when dropped.
+  pub fn create() -> io::Result<Self> {
+    #[cfg(windows)]
+    {
+      windows::create()
     }
+    #[cfg(not(windows))]
+    {
+      Ok(Self {})
+    }
+  }
 
-    /// Launch into registered containment before the child runs any instruction.
-    pub fn spawn(
-        &self,
-        command: tokio::process::Command,
-    ) -> io::Result<Box<dyn process_wrap::tokio::ChildWrapper>> {
-        #[cfg(windows)]
-        {
-            use std::os::windows::io::AsHandle;
-            crate::process::spawn_contained(command, Some(self.handle.as_handle()))
-        }
-        #[cfg(not(windows))]
-        {
-            crate::process::spawn_owned(command)
-        }
+  /// Launch into registered containment before the child runs any instruction.
+  pub fn spawn(
+    &self,
+    command: tokio::process::Command,
+  ) -> io::Result<Box<dyn process_wrap::tokio::ChildWrapper>> {
+    #[cfg(windows)]
+    {
+      use std::os::windows::io::AsHandle;
+      crate::process::spawn_contained(command, Some(self.handle.as_handle()))
     }
+    #[cfg(not(windows))]
+    {
+      crate::process::spawn_owned(command)
+    }
+  }
 
-    /// Identify the processes the container holds now, before anything ends them.
-    ///
-    /// Windows keeps a packaged application, such as the Store build of `pwsh`, out of its
-    /// launcher's job, and everything that application starts stays out as well. Such a process
-    /// is reachable only through the parent ids that lead back to a member, and a member's
-    /// children stop being findable through intermediate members once those exit. A caller that
-    /// lets another owner end members first therefore captures them here beforehand and passes
-    /// them to [`Self::terminate`].
-    pub fn members(&self) -> io::Result<Vec<ProcessIdentity>> {
-        #[cfg(windows)]
-        {
-            windows::members(&self.handle)
-        }
-        #[cfg(not(windows))]
-        {
-            Ok(Vec::new())
-        }
+  /// Identify the processes the container holds now, before anything ends them.
+  ///
+  /// Windows keeps a packaged application, such as the Store build of `pwsh`,
+  /// out of its launcher's job, and everything that application starts stays
+  /// out as well. Such a process is reachable only through the parent ids that
+  /// lead back to a member, and a member's children stop being findable through
+  /// intermediate members once those exit. A caller that lets another owner end
+  /// members first therefore captures them here beforehand and passes
+  /// them to [`Self::terminate`].
+  pub fn members(&self) -> io::Result<Vec<ProcessIdentity>> {
+    #[cfg(windows)]
+    {
+      windows::members(&self.handle)
     }
+    #[cfg(not(windows))]
+    {
+      Ok(Vec::new())
+    }
+  }
 
-    /// End the exact container and every process descended from `members` that left it.
-    ///
-    /// `members` are the identities [`Self::members`] returned while they were running, which
-    /// the caller may extend with their captured tree; any of them still running is ended. A
-    /// descendant that cannot be stopped is reported as an error after the rest has been ended.
-    /// A descendant whose parent chain back to a member was already broken when the members
-    /// were captured cannot be found and is not reported.
-    ///
-    /// On platforms without recoverable containment, the adapter terminates its process group.
-    pub fn terminate(&self, members: &[ProcessIdentity]) -> io::Result<()> {
-        #[cfg(windows)]
-        windows::terminate(&self.handle, members)?;
-        #[cfg(not(windows))]
-        let _ = members;
-        Ok(())
-    }
+  /// End the exact container and every process descended from `members` that
+  /// left it.
+  ///
+  /// `members` are the identities [`Self::members`] returned while they were
+  /// running, which the caller may extend with their captured tree; any of them
+  /// still running is ended. A descendant that cannot be stopped is reported as
+  /// an error after the rest has been ended. A descendant whose parent chain
+  /// back to a member was already broken when the members were captured cannot
+  /// be found and is not reported.
+  ///
+  /// On platforms without recoverable containment, the adapter terminates its
+  /// process group.
+  pub fn terminate(&self, members: &[ProcessIdentity]) -> io::Result<()> {
+    #[cfg(windows)]
+    windows::terminate(&self.handle, members)?;
+    #[cfg(not(windows))]
+    let _ = members;
+    Ok(())
+  }
 
-    /// Check the live container before releasing repository ownership.
-    pub fn collected(&self) -> io::Result<bool> {
-        #[cfg(windows)]
-        {
-            windows::collected(&self.handle)
-        }
-        #[cfg(not(windows))]
-        {
-            Ok(true)
-        }
+  /// Check the live container before releasing repository ownership.
+  pub fn collected(&self) -> io::Result<bool> {
+    #[cfg(windows)]
+    {
+      windows::collected(&self.handle)
     }
+    #[cfg(not(windows))]
+    {
+      Ok(true)
+    }
+  }
 }
 
 #[cfg(windows)]
 mod windows {
-    use super::{ProcessContainment, ProcessIdentity};
-    use ::windows::{
-        Win32::{
-            Foundation::{ERROR_MORE_DATA, HANDLE},
-            System::JobObjects::{
-                CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-                JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_BASIC_PROCESS_ID_LIST,
-                JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicAccountingInformation,
-                JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation,
-                QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
-            },
+  use {
+    super::{ProcessContainment, ProcessIdentity},
+    ::windows::{
+      Win32::{
+        Foundation::{ERROR_MORE_DATA, HANDLE},
+        System::JobObjects::{
+          CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+          JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_BASIC_PROCESS_ID_LIST,
+          JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicAccountingInformation,
+          JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation,
+          QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
         },
-        core::{BOOL, PCWSTR},
+      },
+      core::{BOOL, PCWSTR},
+    },
+    std::{
+      io,
+      os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    },
+  };
+
+  /// Establish kill-on-close ownership before exposing an empty job.
+  pub(super) fn create() -> io::Result<ProcessContainment> {
+    // SAFETY: the security attributes and the name are absent.
+    let raw = unsafe { CreateJobObjectW(None, PCWSTR::null()) }.map_err(io::Error::other)?;
+    // SAFETY: CreateJobObjectW returned a new owned handle.
+    let handle = unsafe { OwnedHandle::from_raw_handle(raw.0) };
+    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    // SAFETY: the job and correctly sized limits remain live during
+    // configuration.
+    unsafe {
+      SetInformationJobObject(
+        raw,
+        JobObjectExtendedLimitInformation,
+        &limits as *const _ as _,
+        std::mem::size_of_val(&limits)
+          .try_into()
+          .expect("job limits fit DWORD"),
+      )
+    }
+    .map_err(io::Error::other)?;
+    Ok(ProcessContainment { handle })
+  }
+
+  /// List the job's processes, each verified as a member through a handle that
+  /// pins its id.
+  pub(super) fn members(handle: &OwnedHandle) -> io::Result<Vec<ProcessIdentity>> {
+    let job = HANDLE(handle.as_raw_handle());
+    let offset = std::mem::offset_of!(JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList);
+    let header = offset.div_ceil(size_of::<usize>());
+    let mut capacity = 64_usize;
+    let ids = loop {
+      let mut buffer = vec![0_usize; header + capacity];
+      // SAFETY: the buffer is live, aligned for the list header, and as long as
+      // stated.
+      let queried = unsafe {
+        QueryInformationJobObject(
+          Some(job),
+          JobObjectBasicProcessIdList,
+          buffer.as_mut_ptr().cast(),
+          std::mem::size_of_val(buffer.as_slice())
+            .try_into()
+            .map_err(io::Error::other)?,
+          None,
+        )
+      };
+      match queried {
+        Ok(()) => {
+          // SAFETY: the query filled the header, which the buffer is aligned
+          // for.
+          let listed = unsafe {
+            (*buffer.as_ptr().cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>()).NumberOfProcessIdsInList
+          } as usize;
+          break buffer[header..header + listed.min(capacity)].to_vec();
+        },
+        // The job holds more processes than the buffer has room for.
+        Err(error) if error.code() == ERROR_MORE_DATA.to_hresult() => capacity *= 2,
+        Err(error) => return Err(io::Error::other(error)),
+      }
     };
-    use std::{
-        io,
-        os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
-    };
-
-    /// Establish kill-on-close ownership before exposing an empty job.
-    pub(super) fn create() -> io::Result<ProcessContainment> {
-        // SAFETY: the security attributes and the name are absent.
-        let raw = unsafe { CreateJobObjectW(None, PCWSTR::null()) }.map_err(io::Error::other)?;
-        // SAFETY: CreateJobObjectW returned a new owned handle.
-        let handle = unsafe { OwnedHandle::from_raw_handle(raw.0) };
-        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        // SAFETY: the job and correctly sized limits remain live during configuration.
-        unsafe {
-            SetInformationJobObject(
-                raw,
-                JobObjectExtendedLimitInformation,
-                &limits as *const _ as _,
-                std::mem::size_of_val(&limits)
-                    .try_into()
-                    .expect("job limits fit DWORD"),
-            )
-        }
-        .map_err(io::Error::other)?;
-        Ok(ProcessContainment { handle })
+    let mut members = Vec::with_capacity(ids.len());
+    for id in ids {
+      let Ok(id) = u32::try_from(id)
+      else {
+        continue;
+      };
+      // A listed id may name a later process once the member exits. The open
+      // handle keeps the id from being reused while membership and creation
+      // time are read through it.
+      let Some((process, identity)) = crate::process_tree::identify(id)
+      else {
+        continue;
+      };
+      let mut member = BOOL::default();
+      // SAFETY: both handles are live and carry query access.
+      if unsafe { IsProcessInJob(process.0, Some(job), &mut member) }.is_ok() && member.as_bool() {
+        members.push(identity);
+      }
     }
+    Ok(members)
+  }
 
-    /// List the job's processes, each verified as a member through a handle that pins its id.
-    pub(super) fn members(handle: &OwnedHandle) -> io::Result<Vec<ProcessIdentity>> {
-        let job = HANDLE(handle.as_raw_handle());
-        let offset = std::mem::offset_of!(JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList);
-        let header = offset.div_ceil(size_of::<usize>());
-        let mut capacity = 64_usize;
-        let ids = loop {
-            let mut buffer = vec![0_usize; header + capacity];
-            // SAFETY: the buffer is live, aligned for the list header, and as long as stated.
-            let queried = unsafe {
-                QueryInformationJobObject(
-                    Some(job),
-                    JobObjectBasicProcessIdList,
-                    buffer.as_mut_ptr().cast(),
-                    std::mem::size_of_val(buffer.as_slice())
-                        .try_into()
-                        .map_err(io::Error::other)?,
-                    None,
-                )
-            };
-            match queried {
-                Ok(()) => {
-                    // SAFETY: the query filled the header, which the buffer is aligned for.
-                    let listed = unsafe {
-                        (*buffer.as_ptr().cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>())
-                            .NumberOfProcessIdsInList
-                    } as usize;
-                    break buffer[header..header + listed.min(capacity)].to_vec();
-                }
-                // The job holds more processes than the buffer has room for.
-                Err(error) if error.code() == ERROR_MORE_DATA.to_hresult() => capacity *= 2,
-                Err(error) => return Err(io::Error::other(error)),
-            }
-        };
-        let mut members = Vec::with_capacity(ids.len());
-        for id in ids {
-            let Ok(id) = u32::try_from(id) else {
-                continue;
-            };
-            // A listed id may name a later process once the member exits. The open handle keeps
-            // the id from being reused while membership and creation time are read through it.
-            let Some((process, identity)) = crate::process_tree::identify(id) else {
-                continue;
-            };
-            let mut member = BOOL::default();
-            // SAFETY: both handles are live and carry query access.
-            if unsafe { IsProcessInJob(process.0, Some(job), &mut member) }.is_ok()
-                && member.as_bool()
-            {
-                members.push(identity);
-            }
-        }
-        Ok(members)
+  /// End the job, then every process descended from `members` that is running
+  /// outside it.
+  ///
+  /// A process started by an escaped descendant between a table read and its
+  /// termination appears in the next read under its now dead parent, so reads
+  /// repeat until one finds no new descendant.
+  pub(super) fn terminate(handle: &OwnedHandle, members: &[ProcessIdentity]) -> io::Result<()> {
+    // SAFETY: the job handle has terminate rights and remains live for the
+    // call.
+    unsafe { TerminateJobObject(HANDLE(handle.as_raw_handle()), 1) }.map_err(io::Error::other)?;
+    if members.is_empty() {
+      return Ok(());
     }
+    // The members are the job's processes and, when the caller captured their
+    // tree, the processes that left the job. The job's own are gone by now, and
+    // the rest end here.
+    crate::process_tree::terminate_tree(members)
+  }
 
-    /// End the job, then every process descended from `members` that is running outside it.
-    ///
-    /// A process started by an escaped descendant between a table read and its termination
-    /// appears in the next read under its now dead parent, so reads repeat until one finds no
-    /// new descendant.
-    pub(super) fn terminate(handle: &OwnedHandle, members: &[ProcessIdentity]) -> io::Result<()> {
-        // SAFETY: the job handle has terminate rights and remains live for the call.
-        unsafe { TerminateJobObject(HANDLE(handle.as_raw_handle()), 1) }
-            .map_err(io::Error::other)?;
-        if members.is_empty() {
-            return Ok(());
-        }
-        // The members are the job's processes and, when the caller captured their tree, the
-        // processes that left the job. The job's own are gone by now, and the rest end here.
-        crate::process_tree::terminate_tree(members)
+  /// Query the kernel's active count instead of treating root exit as tree
+  /// exit.
+  pub(super) fn collected(handle: &OwnedHandle) -> io::Result<bool> {
+    let mut accounting = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+    // SAFETY: the output buffer has the required layout and the query handle
+    // remains live.
+    unsafe {
+      QueryInformationJobObject(
+        Some(HANDLE(handle.as_raw_handle())),
+        JobObjectBasicAccountingInformation,
+        &mut accounting as *mut _ as _,
+        std::mem::size_of_val(&accounting)
+          .try_into()
+          .expect("job accounting fits DWORD"),
+        None,
+      )
     }
-
-    /// Query the kernel's active count instead of treating root exit as tree exit.
-    pub(super) fn collected(handle: &OwnedHandle) -> io::Result<bool> {
-        let mut accounting = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
-        // SAFETY: the output buffer has the required layout and the query handle remains live.
-        unsafe {
-            QueryInformationJobObject(
-                Some(HANDLE(handle.as_raw_handle())),
-                JobObjectBasicAccountingInformation,
-                &mut accounting as *mut _ as _,
-                std::mem::size_of_val(&accounting)
-                    .try_into()
-                    .expect("job accounting fits DWORD"),
-                None,
-            )
-        }
-        .map_err(io::Error::other)?;
-        Ok(accounting.ActiveProcesses == 0)
-    }
+    .map_err(io::Error::other)?;
+    Ok(accounting.ActiveProcesses == 0)
+  }
 }

@@ -1,153 +1,159 @@
-use std::{
+use {
+  crate::state::{self, StateLease},
+  rusqlite::{Connection, OpenFlags},
+  std::{
     ops::{Deref, DerefMut},
     path::Path,
     time::Duration,
+  },
 };
-
-use rusqlite::{Connection, OpenFlags};
-
-use crate::state::{self, StateLease};
 
 /// Distinguish state ownership, SQLite, and schema failures.
 #[derive(Debug, thiserror::Error)]
 pub enum DatabaseError {
-    #[error("Forge history SQLite operation failed")]
-    Sqlite(#[from] rusqlite::Error),
-    #[error("Forge history initialization failed: {}", .0.chain_display())]
-    Initialization(#[source] crate::StorageError),
+  #[error("Forge history SQLite operation failed")]
+  Sqlite(#[from] rusqlite::Error),
+  #[error("Forge history initialization failed: {}", .0.chain_display())]
+  Initialization(#[source] crate::StorageError),
 }
 
 /// Keep the state version alive until SQLite closes.
 pub struct HistoryConnection {
-    connection: Connection,
-    _lease: StateLease,
+  connection: Connection,
+  _lease: StateLease,
 }
 
 impl HistoryConnection {
-    /// Sample commits by other connections. Compare samples from this connection only.
-    pub fn data_version(&self) -> Result<i64, rusqlite::Error> {
-        self.connection
-            .query_row("PRAGMA main.data_version", [], |row| row.get(0))
-    }
+  /// Sample commits by other connections. Compare samples from this connection
+  /// only.
+  pub fn data_version(&self) -> Result<i64, rusqlite::Error> {
+    self
+      .connection
+      .query_row("PRAGMA main.data_version", [], |row| row.get(0))
+  }
 
-    /// Resolve the data root owning this version's state lease.
-    pub fn data_root(&self) -> &Path {
-        self._lease
-            .directory()
-            .ancestors()
-            .nth(2)
-            .expect("version under state")
-    }
+  /// Resolve the data root owning this version's state lease.
+  pub fn data_root(&self) -> &Path {
+    self
+      ._lease
+      .directory()
+      .ancestors()
+      .nth(2)
+      .expect("version under state")
+  }
 
-    /// Open only this executable's history version, leaving older hosts undisturbed.
-    pub fn open(root: &Path) -> Result<Self, DatabaseError> {
-        let (connection, lease) = open_writable(root)?;
-        Ok(Self {
-            connection,
-            _lease: lease,
-        })
-    }
+  /// Open only this executable's history version, leaving older hosts
+  /// undisturbed.
+  pub fn open(root: &Path) -> Result<Self, DatabaseError> {
+    let (connection, lease) = open_writable(root)?;
+    Ok(Self {
+      connection,
+      _lease: lease,
+    })
+  }
 
-    /// Read current history without admitting schema writes.
-    pub fn read_only(root: &Path) -> Result<Self, DatabaseError> {
-        let lease = StateLease::open(root).map_err(DatabaseError::Initialization)?;
-        let connection = connection_open(
-            &super::state::database(root),
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
-        )?;
-        super::schema::validate_current(&connection).map_err(DatabaseError::Initialization)?;
-        Ok(Self {
-            connection,
-            _lease: lease,
-        })
-    }
+  /// Read current history without admitting schema writes.
+  pub fn read_only(root: &Path) -> Result<Self, DatabaseError> {
+    let lease = StateLease::open(root).map_err(DatabaseError::Initialization)?;
+    let connection = connection_open(
+      &super::state::database(root),
+      OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+    )?;
+    super::schema::validate_current(&connection).map_err(DatabaseError::Initialization)?;
+    Ok(Self {
+      connection,
+      _lease: lease,
+    })
+  }
 }
 
 fn open_writable(root: &Path) -> Result<(Connection, StateLease), DatabaseError> {
-    let lease = StateLease::open(root).map_err(DatabaseError::Initialization)?;
-    let _bootstrap = state::bootstrap_lock(lease.directory(), "harness")
-        .map_err(DatabaseError::Initialization)?;
-    let mut connection = connection_open(&state::database(root), OpenFlags::default())?;
-    super::schema::initialize_current(&mut connection).map_err(DatabaseError::Initialization)?;
-    Ok((connection, lease))
+  let lease = StateLease::open(root).map_err(DatabaseError::Initialization)?;
+  let _bootstrap =
+    state::bootstrap_lock(lease.directory(), "harness").map_err(DatabaseError::Initialization)?;
+  let mut connection = connection_open(&state::database(root), OpenFlags::default())?;
+  super::schema::initialize_current(&mut connection).map_err(DatabaseError::Initialization)?;
+  Ok((connection, lease))
 }
 
 impl Deref for HistoryConnection {
-    type Target = Connection;
-    /// Borrow SQLite while retaining its version lease.
-    fn deref(&self) -> &Connection {
-        &self.connection
-    }
+  type Target = Connection;
+
+  /// Borrow SQLite while retaining its version lease.
+  fn deref(&self) -> &Connection {
+    &self.connection
+  }
 }
 
 impl DerefMut for HistoryConnection {
-    /// Borrow SQLite mutably while retaining its version lease.
-    fn deref_mut(&mut self) -> &mut Connection {
-        &mut self.connection
-    }
+  /// Borrow SQLite mutably while retaining its version lease.
+  fn deref_mut(&mut self) -> &mut Connection {
+    &mut self.connection
+  }
 }
 
-/// Report whether `error` is SQLite contention whose transaction committed nothing.
+/// Report whether `error` is SQLite contention whose transaction committed
+/// nothing.
 ///
-/// SQLite reports `SQLITE_BUSY` or `SQLITE_LOCKED` before a write transaction holds its lock or
-/// when its commit could not take it, and in both cases the transaction rolled back.
+/// SQLite reports `SQLITE_BUSY` or `SQLITE_LOCKED` before a write transaction
+/// holds its lock or when its commit could not take it, and in both cases the
+/// transaction rolled back.
 pub fn storage_busy(error: &(dyn std::error::Error + 'static)) -> bool {
-    std::iter::successors(Some(error), |cause| cause.source()).any(|cause| {
-        cause
-            .downcast_ref::<rusqlite::Error>()
-            .and_then(rusqlite::Error::sqlite_error_code)
-            .is_some_and(|code| {
-                matches!(
-                    code,
-                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
-                )
-            })
-    })
+  std::iter::successors(Some(error), |cause| cause.source()).any(|cause| {
+    cause
+      .downcast_ref::<rusqlite::Error>()
+      .and_then(rusqlite::Error::sqlite_error_code)
+      .is_some_and(|code| {
+        matches!(code, rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+      })
+  })
 }
 
 /// Classify the SQLite cause of a storage failure without its message text.
 ///
-/// Trace records keep only allowlisted metadata, because error text can quote user content;
-/// this stable code still tells a reader why a commit failed.
+/// Trace records keep only allowlisted metadata, because error text can quote
+/// user content; this stable code still tells a reader why a commit failed.
 pub fn storage_cause(error: &(dyn std::error::Error + 'static)) -> Option<&'static str> {
-    std::iter::successors(Some(error), |cause| cause.source()).find_map(|cause| {
-        if let Some(error) = cause.downcast_ref::<rusqlite::Error>() {
-            return Some(match error.sqlite_error_code() {
-                Some(rusqlite::ErrorCode::DatabaseBusy) => "sqlite_busy",
-                Some(rusqlite::ErrorCode::DatabaseLocked) => "sqlite_locked",
-                Some(rusqlite::ErrorCode::ReadOnly) => "sqlite_read_only",
-                Some(rusqlite::ErrorCode::DiskFull) => "sqlite_disk_full",
-                Some(rusqlite::ErrorCode::SystemIoFailure) => "sqlite_io",
-                Some(rusqlite::ErrorCode::DatabaseCorrupt) => "sqlite_corrupt",
-                Some(rusqlite::ErrorCode::ConstraintViolation) => "sqlite_constraint",
-                Some(_) => "sqlite_other",
-                None => "sqlite_api",
-            });
-        }
-        cause.downcast_ref::<std::io::Error>().map(|_| "io")
-    })
+  std::iter::successors(Some(error), |cause| cause.source()).find_map(|cause| {
+    if let Some(error) = cause.downcast_ref::<rusqlite::Error>() {
+      return Some(match error.sqlite_error_code() {
+        Some(rusqlite::ErrorCode::DatabaseBusy) => "sqlite_busy",
+        Some(rusqlite::ErrorCode::DatabaseLocked) => "sqlite_locked",
+        Some(rusqlite::ErrorCode::ReadOnly) => "sqlite_read_only",
+        Some(rusqlite::ErrorCode::DiskFull) => "sqlite_disk_full",
+        Some(rusqlite::ErrorCode::SystemIoFailure) => "sqlite_io",
+        Some(rusqlite::ErrorCode::DatabaseCorrupt) => "sqlite_corrupt",
+        Some(rusqlite::ErrorCode::ConstraintViolation) => "sqlite_constraint",
+        Some(_) => "sqlite_other",
+        None => "sqlite_api",
+      });
+    }
+    cause.downcast_ref::<std::io::Error>().map(|_| "io")
+  })
 }
 
-/// Repeat a rolled-back write while another writer holds the lock, until `deadline` passes.
+/// Repeat a rolled-back write while another writer holds the lock, until
+/// `deadline` passes.
 ///
-/// Each attempt already waits up to the busy timeout inside SQLite before it reports contention,
-/// and the writes retried here begin immediate transactions, which never report a stale WAL
-/// snapshot at once, so the loop needs no pause of its own.
+/// Each attempt already waits up to the busy timeout inside SQLite before it
+/// reports contention, and the writes retried here begin immediate
+/// transactions, which never report a stale WAL snapshot at once, so the loop
+/// needs no pause of its own.
 pub fn retry_while_busy<Value, E: std::error::Error + 'static>(
-    deadline: Option<std::time::Instant>,
-    mut attempt: impl FnMut() -> Result<Value, E>,
+  deadline: Option<std::time::Instant>,
+  mut attempt: impl FnMut() -> Result<Value, E>,
 ) -> Result<Value, E> {
-    loop {
-        match attempt() {
-            Err(error)
-                if storage_busy(&error)
-                    && deadline.is_some_and(|deadline| std::time::Instant::now() < deadline) =>
-            {
-                continue;
-            }
-            result => return result,
-        }
+  loop {
+    match attempt() {
+      Err(error)
+        if storage_busy(&error)
+          && deadline.is_some_and(|deadline| std::time::Instant::now() < deadline) =>
+      {
+        continue;
+      },
+      result => return result,
     }
+  }
 }
 
 /// Wait this long for a competing SQLite writer before reporting contention.
@@ -155,39 +161,39 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Apply one contention and durability policy to every history handle.
 pub(crate) fn connection_open(
-    path: &Path,
-    flags: OpenFlags,
+  path: &Path,
+  flags: OpenFlags,
 ) -> Result<Connection, rusqlite::Error> {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "this is the one place a history connection is opened"
-    )]
-    let connection = Connection::open_with_flags(path, flags)?;
-    configure(&connection)?;
-    Ok(connection)
+  #[expect(
+    clippy::disallowed_methods,
+    reason = "this is the one place a history connection is opened"
+  )]
+  let connection = Connection::open_with_flags(path, flags)?;
+  configure(&connection)?;
+  Ok(connection)
 }
 
 fn configure(connection: &Connection) -> Result<(), rusqlite::Error> {
-    connection.busy_timeout(BUSY_TIMEOUT)?;
-    connection.pragma_update(None, "synchronous", "NORMAL")?;
-    connection.pragma_update(None, "foreign_keys", "ON")
+  connection.busy_timeout(BUSY_TIMEOUT)?;
+  connection.pragma_update(None, "synchronous", "NORMAL")?;
+  connection.pragma_update(None, "foreign_keys", "ON")
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+  use super::*;
 
-    #[test]
-    fn history_connections_use_wal_normal_synchronous_policy() {
-        let directory = tempfile::tempdir().expect("history directory");
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "the test inspects the connection that owns this disposable history"
-        )]
-        let connection = HistoryConnection::open(directory.path()).expect("open history database");
-        let synchronous: i64 = connection
-            .pragma_query_value(None, "synchronous", |row| row.get(0))
-            .expect("query synchronous pragma");
-        assert_eq!(synchronous, 1, "expected PRAGMA synchronous = NORMAL (1)");
-    }
+  #[test]
+  fn history_connections_use_wal_normal_synchronous_policy() {
+    let directory = tempfile::tempdir().expect("history directory");
+    #[expect(
+      clippy::disallowed_methods,
+      reason = "the test inspects the connection that owns this disposable history"
+    )]
+    let connection = HistoryConnection::open(directory.path()).expect("open history database");
+    let synchronous: i64 = connection
+      .pragma_query_value(None, "synchronous", |row| row.get(0))
+      .expect("query synchronous pragma");
+    assert_eq!(synchronous, 1, "expected PRAGMA synchronous = NORMAL (1)");
+  }
 }

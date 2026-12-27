@@ -5,40 +5,20 @@ pub mod comparison;
 mod matching;
 mod relationships;
 pub mod source;
-pub use declaration_change::DeclarationAlignment;
-pub use declaration_change::DeclarationBoundary;
-pub use declaration_change::DeclarationPartition;
-pub use display::ChunkLimits;
-pub use display::DisplayChunk;
-pub use display::DisplayHunk;
-pub use display::DisplayRow;
-pub use display::DisplaySource;
-pub use display::DisplayState;
-pub use display::RowCoordinates;
-pub use display::RowKind;
-pub use display::group_hunks;
-pub use display::visible_groups;
-pub use extraction::Extraction;
-pub use intraline::FallbackReason;
-pub use intraline::InlineRemoval;
-pub use intraline::IntralineResult;
-pub use intraline::LineComparison;
-pub use raw::LineAnchor;
-pub use raw::LineCounts;
-pub use raw::PatchError;
-pub use raw::RawDiff;
-pub use raw::RawHunk;
-pub use raw::RawHunkId;
-pub use raw::compute_counts;
-pub use semantic_view::DeclarationChange;
-pub use semantic_view::SourceComparison;
-pub use semantic_view::SourceDeclarationNode;
-pub use semantic_view::intersecting_edits;
-pub use structural::Change as StructuralChange;
-pub use structural::StructuralRow;
-pub use unified::write_file_header;
-pub use unified::write_unified;
-pub use visibility::DiffVisibility;
+pub use {
+  declaration_change::{DeclarationAlignment, DeclarationBoundary, DeclarationPartition},
+  display::{
+    ChunkLimits, DisplayChunk, DisplayHunk, DisplayRow, DisplaySource, DisplayState,
+    RowCoordinates, RowKind, group_hunks, visible_groups,
+  },
+  extraction::Extraction,
+  intraline::{FallbackReason, InlineRemoval, IntralineResult, LineComparison},
+  raw::{LineAnchor, LineCounts, PatchError, RawDiff, RawHunk, RawHunkId, compute_counts},
+  semantic_view::{DeclarationChange, SourceComparison, SourceDeclarationNode, intersecting_edits},
+  structural::{Change as StructuralChange, StructuralRow},
+  unified::{write_file_header, write_unified},
+  visibility::DiffVisibility,
+};
 pub mod cache;
 mod declaration_change;
 mod display;

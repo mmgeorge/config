@@ -1,9 +1,11 @@
-//! Apply provider events to the active exchange or to the session between turns.
+//! Apply provider events to the active exchange or to the session between
+//! turns.
 
-use crate::history::session::repository as session_history;
-use super::*;
-use crate::session::ExchangeChange;
-use forge_provider_api::TurnEvent;
+use {
+  super::*,
+  crate::{history::session::repository as session_history, session::ExchangeChange},
+  forge_provider_api::TurnEvent,
+};
 
 pub(super) mod accepted_input;
 pub(super) mod context_usage;
@@ -11,923 +13,940 @@ mod turn;
 mod turn_inputs;
 
 pub(super) struct ExchangeEventContext<'a> {
-    store: &'a mut HistoryStore,
-    submissions: &'a std::sync::Arc<crate::session::provider::submission::SubmissionStore>,
-    terminal_policy: crate::session::TerminalCompactionPolicy,
-    submission: Option<Arc<crate::session::provider::submission::Submission>>,
-    pending: &'a crate::history::pending_messages::PendingInputs,
-    pending_message_ids: &'a [String],
-    access_label: Option<&'a str>,
-    pending_checks: Vec<String>,
-    event_time_ms: i64,
-    activity_at: std::time::Instant,
+  store: &'a mut HistoryStore,
+  submissions: &'a std::sync::Arc<crate::session::provider::submission::SubmissionStore>,
+  terminal_policy: crate::session::TerminalCompactionPolicy,
+  submission: Option<Arc<crate::session::provider::submission::Submission>>,
+  pending: &'a crate::history::pending_messages::PendingInputs,
+  pending_message_ids: &'a [String],
+  access_label: Option<&'a str>,
+  pending_checks: Vec<String>,
+  event_time_ms: i64,
+  activity_at: std::time::Instant,
 }
 
 /// Apply a root event after the caller has matched its thread and exchange.
 pub(super) fn apply_provider_event(
-    session: &mut Session,
-    interaction: &mut ActiveExchange,
-    provider_event: HarnessEvent,
-    receipt: Option<&forge_provider_api::SubmissionId>,
-    pending_message_ids: &[String],
+  session: &mut Session,
+  interaction: &mut ActiveExchange,
+  provider_event: HarnessEvent,
+  receipt: Option<&forge_provider_api::SubmissionId>,
+  pending_message_ids: &[String],
 ) -> Result<Vec<SessionUpdate>> {
-    match &provider_event {
-        HarnessEvent::Native {
-            source,
-            scope,
-            event,
-        } => match event.as_ref() {
-            ProviderEvent::Provider {
-                event: forge_provider_api::ProviderConnectionEvent::Unavailable(_),
-            } => super::agent_events::apply_child_event(session, &provider_event),
-            ProviderEvent::Thread {
-                event: forge_provider_api::ThreadEvent::CompactionUpdated { .. },
-                thread_id,
-            } => {
-                if session.provider_runtime.provider.binding_source_status(
-                    &source.binding_id,
-                    &scope.thread(),
-                    Some(thread_id),
-                )? == crate::session::provider::NativeBindingStatus::RetiredKnown
-                {
-                    return Ok(Vec::new());
-                }
-                let patch = super::compaction_history::apply_running_compaction(session, interaction, provider_event)?;
-                Ok(patch
-                    .into_iter()
-                    .map(SessionUpdate::DocumentChanged)
-                    .collect())
-            }
-            ProviderEvent::Provider { .. } | ProviderEvent::Thread { .. } => Ok(apply_thread_update(session, &provider_event)?
-                .into_iter()
-                .collect()),
-            ProviderEvent::Turn { .. }
-            | ProviderEvent::Agent { .. }
-            | ProviderEvent::Item { .. } => apply_exchange_content(session,
-                interaction,
-                provider_event,
-                receipt,
-                pending_message_ids,
-            ),
-        },
-        HarnessEvent::Host { scope, event } => match event {
-            HostEvent::CapabilitiesNegotiated { .. } => Ok(apply_thread_update(session, &provider_event)?
-                .into_iter()
-                .collect()),
-            HostEvent::DirectoryAccessGranted(grant) => {
-                Ok(vec![apply_directory_access(session, &grant.grant)?])
-            }
-            HostEvent::PermissionApproval {
-                approval_source,
-                event,
-            } => update_approval(session, interaction, scope, *approval_source, event),
-            HostEvent::RetryUpdated {
-                thread_id,
-                turn_id,
-                event,
-            } => {
-                let Some(invocation) = scope.invocation() else {
-                    return Ok(Vec::new());
-                };
-                if !interaction.record().owns_scope(scope) {
-                    return Ok(Vec::new());
-                }
-                let address = forge_provider_api::TurnAddress {
-                    scope: invocation.clone(),
-                    thread_id: thread_id.clone(),
-                    turn_id: turn_id.clone(),
-                };
-                apply_provider_retry(session, interaction, &address, event)
-            }
-            HostEvent::Failure { .. } => {
-                apply_exchange_content(session, interaction, provider_event, None, &[])
-            }
-        },
-    }
+  match &provider_event {
+    HarnessEvent::Native {
+      source,
+      scope,
+      event,
+    } => match event.as_ref() {
+      ProviderEvent::Provider {
+        event: forge_provider_api::ProviderConnectionEvent::Unavailable(_),
+      } => super::agent_events::apply_child_event(session, &provider_event),
+      ProviderEvent::Thread {
+        event: forge_provider_api::ThreadEvent::CompactionUpdated { .. },
+        thread_id,
+      } => {
+        if session.provider_runtime.provider.binding_source_status(
+          &source.binding_id,
+          &scope.thread(),
+          Some(thread_id),
+        )? == crate::session::provider::NativeBindingStatus::RetiredKnown
+        {
+          return Ok(Vec::new());
+        }
+        let patch = super::compaction_history::apply_running_compaction(
+          session,
+          interaction,
+          provider_event,
+        )?;
+        Ok(
+          patch
+            .into_iter()
+            .map(SessionUpdate::DocumentChanged)
+            .collect(),
+        )
+      },
+      ProviderEvent::Provider { .. } | ProviderEvent::Thread { .. } => Ok(
+        apply_thread_update(session, &provider_event)?
+          .into_iter()
+          .collect(),
+      ),
+      ProviderEvent::Turn { .. } | ProviderEvent::Agent { .. } | ProviderEvent::Item { .. } => {
+        apply_exchange_content(session, interaction, provider_event, receipt, pending_message_ids)
+      },
+    },
+    HarnessEvent::Host { scope, event } => match event {
+      HostEvent::CapabilitiesNegotiated { .. } => Ok(
+        apply_thread_update(session, &provider_event)?
+          .into_iter()
+          .collect(),
+      ),
+      HostEvent::DirectoryAccessGranted(grant) => {
+        Ok(vec![apply_directory_access(session, &grant.grant)?])
+      },
+      HostEvent::PermissionApproval {
+        approval_source,
+        event,
+      } => update_approval(session, interaction, scope, *approval_source, event),
+      HostEvent::RetryUpdated {
+        thread_id,
+        turn_id,
+        event,
+      } => {
+        let Some(invocation) = scope.invocation()
+        else {
+          return Ok(Vec::new());
+        };
+        if !interaction.record().owns_scope(scope) {
+          return Ok(Vec::new());
+        }
+        let address = forge_provider_api::TurnAddress {
+          scope: invocation.clone(),
+          thread_id: thread_id.clone(),
+          turn_id: turn_id.clone(),
+        };
+        apply_provider_retry(session, interaction, &address, event)
+      },
+      HostEvent::Failure { .. } => {
+        apply_exchange_content(session, interaction, provider_event, None, &[])
+      },
+    },
+  }
 }
 
-/// Apply a turn or item event once and update the attached transcript under the same lock.
+/// Apply a turn or item event once and update the attached transcript under the
+/// same lock.
 pub(super) fn apply_exchange_content(
-    session: &mut Session,
-    active: &mut ActiveExchange,
-    provider_event: HarnessEvent,
-    receipt: Option<&forge_provider_api::SubmissionId>,
-    pending_message_ids: &[String],
+  session: &mut Session,
+  active: &mut ActiveExchange,
+  provider_event: HarnessEvent,
+  receipt: Option<&forge_provider_api::SubmissionId>,
+  pending_message_ids: &[String],
 ) -> Result<Vec<SessionUpdate>> {
-    let interaction = active.record();
-    // The provider may retry before the first answer establishes native turn start.
-    if let HarnessEvent::Native { scope, event, .. } = &provider_event
-        && let ProviderEvent::Turn {
-            event: TurnEvent::Status(message),
-            ..
-        } = event.as_ref()
-        && let Some(invocation) = scope.invocation()
-        && invocation.exchange_id.as_str() == interaction.id
-        && !interaction.has_invocation(invocation)
-    {
-        return Ok(vec![SessionUpdate::TurnStatus {
-            message: message.clone(),
-        }]);
+  let interaction = active.record();
+  // The provider may retry before the first answer establishes native turn
+  // start.
+  if let HarnessEvent::Native { scope, event, .. } = &provider_event
+    && let ProviderEvent::Turn {
+      event: TurnEvent::Status(message),
+      ..
+    } = event.as_ref()
+    && let Some(invocation) = scope.invocation()
+    && invocation.exchange_id.as_str() == interaction.id
+    && !interaction.has_invocation(invocation)
+  {
+    return Ok(vec![SessionUpdate::TurnStatus {
+      message: message.clone(),
+    }]);
+  }
+  let turn = provider_event.turn();
+  if let Some(address) = &turn
+    && !interaction.has_turn(address)
+  {
+    let is_starting_root_turn = address.scope.exchange_id.as_str() == interaction.id
+      && matches!(
+          &provider_event,
+          HarnessEvent::Native { event, .. }
+              if matches!(
+                  event.as_ref(),
+                  ProviderEvent::Turn {
+                      event: forge_provider_api::TurnEvent::Started(_),
+                      ..
+                  }
+              )
+      );
+    if !is_starting_root_turn {
+      tracing::debug!(
+          session_id = %session.info.id,
+          exchange_id = %address.scope.exchange_id.as_str(),
+          turn_id = %address.scope.turn_id.as_str(),
+          "dropping late native event outside active root turn"
+      );
+      return Ok(Vec::new());
     }
-    let turn = provider_event.turn();
-    if let Some(address) = &turn
-        && !interaction.has_turn(address)
-    {
-        let is_starting_root_turn = address.scope.exchange_id.as_str() == interaction.id
-            && matches!(
-                &provider_event,
-                HarnessEvent::Native { event, .. }
-                    if matches!(
-                        event.as_ref(),
-                        ProviderEvent::Turn {
-                            event: forge_provider_api::TurnEvent::Started(_),
-                            ..
-                        }
-                    )
-            );
-        if !is_starting_root_turn {
-            tracing::debug!(
-                session_id = %session.info.id,
-                exchange_id = %address.scope.exchange_id.as_str(),
-                turn_id = %address.scope.turn_id.as_str(),
-                "dropping late native event outside active root turn"
-            );
-            return Ok(Vec::new());
-        }
-    }
-    let previous_source_count = interaction.source_node_count();
-    let timeline_lock = Arc::clone(&session.view.timeline);
-    let context = exchange_event_context(session,
-        interaction,
-        &provider_event,
-        receipt,
-        pending_message_ids,
-        active.access_label,
-    )?;
-    let mut timeline = SessionTimeline::lock(&timeline_lock)?;
-    let change = match turn.as_ref() {
-        Some(turn) => active.update(&mut timeline, |record| {
-            context.apply(record, turn, &provider_event)
-        })?,
-        None => ExchangeChange::Unchanged,
-    };
-    super::edits::record_edit(session, active.record(), &change);
-    let update = update_turn_status(active, &provider_event)
-        .or_else(|| SessionUpdate::from_provider_event(&provider_event));
-    if matches!(change, ExchangeChange::Unchanged) {
-        return Ok(update.into_iter().collect());
-    }
-    if active.can_restore_prompt
-        && matches!(&provider_event, HarnessEvent::Native { event, .. }
+  }
+  let previous_source_count = interaction.source_node_count();
+  let timeline_lock = Arc::clone(&session.view.timeline);
+  let context = exchange_event_context(
+    session,
+    interaction,
+    &provider_event,
+    receipt,
+    pending_message_ids,
+    active.access_label,
+  )?;
+  let mut timeline = SessionTimeline::lock(&timeline_lock)?;
+  let change = match turn.as_ref() {
+    Some(turn) => {
+      active.update(&mut timeline, |record| context.apply(record, turn, &provider_event))?
+    },
+    None => ExchangeChange::Unchanged,
+  };
+  super::edits::record_edit(session, active.record(), &change);
+  let update = update_turn_status(active, &provider_event)
+    .or_else(|| SessionUpdate::from_provider_event(&provider_event));
+  if matches!(change, ExchangeChange::Unchanged) {
+    return Ok(update.into_iter().collect());
+  }
+  if active.can_restore_prompt
+    && matches!(&provider_event, HarnessEvent::Native { event, .. }
             if matches!(event.as_ref(), ProviderEvent::Item { .. }))
-    {
-        // Only a user message from this turn accounts for its input.
-        active.can_restore_prompt = match &change {
-            ExchangeChange::Message(message) => {
-                message.message(active.record()).is_some_and(|message| {
-                    message.kind() == forge_exchange::turn::MessageKind::User
-                })
-            }
-            ExchangeChange::Tool(_) => false,
-            _ => true,
-        };
-    }
-    let interaction = active.record();
-    // An editor that opens between a tool append and its patch would see the bytes twice.
-    let streaming = match &change {
-        ExchangeChange::Message(message) => !message.inputs_changed(),
-        ExchangeChange::Tool(_) | ExchangeChange::Usage { .. } => true,
-        _ => false,
+  {
+    // Only a user message from this turn accounts for its input.
+    active.can_restore_prompt = match &change {
+      ExchangeChange::Message(message) => message
+        .message(active.record())
+        .is_some_and(|message| message.kind() == forge_exchange::turn::MessageKind::User),
+      ExchangeChange::Tool(_) => false,
+      _ => true,
     };
-    if streaming {
-        let patch = timeline.update(interaction, change, None)?;
-        drop(timeline);
-        return content_updates(session, active, patch, update);
-    }
+  }
+  let interaction = active.record();
+  // An editor that opens between a tool append and its patch would see the
+  // bytes twice.
+  let streaming = match &change {
+    ExchangeChange::Message(message) => !message.inputs_changed(),
+    ExchangeChange::Tool(_) | ExchangeChange::Usage { .. } => true,
+    _ => false,
+  };
+  if streaming {
+    let patch = timeline.update(interaction, change, None)?;
     drop(timeline);
+    return content_updates(session, active, patch, update);
+  }
+  drop(timeline);
 
-    if matches!(change, ExchangeChange::Started { .. }) {
-        session.context_growth
-            .start_exchange_turn(&interaction.id, &interaction.turn);
+  if matches!(change, ExchangeChange::Started { .. }) {
+    session
+      .context_growth
+      .start_exchange_turn(&interaction.id, &interaction.turn);
+  }
+  let runtime_update = update_turn_model(session, interaction, &provider_event)?;
+  let refresh = matches!(change, ExchangeChange::Started {
+    resumed_steering: true
+  }) || matches!(change, ExchangeChange::Terminal(_))
+    && interaction.source_node_count() != previous_source_count;
+  let patch = if refresh {
+    Some(super::exchange::timeline_updates::refresh_live_exchange(session, active)?)
+  }
+  else {
+    let phase = if matches!(change, ExchangeChange::Metadata(_)) {
+      None
     }
-    let runtime_update = update_turn_model(session, interaction, &provider_event)?;
-    let refresh = matches!(
-        change,
-        ExchangeChange::Started {
-            resumed_steering: true
-        }
-    ) || matches!(change, ExchangeChange::Terminal(_))
-        && interaction.source_node_count() != previous_source_count;
-    let patch = if refresh {
-        Some(super::exchange::timeline_updates::refresh_live_exchange(session, active)?)
-    } else {
-        let phase = if matches!(change, ExchangeChange::Metadata(_)) {
-            None
-        } else {
-            Some(session.view.exchange_status(Some(interaction))?)
-        };
-        SessionTimeline::lock(&timeline_lock)?.update(interaction, change, phase.as_ref())?
+    else {
+      Some(session.view.exchange_status(Some(interaction))?)
     };
-    let mut updates = content_updates(session, active, patch, update)?;
-    if let Some(update) = runtime_update {
-        updates.insert(0, update);
-    }
-    Ok(updates)
+    SessionTimeline::lock(&timeline_lock)?.update(interaction, change, phase.as_ref())?
+  };
+  let mut updates = content_updates(session, active, patch, update)?;
+  if let Some(update) = runtime_update {
+    updates.insert(0, update);
+  }
+  Ok(updates)
 }
 
 fn update_turn_model(
-    session: &mut Session,
-    interaction: &Exchange,
-    provider_event: &HarnessEvent,
+  session: &mut Session,
+  interaction: &Exchange,
+  provider_event: &HarnessEvent,
 ) -> Result<Option<SessionUpdate>> {
-    let HarnessEvent::Native { scope, event, .. } = provider_event else {
-        return Ok(None);
-    };
-    let ProviderEvent::Turn {
-        thread_id,
-        turn_id,
-        event: TurnEvent::Started(_) | TurnEvent::ModelResolved(_),
-    } = event.as_ref()
-    else {
-        return Ok(None);
-    };
-    let Some(turn) = interaction.turn.last().filter(|turn| {
-        scope.thread().is_root()
-            && &turn.provider().thread_id == thread_id
-            && &turn.provider().turn_id == turn_id
-    }) else {
-        return Ok(None);
-    };
-    // A started turn can report its model later. Keep the last confirmation until then.
-    let model = turn
-        .resolved_model()
-        .map(|model| model.model_id.as_str().to_owned())
-        .or_else(|| session.info.resolved_model.clone());
-    session.retain_resolved_model(model.clone())?;
-    Ok(Some(SessionUpdate::Runtime {
-        session_id: session.info.id.clone(),
-        runtime: crate::session::provider::ProviderRuntimeInfo {
-            provider: session.info.provider.clone(),
-            model,
-        },
-    }))
+  let HarnessEvent::Native { scope, event, .. } = provider_event
+  else {
+    return Ok(None);
+  };
+  let ProviderEvent::Turn {
+    thread_id,
+    turn_id,
+    event: TurnEvent::Started(_) | TurnEvent::ModelResolved(_),
+  } = event.as_ref()
+  else {
+    return Ok(None);
+  };
+  let Some(turn) = interaction.turn.last().filter(|turn| {
+    scope.thread().is_root()
+      && &turn.provider().thread_id == thread_id
+      && &turn.provider().turn_id == turn_id
+  })
+  else {
+    return Ok(None);
+  };
+  // A started turn can report its model later. Keep the last confirmation until
+  // then.
+  let model = turn
+    .resolved_model()
+    .map(|model| model.model_id.as_str().to_owned())
+    .or_else(|| session.info.resolved_model.clone());
+  session.retain_resolved_model(model.clone())?;
+  Ok(Some(SessionUpdate::Runtime {
+    session_id: session.info.id.clone(),
+    runtime: crate::session::provider::ProviderRuntimeInfo {
+      provider: session.info.provider.clone(),
+      model,
+    },
+  }))
 }
 
 /// Send status before the transcript wake.
 pub(super) fn content_updates(
-    session: &Session,
-    active: &mut ActiveExchange,
-    patch: Option<TimelineChange>,
-    update: Option<SessionUpdate>,
+  session: &Session,
+  active: &mut ActiveExchange,
+  patch: Option<TimelineChange>,
+  update: Option<SessionUpdate>,
 ) -> Result<Vec<SessionUpdate>> {
-    let timeline = match patch {
-        Some(patch) => patch,
-        None => super::exchange::timeline_updates::update_shared_exchange(session, active.shared_mut())?,
-    };
-    let mut updates = Vec::new();
-    updates.extend(update);
-    if !timeline.is_empty() {
-        updates.push(SessionUpdate::DocumentChanged(timeline));
-    }
-    Ok(updates)
+  let timeline = match patch {
+    Some(patch) => patch,
+    None => {
+      super::exchange::timeline_updates::update_shared_exchange(session, active.shared_mut())?
+    },
+  };
+  let mut updates = Vec::new();
+  updates.extend(update);
+  if !timeline.is_empty() {
+    updates.push(SessionUpdate::DocumentChanged(timeline));
+  }
+  Ok(updates)
 }
 
-/// Snapshot work owed to this parent before its prose can enter the answer slot.
+/// Snapshot work owed to this parent before its prose can enter the answer
+/// slot.
 fn pending_response_checks(
-    session: &Session,
-    exchange: &Exchange,
-    event: &ProviderEvent,
+  session: &Session,
+  exchange: &Exchange,
+  event: &ProviderEvent,
 ) -> Result<Vec<String>> {
-    use forge_provider_api::{
-        AgentMessageRole, ItemEvent, ItemStart, MessageClassification, MessageItemEvent,
-    };
-    if !matches!(
-        event,
-        ProviderEvent::Item {
-            event: ItemEvent::Started(ItemStart::AgentMessage(_))
-                | ItemEvent::Message {
-                    event: MessageItemEvent::Classified(MessageClassification::Known(
-                        AgentMessageRole::Response
-                    ))
-                },
-            ..
-        }
-    ) {
-        return Ok(Vec::new());
-    }
-    session.view.check_runner.pending_exchange_checks(exchange)
+  use forge_provider_api::{
+    AgentMessageRole, ItemEvent, ItemStart, MessageClassification, MessageItemEvent,
+  };
+  if !matches!(event, ProviderEvent::Item {
+    event: ItemEvent::Started(ItemStart::AgentMessage(_))
+      | ItemEvent::Message {
+        event: MessageItemEvent::Classified(MessageClassification::Known(
+          AgentMessageRole::Response
+        ))
+      },
+    ..
+  }) {
+    return Ok(Vec::new());
+  }
+  session.view.check_runner.pending_exchange_checks(exchange)
 }
 
-/// Resolve pending checks and the original submission before locking the timeline.
+/// Resolve pending checks and the original submission before locking the
+/// timeline.
 pub(super) fn exchange_event_context<'a>(
-    session: &'a mut Session,
-    exchange: &Exchange,
-    provider_event: &HarnessEvent,
-    receipt: Option<&forge_provider_api::SubmissionId>,
-    pending_message_ids: &'a [String],
-    access_label: Option<&'a str>,
+  session: &'a mut Session,
+  exchange: &Exchange,
+  provider_event: &HarnessEvent,
+  receipt: Option<&forge_provider_api::SubmissionId>,
+  pending_message_ids: &'a [String],
+  access_label: Option<&'a str>,
 ) -> Result<ExchangeEventContext<'a>> {
-    let pending_checks = match provider_event {
-        HarnessEvent::Native { event, .. } => pending_response_checks(session, exchange, event)?,
-        HarnessEvent::Host { .. } => Vec::new(),
-    };
-    let submission = if matches!(provider_event, HarnessEvent::Native { event, .. }
+  let pending_checks = match provider_event {
+    HarnessEvent::Native { event, .. } => pending_response_checks(session, exchange, event)?,
+    HarnessEvent::Host { .. } => Vec::new(),
+  };
+  let submission = if matches!(provider_event, HarnessEvent::Native { event, .. }
         if matches!(event.as_ref(), ProviderEvent::Turn { event: TurnEvent::Started(_), .. }))
-    {
-        receipt
-            .map(|id| session.submission_store.submission(id.as_str()))
-            .transpose()?
-    } else {
-        None
-    };
-    Ok(ExchangeEventContext {
-        terminal_policy: terminal_policy(session, provider_event),
-        store: &mut session.store,
-        submissions: &session.submission_store,
-        submission,
-        pending: &session.view.input.pending,
-        pending_message_ids,
-        access_label,
-        pending_checks,
-        event_time_ms: session.clock.now_ms(),
-        activity_at: std::time::Instant::now(),
-    })
+  {
+    receipt
+      .map(|id| session.submission_store.submission(id.as_str()))
+      .transpose()?
+  }
+  else {
+    None
+  };
+  Ok(ExchangeEventContext {
+    terminal_policy: terminal_policy(session, provider_event),
+    store: &mut session.store,
+    submissions: &session.submission_store,
+    submission,
+    pending: &session.view.input.pending,
+    pending_message_ids,
+    access_label,
+    pending_checks,
+    event_time_ms: session.clock.now_ms(),
+    activity_at: std::time::Instant::now(),
+  })
 }
 
 fn terminal_policy(
-    session: &Session,
-    provider_event: &HarnessEvent,
+  session: &Session,
+  provider_event: &HarnessEvent,
 ) -> crate::session::TerminalCompactionPolicy {
-    if session.capability.compaction.background {
-        crate::session::TerminalCompactionPolicy::Preserve
-    } else {
-        crate::session::TerminalCompactionPolicy::UnconfirmThread {
-            failed_at_ms: provider_event.event_time_ms(session.clock.now_ms()),
-        }
+  if session.capability.compaction.background {
+    crate::session::TerminalCompactionPolicy::Preserve
+  }
+  else {
+    crate::session::TerminalCompactionPolicy::UnconfirmThread {
+      failed_at_ms: provider_event.event_time_ms(session.clock.now_ms()),
     }
+  }
 }
 
 impl ExchangeEventContext<'_> {
-    /// Apply an provider_event to the exchange owning its invocation.
-    pub(in crate::session) fn apply(
-        self,
-        record: &mut Exchange,
-        address: &forge_provider_api::TurnAddress,
-        provider_event: &HarnessEvent,
-    ) -> Result<ExchangeChange> {
-        let turn_running = record
-            .turn_by_address(address)
-            .is_some_and(|turn| turn.state() == forge_exchange::turn::TurnState::Running);
-        let mut target = record.edit(&address.scope)?;
-        let now = self.event_time_ms;
-        let activity = self.activity_at;
-        let pending = self.pending;
-        let event = match provider_event {
-            HarnessEvent::Host { .. } => return Ok(ExchangeChange::Unchanged),
-            HarnessEvent::Native { event, .. } => event.as_ref(),
-        };
-        let change = match event {
-            ProviderEvent::Item { event, item_id, .. } => {
-                if crate::session::tool_event(event) {
-                    target.apply_tool(
-                        &forge_exchange::turn::ToolAddress {
-                            turn: address.clone(),
-                            item_id: item_id.clone(),
-                        },
-                        event,
-                        now,
-                    )?
-                } else {
-                    // A late or repeated echo for a finished turn changes nothing.
-                    if turn_running {
-                        turn_inputs::check_echo_owner(self.submissions, address, event)?;
-                    }
-                    let change =
-                        target.apply_message(address, item_id, event, now, self.pending_checks)?;
-                    if let ExchangeChange::Message(edit) = &change {
-                        turn_inputs::confirm_message_input(
-                            self.store,
-                            record,
-                            edit,
-                            pending,
-                            self.submissions,
-                        )?;
-                    }
-                    change
-                }
-            }
-            ProviderEvent::Turn { event, .. } => turn::apply(&mut target, self, address, event)?,
-            ProviderEvent::Agent {
-                agent_id,
-                event: forge_provider_api::agent::AgentEvent::Interaction(interaction),
-            } => return Ok(target.apply_agent_interaction(address, agent_id, interaction, now)?),
-            ProviderEvent::Provider { .. }
-            | ProviderEvent::Thread { .. }
-            | ProviderEvent::Agent { .. } => {
-                return Ok(ExchangeChange::Unchanged);
-            }
-        };
-        if let ExchangeChange::Tool(edit) = &change {
-            confirm_tool_inputs(pending, record, edit);
+  /// Apply an provider_event to the exchange owning its invocation.
+  pub(in crate::session) fn apply(
+    self,
+    record: &mut Exchange,
+    address: &forge_provider_api::TurnAddress,
+    provider_event: &HarnessEvent,
+  ) -> Result<ExchangeChange> {
+    let turn_running = record
+      .turn_by_address(address)
+      .is_some_and(|turn| turn.state() == forge_exchange::turn::TurnState::Running);
+    let mut target = record.edit(&address.scope)?;
+    let now = self.event_time_ms;
+    let activity = self.activity_at;
+    let pending = self.pending;
+    let event = match provider_event {
+      HarnessEvent::Host { .. } => return Ok(ExchangeChange::Unchanged),
+      HarnessEvent::Native { event, .. } => event.as_ref(),
+    };
+    let change = match event {
+      ProviderEvent::Item { event, item_id, .. } => {
+        if crate::session::tool_event(event) {
+          target.apply_tool(
+            &forge_exchange::turn::ToolAddress {
+              turn: address.clone(),
+              item_id: item_id.clone(),
+            },
+            event,
+            now,
+          )?
         }
-        if !matches!(
-            change,
-            ExchangeChange::Unchanged | ExchangeChange::Terminal(_)
-        ) {
-            record.record_model_activity(address, event, activity);
+        else {
+          // A late or repeated echo for a finished turn changes nothing.
+          if turn_running {
+            turn_inputs::check_echo_owner(self.submissions, address, event)?;
+          }
+          let change = target.apply_message(address, item_id, event, now, self.pending_checks)?;
+          if let ExchangeChange::Message(edit) = &change {
+            turn_inputs::confirm_message_input(
+              self.store,
+              record,
+              edit,
+              pending,
+              self.submissions,
+            )?;
+          }
+          change
         }
-        Ok(change)
+      },
+      ProviderEvent::Turn { event, .. } => turn::apply(&mut target, self, address, event)?,
+      ProviderEvent::Agent {
+        agent_id,
+        event: forge_provider_api::agent::AgentEvent::Interaction(interaction),
+      } => return Ok(target.apply_agent_interaction(address, agent_id, interaction, now)?),
+      ProviderEvent::Provider { .. }
+      | ProviderEvent::Thread { .. }
+      | ProviderEvent::Agent { .. } => {
+        return Ok(ExchangeChange::Unchanged);
+      },
+    };
+    if let ExchangeChange::Tool(edit) = &change {
+      confirm_tool_inputs(pending, record, edit);
     }
+    if !matches!(change, ExchangeChange::Unchanged | ExchangeChange::Terminal(_)) {
+      record.record_model_activity(address, event, activity);
+    }
+    Ok(change)
+  }
 }
 
 fn confirm_tool_inputs(
-    pending_messages: &crate::history::pending_messages::PendingInputs,
-    exchange: &Exchange,
-    edit: &crate::session::ToolEdit,
+  pending_messages: &crate::history::pending_messages::PendingInputs,
+  exchange: &Exchange,
+  edit: &crate::session::ToolEdit,
 ) {
-    let crate::session::ToolEdit::Lifecycle(update) = edit else {
-        return;
-    };
-    if let Some((_, _, execution)) = exchange.tool_history_record(&update.call)
-        && matches!(
-            execution.outcome.as_ref(),
-            Some(forge_provider_api::ToolOutcome::Succeeded)
-        )
-    {
-        pending_messages.confirm_tool(
-            update.call.turn.scope.turn_id.as_str(),
-            update.call.item_id.as_str(),
-        );
-    }
+  let crate::session::ToolEdit::Lifecycle(update) = edit
+  else {
+    return;
+  };
+  if let Some((_, _, execution)) = exchange.tool_history_record(&update.call)
+    && matches!(execution.outcome.as_ref(), Some(forge_provider_api::ToolOutcome::Succeeded))
+  {
+    pending_messages
+      .confirm_tool(update.call.turn.scope.turn_id.as_str(), update.call.item_id.as_str());
+  }
 }
 
-/// Apply provider metadata identically during and between turns. Only the active binding
-/// can change capabilities. A known retired thread cannot replace the resume ID.
+/// Apply provider metadata identically during and between turns. Only the
+/// active binding can change capabilities. A known retired thread cannot
+/// replace the resume ID.
 fn apply_thread_update(
-    session: &mut Session,
-    provider_event: &HarnessEvent,
+  session: &mut Session,
+  provider_event: &HarnessEvent,
 ) -> Result<Option<SessionUpdate>> {
-    use crate::session::provider::NativeBindingStatus;
-    use forge_provider_api::{ProviderConnectionEvent, ThreadEvent};
+  use {
+    crate::session::provider::NativeBindingStatus,
+    forge_provider_api::{ProviderConnectionEvent, ThreadEvent},
+  };
 
-    match provider_event {
-        HarnessEvent::Host {
-            scope,
-            event:
-                HostEvent::CapabilitiesNegotiated {
-                    binding_id,
-                    manifest,
-                    history,
-                },
-        } => {
-            apply_negotiated_capabilities(session, scope, binding_id, manifest, history.as_ref())?;
-            return Ok(None);
-        }
-        HarnessEvent::Native {
-            source,
-            scope,
-            event,
-        } => match event.as_ref() {
-            ProviderEvent::Provider {
-                event: ProviderConnectionEvent::CapabilitiesChanged(manifest),
-            } => {
-                let status = session.provider_runtime.provider.binding_source_status(
-                    &source.binding_id,
-                    &scope.thread(),
-                    None,
-                )?;
-                if status == NativeBindingStatus::Active {
-                    apply_effective_capabilities(session, manifest.clone())?;
-                }
-                return Ok(None);
-            }
-            ProviderEvent::Thread {
-                thread_id,
-                event: ThreadEvent::IdentityResolved(id),
-            } => {
-                let thread = scope.thread();
-                let status = session.provider_runtime.provider.binding_source_status(
-                    &source.binding_id,
-                    &thread,
-                    Some(thread_id),
-                )?;
-                if status != NativeBindingStatus::RetiredKnown {
-                    super::provider_settings::retain_session_identity(session, &thread, id)?;
-                }
-                return Ok(None);
-            }
-            ProviderEvent::Thread {
-                thread_id,
-                event: ThreadEvent::ContextUsage(usage),
-            } => {
-                let (update, _) = context_usage::apply_context_report(
-                    session,
-                    &source.binding_id,
-                    scope,
-                    None,
-                    thread_id,
-                    usage,
-                )?;
-                return Ok(update);
-            }
-            _ => {}
+  match provider_event {
+    HarnessEvent::Host {
+      scope,
+      event:
+        HostEvent::CapabilitiesNegotiated {
+          binding_id,
+          manifest,
+          history,
         },
-        HarnessEvent::Host { .. } => {}
-    }
-    Ok(SessionUpdate::from_provider_event(provider_event))
+    } => {
+      apply_negotiated_capabilities(session, scope, binding_id, manifest, history.as_ref())?;
+      return Ok(None);
+    },
+    HarnessEvent::Native {
+      source,
+      scope,
+      event,
+    } => match event.as_ref() {
+      ProviderEvent::Provider {
+        event: ProviderConnectionEvent::CapabilitiesChanged(manifest),
+      } => {
+        let status = session.provider_runtime.provider.binding_source_status(
+          &source.binding_id,
+          &scope.thread(),
+          None,
+        )?;
+        if status == NativeBindingStatus::Active {
+          apply_effective_capabilities(session, manifest.clone())?;
+        }
+        return Ok(None);
+      },
+      ProviderEvent::Thread {
+        thread_id,
+        event: ThreadEvent::IdentityResolved(id),
+      } => {
+        let thread = scope.thread();
+        let status = session.provider_runtime.provider.binding_source_status(
+          &source.binding_id,
+          &thread,
+          Some(thread_id),
+        )?;
+        if status != NativeBindingStatus::RetiredKnown {
+          super::provider_settings::retain_session_identity(session, &thread, id)?;
+        }
+        return Ok(None);
+      },
+      ProviderEvent::Thread {
+        thread_id,
+        event: ThreadEvent::ContextUsage(usage),
+      } => {
+        let (update, _) = context_usage::apply_context_report(
+          session,
+          &source.binding_id,
+          scope,
+          None,
+          thread_id,
+          usage,
+        )?;
+        return Ok(update);
+      },
+      _ => {},
+    },
+    HarnessEvent::Host { .. } => {},
+  }
+  Ok(SessionUpdate::from_provider_event(provider_event))
 }
 
 /// Save one newly granted directory and publish the updated permissions.
 fn apply_directory_access(
-    session: &mut Session,
-    grant: &crate::session::approvals::directory::DirectoryGrant,
+  session: &mut Session,
+  grant: &crate::session::approvals::directory::DirectoryGrant,
 ) -> Result<SessionUpdate> {
-    use crate::session::approvals::directory::DirectoryOperation;
-    let directories = match grant.operation {
-        DirectoryOperation::Read => &mut session.info.access.readable_directory,
-        DirectoryOperation::Write => &mut session.info.access.writable_directory,
-    };
-    if !directories.contains(&grant.path) {
-        directories.push(grant.path.clone());
-    }
-    session.save_session()?;
-    Ok(SessionUpdate::SessionChanged {
-        snapshot: Box::new(session.snapshot()?),
-    })
+  use crate::session::approvals::directory::DirectoryOperation;
+  let directories = match grant.operation {
+    DirectoryOperation::Read => &mut session.info.access.readable_directory,
+    DirectoryOperation::Write => &mut session.info.access.writable_directory,
+  };
+  if !directories.contains(&grant.path) {
+    directories.push(grant.path.clone());
+  }
+  session.save_session()?;
+  Ok(SessionUpdate::SessionChanged {
+    snapshot: Box::new(session.snapshot()?),
+  })
 }
 
 /// Discard negotiated capabilities after the previous provider thread closes.
 pub(super) fn clear_effective_capabilities(session: &mut Session) -> Result<()> {
-    let capability = session
-        .provider_runtime
-        .provider
-        .descriptor()
-        .capability
-        .clone();
-    let mut published =
-        session.view.metadata.write().map_err(|_| {
-            crate::HarnessError::Poisoned("provider_event metadata lock poisoned")
-        })?;
-    published.capability = capability.clone();
-    published.manifest = None;
-    session.capability = capability;
-    session.latest_manifest = None;
-    Ok(())
+  let capability = session
+    .provider_runtime
+    .provider
+    .descriptor()
+    .capability
+    .clone();
+  let mut published = session
+    .view
+    .metadata
+    .write()
+    .map_err(|_| crate::HarnessError::Poisoned("provider_event metadata lock poisoned"))?;
+  published.capability = capability.clone();
+  published.manifest = None;
+  session.capability = capability;
+  session.latest_manifest = None;
+  Ok(())
 }
 
-/// Apply capabilities only for the current root thread. A child or a previous binding
-/// must never change saved fork or compaction support.
+/// Apply capabilities only for the current root thread. A child or a previous
+/// binding must never change saved fork or compaction support.
 fn apply_negotiated_capabilities(
-    session: &mut Session,
-    scope: &forge_provider_api::EventScope,
-    binding_id: &forge_provider_api::BindingId,
-    manifest: &forge_provider_api::CapabilityManifest,
-    history: Option<&forge_provider_api::ProviderSessionId>,
+  session: &mut Session,
+  scope: &forge_provider_api::EventScope,
+  binding_id: &forge_provider_api::BindingId,
+  manifest: &forge_provider_api::CapabilityManifest,
+  history: Option<&forge_provider_api::ProviderSessionId>,
 ) -> Result<()> {
-    let thread = scope.thread();
-    if thread == crate::session::provider::ThreadIdentity::root(&session.info.id)
-        && session
-            .provider_runtime
-            .provider
-            .binding_source_status(binding_id, &thread, None)?
-            == crate::session::provider::NativeBindingStatus::Active
+  let thread = scope.thread();
+  if thread == crate::session::provider::ThreadIdentity::root(&session.info.id)
+    && session
+      .provider_runtime
+      .provider
+      .binding_source_status(binding_id, &thread, None)?
+      == crate::session::provider::NativeBindingStatus::Active
+  {
+    apply_effective_capabilities(session, manifest.clone())?;
+    session.name.update_provider_thread(
+      &session.info.id,
+      Some((&session.provider_runtime.provider, binding_id)),
+    );
+    // Some providers report their native resume ID only when the thread opens.
+    if let Some(history) = history
+      && session.info.provider_session_id.as_deref() != Some(history.as_str())
     {
-        apply_effective_capabilities(session, manifest.clone())?;
-        session.name.update_provider_thread(
-            &session.info.id,
-            Some((&session.provider_runtime.provider, binding_id)),
-        );
-        // Some providers report their native resume ID only when the thread opens.
-        if let Some(history) = history
-            && session.info.provider_session_id.as_deref() != Some(history.as_str())
-        {
-            super::provider_settings::retain_session_identity(session, &thread, history)?;
-        }
+      super::provider_settings::retain_session_identity(session, &thread, history)?;
     }
-    Ok(())
+  }
+  Ok(())
 }
 
 /// Apply a new manifest before the next input or settings change.
 fn apply_effective_capabilities(
-    session: &mut Session,
-    manifest: forge_provider_api::CapabilityManifest,
+  session: &mut Session,
+  manifest: forge_provider_api::CapabilityManifest,
 ) -> Result<()> {
-    use forge_provider_api::capability::{CapabilityId, Support};
-    crate::error::ensure!(
-        manifest.provider == session.provider_runtime.provider.descriptor().kind,
-        "capability snapshot crosses provider ownership"
-    );
-    if session
-        .latest_manifest
-        .as_ref()
-        .is_some_and(|current| current.effective_revision > manifest.effective_revision)
-    {
-        return Ok(());
-    }
-    let supports = |id| {
-        manifest.capability.iter().any(|capability| {
-            capability.id == id
-                && matches!(
-                    capability.support,
-                    Support::Supported | Support::Limited { .. }
-                )
-        })
-    };
-    let mut capability = session.capability.clone();
-    capability.native_fork = supports(CapabilityId::NativeFork);
-    capability.live_fork = supports(CapabilityId::LiveFork);
-    capability.native_compact = supports(CapabilityId::NativeCompact);
-    capability.native_steer = supports(CapabilityId::NativeSteer);
-    capability.native_thread_rewind = supports(CapabilityId::NativeThreadRewind);
-    capability.model_selection = supports(CapabilityId::ModelSelection);
-    capability.effort_selection = supports(CapabilityId::EffortSelection);
-    capability.fast_mode = supports(CapabilityId::FastMode);
-    capability.ultrafast_mode = supports(CapabilityId::UltrafastMode);
-    capability.os_sandbox = supports(CapabilityId::OsSandbox);
-    capability.background_terminals = supports(CapabilityId::BackgroundTerminals);
-    capability.permission_control = supports(CapabilityId::PermissionCallbacks);
-    capability.compaction.lifecycle = supports(CapabilityId::CompactionLifecycle);
-    capability.compaction.background = supports(CapabilityId::BackgroundCompaction);
-    capability.compaction.summary = supports(CapabilityId::CompactionSummary);
-    capability.compaction.metrics = supports(CapabilityId::CompactionMetrics);
-    capability.catalog.skill = supports(CapabilityId::SkillCatalog);
-    capability.catalog.mcp = supports(CapabilityId::McpCatalog);
-    let native_flags_changed = session.info.native_fork != capability.native_fork
-        || session.info.native_compact != capability.native_compact;
-    let committed = (native_flags_changed && !session.is_provisional())
-        .then(|| {
-            session_history::save_session_native_capabilities(
-                &session.store,
-                &session.info.id,
-                &session.client_id,
-                &capability,
-                session.clock.now_ms(),
-            )
-        })
-        .transpose()?;
-    let mut published =
-        session.view.metadata.write().map_err(|_| {
-            crate::HarnessError::Poisoned("provider_event metadata lock poisoned")
-        })?;
-    published.capability = capability.clone();
-    published.manifest = Some(manifest.clone());
-    if let Some((name, updated_at_ms)) = committed {
-        session.info.name = name;
-        session.info.updated_at_ms = updated_at_ms;
-    }
-    session.info.native_fork = capability.native_fork;
-    session.info.native_compact = capability.native_compact;
-    session.capability = capability;
-    session.latest_manifest = Some(manifest);
-    drop(published);
-    session.view.session_cache.changed.notify_one();
-    Ok(())
+  use forge_provider_api::capability::{CapabilityId, Support};
+  crate::error::ensure!(
+    manifest.provider == session.provider_runtime.provider.descriptor().kind,
+    "capability snapshot crosses provider ownership"
+  );
+  if session
+    .latest_manifest
+    .as_ref()
+    .is_some_and(|current| current.effective_revision > manifest.effective_revision)
+  {
+    return Ok(());
+  }
+  let supports = |id| {
+    manifest.capability.iter().any(|capability| {
+      capability.id == id
+        && matches!(capability.support, Support::Supported | Support::Limited { .. })
+    })
+  };
+  let mut capability = session.capability.clone();
+  capability.native_fork = supports(CapabilityId::NativeFork);
+  capability.live_fork = supports(CapabilityId::LiveFork);
+  capability.native_compact = supports(CapabilityId::NativeCompact);
+  capability.native_steer = supports(CapabilityId::NativeSteer);
+  capability.native_thread_rewind = supports(CapabilityId::NativeThreadRewind);
+  capability.model_selection = supports(CapabilityId::ModelSelection);
+  capability.effort_selection = supports(CapabilityId::EffortSelection);
+  capability.fast_mode = supports(CapabilityId::FastMode);
+  capability.ultrafast_mode = supports(CapabilityId::UltrafastMode);
+  capability.os_sandbox = supports(CapabilityId::OsSandbox);
+  capability.background_terminals = supports(CapabilityId::BackgroundTerminals);
+  capability.permission_control = supports(CapabilityId::PermissionCallbacks);
+  capability.compaction.lifecycle = supports(CapabilityId::CompactionLifecycle);
+  capability.compaction.background = supports(CapabilityId::BackgroundCompaction);
+  capability.compaction.summary = supports(CapabilityId::CompactionSummary);
+  capability.compaction.metrics = supports(CapabilityId::CompactionMetrics);
+  capability.catalog.skill = supports(CapabilityId::SkillCatalog);
+  capability.catalog.mcp = supports(CapabilityId::McpCatalog);
+  let native_flags_changed = session.info.native_fork != capability.native_fork
+    || session.info.native_compact != capability.native_compact;
+  let committed = (native_flags_changed && !session.is_provisional())
+    .then(|| {
+      session_history::save_session_native_capabilities(
+        &session.store,
+        &session.info.id,
+        &session.client_id,
+        &capability,
+        session.clock.now_ms(),
+      )
+    })
+    .transpose()?;
+  let mut published = session
+    .view
+    .metadata
+    .write()
+    .map_err(|_| crate::HarnessError::Poisoned("provider_event metadata lock poisoned"))?;
+  published.capability = capability.clone();
+  published.manifest = Some(manifest.clone());
+  if let Some((name, updated_at_ms)) = committed {
+    session.info.name = name;
+    session.info.updated_at_ms = updated_at_ms;
+  }
+  session.info.native_fork = capability.native_fork;
+  session.info.native_compact = capability.native_compact;
+  session.capability = capability;
+  session.latest_manifest = Some(manifest);
+  drop(published);
+  session.view.session_cache.changed.notify_one();
+  Ok(())
 }
 
 /// Update the retry schedule on the live record and refresh its status.
 fn apply_provider_retry(
-    session: &mut Session,
-    active: &mut ActiveExchange,
-    address: &forge_provider_api::TurnAddress,
-    event: &provider::RetryEvent,
+  session: &mut Session,
+  active: &mut ActiveExchange,
+  address: &forge_provider_api::TurnAddress,
+  event: &provider::RetryEvent,
 ) -> Result<Vec<SessionUpdate>> {
-    let changed = active.update(
-        &mut *SessionTimeline::lock(&session.view.timeline)?,
-        |exchange| {
-            if exchange.state() != ExchangeState::Running || !exchange.has_turn(address) {
-                return Ok(false);
-            }
-            let retry = match event {
-                provider::RetryEvent::Scheduled(retry) => Some(retry),
-                provider::RetryEvent::Cleared => None,
-            };
-            let elapsed = exchange.metrics.elapsed_ms;
-            exchange
-                .metrics
-                .record_elapsed(exchange.elapsed(session.clock.now_ms()));
-            let changed = exchange.provider_retry.as_ref() != retry;
-            if changed {
-                exchange.provider_retry = retry.cloned();
-            }
-            Ok(changed || elapsed != exchange.metrics.elapsed_ms)
-        },
-    )?;
-    if !changed {
-        return Ok(Vec::new());
-    }
-    let patch = super::exchange::timeline_updates::update_exchange_status(session, active.record())?;
-    Ok(vec![SessionUpdate::DocumentChanged(patch)])
+  let changed =
+    active.update(&mut *SessionTimeline::lock(&session.view.timeline)?, |exchange| {
+      if exchange.state() != ExchangeState::Running || !exchange.has_turn(address) {
+        return Ok(false);
+      }
+      let retry = match event {
+        provider::RetryEvent::Scheduled(retry) => Some(retry),
+        provider::RetryEvent::Cleared => None,
+      };
+      let elapsed = exchange.metrics.elapsed_ms;
+      exchange
+        .metrics
+        .record_elapsed(exchange.elapsed(session.clock.now_ms()));
+      let changed = exchange.provider_retry.as_ref() != retry;
+      if changed {
+        exchange.provider_retry = retry.cloned();
+      }
+      Ok(changed || elapsed != exchange.metrics.elapsed_ms)
+    })?;
+  if !changed {
+    return Ok(Vec::new());
+  }
+  let patch = super::exchange::timeline_updates::update_exchange_status(session, active.record())?;
+  Ok(vec![SessionUpdate::DocumentChanged(patch)])
 }
 
 /// Apply a scoped approval once, then stage its update and document update.
 fn update_approval(
-    session: &mut Session,
-    interaction: &mut ActiveExchange,
-    scope: &crate::session::provider::EventScope,
-    approval_source: crate::session::provider::ApprovalSource,
-    update: &PermissionApprovalEvent,
+  session: &mut Session,
+  interaction: &mut ActiveExchange,
+  scope: &crate::session::provider::EventScope,
+  approval_source: crate::session::provider::ApprovalSource,
+  update: &PermissionApprovalEvent,
 ) -> Result<Vec<SessionUpdate>> {
-    if update.is_requested()
-        && !session.view.approvals.has_pending_request(
-            update.request_id().as_str(),
-            scope,
-            approval_source,
-        )?
-    {
-        return Ok(Vec::new());
+  if update.is_requested()
+    && !session.view.approvals.has_pending_request(
+      update.request_id().as_str(),
+      scope,
+      approval_source,
+    )?
+  {
+    return Ok(Vec::new());
+  }
+
+  let mut timeline = SessionTimeline::lock(&session.view.timeline)?;
+  let activity_changed = interaction.update(&mut timeline, |exchange| {
+    let previous = (exchange.clock, exchange.metrics.awaiting_approval());
+    if !exchange.record_approval(scope, update, session.clock.now_ms())? {
+      return Ok(None);
     }
+    let activity_changed = previous != (exchange.clock, exchange.metrics.awaiting_approval());
+    Ok(Some(activity_changed))
+  })?;
+  let Some(activity_changed) = activity_changed
+  else {
+    return Ok(Vec::new());
+  };
 
-    let mut timeline = SessionTimeline::lock(&session.view.timeline)?;
-    let activity_changed = interaction.update(&mut timeline, |exchange| {
-        let previous = (exchange.clock, exchange.metrics.awaiting_approval());
-        if !exchange.record_approval(scope, update, session.clock.now_ms())? {
-            return Ok(None);
-        }
-        let activity_changed =
-            previous != (exchange.clock, exchange.metrics.awaiting_approval());
-        Ok(Some(activity_changed))
-    })?;
-    let Some(activity_changed) = activity_changed else {
-        return Ok(Vec::new());
-    };
-
-    let exchange = interaction.record();
-    let status = session.view.exchange_status(Some(exchange))?;
-    let patch = timeline.update_approval(exchange, update, activity_changed, &status)?;
-    drop(timeline);
-    let patch = match patch {
-        Some(patch) => patch,
-        None => super::exchange::timeline_updates::reconcile_timeline(session)?,
-    };
-    Ok(vec![
-        SessionUpdate::Approval {
-            thread: scope.thread(),
-            approval_source,
-            update: Box::new(update.clone()),
-        },
-        SessionUpdate::DocumentChanged(patch),
-    ])
+  let exchange = interaction.record();
+  let status = session.view.exchange_status(Some(exchange))?;
+  let patch = timeline.update_approval(exchange, update, activity_changed, &status)?;
+  drop(timeline);
+  let patch = match patch {
+    Some(patch) => patch,
+    None => super::exchange::timeline_updates::reconcile_timeline(session)?,
+  };
+  Ok(vec![
+    SessionUpdate::Approval {
+      thread: scope.thread(),
+      approval_source,
+      update: Box::new(update.clone()),
+    },
+    SessionUpdate::DocumentChanged(patch),
+  ])
 }
 
 /// Drain pending provider events in order when no turn is processing them.
 pub(super) fn drain_session_events(session: &mut Session) -> Result<Vec<EditorUpdate>> {
-    let queue = session.provider_events.current();
-    // The active turn drains its own events and leaves any remainder for the session.
-    if queue.call_claimed() {
-        return Ok(Vec::new());
-    }
-    let mut updates = Vec::new();
-    for provider_event in queue.drain()? {
-        updates.extend(apply_session_event(session, provider_event)?);
-    }
-    Ok(updates)
+  let queue = session.provider_events.current();
+  // The active turn drains its own events and leaves any remainder for the
+  // session.
+  if queue.call_claimed() {
+    return Ok(Vec::new());
+  }
+  let mut updates = Vec::new();
+  for provider_event in queue.drain()? {
+    updates.extend(apply_session_event(session, provider_event)?);
+  }
+  Ok(updates)
 }
 
 /// Handle a queued event between turns.
 pub(super) fn apply_session_event(
-    session: &mut Session,
-    provider_event: QueueItem,
+  session: &mut Session,
+  provider_event: QueueItem,
 ) -> Result<Vec<EditorUpdate>> {
-    let provider_event = match provider_event {
-        QueueItem::HostFileChange {
-            binding_id,
-            scope,
-            change,
-        } => {
-            let applied = super::agent_events::apply_child_file_change(session, &binding_id, &scope, &change)?;
-            return super::pending_updates::editor_events(session, applied);
-        }
-        QueueItem::Event(event) => event,
-        QueueItem::InputAccepted(input) => {
-            let Some(patch) = accepted_input::accept_late_input(session, &input)? else {
-                return Ok(Vec::new());
-            };
-            return super::pending_updates::editor_events(session, vec![SessionUpdate::DocumentChanged(patch)]);
-        }
-    };
-
-    let thread = provider_event.scope().thread();
-    crate::error::ensure!(
-        thread.session_id().as_str() == session.info.id,
-        "provider event belongs to another session"
-    );
-    let unavailable = matches!(
-        &provider_event,
-        HarnessEvent::Native { event, .. }
-            if matches!(event.as_ref(), ProviderEvent::Provider {
-                event: forge_provider_api::ProviderConnectionEvent::Unavailable(_)
-            })
-    );
-    if !thread.is_root() || agent_events::is_lifecycle(&provider_event) || unavailable {
-        return super::agent_events::apply_idle_child_event(session, &provider_event);
-    }
-    let now_ms = provider_event.event_time_ms(session.clock.now_ms());
-    if let HarnessEvent::Native { scope, event, .. } = &provider_event
-        && let ProviderEvent::Item { event, .. } = event.as_ref()
-        && crate::session::tool_event(event)
-        && let Some(invocation) = scope.invocation()
-        && super::exchange::open_exchange::waiting_exchange(session)?
-            .is_some_and(|exchange| exchange.has_invocation(invocation))
-    {
-        let applied = super::exchange::open_exchange::update_waiting_exchange(session, |session, active| {
-            apply_provider_event(session, active, provider_event, None, &[])
-        })?;
-        return super::pending_updates::editor_events(session, applied);
-    }
-    if let HarnessEvent::Native {
-        source,
-        scope,
-        event,
-    } = &provider_event
-    {
-        let event = event.as_ref();
-        match event {
-            ProviderEvent::Thread {
-                event: forge_provider_api::ThreadEvent::CompactionUpdated { .. },
-                thread_id,
-            } => {
-                if session.provider_runtime.provider.binding_source_status(
-                    &source.binding_id,
-                    &scope.thread(),
-                    Some(thread_id),
-                )? == crate::session::provider::NativeBindingStatus::RetiredKnown
-                {
-                    return Ok(Vec::new());
-                }
-                return super::compaction_history::apply_idle_compaction(session, provider_event, now_ms);
-            }
-            ProviderEvent::Provider { .. }
-            | ProviderEvent::Thread { .. }
-            | ProviderEvent::Agent { .. } => return idle_provider_events(session, &provider_event),
-            ProviderEvent::Turn { .. } | ProviderEvent::Item { .. } => {}
-        }
-    }
-    if let Some(address) = provider_event.turn() {
-        if let Some(active) = session.exchange.as_mut().filter(|active| active.stopped())
-            && address.scope.exchange_id == active.exchange_id
-            && let HarnessEvent::Native { event, .. } = &provider_event
-            && let ProviderEvent::Turn {
-                event: forge_provider_api::TurnEvent::Completed(completed),
-                ..
-            } = event.as_ref()
-            && let Ok(Some(terminal)) = active
-                .record()
-                .prepare_terminal_turn(&address, completed, now_ms)
-        {
-            active.record_mut().apply_terminal_turn(&terminal);
-            return Ok(Vec::new());
-        }
-        tracing::debug!(
-            session_id = %session.info.id,
-            exchange_id = %address.scope.exchange_id.as_str(),
-            turn_id = %address.scope.turn_id.as_str(),
-            "dropping post-settlement native turn or item event"
-        );
+  let provider_event = match provider_event {
+    QueueItem::HostFileChange {
+      binding_id,
+      scope,
+      change,
+    } => {
+      let applied =
+        super::agent_events::apply_child_file_change(session, &binding_id, &scope, &change)?;
+      return super::pending_updates::editor_events(session, applied);
+    },
+    QueueItem::Event(event) => event,
+    QueueItem::InputAccepted(input) => {
+      let Some(patch) = accepted_input::accept_late_input(session, &input)?
+      else {
         return Ok(Vec::new());
+      };
+      return super::pending_updates::editor_events(session, vec![SessionUpdate::DocumentChanged(
+        patch,
+      )]);
+    },
+  };
+
+  let thread = provider_event.scope().thread();
+  crate::error::ensure!(
+    thread.session_id().as_str() == session.info.id,
+    "provider event belongs to another session"
+  );
+  let unavailable = matches!(
+      &provider_event,
+      HarnessEvent::Native { event, .. }
+          if matches!(event.as_ref(), ProviderEvent::Provider {
+              event: forge_provider_api::ProviderConnectionEvent::Unavailable(_)
+          })
+  );
+  if !thread.is_root() || agent_events::is_lifecycle(&provider_event) || unavailable {
+    return super::agent_events::apply_idle_child_event(session, &provider_event);
+  }
+  let now_ms = provider_event.event_time_ms(session.clock.now_ms());
+  if let HarnessEvent::Native { scope, event, .. } = &provider_event
+    && let ProviderEvent::Item { event, .. } = event.as_ref()
+    && crate::session::tool_event(event)
+    && let Some(invocation) = scope.invocation()
+    && super::exchange::open_exchange::waiting_exchange(session)?
+      .is_some_and(|exchange| exchange.has_invocation(invocation))
+  {
+    let applied =
+      super::exchange::open_exchange::update_waiting_exchange(session, |session, active| {
+        apply_provider_event(session, active, provider_event, None, &[])
+      })?;
+    return super::pending_updates::editor_events(session, applied);
+  }
+  if let HarnessEvent::Native {
+    source,
+    scope,
+    event,
+  } = &provider_event
+  {
+    let event = event.as_ref();
+    match event {
+      ProviderEvent::Thread {
+        event: forge_provider_api::ThreadEvent::CompactionUpdated { .. },
+        thread_id,
+      } => {
+        if session.provider_runtime.provider.binding_source_status(
+          &source.binding_id,
+          &scope.thread(),
+          Some(thread_id),
+        )? == crate::session::provider::NativeBindingStatus::RetiredKnown
+        {
+          return Ok(Vec::new());
+        }
+        return super::compaction_history::apply_idle_compaction(session, provider_event, now_ms);
+      },
+      ProviderEvent::Provider { .. }
+      | ProviderEvent::Thread { .. }
+      | ProviderEvent::Agent { .. } => return idle_provider_events(session, &provider_event),
+      ProviderEvent::Turn { .. } | ProviderEvent::Item { .. } => {},
     }
-    idle_provider_events(session, &provider_event)
+  }
+  if let Some(address) = provider_event.turn() {
+    if let Some(active) = session.exchange.as_mut().filter(|active| active.stopped())
+      && address.scope.exchange_id == active.exchange_id
+      && let HarnessEvent::Native { event, .. } = &provider_event
+      && let ProviderEvent::Turn {
+        event: forge_provider_api::TurnEvent::Completed(completed),
+        ..
+      } = event.as_ref()
+      && let Ok(Some(terminal)) = active
+        .record()
+        .prepare_terminal_turn(&address, completed, now_ms)
+    {
+      active.record_mut().apply_terminal_turn(&terminal);
+      return Ok(Vec::new());
+    }
+    tracing::debug!(
+        session_id = %session.info.id,
+        exchange_id = %address.scope.exchange_id.as_str(),
+        turn_id = %address.scope.turn_id.as_str(),
+        "dropping post-settlement native turn or item event"
+    );
+    return Ok(Vec::new());
+  }
+  idle_provider_events(session, &provider_event)
 }
 
-fn idle_provider_events(session: &mut Session, provider_event: &HarnessEvent) -> Result<Vec<EditorUpdate>> {
-    Ok(match apply_thread_update(session, provider_event)? {
-        Some(update) => vec![update.editor_update(&session.info.id)?],
-        None => Vec::new(),
-    })
+fn idle_provider_events(
+  session: &mut Session,
+  provider_event: &HarnessEvent,
+) -> Result<Vec<EditorUpdate>> {
+  Ok(match apply_thread_update(session, provider_event)? {
+    Some(update) => vec![update.editor_update(&session.info.id)?],
+    None => Vec::new(),
+  })
 }
 
 fn update_turn_status(active: &mut ActiveExchange, event: &HarnessEvent) -> Option<SessionUpdate> {
-    use forge_provider_api::{FinishedItem, ItemEvent, ItemStart};
-    let HarnessEvent::Native { event, scope, .. } = event else {
-        return None;
-    };
-    // Background output from an earlier turn must not clear the current pause.
-    let turn = active.record().turn.last()?;
-    if scope.invocation()? != &turn.provider().scope {
-        return None;
-    }
-    let next = match event.as_ref() {
-        ProviderEvent::Turn {
-            event: TurnEvent::Status(message),
-            ..
-        } if turn.state() == forge_exchange::turn::TurnState::Running => message.as_ref(),
-        ProviderEvent::Turn {
-            event: TurnEvent::Completed(_),
-            ..
-        } => None,
-        ProviderEvent::Item {
-            event:
-                ItemEvent::Started(ItemStart::UserMessage(_))
-                | ItemEvent::Completed(FinishedItem::UserMessage(_)),
-            ..
-        } => return None,
-        ProviderEvent::Item { .. } => None,
-        _ => return None,
-    };
-    if active.turn_status.as_ref() == next {
-        return None;
-    }
-    active.turn_status = next.cloned();
-    Some(SessionUpdate::TurnStatus {
-        message: next.cloned(),
-    })
+  use forge_provider_api::{FinishedItem, ItemEvent, ItemStart};
+  let HarnessEvent::Native { event, scope, .. } = event
+  else {
+    return None;
+  };
+  // Background output from an earlier turn must not clear the current pause.
+  let turn = active.record().turn.last()?;
+  if scope.invocation()? != &turn.provider().scope {
+    return None;
+  }
+  let next = match event.as_ref() {
+    ProviderEvent::Turn {
+      event: TurnEvent::Status(message),
+      ..
+    } if turn.state() == forge_exchange::turn::TurnState::Running => message.as_ref(),
+    ProviderEvent::Turn {
+      event: TurnEvent::Completed(_),
+      ..
+    } => None,
+    ProviderEvent::Item {
+      event:
+        ItemEvent::Started(ItemStart::UserMessage(_))
+        | ItemEvent::Completed(FinishedItem::UserMessage(_)),
+      ..
+    } => return None,
+    ProviderEvent::Item { .. } => None,
+    _ => return None,
+  };
+  if active.turn_status.as_ref() == next {
+    return None;
+  }
+  active.turn_status = next.cloned();
+  Some(SessionUpdate::TurnStatus {
+    message: next.cloned(),
+  })
 }

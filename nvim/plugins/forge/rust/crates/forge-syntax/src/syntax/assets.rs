@@ -2,28 +2,27 @@
 //! Canonical names and aliases also select paths. Extensions are path-only.
 //! Shared packs participate in query inheritance without registering a parser.
 
-use tree_sitter::Language;
-use tree_sitter_language::LanguageFn;
+use {tree_sitter::Language, tree_sitter_language::LanguageFn};
 
 /// A query bundled with its language and precedence layer.
 pub(crate) struct QueryAsset {
-    pub(crate) language: &'static str,
-    pub(crate) kind: &'static str,
-    pub(crate) origin: &'static str,
-    #[cfg(test)]
-    pub(crate) path: &'static str,
-    pub(crate) text: &'static str,
+  pub(crate) language: &'static str,
+  pub(crate) kind: &'static str,
+  pub(crate) origin: &'static str,
+  #[cfg(test)]
+  pub(crate) path: &'static str,
+  pub(crate) text: &'static str,
 }
 
 /// Link an entry point compiled from the local grammar sources by build.rs.
 macro_rules! local_grammar {
-    ($parser:ident) => {{
-        unsafe extern "C" {
-            fn $parser() -> *const ();
-        }
-        // SAFETY: Each entry point is a generated Tree-sitter grammar function.
-        Language::new(unsafe { LanguageFn::from_raw($parser) })
-    }};
+  ($parser:ident) => {{
+    unsafe extern "C" {
+      fn $parser() -> *const ();
+    }
+    // SAFETY: Each entry point is a generated Tree-sitter grammar function.
+    Language::new(unsafe { LanguageFn::from_raw($parser) })
+  }};
 }
 
 /// Keep local queries in the Forge precedence layer.

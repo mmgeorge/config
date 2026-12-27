@@ -5,180 +5,184 @@ mod input;
 mod provider;
 mod request;
 
-pub(crate) use command::CommandRecordError;
-pub(crate) use command::ConfigurationError;
-pub(crate) use command::TaskCommandError;
-pub(crate) use input::InputRejectedError;
-pub(crate) use provider::CompactionEvidenceError;
 pub use provider::ProviderLifecycleError;
-pub(crate) use provider::SettlementError;
-pub(crate) use provider::TuiTestDisabledError;
-pub(crate) use request::PromptRejectedError;
-pub(crate) use request::SessionLeaseConflictError;
-pub(crate) use request::SessionNotFoundError;
-pub(crate) use request::SessionUnavailableError;
-pub(crate) use request::StaleTaskError;
-pub(crate) use request::WorkingDocumentChangedError;
+pub(crate) use {
+  command::{CommandRecordError, ConfigurationError, TaskCommandError},
+  input::InputRejectedError,
+  provider::{CompactionEvidenceError, SettlementError, TuiTestDisabledError},
+  request::{
+    PromptRejectedError, SessionLeaseConflictError, SessionNotFoundError, SessionUnavailableError,
+    StaleTaskError, WorkingDocumentChangedError,
+  },
+};
 
 /// Preserve the failure type while adding operation details for diagnostics.
 #[derive(Debug, thiserror::Error)]
 pub enum HarnessError {
-    /// Preserve errors crossing a component boundary without exposing the owning type.
-    External(#[source] Box<dyn std::error::Error + Send + Sync>),
-    ChannelClosed,
-    /// HEAD or the active branch changed while collecting generation inputs.
-    ComparisonChanged,
-    /// Effective checks changed after the planner sealed its submission.
-    PlanChecksChanged,
-    /// The operation rejected its input or current state.
-    Rejected(String),
-    /// The protected state cannot be used after its owner panicked.
-    Poisoned(&'static str),
-    /// Keep the original recovery decision and every independent later failure.
-    Combined {
-        source: Box<Self>,
-        secondary: Vec<Self>,
-    },
-    Settlement(#[source] Box<SettlementError>),
-    /// The operation failed with a more specific cause.
-    Classified {
-        classification: Box<Self>,
-        source: Box<Self>,
-    },
-    Context {
-        message: String,
-        source: Box<Self>,
-    },
-    Io(#[from] std::io::Error),
-    Json(#[from] serde_json::Error),
-    Sqlite(#[from] rusqlite::Error),
-    Join(#[from] tokio::task::JoinError),
-    Elapsed(#[from] tokio::time::error::Elapsed),
-    ProviderError(#[source] Box<forge_provider_api::error::ProviderError>),
-    TurnCancelledError(#[from] forge_provider_api::error::TurnCancelledError),
-    SessionLeaseConflictError(#[from] SessionLeaseConflictError),
-    StaleTaskError(#[from] StaleTaskError),
-    ResolutionTimeoutError(#[from] forge_plan::resolution_deadline::ResolutionTimeoutError),
-    PromptRejectedError(#[from] PromptRejectedError),
-    SessionNotFoundError(#[from] SessionNotFoundError),
-    CompactionEvidenceError(#[from] CompactionEvidenceError),
-    SessionUnavailableError(#[from] SessionUnavailableError),
-    CompactionConflictError(#[from] forge_history::compaction::CompactionConflictError),
-    ProviderLifecycleError(#[source] Box<ProviderLifecycleError>),
-    RepositoryAccessError(#[source] Box<crate::workspace_lock::RepositoryAccessError>),
-    WorkingDocumentChangedError(#[from] WorkingDocumentChangedError),
-    StorageError(#[source] Box<forge_history::StorageError>),
-    ConfigurationError(#[from] ConfigurationError),
-    TaskCommandError(#[source] Box<TaskCommandError>),
-    CommandRecordError(#[source] Box<CommandRecordError>),
-    InputRejectedError(#[source] Box<InputRejectedError>),
-    CommandAnalysisError(#[from] forge_provider_api::permissions::CommandAnalysisError),
-    PermissionPattern(#[from] forge_shell::command::CommandTokenError),
-    PermissionDocument(#[from] forge_permissions::document::PermissionDocumentError),
-    ExecutionError(#[source] Box<forge_provider_api::lifecycle::ExecutionError>),
-    RuntimeVersionError(#[source] Box<forge_provider_api::version::RuntimeVersionError>),
-    UnsupportedCapabilityError(#[from] forge_provider_api::capability::UnsupportedCapabilityError),
-    RetryableError(#[source] Box<forge_provider_api::retry::RetryableError>),
-    EventSendError(#[from] forge_provider_api::events::EventSendError),
-    ThreadIdentityError(#[from] forge_thread_identity::ThreadIdentityError),
-    GitError(#[source] Box<forge_git::GitError>),
-    ExchangeError(#[source] Box<forge_exchange::ExchangeError>),
-    PlanError(#[source] Box<forge_plan::PlanError>),
-    PlanReviewError(#[source] Box<forge_plan_review::PlanReviewError>),
-    TranscriptError(#[source] Box<forge_transcript::TranscriptError>),
-    /// Keep cleanup and reporting failures with the original turn diagnostic.
-    TurnExecutionError {
-        original_message: String,
-        cleanup: Option<Box<forge_provider_api::ProviderError>>,
-        secondary: Vec<Self>,
-    },
-    TuiTestDisabledError(#[from] TuiTestDisabledError),
+  /// Preserve errors crossing a component boundary without exposing the owning
+  /// type.
+  External(#[source] Box<dyn std::error::Error + Send + Sync>),
+  ChannelClosed,
+  /// HEAD or the active branch changed while collecting generation inputs.
+  ComparisonChanged,
+  /// Effective checks changed after the planner sealed its submission.
+  PlanChecksChanged,
+  /// The operation rejected its input or current state.
+  Rejected(String),
+  /// The protected state cannot be used after its owner panicked.
+  Poisoned(&'static str),
+  /// Keep the original recovery decision and every independent later failure.
+  Combined {
+    source: Box<Self>,
+    secondary: Vec<Self>,
+  },
+  Settlement(#[source] Box<SettlementError>),
+  /// The operation failed with a more specific cause.
+  Classified {
+    classification: Box<Self>,
+    source: Box<Self>,
+  },
+  Context {
+    message: String,
+    source: Box<Self>,
+  },
+  Io(#[from] std::io::Error),
+  Json(#[from] serde_json::Error),
+  Sqlite(#[from] rusqlite::Error),
+  Join(#[from] tokio::task::JoinError),
+  Elapsed(#[from] tokio::time::error::Elapsed),
+  ProviderError(#[source] Box<forge_provider_api::error::ProviderError>),
+  TurnCancelledError(#[from] forge_provider_api::error::TurnCancelledError),
+  SessionLeaseConflictError(#[from] SessionLeaseConflictError),
+  StaleTaskError(#[from] StaleTaskError),
+  ResolutionTimeoutError(#[from] forge_plan::resolution_deadline::ResolutionTimeoutError),
+  PromptRejectedError(#[from] PromptRejectedError),
+  SessionNotFoundError(#[from] SessionNotFoundError),
+  CompactionEvidenceError(#[from] CompactionEvidenceError),
+  SessionUnavailableError(#[from] SessionUnavailableError),
+  CompactionConflictError(#[from] forge_history::compaction::CompactionConflictError),
+  ProviderLifecycleError(#[source] Box<ProviderLifecycleError>),
+  RepositoryAccessError(#[source] Box<crate::workspace_lock::RepositoryAccessError>),
+  WorkingDocumentChangedError(#[from] WorkingDocumentChangedError),
+  StorageError(#[source] Box<forge_history::StorageError>),
+  ConfigurationError(#[from] ConfigurationError),
+  TaskCommandError(#[source] Box<TaskCommandError>),
+  CommandRecordError(#[source] Box<CommandRecordError>),
+  InputRejectedError(#[source] Box<InputRejectedError>),
+  CommandAnalysisError(#[from] forge_provider_api::permissions::CommandAnalysisError),
+  PermissionPattern(#[from] forge_shell::command::CommandTokenError),
+  PermissionDocument(#[from] forge_permissions::document::PermissionDocumentError),
+  ExecutionError(#[source] Box<forge_provider_api::lifecycle::ExecutionError>),
+  RuntimeVersionError(#[source] Box<forge_provider_api::version::RuntimeVersionError>),
+  UnsupportedCapabilityError(#[from] forge_provider_api::capability::UnsupportedCapabilityError),
+  RetryableError(#[source] Box<forge_provider_api::retry::RetryableError>),
+  EventSendError(#[from] forge_provider_api::events::EventSendError),
+  ThreadIdentityError(#[from] forge_thread_identity::ThreadIdentityError),
+  GitError(#[source] Box<forge_git::GitError>),
+  ExchangeError(#[source] Box<forge_exchange::ExchangeError>),
+  PlanError(#[source] Box<forge_plan::PlanError>),
+  PlanReviewError(#[source] Box<forge_plan_review::PlanReviewError>),
+  TranscriptError(#[source] Box<forge_transcript::TranscriptError>),
+  /// Keep cleanup and reporting failures with the original turn diagnostic.
+  TurnExecutionError {
+    original_message: String,
+    cleanup: Option<Box<forge_provider_api::ProviderError>>,
+    secondary: Vec<Self>,
+  },
+  TuiTestDisabledError(#[from] TuiTestDisabledError),
 }
 
 impl std::fmt::Display for HarnessError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if formatter.alternate() {
-            return formatter.write_str(&self.diagnostic().0);
-        }
-        match self {
-            Self::ComparisonChanged => formatter.write_str("repository changed during commit comparison"),
-            Self::PlanChecksChanged => formatter.write_str(
-                "Configured checks changed during planning submission. Submit the current draft again.",
-            ),
-            Self::External(error) => std::fmt::Display::fmt(error, formatter),
-            Self::ChannelClosed => formatter.write_str("channel closed"),
-            Self::Rejected(cause) => std::fmt::Display::fmt(cause, formatter),
-            Self::Poisoned(message) => formatter.write_str(message),
-            Self::Combined { source, secondary } => {
-                write!(formatter, "{source:#}")?;
-                for error in secondary {
-                    write!(formatter, "\n{error:#}")?;
-                }
-                Ok(())
-            }
-            Self::Settlement(cause) => std::fmt::Display::fmt(cause, formatter),
-            Self::Classified { classification, .. } => std::fmt::Display::fmt(classification, formatter),
-            Self::Context { message, .. } => formatter.write_str(message),
-            Self::Io(cause) => std::fmt::Display::fmt(cause, formatter),
-            Self::Json(cause) => std::fmt::Display::fmt(cause, formatter),
-            Self::Sqlite(cause) => std::fmt::Display::fmt(cause, formatter),
-            Self::Join(cause) => std::fmt::Display::fmt(cause, formatter),
-            Self::Elapsed(cause) => std::fmt::Display::fmt(cause, formatter),
-            Self::ProviderError(cause) => std::fmt::Display::fmt(cause, formatter),
-            Self::TurnCancelledError(cause) => std::fmt::Display::fmt(cause, formatter),
-            Self::SessionLeaseConflictError(cause) => std::fmt::Display::fmt(cause, formatter),
-            Self::StaleTaskError(cause) => std::fmt::Display::fmt(cause, formatter),
-            Self::ResolutionTimeoutError(cause) => std::fmt::Display::fmt(cause, formatter),
-            Self::PromptRejectedError(cause) => std::fmt::Display::fmt(cause, formatter),
-            Self::SessionNotFoundError(cause) => std::fmt::Display::fmt(cause, formatter),
-            Self::CompactionEvidenceError(cause) => std::fmt::Display::fmt(cause, formatter),
-            Self::SessionUnavailableError(cause) => std::fmt::Display::fmt(cause, formatter),
-            Self::CompactionConflictError(cause) => std::fmt::Display::fmt(cause, formatter),
-            Self::ProviderLifecycleError(cause) => std::fmt::Display::fmt(cause, formatter),
-            Self::RepositoryAccessError(cause) => std::fmt::Display::fmt(cause, formatter),
-            Self::WorkingDocumentChangedError(cause) => std::fmt::Display::fmt(cause, formatter),
-            Self::StorageError(cause) => std::fmt::Display::fmt(cause, formatter),
-            Self::ConfigurationError(cause) => std::fmt::Display::fmt(cause, formatter),
-            Self::TaskCommandError(cause) => std::fmt::Display::fmt(cause, formatter),
-            Self::CommandRecordError(cause) => std::fmt::Display::fmt(cause, formatter),
-            Self::InputRejectedError(cause) => std::fmt::Display::fmt(cause, formatter),
-            Self::CommandAnalysisError(cause) => std::fmt::Display::fmt(cause, formatter),
-            Self::PermissionPattern(cause) => write!(formatter, "invalid command permission pattern: {cause}"),
-            Self::PermissionDocument(cause) => std::fmt::Display::fmt(cause, formatter),
-            Self::ExecutionError(cause) => std::fmt::Display::fmt(cause, formatter),
-            Self::RuntimeVersionError(cause) => std::fmt::Display::fmt(cause, formatter),
-            Self::UnsupportedCapabilityError(cause) => std::fmt::Display::fmt(cause, formatter),
-            Self::RetryableError(cause) => std::fmt::Display::fmt(cause, formatter),
-            Self::EventSendError(cause) => std::fmt::Display::fmt(cause, formatter),
-            Self::ThreadIdentityError(cause) => std::fmt::Display::fmt(cause, formatter),
-            Self::GitError(cause) => std::fmt::Display::fmt(cause, formatter),
-            Self::ExchangeError(cause) => std::fmt::Display::fmt(cause, formatter),
-            Self::PlanError(cause) => std::fmt::Display::fmt(cause, formatter),
-            Self::PlanReviewError(cause) => std::fmt::Display::fmt(cause, formatter),
-            Self::TranscriptError(cause) => std::fmt::Display::fmt(cause, formatter),
-            Self::TurnExecutionError { original_message, cleanup, secondary } => {
-                formatter.write_str(original_message)?;
-                if let Some(error) = cleanup {
-                    write!(formatter, ": {error}")?;
-                }
-                for error in secondary {
-                    write!(formatter, "\n{error:#}")?;
-                }
-                Ok(())
-            }
-            Self::TuiTestDisabledError(cause) => std::fmt::Display::fmt(cause, formatter),
-        }
+  fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    if formatter.alternate() {
+      return formatter.write_str(&self.diagnostic().0);
     }
+    match self {
+      Self::ComparisonChanged => formatter.write_str("repository changed during commit comparison"),
+      Self::PlanChecksChanged => formatter.write_str(
+        "Configured checks changed during planning submission. Submit the current draft again.",
+      ),
+      Self::External(error) => std::fmt::Display::fmt(error, formatter),
+      Self::ChannelClosed => formatter.write_str("channel closed"),
+      Self::Rejected(cause) => std::fmt::Display::fmt(cause, formatter),
+      Self::Poisoned(message) => formatter.write_str(message),
+      Self::Combined { source, secondary } => {
+        write!(formatter, "{source:#}")?;
+        for error in secondary {
+          write!(formatter, "\n{error:#}")?;
+        }
+        Ok(())
+      },
+      Self::Settlement(cause) => std::fmt::Display::fmt(cause, formatter),
+      Self::Classified { classification, .. } => std::fmt::Display::fmt(classification, formatter),
+      Self::Context { message, .. } => formatter.write_str(message),
+      Self::Io(cause) => std::fmt::Display::fmt(cause, formatter),
+      Self::Json(cause) => std::fmt::Display::fmt(cause, formatter),
+      Self::Sqlite(cause) => std::fmt::Display::fmt(cause, formatter),
+      Self::Join(cause) => std::fmt::Display::fmt(cause, formatter),
+      Self::Elapsed(cause) => std::fmt::Display::fmt(cause, formatter),
+      Self::ProviderError(cause) => std::fmt::Display::fmt(cause, formatter),
+      Self::TurnCancelledError(cause) => std::fmt::Display::fmt(cause, formatter),
+      Self::SessionLeaseConflictError(cause) => std::fmt::Display::fmt(cause, formatter),
+      Self::StaleTaskError(cause) => std::fmt::Display::fmt(cause, formatter),
+      Self::ResolutionTimeoutError(cause) => std::fmt::Display::fmt(cause, formatter),
+      Self::PromptRejectedError(cause) => std::fmt::Display::fmt(cause, formatter),
+      Self::SessionNotFoundError(cause) => std::fmt::Display::fmt(cause, formatter),
+      Self::CompactionEvidenceError(cause) => std::fmt::Display::fmt(cause, formatter),
+      Self::SessionUnavailableError(cause) => std::fmt::Display::fmt(cause, formatter),
+      Self::CompactionConflictError(cause) => std::fmt::Display::fmt(cause, formatter),
+      Self::ProviderLifecycleError(cause) => std::fmt::Display::fmt(cause, formatter),
+      Self::RepositoryAccessError(cause) => std::fmt::Display::fmt(cause, formatter),
+      Self::WorkingDocumentChangedError(cause) => std::fmt::Display::fmt(cause, formatter),
+      Self::StorageError(cause) => std::fmt::Display::fmt(cause, formatter),
+      Self::ConfigurationError(cause) => std::fmt::Display::fmt(cause, formatter),
+      Self::TaskCommandError(cause) => std::fmt::Display::fmt(cause, formatter),
+      Self::CommandRecordError(cause) => std::fmt::Display::fmt(cause, formatter),
+      Self::InputRejectedError(cause) => std::fmt::Display::fmt(cause, formatter),
+      Self::CommandAnalysisError(cause) => std::fmt::Display::fmt(cause, formatter),
+      Self::PermissionPattern(cause) => {
+        write!(formatter, "invalid command permission pattern: {cause}")
+      },
+      Self::PermissionDocument(cause) => std::fmt::Display::fmt(cause, formatter),
+      Self::ExecutionError(cause) => std::fmt::Display::fmt(cause, formatter),
+      Self::RuntimeVersionError(cause) => std::fmt::Display::fmt(cause, formatter),
+      Self::UnsupportedCapabilityError(cause) => std::fmt::Display::fmt(cause, formatter),
+      Self::RetryableError(cause) => std::fmt::Display::fmt(cause, formatter),
+      Self::EventSendError(cause) => std::fmt::Display::fmt(cause, formatter),
+      Self::ThreadIdentityError(cause) => std::fmt::Display::fmt(cause, formatter),
+      Self::GitError(cause) => std::fmt::Display::fmt(cause, formatter),
+      Self::ExchangeError(cause) => std::fmt::Display::fmt(cause, formatter),
+      Self::PlanError(cause) => std::fmt::Display::fmt(cause, formatter),
+      Self::PlanReviewError(cause) => std::fmt::Display::fmt(cause, formatter),
+      Self::TranscriptError(cause) => std::fmt::Display::fmt(cause, formatter),
+      Self::TurnExecutionError {
+        original_message,
+        cleanup,
+        secondary,
+      } => {
+        formatter.write_str(original_message)?;
+        if let Some(error) = cleanup {
+          write!(formatter, ": {error}")?;
+        }
+        for error in secondary {
+          write!(formatter, "\n{error:#}")?;
+        }
+        Ok(())
+      },
+      Self::TuiTestDisabledError(cause) => std::fmt::Display::fmt(cause, formatter),
+    }
+  }
 }
 
 // A failed send returns the undelivered command, which may own live resources.
 impl<T> From<tokio::sync::mpsc::error::SendError<T>> for HarnessError {
-    fn from(_: tokio::sync::mpsc::error::SendError<T>) -> Self {
-        Self::ChannelClosed
-    }
+  fn from(_: tokio::sync::mpsc::error::SendError<T>) -> Self {
+    Self::ChannelClosed
+  }
 }
 
-// Keep large, classified causes out of the inline Result without losing their type.
+// Keep large, classified causes out of the inline Result without losing their
+// type.
 macro_rules! boxed_sources {
     ($($variant:ident => $source:ty),+ $(,)?) => {
         $(impl From<$source> for HarnessError {
@@ -214,439 +218,434 @@ macro_rules! external_sources {
 }
 
 external_sources!(
-    crate::plan_answer::PlanQuestionAnswerError,
-    crate::settings::ModelSelectionError,
-    crate::session::agents::agent::AgentIdentityError,
-    crate::session::command::CommandDecodeError,
-    crate::session::command::CommandError,
-    crate::session::command::ExecuteCommandError,
-    crate::session::command::SettingsPatchError,
-    crate::session::editor::EditorError,
-    crate::session::input::InputSubmissionError,
-    crate::session::input::ScheduleError,
-    crate::session::PlanVerificationError,
-    crate::session::provider::approval::PolicyDeniedError,
-    crate::session::provider::threads::RegistryError,
-    crate::session::provider::threads::RetainedWorkError,
-    crate::session::provider::threads::RetainedWorkErrors,
-    crate::session::provider_slot::ProviderSlotClosedError,
-    crate::session::QuestionEventError,
-    crate::session::QuestionInputError,
-    crate::session::questions::QuestionReplayError,
-    crate::session::questions::QuestionWaitError,
-    crate::session::rollback::RollbackError,
-    crate::session::tools::TaskReplacedError,
-    crate::session::tools::ToolError,
-    forge_history::database::DatabaseError,
-    forge_history::writer::HistoryWriteError,
-    forge_history::exchange::rollback::UnsettledChildError,
-    forge_trace::TraceError,
-    forge_protocol::timeout::InputTimeoutError,
-    forge_checkpoint::CheckpointError,
-    forge_checks::CheckError,
-    forge_provider_api::IdentityError,
-    forge_provider_api::ProviderIdError,
-    forge_provider_api::TurnResultError,
-    forge_provider_api::UsageReportError,
-    forge_syntax::source::SourceError,
-    forge_syntax::workers::PoolError,
-    forge_syntax::syntax::SyntaxError,
-    forge_checkpoint::CheckpointCaptureError,
-    toml::de::Error,
-    std::str::Utf8Error,
-    std::string::FromUtf8Error,
-    std::num::ParseIntError,
-    std::num::TryFromIntError,
-    tokio::sync::oneshot::error::RecvError,
-    forge_tools::lsp::request::TargetError,
-    forge_permissions::directory::ResolvePathError,
-    forge_buffer::ContractError,
-    forge_git::read_pool::ReadAdmissionError,
-    tokio::sync::mpsc::error::TryRecvError,
-    tokio::sync::oneshot::error::TryRecvError,
-    forge_provider_api::session::BindingIdError,
-    forge_provider_api::CheckpointIdError,
-    forge_provider_api::access::AccessPolicyError,
-    forge_provider_api::model::AccessCapabilityError,
-    forge_provider_api::ProviderSessionIdError,
-    forge_exchange::approval::ApprovalChoiceError,
-    forge_exchange::input::InputMessageError,
-    std::path::StripPrefixError,
-    std::array::TryFromSliceError,
-    tokio::sync::watch::error::RecvError,
-    tokio::sync::AcquireError,
-    tokio::sync::TryAcquireError,
-    tokio::sync::TryLockError,
-    std::fs::TryLockError,
-    std::time::SystemTimeError,
-    serde::de::value::Error,
-    hex::FromHexError,
-    forge_provider_api::service_tier::ServiceTierError,
-    forge_provider_api::registry::ProviderResolutionError,
-    forge_provider_api::agent::AgentIdError,
-    forge_provider_api::host_tools::InvalidToolCallIdError,
-    forge_provider_api::diagnostic::SanitizedMessageError,
-    forge_provider_api::testing::TestHoldIdError,
-    forge_provider_api::lifecycle::LifecycleError,
-    forge_exchange::input::EmptyIdentityError,
-    forge_exchange::checks::CheckRequestError<HarnessError>,
-    forge_checks::adapter::AdapterError,
-    forge_diff::engine::EngineError,
-    forge_diff::patch::PatchParseError,
-    forge_diff_view::code::CodeDecorationError,
-    forge_diff_view::saved_diff::SavedDiffViewError,
-    forge_tools::lsp::request::WorkspaceSelectionError,
-    forge_tools::ArgumentError,
+  crate::plan_answer::PlanQuestionAnswerError,
+  crate::settings::ModelSelectionError,
+  crate::session::agents::agent::AgentIdentityError,
+  crate::session::command::CommandDecodeError,
+  crate::session::command::CommandError,
+  crate::session::command::ExecuteCommandError,
+  crate::session::command::SettingsPatchError,
+  crate::session::editor::EditorError,
+  crate::session::input::InputSubmissionError,
+  crate::session::input::ScheduleError,
+  crate::session::PlanVerificationError,
+  crate::session::provider::approval::PolicyDeniedError,
+  crate::session::provider::threads::RegistryError,
+  crate::session::provider::threads::RetainedWorkError,
+  crate::session::provider::threads::RetainedWorkErrors,
+  crate::session::provider_slot::ProviderSlotClosedError,
+  crate::session::QuestionEventError,
+  crate::session::QuestionInputError,
+  crate::session::questions::QuestionReplayError,
+  crate::session::questions::QuestionWaitError,
+  crate::session::rollback::RollbackError,
+  crate::session::tools::TaskReplacedError,
+  crate::session::tools::ToolError,
+  forge_history::database::DatabaseError,
+  forge_history::writer::HistoryWriteError,
+  forge_history::exchange::rollback::UnsettledChildError,
+  forge_trace::TraceError,
+  forge_protocol::timeout::InputTimeoutError,
+  forge_checkpoint::CheckpointError,
+  forge_checks::CheckError,
+  forge_provider_api::IdentityError,
+  forge_provider_api::ProviderIdError,
+  forge_provider_api::TurnResultError,
+  forge_provider_api::UsageReportError,
+  forge_syntax::source::SourceError,
+  forge_syntax::workers::PoolError,
+  forge_syntax::syntax::SyntaxError,
+  forge_checkpoint::CheckpointCaptureError,
+  toml::de::Error,
+  std::str::Utf8Error,
+  std::string::FromUtf8Error,
+  std::num::ParseIntError,
+  std::num::TryFromIntError,
+  tokio::sync::oneshot::error::RecvError,
+  forge_tools::lsp::request::TargetError,
+  forge_permissions::directory::ResolvePathError,
+  forge_buffer::ContractError,
+  forge_git::read_pool::ReadAdmissionError,
+  tokio::sync::mpsc::error::TryRecvError,
+  tokio::sync::oneshot::error::TryRecvError,
+  forge_provider_api::session::BindingIdError,
+  forge_provider_api::CheckpointIdError,
+  forge_provider_api::access::AccessPolicyError,
+  forge_provider_api::model::AccessCapabilityError,
+  forge_provider_api::ProviderSessionIdError,
+  forge_exchange::approval::ApprovalChoiceError,
+  forge_exchange::input::InputMessageError,
+  std::path::StripPrefixError,
+  std::array::TryFromSliceError,
+  tokio::sync::watch::error::RecvError,
+  tokio::sync::AcquireError,
+  tokio::sync::TryAcquireError,
+  tokio::sync::TryLockError,
+  std::fs::TryLockError,
+  std::time::SystemTimeError,
+  serde::de::value::Error,
+  hex::FromHexError,
+  forge_provider_api::service_tier::ServiceTierError,
+  forge_provider_api::registry::ProviderResolutionError,
+  forge_provider_api::agent::AgentIdError,
+  forge_provider_api::host_tools::InvalidToolCallIdError,
+  forge_provider_api::diagnostic::SanitizedMessageError,
+  forge_provider_api::testing::TestHoldIdError,
+  forge_provider_api::lifecycle::LifecycleError,
+  forge_exchange::input::EmptyIdentityError,
+  forge_exchange::checks::CheckRequestError<HarnessError>,
+  forge_checks::adapter::AdapterError,
+  forge_diff::engine::EngineError,
+  forge_diff::patch::PatchParseError,
+  forge_diff_view::code::CodeDecorationError,
+  forge_diff_view::saved_diff::SavedDiffViewError,
+  forge_tools::lsp::request::WorkspaceSelectionError,
+  forge_tools::ArgumentError,
 );
 
 impl From<HarnessError> for forge_exchange::ExchangeError {
-    fn from(source: HarnessError) -> Self {
-        Self::Callback(Box::new(source))
-    }
+  fn from(source: HarnessError) -> Self {
+    Self::Callback(Box::new(source))
+  }
 }
 
 impl From<HarnessError> for forge_plan_review::PlanReviewError {
-    fn from(source: HarnessError) -> Self {
-        Self::Callback(Box::new(source))
-    }
+  fn from(source: HarnessError) -> Self {
+    Self::Callback(Box::new(source))
+  }
 }
 
 impl From<HarnessError> for forge_transcript::TranscriptError {
-    fn from(source: HarnessError) -> Self {
-        Self::Callback(Box::new(source))
-    }
+  fn from(source: HarnessError) -> Self {
+    Self::Callback(Box::new(source))
+  }
 }
 
 // Preserve callback classifications on the round trip through the writer.
 impl From<HarnessError> for forge_history::StorageError {
-    fn from(error: HarnessError) -> Self {
-        match error {
-            HarnessError::StorageError(error) => *error,
-            other => Self::Backend(Box::new(other)),
-        }
+  fn from(error: HarnessError) -> Self {
+    match error {
+      HarnessError::StorageError(error) => *error,
+      other => Self::Backend(Box::new(other)),
     }
+  }
 }
 
 impl From<forge_history::StorageError> for HarnessError {
-    fn from(source: forge_history::StorageError) -> Self {
-        use forge_history::StorageError;
-        match source {
-            StorageError::Backend(source) => match source.downcast::<Self>() {
-                Ok(error) => *error,
-                Err(source) => Self::StorageError(Box::new(StorageError::Backend(source))),
-            },
-            other => Self::StorageError(Box::new(other)),
-        }
+  fn from(source: forge_history::StorageError) -> Self {
+    use forge_history::StorageError;
+    match source {
+      StorageError::Backend(source) => match source.downcast::<Self>() {
+        Ok(error) => *error,
+        Err(source) => Self::StorageError(Box::new(StorageError::Backend(source))),
+      },
+      other => Self::StorageError(Box::new(other)),
     }
+  }
 }
 
 impl From<forge_exchange::ExchangeError> for HarnessError {
-    fn from(source: forge_exchange::ExchangeError) -> Self {
-        match source {
-            forge_exchange::ExchangeError::Callback(error) => Self::from_callback(error),
-            other => Self::ExchangeError(Box::new(other)),
-        }
+  fn from(source: forge_exchange::ExchangeError) -> Self {
+    match source {
+      forge_exchange::ExchangeError::Callback(error) => Self::from_callback(error),
+      other => Self::ExchangeError(Box::new(other)),
     }
+  }
 }
 
 impl From<forge_plan::PlanError> for HarnessError {
-    fn from(source: forge_plan::PlanError) -> Self {
-        match source {
-            forge_plan::PlanError::Timeout(timeout) => Self::ResolutionTimeoutError(timeout),
-            error => Self::PlanError(Box::new(error)),
-        }
+  fn from(source: forge_plan::PlanError) -> Self {
+    match source {
+      forge_plan::PlanError::Timeout(timeout) => Self::ResolutionTimeoutError(timeout),
+      error => Self::PlanError(Box::new(error)),
     }
+  }
 }
 
 impl From<forge_plan_review::PlanReviewError> for HarnessError {
-    fn from(source: forge_plan_review::PlanReviewError) -> Self {
-        match source {
-            forge_plan_review::PlanReviewError::Callback(error) => Self::from_callback(error),
-            other => Self::PlanReviewError(Box::new(other)),
-        }
+  fn from(source: forge_plan_review::PlanReviewError) -> Self {
+    match source {
+      forge_plan_review::PlanReviewError::Callback(error) => Self::from_callback(error),
+      other => Self::PlanReviewError(Box::new(other)),
     }
+  }
 }
 
 impl From<forge_transcript::TranscriptError> for HarnessError {
-    fn from(source: forge_transcript::TranscriptError) -> Self {
-        match source {
-            forge_transcript::TranscriptError::Callback(error) => Self::from_callback(error),
-            forge_transcript::TranscriptError::Storage(error) => Self::from(*error),
-            forge_transcript::TranscriptError::PlanPatch(error) => Self::from(error),
-            other => Self::TranscriptError(Box::new(other)),
-        }
+  fn from(source: forge_transcript::TranscriptError) -> Self {
+    match source {
+      forge_transcript::TranscriptError::Callback(error) => Self::from_callback(error),
+      forge_transcript::TranscriptError::Storage(error) => Self::from(*error),
+      forge_transcript::TranscriptError::PlanPatch(error) => Self::from(error),
+      other => Self::TranscriptError(Box::new(other)),
     }
+  }
 }
 
 /// Use the boundary error unless the operation has a narrower failure contract.
 pub type Result<T, E = HarnessError> = std::result::Result<T, E>;
 
 impl From<crate::session::ToolRejectedError> for HarnessError {
-    fn from(error: crate::session::ToolRejectedError) -> Self {
-        Self::Rejected(error.to_string())
-    }
+  fn from(error: crate::session::ToolRejectedError) -> Self {
+    Self::Rejected(error.to_string())
+  }
 }
 
 impl From<String> for HarnessError {
-    fn from(message: String) -> Self {
-        Self::Rejected(message)
-    }
+  fn from(message: String) -> Self {
+    Self::Rejected(message)
+  }
 }
 
 impl From<&str> for HarnessError {
-    fn from(message: &str) -> Self {
-        Self::Rejected(message.to_owned())
-    }
+  fn from(message: &str) -> Self {
+    Self::Rejected(message.to_owned())
+  }
 }
 
 impl HarnessError {
-    /// Classify a request failure into the stable wire code clients use to choose retry behavior.
-    pub fn request_failure_code(&self) -> &'static str {
-        match self.kind() {
-            Self::TranscriptError(error)
-                if matches!(
-                    error.kind(),
-                    forge_transcript::TranscriptError::RequiresReopen(_)
-                ) =>
-            {
-                "invalid_state"
-            }
-            Self::TurnCancelledError(_) => "turn_cancelled",
-            Self::PromptRejectedError(_) => "prompt_refused",
-            Self::SessionNotFoundError(_) => "session_not_found",
-            Self::SessionUnavailableError(_) => "session_not_active",
-            Self::ProviderLifecycleError(failure)
-                if matches!(
-                    failure.as_ref(),
-                    ProviderLifecycleError::SessionUnavailable(_)
-                ) =>
-            {
-                "session_unavailable"
-            }
-            _ => "request_failed",
-        }
+  /// Classify a request failure into the stable wire code clients use to choose
+  /// retry behavior.
+  pub fn request_failure_code(&self) -> &'static str {
+    match self.kind() {
+      Self::TranscriptError(error)
+        if matches!(error.kind(), forge_transcript::TranscriptError::RequiresReopen(_)) =>
+      {
+        "invalid_state"
+      },
+      Self::TurnCancelledError(_) => "turn_cancelled",
+      Self::PromptRejectedError(_) => "prompt_refused",
+      Self::SessionNotFoundError(_) => "session_not_found",
+      Self::SessionUnavailableError(_) => "session_not_active",
+      Self::ProviderLifecycleError(failure)
+        if matches!(failure.as_ref(), ProviderLifecycleError::SessionUnavailable(_)) =>
+      {
+        "session_unavailable"
+      },
+      _ => "request_failed",
+    }
+  }
+
+  /// Render the user-facing failure and explain SQLite lock contention when it
+  /// prevented the operation.
+  pub fn display_message(&self) -> String {
+    let (reason, provider) = self.diagnostic();
+    if provider {
+      return reason;
+    }
+    let sqlite = match self.kind() {
+      Self::Sqlite(error) => Some(error),
+      Self::StorageError(error) => storage_sqlite_error(error),
+      _ => None,
+    };
+    match sqlite {
+      Some(rusqlite::Error::SqliteFailure(code, _))
+        if matches!(
+          code.code,
+          rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+        ) =>
+      {
+        format!(
+          "SQLite contention prevented this operation (configured lock wait: 5 seconds). The operation failed; it was not silently retried. {reason}"
+        )
+      },
+      Some(rusqlite::Error::SqliteFailure(..)) => format!("SQLite storage failure: {reason}"),
+      _ => reason,
+    }
+  }
+
+  /// Report all completed operations in order, keeping the first failure
+  /// primary.
+  pub(crate) fn collect_failures(results: impl IntoIterator<Item = Result<()>>) -> Result<()> {
+    results
+      .into_iter()
+      .filter_map(Result::err)
+      .reduce(Self::with_secondary)
+      .map_or(Ok(()), Err)
+  }
+
+  /// Attach diagnostic context without changing the recovery decision.
+  pub fn context(self, message: impl Into<HarnessError>) -> Self {
+    let source = Box::new(self);
+    match message.into() {
+      Self::Rejected(message) => Self::Context { message, source },
+      classification => Self::Classified {
+        classification: Box::new(classification),
+        source,
+      },
+    }
+  }
+
+  /// Append an independent failure without changing the original
+  /// classification.
+  pub(crate) fn with_secondary(self, secondary: impl Into<Self>) -> Self {
+    let additional = secondary.into();
+    match self {
+      Self::Combined {
+        source,
+        mut secondary,
+      } => {
+        secondary.push(additional);
+        Self::Combined { source, secondary }
+      },
+      primary => Self::Combined {
+        source: Box::new(primary),
+        secondary: vec![additional],
+      },
+    }
+  }
+
+  /// Retain a cleanup fault when recovering from a failed operation.
+  pub(crate) fn after_cleanup<E: Into<Self>>(self, cleanup: Result<(), E>) -> Self {
+    match cleanup {
+      Ok(()) => self,
+      Err(error) => self.with_secondary(error.into().context("cleanup failed")),
+    }
+  }
+
+  /// Recover the original error when a library passes a Harness callback
+  /// failure back.
+  fn from_callback(error: Box<dyn std::error::Error + Send + Sync>) -> Self {
+    match error.downcast::<Self>() {
+      Ok(error) => *error,
+      Err(error) => Self::External(error),
+    }
+  }
+
+  /// Get the classified failure beneath operation descriptions.
+  pub fn kind(&self) -> &Self {
+    let mut failure = self;
+    while let Self::Context { source, .. } | Self::Combined { source, .. } = failure {
+      failure = source;
+    }
+    if let Self::Classified { classification, .. } = failure {
+      return classification.kind();
+    }
+    failure
+  }
+
+  /// Take the classified failure when recovery needs its payload.
+  pub(crate) fn into_kind(mut self) -> Self {
+    while let Self::Context { source, .. } = self {
+      self = *source;
+    }
+    if let Self::Classified { classification, .. } = self {
+      return classification.into_kind();
+    }
+    self
+  }
+
+  /// Render safe causes once and report whether a provider diagnostic supplied
+  /// the last cause.
+  fn diagnostic(&self) -> (String, bool) {
+    Self::render_diagnostic(self)
+  }
+
+  /// Render the public chain, stopping before private adapter evidence.
+  fn render_diagnostic(error: &(dyn std::error::Error + 'static)) -> (String, bool) {
+    use forge_provider_api::ProviderError;
+
+    // The source chain can expose either the concrete error or its box.
+    fn source_as<'a, T: std::error::Error + 'static>(
+      cause: &'a (dyn std::error::Error + 'static),
+    ) -> Option<&'a T> {
+      cause
+        .downcast_ref::<T>()
+        .or_else(|| cause.downcast_ref::<Box<T>>().map(Box::as_ref))
     }
 
-    /// Render the user-facing failure and explain SQLite lock contention when it prevented the operation.
-    pub fn display_message(&self) -> String {
-        let (reason, provider) = self.diagnostic();
-        if provider {
-            return reason;
+    let mut message = String::new();
+    for cause in std::iter::successors(Some(error), |cause| cause.source()) {
+      let harness = source_as::<Self>(cause);
+      let detail = cause.to_string();
+      if !detail.is_empty()
+        && message != detail
+        && !message
+          .strip_suffix(&detail)
+          .is_some_and(|prefix| prefix.ends_with(": "))
+      {
+        if !message.is_empty() {
+          message.push_str(": ");
         }
-        let sqlite = match self.kind() {
-            Self::Sqlite(error) => Some(error),
-            Self::StorageError(error) => storage_sqlite_error(error),
-            _ => None,
-        };
-        match sqlite {
-            Some(rusqlite::Error::SqliteFailure(code, _))
-                if matches!(
-                    code.code,
-                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
-                ) =>
-            {
-                format!(
-                    "SQLite contention prevented this operation (configured lock wait: 5 seconds). The operation failed; it was not silently retried. {reason}"
-                )
-            }
-            Some(rusqlite::Error::SqliteFailure(..)) => format!("SQLite storage failure: {reason}"),
-            _ => reason,
-        }
+        message.push_str(&detail);
+      }
+
+      if let Some(Self::Combined { source, .. }) = harness {
+        return (message, source.diagnostic().1);
+      }
+      // Stop before private provider payloads.
+      if matches!(
+        harness,
+        Some(Self::ProviderError(_) | Self::ExecutionError(_) | Self::TurnExecutionError { .. })
+      ) || source_as::<ProviderError>(cause).is_some()
+        || source_as::<forge_provider_api::lifecycle::ExecutionError>(cause).is_some()
+        || source_as::<forge_provider_api::events::EventSendError>(cause).is_some()
+        || matches!(
+          source_as::<ProviderLifecycleError>(cause),
+          Some(ProviderLifecycleError::Provider(_))
+        )
+      {
+        return (message, true);
+      }
     }
+    (message, false)
+  }
 
-    /// Report all completed operations in order, keeping the first failure primary.
-    pub(crate) fn collect_failures(results: impl IntoIterator<Item = Result<()>>) -> Result<()> {
-        results
-            .into_iter()
-            .filter_map(Result::err)
-            .reduce(Self::with_secondary)
-            .map_or(Ok(()), Err)
-    }
-
-    /// Attach diagnostic context without changing the recovery decision.
-    pub fn context(self, message: impl Into<HarnessError>) -> Self {
-        let source = Box::new(self);
-        match message.into() {
-            Self::Rejected(message) => Self::Context { message, source },
-            classification => Self::Classified {
-                classification: Box::new(classification),
-                source,
-            },
-        }
-    }
-
-    /// Append an independent failure without changing the original classification.
-    pub(crate) fn with_secondary(self, secondary: impl Into<Self>) -> Self {
-        let additional = secondary.into();
-        match self {
-            Self::Combined {
-                source,
-                mut secondary,
-            } => {
-                secondary.push(additional);
-                Self::Combined { source, secondary }
-            }
-            primary => Self::Combined {
-                source: Box::new(primary),
-                secondary: vec![additional],
-            },
-        }
-    }
-
-    /// Retain a cleanup fault when recovering from a failed operation.
-    pub(crate) fn after_cleanup<E: Into<Self>>(self, cleanup: Result<(), E>) -> Self {
-        match cleanup {
-            Ok(()) => self,
-            Err(error) => self.with_secondary(error.into().context("cleanup failed")),
-        }
-    }
-
-    /// Recover the original error when a library passes a Harness callback failure back.
-    fn from_callback(error: Box<dyn std::error::Error + Send + Sync>) -> Self {
-        match error.downcast::<Self>() {
-            Ok(error) => *error,
-            Err(error) => Self::External(error),
-        }
-    }
-
-    /// Get the classified failure beneath operation descriptions.
-    pub fn kind(&self) -> &Self {
-        let mut failure = self;
-        while let Self::Context { source, .. } | Self::Combined { source, .. } = failure {
-            failure = source;
-        }
-        if let Self::Classified { classification, .. } = failure {
-            return classification.kind();
-        }
-        failure
-    }
-
-    /// Take the classified failure when recovery needs its payload.
-    pub(crate) fn into_kind(mut self) -> Self {
-        while let Self::Context { source, .. } = self {
-            self = *source;
-        }
-        if let Self::Classified { classification, .. } = self {
-            return classification.into_kind();
-        }
-        self
-    }
-
-    /// Render safe causes once and report whether a provider diagnostic supplied the last cause.
-    fn diagnostic(&self) -> (String, bool) {
-        Self::render_diagnostic(self)
-    }
-
-    /// Render the public chain, stopping before private adapter evidence.
-    fn render_diagnostic(error: &(dyn std::error::Error + 'static)) -> (String, bool) {
-        use forge_provider_api::ProviderError;
-
-        // The source chain can expose either the concrete error or its box.
-        fn source_as<'a, T: std::error::Error + 'static>(
-            cause: &'a (dyn std::error::Error + 'static),
-        ) -> Option<&'a T> {
-            cause
-                .downcast_ref::<T>()
-                .or_else(|| cause.downcast_ref::<Box<T>>().map(Box::as_ref))
-        }
-
-        let mut message = String::new();
-        for cause in std::iter::successors(Some(error), |cause| cause.source()) {
-            let harness = source_as::<Self>(cause);
-            let detail = cause.to_string();
-            if !detail.is_empty()
-                && message != detail
-                && !message
-                    .strip_suffix(&detail)
-                    .is_some_and(|prefix| prefix.ends_with(": "))
-            {
-                if !message.is_empty() {
-                    message.push_str(": ");
-                }
-                message.push_str(&detail);
-            }
-
-            if let Some(Self::Combined { source, .. }) = harness {
-                return (message, source.diagnostic().1);
-            }
-            // Stop before private provider payloads.
-            if matches!(
-                harness,
-                Some(
-                    Self::ProviderError(_)
-                        | Self::ExecutionError(_)
-                        | Self::TurnExecutionError { .. }
-                )
-            ) || source_as::<ProviderError>(cause).is_some()
-                || source_as::<forge_provider_api::lifecycle::ExecutionError>(cause).is_some()
-                || source_as::<forge_provider_api::events::EventSendError>(cause).is_some()
-                || matches!(
-                    source_as::<ProviderLifecycleError>(cause),
-                    Some(ProviderLifecycleError::Provider(_))
-                )
-            {
-                return (message, true);
-            }
-        }
-        (message, false)
-    }
-
-    /// Visit diagnostic sources in order from the failed operation to its cause.
-    pub(crate) fn chain(&self) -> impl Iterator<Item = &(dyn std::error::Error + 'static)> {
-        std::iter::successors(Some(self as &(dyn std::error::Error + 'static)), |error| {
-            error.source()
-        })
-    }
+  /// Visit diagnostic sources in order from the failed operation to its cause.
+  pub(crate) fn chain(&self) -> impl Iterator<Item = &(dyn std::error::Error + 'static)> {
+    std::iter::successors(Some(self as &(dyn std::error::Error + 'static)), |error| error.source())
+  }
 }
 
-/// Render public causes, omitting repeated messages and private provider details.
+/// Render public causes, omitting repeated messages and private provider
+/// details.
 pub(crate) fn display_error_chain(error: &(dyn std::error::Error + 'static)) -> String {
-    HarnessError::render_diagnostic(error).0
+  HarnessError::render_diagnostic(error).0
 }
 
 fn storage_sqlite_error(error: &forge_history::StorageError) -> Option<&rusqlite::Error> {
-    match error {
-        forge_history::StorageError::Sqlite(error) => Some(error),
-        forge_history::StorageError::Context { source, .. } => storage_sqlite_error(source),
-        _ => None,
-    }
+  match error {
+    forge_history::StorageError::Sqlite(error) => Some(error),
+    forge_history::StorageError::Context { source, .. } => storage_sqlite_error(source),
+    _ => None,
+  }
 }
 
 impl From<forge_permissions::matcher::PermissionEvaluationError> for HarnessError {
-    fn from(error: forge_permissions::matcher::PermissionEvaluationError) -> Self {
-        use forge_permissions::matcher::PermissionEvaluationError;
-        match error {
-            PermissionEvaluationError::Command(error) => error.into(),
-            PermissionEvaluationError::Pattern(error) => error.into(),
-            PermissionEvaluationError::Path(error) => error.into(),
-        }
+  fn from(error: forge_permissions::matcher::PermissionEvaluationError) -> Self {
+    use forge_permissions::matcher::PermissionEvaluationError;
+    match error {
+      PermissionEvaluationError::Command(error) => error.into(),
+      PermissionEvaluationError::Pattern(error) => error.into(),
+      PermissionEvaluationError::Path(error) => error.into(),
     }
+  }
 }
 
 /// Record the operation that failed or the required value that was absent.
 pub trait Context<T> {
-    /// Describe the failed operation.
-    fn context(self, message: impl Into<HarnessError>) -> Result<T>
-    where
-        Self: Sized,
-    {
-        self.with_context(|| message)
-    }
+  /// Describe the failed operation.
+  fn context(self, message: impl Into<HarnessError>) -> Result<T>
+  where
+    Self: Sized,
+  {
+    self.with_context(|| message)
+  }
 
-    /// Build the description only on failure.
-    fn with_context<M: Into<HarnessError>>(self, message: impl FnOnce() -> M) -> Result<T>;
+  /// Build the description only on failure.
+  fn with_context<M: Into<HarnessError>>(self, message: impl FnOnce() -> M) -> Result<T>;
 }
 
 impl<T, E: Into<HarnessError>> Context<T> for Result<T, E> {
-    fn with_context<M: Into<HarnessError>>(self, message: impl FnOnce() -> M) -> Result<T> {
-        self.map_err(|error| error.into().context(message()))
-    }
+  fn with_context<M: Into<HarnessError>>(self, message: impl FnOnce() -> M) -> Result<T> {
+    self.map_err(|error| error.into().context(message()))
+  }
 }
 
 impl<T> Context<T> for Option<T> {
-    fn with_context<M: Into<HarnessError>>(self, message: impl FnOnce() -> M) -> Result<T> {
-        self.ok_or_else(|| message().into())
-    }
+  fn with_context<M: Into<HarnessError>>(self, message: impl FnOnce() -> M) -> Result<T> {
+    self.ok_or_else(|| message().into())
+  }
 }
 
 #[macro_export]
@@ -668,5 +667,4 @@ macro_rules! ensure {
     };
 }
 
-pub use bail;
-pub use ensure;
+pub use {bail, ensure};

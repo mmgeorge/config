@@ -1,268 +1,265 @@
-use crate::plan::PlanDocument;
-use crate::session::tools::ToolError;
-use forge_tools::{ToolArgumentError, ToolViolation};
-use std::error::Error;
-use std::fmt::Write as _;
+use {
+  crate::{plan::PlanDocument, session::tools::ToolError},
+  forge_tools::{ToolArgumentError, ToolViolation},
+  std::{error::Error, fmt::Write as _},
+};
 
-/// Name the stage that rejected a tool call, which selects the failure's opening line.
+/// Name the stage that rejected a tool call, which selects the failure's
+/// opening line.
 #[derive(Clone, Copy, Debug)]
 enum ToolFailurePhase {
-    ArgumentValidation,
-    SemanticExecution,
-    SubmissionValidation,
+  ArgumentValidation,
+  SemanticExecution,
+  SubmissionValidation,
 }
 
-/// Render a failed tool call as compiler-style text: one `location: error[code]: message`
-/// line per problem, each shared correction once, and the retry instruction.
+/// Render a failed tool call as compiler-style text: one `location:
+/// error[code]: message` line per problem, each shared correction once, and the
+/// retry instruction.
 ///
-/// Only the model reads this text, so it carries no envelope fields the model already knows,
-/// such as the tool name it called or the plan ID it supplied.
+/// Only the model reads this text, so it carries no envelope fields the model
+/// already knows, such as the tool name it called or the plan ID it supplied.
 pub(crate) fn tool_failure_text(
-    tool: &str,
-    error: &(dyn Error + 'static),
-    document: Option<&PlanDocument>,
-    filesystem_authoring: bool,
+  tool: &str,
+  error: &(dyn Error + 'static),
+  document: Option<&PlanDocument>,
+  filesystem_authoring: bool,
 ) -> String {
-    if let Some(timeout) =
-        find_error::<crate::plan::resolution_deadline::ResolutionTimeoutError>(error)
-    {
-        return format!("plan_submit: error[harness_plan_resolution_timeout]: {timeout}");
+  if let Some(timeout) =
+    find_error::<crate::plan::resolution_deadline::ResolutionTimeoutError>(error)
+  {
+    return format!("plan_submit: error[harness_plan_resolution_timeout]: {timeout}");
+  }
+  let (phase, mut violation) = if let Some(argument_error) = find_error::<ToolArgumentError>(error)
+  {
+    (ToolFailurePhase::ArgumentValidation, argument_error.violation.clone())
+  }
+  else if let Some(validation_error) =
+    find_error::<crate::declaration::DeclarationValidationError>(error)
+  {
+    (
+      failure_phase(tool),
+      validation_error
+        .diagnostic
+        .iter()
+        .map(|diagnostic| ToolViolation {
+          path: format!("{}:{}:{}", diagnostic.path, diagnostic.line, diagnostic.column + 1),
+          code: diagnostic.kind.code().into(),
+          message: if diagnostic.reference.is_empty() {
+            diagnostic.reason.clone()
+          }
+          else {
+            format!("`{}`: {}", diagnostic.reference, diagnostic.reason)
+          },
+          expected_shape: None,
+          hint: Some(diagnostic.kind.hint().into()),
+        })
+        .collect(),
+    )
+  }
+  else if let Some(question_error) = find_error::<crate::session::QuestionEventError>(error) {
+    (failure_phase(tool), vec![ToolViolation {
+      path: "<question>".into(),
+      code: question_error.code().into(),
+      message: question_error.to_string(),
+      expected_shape: None,
+      hint: None,
+    }])
+  }
+  else if let Some(wait_error) = find_error::<crate::session::questions::QuestionWaitError>(error)
+  {
+    (failure_phase(tool), vec![ToolViolation {
+      path: "<question_wait>".into(),
+      code: wait_error.code().into(),
+      message: wait_error.to_string(),
+      expected_shape: None,
+      hint: None,
+    }])
+  }
+  else if let Some((requested, active)) = plan_id_mismatch(error) {
+    (failure_phase(tool), vec![ToolViolation {
+      path: "plan_id".into(),
+      code: "plan_id_mismatch".into(),
+      message: format!("requested plan {requested} does not match active plan {active}"),
+      expected_shape: None,
+      hint: Some(format!("Use plan_id {active}, which plan_status reports.")),
+    }])
+  }
+  else {
+    let message = error_message(error);
+    (failure_phase(tool), vec![ToolViolation {
+      path: "request".to_owned(),
+      code: rejection_code(&message).to_owned(),
+      message,
+      expected_shape: None,
+      hint: None,
+    }])
+  };
+  let filesystem_planning = tool == "plan_submit" && filesystem_authoring;
+  if filesystem_planning {
+    for item in &mut violation {
+      if let Some(artifact) = item.path.strip_prefix("plan:") {
+        item.path = format!("docs/{artifact}");
+      }
+      else if let Some(design) = document.map(|plan| &plan.design)
+        && design
+          .proposed_source
+          .keys()
+          .any(|path| item.path == *path || item.path.starts_with(&format!("{path}:")))
+      {
+        item.path = format!("files/{}", item.path);
+      }
     }
-    let (phase, mut violation) = if let Some(argument_error) =
-        find_error::<ToolArgumentError>(error)
-    {
-        (
-            ToolFailurePhase::ArgumentValidation,
-            argument_error.violation.clone(),
-        )
-    } else if let Some(validation_error) =
-        find_error::<crate::declaration::DeclarationValidationError>(error)
-    {
-        (
-            failure_phase(tool),
-            validation_error
-                .diagnostic
-                .iter()
-                .map(|diagnostic| ToolViolation {
-                    path: format!(
-                        "{}:{}:{}",
-                        diagnostic.path,
-                        diagnostic.line,
-                        diagnostic.column + 1
-                    ),
-                    code: diagnostic.kind.code().into(),
-                    message: if diagnostic.reference.is_empty() {
-                        diagnostic.reason.clone()
-                    } else {
-                        format!("`{}`: {}", diagnostic.reference, diagnostic.reason)
-                    },
-                    expected_shape: None,
-                    hint: Some(diagnostic.kind.hint().into()),
-                })
-                .collect(),
-        )
-    } else if let Some(question_error) = find_error::<crate::session::QuestionEventError>(error) {
-        (
-            failure_phase(tool),
-            vec![ToolViolation {
-                path: "<question>".into(),
-                code: question_error.code().into(),
-                message: question_error.to_string(),
-                expected_shape: None,
-                hint: None,
-            }],
-        )
-    } else if let Some(wait_error) =
-        find_error::<crate::session::questions::QuestionWaitError>(error)
-    {
-        (
-            failure_phase(tool),
-            vec![ToolViolation {
-                path: "<question_wait>".into(),
-                code: wait_error.code().into(),
-                message: wait_error.to_string(),
-                expected_shape: None,
-                hint: None,
-            }],
-        )
-    } else if let Some((requested, active)) = plan_id_mismatch(error) {
-        (
-            failure_phase(tool),
-            vec![ToolViolation {
-                path: "plan_id".into(),
-                code: "plan_id_mismatch".into(),
-                message: format!("requested plan {requested} does not match active plan {active}"),
-                expected_shape: None,
-                hint: Some(format!("Use plan_id {active}, which plan_status reports.")),
-            }],
-        )
-    } else {
-        let message = error_message(error);
-        (
-            failure_phase(tool),
-            vec![ToolViolation {
-                path: "request".to_owned(),
-                code: rejection_code(&message).to_owned(),
-                message,
-                expected_shape: None,
-                hint: None,
-            }],
-        )
-    };
-    let filesystem_planning = tool == "plan_submit" && filesystem_authoring;
-    if filesystem_planning {
-        for item in &mut violation {
-            if let Some(artifact) = item.path.strip_prefix("plan:") {
-                item.path = format!("docs/{artifact}");
-            } else if let Some(design) = document.map(|plan| &plan.design)
-                && design
-                    .proposed_source
-                    .keys()
-                    .any(|path| item.path == *path || item.path.starts_with(&format!("{path}:")))
-            {
-                item.path = format!("files/{}", item.path);
-            }
-        }
+  }
+  let active_version = if filesystem_planning {
+    None
+  }
+  else {
+    document.map(|plan| plan.version)
+  };
+  let code_hint = hoist_code_hints(&mut violation);
+  let errors = match violation.len() {
+    1 => "1 error".to_owned(),
+    count => format!("{count} errors"),
+  };
+  let mut text = match (phase, active_version) {
+    (ToolFailurePhase::ArgumentValidation, _) => {
+      format!("{tool} rejected its arguments with {errors}:\n")
+    },
+    (ToolFailurePhase::SubmissionValidation, Some(version)) => {
+      format!("{tool} rejected version {version} with {errors}:\n")
+    },
+    _ => format!("{tool} failed with {errors}:\n"),
+  };
+  for item in &violation {
+    let _ = writeln!(text, "{}: error[{}]: {}", item.path, item.code, item.message);
+    if let Some(hint) = &item.hint {
+      let _ = writeln!(text, "  hint: {hint}");
     }
-    let active_version = if filesystem_planning {
-        None
-    } else {
-        document.map(|plan| plan.version)
-    };
-    let code_hint = hoist_code_hints(&mut violation);
-    let errors = match violation.len() {
-        1 => "1 error".to_owned(),
-        count => format!("{count} errors"),
-    };
-    let mut text = match (phase, active_version) {
-        (ToolFailurePhase::ArgumentValidation, _) => {
-            format!("{tool} rejected its arguments with {errors}:\n")
-        }
-        (ToolFailurePhase::SubmissionValidation, Some(version)) => {
-            format!("{tool} rejected version {version} with {errors}:\n")
-        }
-        _ => format!("{tool} failed with {errors}:\n"),
-    };
-    for item in &violation {
-        let _ = writeln!(
-            text,
-            "{}: error[{}]: {}",
-            item.path, item.code, item.message
-        );
-        if let Some(hint) = &item.hint {
-            let _ = writeln!(text, "  hint: {hint}");
-        }
-        if let Some(Ok(shape)) = item.expected_shape.as_ref().map(crate::codec::to_string) {
-            let _ = writeln!(text, "  expected: {shape}");
-        }
+    if let Some(Ok(shape)) = item.expected_shape.as_ref().map(crate::codec::to_string) {
+      let _ = writeln!(text, "  expected: {shape}");
     }
-    if !code_hint.is_empty() {
-        text.push('\n');
-        for (code, hint) in &code_hint {
-            let _ = writeln!(text, "{code}: {hint}");
-        }
+  }
+  if !code_hint.is_empty() {
+    text.push('\n');
+    for (code, hint) in &code_hint {
+      let _ = writeln!(text, "{code}: {hint}");
     }
-    let retry = match tool {
-        "plan_submit" if filesystem_planning => Some("Fix the reported files in the planning directory, then call plan_submit with the plan ID.".into()),
-        "plan_submit" => Some("Fix them and call plan_submit again."),
-        _ => None,
-    };
-    if let Some(retry) = retry {
-        text.push('\n');
-        text.push_str(&retry);
-        text.push('\n');
-    }
-    text
+  }
+  let retry = match tool {
+    "plan_submit" if filesystem_planning => Some(
+      "Fix the reported files in the planning directory, then call plan_submit with the plan ID."
+        .into(),
+    ),
+    "plan_submit" => Some("Fix them and call plan_submit again."),
+    _ => None,
+  };
+  if let Some(retry) = retry {
+    text.push('\n');
+    text.push_str(&retry);
+    text.push('\n');
+  }
+  text
 }
 
-/// Move hints shared by every violation of a code to one entry per code, so a rejection with many
-/// violations of one kind does not repeat the same correction text for each of them.
+/// Move hints shared by every violation of a code to one entry per code, so a
+/// rejection with many violations of one kind does not repeat the same
+/// correction text for each of them.
 fn hoist_code_hints(violation: &mut [ToolViolation]) -> std::collections::BTreeMap<String, String> {
-    let mut code_hint = std::collections::BTreeMap::<String, Option<String>>::new();
-    for item in violation.iter() {
-        let Some(hint) = &item.hint else { continue };
-        code_hint
-            .entry(item.code.clone())
-            .and_modify(|shared| {
-                if shared.as_ref() != Some(hint) {
-                    *shared = None;
-                }
-            })
-            .or_insert_with(|| Some(hint.clone()));
-    }
-    let code_hint = code_hint
-        .into_iter()
-        .filter_map(|(code, hint)| hint.map(|hint| (code, hint)))
-        .collect::<std::collections::BTreeMap<_, _>>();
-    for item in violation.iter_mut() {
-        if code_hint.contains_key(&item.code) {
-            item.hint = None;
-        }
-    }
+  let mut code_hint = std::collections::BTreeMap::<String, Option<String>>::new();
+  for item in violation.iter() {
+    let Some(hint) = &item.hint
+    else {
+      continue;
+    };
     code_hint
+      .entry(item.code.clone())
+      .and_modify(|shared| {
+        if shared.as_ref() != Some(hint) {
+          *shared = None;
+        }
+      })
+      .or_insert_with(|| Some(hint.clone()));
+  }
+  let code_hint = code_hint
+    .into_iter()
+    .filter_map(|(code, hint)| hint.map(|hint| (code, hint)))
+    .collect::<std::collections::BTreeMap<_, _>>();
+  for item in violation.iter_mut() {
+    if code_hint.contains_key(&item.code) {
+      item.hint = None;
+    }
+  }
+  code_hint
 }
 
 /// Locate a typed cause through tool and domain context wrappers.
 fn find_error<'a, T: Error + 'static>(mut error: &'a (dyn Error + 'static)) -> Option<&'a T> {
-    loop {
-        if let Some(found) = error.downcast_ref::<T>() {
-            return Some(found);
-        }
-        error = error.source()?;
+  loop {
+    if let Some(found) = error.downcast_ref::<T>() {
+      return Some(found);
     }
+    error = error.source()?;
+  }
 }
 
 /// Locate an identity rejection even when an operation adds context.
 fn plan_id_mismatch<'a>(mut error: &'a (dyn Error + 'static)) -> Option<(&'a str, &'a str)> {
-    loop {
-        if let Some(ToolError::PlanIdMismatch { requested, active }) =
-            error.downcast_ref::<ToolError>()
-        {
-            return Some((requested, active));
-        }
-        error = error.source()?;
+  loop {
+    if let Some(ToolError::PlanIdMismatch { requested, active }) = error.downcast_ref::<ToolError>()
+    {
+      return Some((requested, active));
     }
+    error = error.source()?;
+  }
 }
 
 /// Render all diagnostic context without discarding the underlying error.
 fn error_message(mut error: &(dyn Error + 'static)) -> String {
-    let mut messages = Vec::new();
-    loop {
-        let message = error.to_string();
-        if messages.last() != Some(&message) {
-            messages.push(message);
-        }
-        let Some(source) = error.source() else {
-            break;
-        };
-        error = source;
+  let mut messages = Vec::new();
+  loop {
+    let message = error.to_string();
+    if messages.last() != Some(&message) {
+      messages.push(message);
     }
-    messages.join(": ")
+    let Some(source) = error.source()
+    else {
+      break;
+    };
+    error = source;
+  }
+  messages.join(": ")
 }
 
 fn failure_phase(tool: &str) -> ToolFailurePhase {
-    if tool == "plan_submit" {
-        ToolFailurePhase::SubmissionValidation
-    } else {
-        ToolFailurePhase::SemanticExecution
-    }
+  if tool == "plan_submit" {
+    ToolFailurePhase::SubmissionValidation
+  }
+  else {
+    ToolFailurePhase::SemanticExecution
+  }
 }
 
 /// Classify an untyped failure by the wording of its message.
 fn rejection_code(message: &str) -> &'static str {
-    if message.contains("version conflict")
-        || (message.contains("version") && message.contains("active version"))
-    {
-        "expected_version_mismatch"
-    } else if message.contains("plan id") && message.contains("active") {
-        "plan_id_mismatch"
-    } else if message.contains("multiple operations") {
-        "duplicate_target"
-    } else if message.contains("already exists") {
-        "target_already_exists"
-    } else if message.contains("not found") {
-        "missing_target"
-    } else {
-        "execution_error"
-    }
+  if message.contains("version conflict")
+    || (message.contains("version") && message.contains("active version"))
+  {
+    "expected_version_mismatch"
+  }
+  else if message.contains("plan id") && message.contains("active") {
+    "plan_id_mismatch"
+  }
+  else if message.contains("multiple operations") {
+    "duplicate_target"
+  }
+  else if message.contains("already exists") {
+    "target_already_exists"
+  }
+  else if message.contains("not found") {
+    "missing_target"
+  }
+  else {
+    "execution_error"
+  }
 }

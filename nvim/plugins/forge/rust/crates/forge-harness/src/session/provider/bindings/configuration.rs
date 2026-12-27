@@ -1,486 +1,463 @@
-use std::collections::HashMap;
-use std::path::Path;
-use std::sync::{Arc, Weak, atomic::Ordering};
-
-use forge_provider_api::{
+use {
+  super::{
+    super as provider, NativeBinding, OperationControl, Provider, ProviderLockError,
+    ProviderThread, QueueItem, ThreadIdentity, failure, failure_with_source,
+  },
+  forge_provider_api::{
     BindingId, ConfiguredSession, EventScope, OperationContext, OperationId, ProviderDescriptor,
     ProviderError, ProviderSessionId, SessionConfiguration,
     error::{ProviderErrorKind, ProviderOperation},
     session::ResourceOverrides,
-};
-use forge_provider_bindings::binding_events::BindingEvents;
-
-use super::super as provider;
-use super::{
-    NativeBinding, OperationControl, Provider, ProviderLockError, ProviderThread, QueueItem,
-    ThreadIdentity, failure, failure_with_source,
+  },
+  forge_provider_bindings::binding_events::BindingEvents,
+  std::{
+    collections::HashMap,
+    path::Path,
+    sync::{Arc, Weak, atomic::Ordering},
+  },
 };
 
 /// Resolve a provider's requested resources without starting native work.
 fn desired_resources(
-    provider: &Provider,
-    scope: provider::ResourceCatalogScope<'_>,
+  provider: &Provider,
+  scope: provider::ResourceCatalogScope<'_>,
 ) -> crate::error::Result<Option<Arc<ResourceOverrides>>> {
-    provider.descriptor()
-        .capability
-        .integration
-        .native_resources
-        .then(|| {
-            crate::settings::load_resource_overrides(&provider.root, scope, provider.descriptor(), None)
-                .map(Arc::new)
-        })
-        .transpose()
+  provider
+    .descriptor()
+    .capability
+    .integration
+    .native_resources
+    .then(|| {
+      crate::settings::load_resource_overrides(&provider.root, scope, provider.descriptor(), None)
+        .map(Arc::new)
+    })
+    .transpose()
 }
 
 /// Describe where the requested settings take effect.
 #[derive(Clone, Debug)]
 pub(crate) enum ThreadSettings {
-    /// Apply committed settings when the native thread opens.
-    OnOpen,
-    /// Apply to a live binding after its configuration events reach the session.
-    Applied(SettingsChange),
+  /// Apply committed settings when the native thread opens.
+  OnOpen,
+  /// Apply to a live binding after its configuration events reach the session.
+  Applied(SettingsChange),
 }
 
-/// Prove ordered configuration without retaining native resources or extending a binding's lifetime.
+/// Prove ordered configuration without retaining native resources or extending
+/// a binding's lifetime.
 #[derive(Clone, Debug)]
 pub(crate) struct SettingsChange {
-    operation: OperationId,
-    identity: ThreadIdentity,
-    binding: BindingId,
-    before_history: Option<ProviderSessionId>,
-    after_history: Option<ProviderSessionId>,
-    watermark: forge_provider_api::EventSequence,
-    thread: Weak<ProviderThread>,
-    provider_closed: Weak<std::sync::atomic::AtomicBool>,
+  operation: OperationId,
+  identity: ThreadIdentity,
+  binding: BindingId,
+  before_history: Option<ProviderSessionId>,
+  after_history: Option<ProviderSessionId>,
+  watermark: forge_provider_api::EventSequence,
+  thread: Weak<ProviderThread>,
+  provider_closed: Weak<std::sync::atomic::AtomicBool>,
 }
 
 impl SettingsChange {
-    /// Configure the open binding and wait for the session to consume its events.
-    pub(super) async fn apply(
-        provider: &Provider,
-        identity: &ThreadIdentity,
-        thread: &Arc<ProviderThread>,
-        bound: &NativeBinding,
-        desired: ThreadConfiguration,
-        selection: &crate::settings::PortableSettings,
-        deadline: Option<tokio::time::Instant>,
-    ) -> Result<Self, ProviderError> {
-        let operation = OperationControl::fresh(ProviderOperation::ThreadConfigure)?;
-        let context = match deadline {
-            Some(deadline) => operation.context().bounded_by(deadline),
-            None => operation.context(),
-        };
-        context.check_admission(ProviderOperation::ThreadConfigure)?;
-        let before_history = begin_configuration(thread, bound, context.id())?;
-        let resources =
-            binding_resources(provider, identity, bound, &desired.workspace, selection)?;
-        let configuration = SessionConfiguration {
-            model: desired.model,
-            access: desired.access,
-            approval: desired.approval,
-            resources: resources.as_ref().clone(),
-        };
-        let configured =
-            configure_native(provider, identity, thread, bound, &context, configuration).await?;
-        provider
-            .wait_watermark(identity, configured.watermark)
-            .await?;
-        let after_history = update_thread_capabilities(identity, thread, bound, &configured)?;
-        let change = Self {
-            operation: context.id().clone(),
-            identity: identity.clone(),
-            binding: bound.binding.id.clone(),
-            before_history,
-            after_history,
-            watermark: configured.watermark,
-            thread: Arc::downgrade(thread),
-            provider_closed: Arc::downgrade(&provider.closed),
-        };
-        change.validate(identity)?;
-        Ok(change)
-    }
+  /// Configure the open binding and wait for the session to consume its events.
+  pub(super) async fn apply(
+    provider: &Provider,
+    identity: &ThreadIdentity,
+    thread: &Arc<ProviderThread>,
+    bound: &NativeBinding,
+    desired: ThreadConfiguration,
+    selection: &crate::settings::PortableSettings,
+    deadline: Option<tokio::time::Instant>,
+  ) -> Result<Self, ProviderError> {
+    let operation = OperationControl::fresh(ProviderOperation::ThreadConfigure)?;
+    let context = match deadline {
+      Some(deadline) => operation.context().bounded_by(deadline),
+      None => operation.context(),
+    };
+    context.check_admission(ProviderOperation::ThreadConfigure)?;
+    let before_history = begin_configuration(thread, bound, context.id())?;
+    let resources = binding_resources(provider, identity, bound, &desired.workspace, selection)?;
+    let configuration = SessionConfiguration {
+      model: desired.model,
+      access: desired.access,
+      approval: desired.approval,
+      resources: resources.as_ref().clone(),
+    };
+    let configured =
+      configure_native(provider, identity, thread, bound, &context, configuration).await?;
+    provider
+      .wait_watermark(identity, configured.watermark)
+      .await?;
+    let after_history = update_thread_capabilities(identity, thread, bound, &configured)?;
+    let change = Self {
+      operation: context.id().clone(),
+      identity: identity.clone(),
+      binding: bound.binding.id.clone(),
+      before_history,
+      after_history,
+      watermark: configured.watermark,
+      thread: Arc::downgrade(thread),
+      provider_closed: Arc::downgrade(&provider.closed),
+    };
+    change.validate(identity)?;
+    Ok(change)
+  }
 
-    /// Get the native history ID the session saw before configuration.
-    pub(crate) fn before_history(&self) -> Option<&ProviderSessionId> {
-        self.before_history.as_ref()
-    }
+  /// Get the native history ID the session saw before configuration.
+  pub(crate) fn before_history(&self) -> Option<&ProviderSessionId> {
+    self.before_history.as_ref()
+  }
 
-    /// Get native history consumed through this operation's configuration watermark.
-    pub(crate) fn after_history(&self) -> Option<&ProviderSessionId> {
-        self.after_history.as_ref()
-    }
+  /// Get native history consumed through this operation's configuration
+  /// watermark.
+  pub(crate) fn after_history(&self) -> Option<&ProviderSessionId> {
+    self.after_history.as_ref()
+  }
 
-    /// Get the binding's current provider history, including changes after these settings.
-    pub(crate) fn current_history(
-        &self,
-        identity: &ThreadIdentity,
-    ) -> Result<Option<ProviderSessionId>, ProviderError> {
-        self.read_history(identity, |_, history| Ok(history.cloned()))
-    }
+  /// Get the binding's current provider history, including changes after these
+  /// settings.
+  pub(crate) fn current_history(
+    &self,
+    identity: &ThreadIdentity,
+  ) -> Result<Option<ProviderSessionId>, ProviderError> {
+    self.read_history(identity, |_, history| Ok(history.cloned()))
+  }
 
-    /// Reject a replaced binding, later configuration, or superseding history change.
-    pub(crate) fn validate(&self, identity: &ThreadIdentity) -> Result<(), ProviderError> {
-        self.read_history(identity, |state, history| {
-            if !state.configuration_consumed(&self.operation, self.watermark)
-                || history != self.after_history.as_ref()
-            {
-                return Err(failure(
-                    ProviderOperation::ThreadConfigure,
-                    ProviderErrorKind::HistoryConflict,
-                ));
-            }
-            Ok(())
-        })
-    }
+  /// Reject a replaced binding, later configuration, or superseding history
+  /// change.
+  pub(crate) fn validate(&self, identity: &ThreadIdentity) -> Result<(), ProviderError> {
+    self.read_history(identity, |state, history| {
+      if !state.configuration_consumed(&self.operation, self.watermark)
+        || history != self.after_history.as_ref()
+      {
+        return Err(failure(
+          ProviderOperation::ThreadConfigure,
+          ProviderErrorKind::HistoryConflict,
+        ));
+      }
+      Ok(())
+    })
+  }
 
-    fn read_history<T>(
-        &self,
-        identity: &ThreadIdentity,
-        read: impl FnOnce(&BindingEvents, Option<&ProviderSessionId>) -> Result<T, ProviderError>,
-    ) -> Result<T, ProviderError> {
-        let thread = self.live_thread(identity)?;
-        let bound = thread
-            .open_binding
-            .get()
-            .expect("validated binding initialization cannot be removed");
-        let state = thread.event_progress.state.lock().map_err(|_| {
-            failure_with_source(
-                ProviderOperation::ThreadConfigure,
-                ProviderErrorKind::Runtime,
-                ProviderLockError("provider observation"),
-            )
-        })?;
-        if state.is_closed() {
-            return Err(failure(
-                ProviderOperation::ThreadConfigure,
-                ProviderErrorKind::BindingClosed,
-            ));
-        }
-        let history = bound.history(&state);
-        read(&state, history)
+  fn read_history<T>(
+    &self,
+    identity: &ThreadIdentity,
+    read: impl FnOnce(&BindingEvents, Option<&ProviderSessionId>) -> Result<T, ProviderError>,
+  ) -> Result<T, ProviderError> {
+    let thread = self.live_thread(identity)?;
+    let bound = thread
+      .open_binding
+      .get()
+      .expect("validated binding initialization cannot be removed");
+    let state = thread.event_progress.state.lock().map_err(|_| {
+      failure_with_source(
+        ProviderOperation::ThreadConfigure,
+        ProviderErrorKind::Runtime,
+        ProviderLockError("provider observation"),
+      )
+    })?;
+    if state.is_closed() {
+      return Err(failure(ProviderOperation::ThreadConfigure, ProviderErrorKind::BindingClosed));
     }
+    let history = bound.history(&state);
+    read(&state, history)
+  }
 
-    /// Check the original thread and binding using weak references.
-    fn live_thread(&self, identity: &ThreadIdentity) -> Result<Arc<ProviderThread>, ProviderError> {
-        if identity != &self.identity {
-            return Err(failure(
-                ProviderOperation::ThreadConfigure,
-                ProviderErrorKind::WrongInvocation,
-            ));
-        }
-        let closed = || {
-            failure(
-                ProviderOperation::ThreadConfigure,
-                ProviderErrorKind::BindingClosed,
-            )
-        };
-        let provider_closed = self.provider_closed.upgrade().ok_or_else(closed)?;
-        let thread = self.thread.upgrade().ok_or_else(closed)?;
-        let bound = thread.open_binding.get().ok_or_else(closed)?;
-        if provider_closed.load(Ordering::Acquire)
-            || thread.closing.load(Ordering::Acquire)
-            || bound.is_retiring()
-        {
-            return Err(closed());
-        }
-        if bound.binding.id != self.binding {
-            return Err(failure(
-                ProviderOperation::ThreadConfigure,
-                ProviderErrorKind::WrongInvocation,
-            ));
-        }
-        Ok(thread)
+  /// Check the original thread and binding using weak references.
+  fn live_thread(&self, identity: &ThreadIdentity) -> Result<Arc<ProviderThread>, ProviderError> {
+    if identity != &self.identity {
+      return Err(failure(ProviderOperation::ThreadConfigure, ProviderErrorKind::WrongInvocation));
     }
+    let closed = || failure(ProviderOperation::ThreadConfigure, ProviderErrorKind::BindingClosed);
+    let provider_closed = self.provider_closed.upgrade().ok_or_else(closed)?;
+    let thread = self.thread.upgrade().ok_or_else(closed)?;
+    let bound = thread.open_binding.get().ok_or_else(closed)?;
+    if provider_closed.load(Ordering::Acquire)
+      || thread.closing.load(Ordering::Acquire)
+      || bound.is_retiring()
+    {
+      return Err(closed());
+    }
+    if bound.binding.id != self.binding {
+      return Err(failure(ProviderOperation::ThreadConfigure, ProviderErrorKind::WrongInvocation));
+    }
+    Ok(thread)
+  }
 }
 
 /// Retain the settings to apply to an existing provider thread.
 pub(crate) struct ThreadConfiguration {
-    pub(crate) workspace: String,
-    pub(crate) model: forge_provider_api::ModelSelection,
-    pub(crate) access: crate::session::AccessPolicy,
-    pub(crate) approval: crate::session::ApprovalMode,
+  pub(crate) workspace: String,
+  pub(crate) model: forge_provider_api::ModelSelection,
+  pub(crate) access: crate::session::AccessPolicy,
+  pub(crate) approval: crate::session::ApprovalMode,
 }
 
 impl From<&crate::session::SessionInfo> for ThreadConfiguration {
-    fn from(session: &crate::session::SessionInfo) -> Self {
-        Self {
-            workspace: session.workspace.clone(),
-            model: provider::request::model_selection(
-                &session.model,
-                &session.effort,
-                session.context_window.as_deref(),
-                session.service_tier,
-            ),
-            access: session.access.clone(),
-            approval: session.approval_mode,
-        }
+  fn from(session: &crate::session::SessionInfo) -> Self {
+    Self {
+      workspace: session.workspace.clone(),
+      model: provider::request::model_selection(
+        &session.model,
+        &session.effort,
+        session.context_window.as_deref(),
+        session.service_tier,
+      ),
+      access: session.access.clone(),
+      approval: session.approval_mode,
     }
+  }
 }
 
 /// Keep the settings snapshot captured for initial native resource selection.
 #[derive(Default)]
 pub(super) struct StartupResources {
-    settings: std::sync::Mutex<HashMap<String, StartupResourceSettings>>,
+  settings: std::sync::Mutex<HashMap<String, StartupResourceSettings>>,
 }
 
 impl StartupResources {
-    /// Reuse the configuration already read during session admission on its first binding open.
-    pub(super) fn seed(
-        &self,
-        session: &crate::session::SessionInfo,
-        cache: crate::settings::SettingsCache,
-        snapshot: Arc<crate::settings::WorkspaceSettings>,
-        selection: crate::settings::PortableSettings,
-    ) {
-        self.settings
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(
-                session.id.clone(),
-                StartupResourceSettings {
-                    workspace: session.workspace.clone(),
-                    cache,
-                    snapshot,
-                    selection,
-                },
-            );
-    }
+  /// Reuse the configuration already read during session admission on its first
+  /// binding open.
+  pub(super) fn seed(
+    &self,
+    session: &crate::session::SessionInfo,
+    cache: crate::settings::SettingsCache,
+    snapshot: Arc<crate::settings::WorkspaceSettings>,
+    selection: crate::settings::PortableSettings,
+  ) {
+    self
+      .settings
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .insert(session.id.clone(), StartupResourceSettings {
+        workspace: session.workspace.clone(),
+        cache,
+        snapshot,
+        selection,
+      });
+  }
 
-    /// Remove the captured settings when the root thread closes.
-    pub(super) fn clear(&self, identity: &ThreadIdentity) {
-        if identity.is_root() {
-            self.settings
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(identity.session_id().as_str());
-        }
+  /// Remove the captured settings when the root thread closes.
+  pub(super) fn clear(&self, identity: &ThreadIdentity) {
+    if identity.is_root() {
+      self
+        .settings
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(identity.session_id().as_str());
     }
+  }
 
-    /// The session state's resolved settings and the native resource open share this
-    /// captured version through the final startup admission boundary.
-    pub(super) fn check(
-        &self,
-        identity: &ThreadIdentity,
-        descriptor: &ProviderDescriptor,
-    ) -> crate::error::Result<()> {
-        let startup = self
-            .settings
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(identity.session_id().as_str())
-            .cloned();
-        if let Some(startup) = startup {
-            crate::error::ensure!(
-                startup.cache.current(
-                    &startup.workspace,
-                    descriptor.kind.as_str(),
-                    &startup.snapshot,
-                )?,
-                "startup settings changed; reopen this session to apply the current settings"
-            );
-        }
-        Ok(())
+  /// The session state's resolved settings and the native resource open share
+  /// this captured version through the final startup admission boundary.
+  pub(super) fn check(
+    &self,
+    identity: &ThreadIdentity,
+    descriptor: &ProviderDescriptor,
+  ) -> crate::error::Result<()> {
+    let startup = self
+      .settings
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .get(identity.session_id().as_str())
+      .cloned();
+    if let Some(startup) = startup {
+      crate::error::ensure!(
+        startup
+          .cache
+          .current(&startup.workspace, descriptor.kind.as_str(), &startup.snapshot,)?,
+        "startup settings changed; reopen this session to apply the current settings"
+      );
     }
+    Ok(())
+  }
 
-    /// Advance the captured version when the expected default is saved.
-    pub(super) fn seed_preference(
-        &self,
-        session: &crate::session::SessionInfo,
-        choice: &crate::session::HarnessPreference,
-        root: &Path,
-    ) -> crate::error::Result<()> {
-        let mut startup = self
-            .settings
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(startup) = startup.get_mut(&session.id) {
-            startup.snapshot = startup.cache.seed_preference(
-                root,
-                &session.workspace,
-                &session.provider,
-                &startup.snapshot,
-                choice,
-            )?;
-        } else {
-            crate::history::preferences::seed_preference(
-                root,
-                &session.workspace,
-                &session.provider,
-                choice,
-            )?;
-        }
-        Ok(())
+  /// Advance the captured version when the expected default is saved.
+  pub(super) fn seed_preference(
+    &self,
+    session: &crate::session::SessionInfo,
+    choice: &crate::session::HarnessPreference,
+    root: &Path,
+  ) -> crate::error::Result<()> {
+    let mut startup = self
+      .settings
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(startup) = startup.get_mut(&session.id) {
+      startup.snapshot = startup.cache.seed_preference(
+        root,
+        &session.workspace,
+        &session.provider,
+        &startup.snapshot,
+        choice,
+      )?;
     }
+    else {
+      crate::history::preferences::seed_preference(
+        root,
+        &session.workspace,
+        &session.provider,
+        choice,
+      )?;
+    }
+    Ok(())
+  }
 
-    /// Load the captured resource selection for the first native open.
-    pub(super) fn initial(
-        &self,
-        provider: &Provider,
-        scope: provider::ResourceCatalogScope<'_>,
-    ) -> crate::error::Result<Option<Arc<ResourceOverrides>>> {
-        let descriptor = provider.descriptor();
-        if !descriptor.capability.integration.native_resources {
-            return Ok(None);
-        }
-        let startup = self
-            .settings
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(scope.session_id)
-            .cloned()
-            .filter(|settings| settings.workspace == scope.workspace);
-        if let Some(startup) = startup {
-            crate::error::ensure!(
-                startup.cache.current(
-                    scope.workspace,
-                    descriptor.kind.as_str(),
-                    &startup.snapshot,
-                )?,
-                "startup settings changed before native resource preparation"
-            );
-            let resources = startup
-                .snapshot
-                .resource_overrides(descriptor, &startup.selection);
-            return Ok(Some(Arc::new(resources)));
-        }
-        desired_resources(provider, scope)
+  /// Load the captured resource selection for the first native open.
+  pub(super) fn initial(
+    &self,
+    provider: &Provider,
+    scope: provider::ResourceCatalogScope<'_>,
+  ) -> crate::error::Result<Option<Arc<ResourceOverrides>>> {
+    let descriptor = provider.descriptor();
+    if !descriptor.capability.integration.native_resources {
+      return Ok(None);
     }
+    let startup = self
+      .settings
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .get(scope.session_id)
+      .cloned()
+      .filter(|settings| settings.workspace == scope.workspace);
+    if let Some(startup) = startup {
+      crate::error::ensure!(
+        startup
+          .cache
+          .current(scope.workspace, descriptor.kind.as_str(), &startup.snapshot,)?,
+        "startup settings changed before native resource preparation"
+      );
+      let resources = startup
+        .snapshot
+        .resource_overrides(descriptor, &startup.selection);
+      return Ok(Some(Arc::new(resources)));
+    }
+    desired_resources(provider, scope)
+  }
 }
 
 #[derive(Clone)]
 struct StartupResourceSettings {
-    workspace: String,
-    cache: crate::settings::SettingsCache,
-    snapshot: Arc<crate::settings::WorkspaceSettings>,
-    selection: crate::settings::PortableSettings,
+  workspace: String,
+  cache: crate::settings::SettingsCache,
+  snapshot: Arc<crate::settings::WorkspaceSettings>,
+  selection: crate::settings::PortableSettings,
 }
 
 fn begin_configuration(
-    thread: &ProviderThread,
-    bound: &NativeBinding,
-    operation: &OperationId,
+  thread: &ProviderThread,
+  bound: &NativeBinding,
+  operation: &OperationId,
 ) -> Result<Option<ProviderSessionId>, ProviderError> {
-    let mut state = thread.event_progress.state.lock().map_err(|_| {
-        failure_with_source(
-            ProviderOperation::ThreadConfigure,
-            ProviderErrorKind::Runtime,
-            ProviderLockError("provider observation"),
-        )
-    })?;
-    if state.is_closed() {
-        return Err(failure(
-            ProviderOperation::ThreadConfigure,
-            ProviderErrorKind::BindingClosed,
-        ));
-    }
-    state.begin_configuration(operation.clone());
-    Ok(bound.history(&state).cloned())
+  let mut state = thread.event_progress.state.lock().map_err(|_| {
+    failure_with_source(
+      ProviderOperation::ThreadConfigure,
+      ProviderErrorKind::Runtime,
+      ProviderLockError("provider observation"),
+    )
+  })?;
+  if state.is_closed() {
+    return Err(failure(ProviderOperation::ThreadConfigure, ProviderErrorKind::BindingClosed));
+  }
+  state.begin_configuration(operation.clone());
+  Ok(bound.history(&state).cloned())
 }
 
 /// Get the selection the binding keeps, or resolve the requested one.
 fn binding_resources(
-    provider: &Provider,
-    identity: &ThreadIdentity,
-    bound: &NativeBinding,
-    workspace: &str,
-    selection: &crate::settings::PortableSettings,
+  provider: &Provider,
+  identity: &ThreadIdentity,
+  bound: &NativeBinding,
+  workspace: &str,
+  selection: &crate::settings::PortableSettings,
 ) -> Result<Arc<ResourceOverrides>, ProviderError> {
-    if let Some(resources) = &bound.resources {
-        return Ok(resources.clone());
-    }
-    let descriptor = provider.descriptor();
-    if !descriptor.capability.integration.native_resources {
-        return Ok(Arc::default());
-    }
-    crate::settings::load_resource_overrides(
-        &provider.root,
-        provider::ResourceCatalogScope {
-            workspace,
-            session_id: identity.session_id().as_str(),
-        },
-        descriptor,
-        Some(selection),
-    )
-    .map(Arc::new)
-    .map_err(|error| {
-        failure_with_source(
-            ProviderOperation::ThreadConfigure,
-            ProviderErrorKind::Rejected,
-            error,
-        )
-    })
+  if let Some(resources) = &bound.resources {
+    return Ok(resources.clone());
+  }
+  let descriptor = provider.descriptor();
+  if !descriptor.capability.integration.native_resources {
+    return Ok(Arc::default());
+  }
+  crate::settings::load_resource_overrides(
+    &provider.root,
+    provider::ResourceCatalogScope {
+      workspace,
+      session_id: identity.session_id().as_str(),
+    },
+    descriptor,
+    Some(selection),
+  )
+  .map(Arc::new)
+  .map_err(|error| {
+    failure_with_source(ProviderOperation::ThreadConfigure, ProviderErrorKind::Rejected, error)
+  })
 }
 
 async fn configure_native(
-    provider: &Provider,
-    identity: &ThreadIdentity,
-    thread: &ProviderThread,
-    bound: &NativeBinding,
-    context: &OperationContext,
-    configuration: SessionConfiguration,
+  provider: &Provider,
+  identity: &ThreadIdentity,
+  thread: &ProviderThread,
+  bound: &NativeBinding,
+  context: &OperationContext,
+  configuration: SessionConfiguration,
 ) -> Result<ConfiguredSession, ProviderError> {
-    let result = provider::operation::run(
-        ProviderOperation::ThreadConfigure,
-        context,
-        EventScope::Binding {
-            thread_id: forge_provider_api::ThreadId::from(identity.clone()),
-        },
-        Some(bound.binding.id.clone()),
-        provider
-            .binding_collection
-            .session(&bound.binding.id)
-            .thread_configure(context.clone(), configuration),
-    )
-    .await;
-    if let Err(error) = &result
-        && error.primary_failure().is_some_and(|failure| {
-            failure.kind() == ProviderErrorKind::Persistence
-                && failure.disposition() == forge_provider_api::FailureDisposition::Invalidated
-        })
-    {
-        thread.closing.store(true, Ordering::Release);
-        bound.mark_retiring();
-        for callbacks in thread.turn_callbacks.lock().await.values() {
-            callbacks.cancel();
-        }
+  let result = provider::operation::run(
+    ProviderOperation::ThreadConfigure,
+    context,
+    EventScope::Binding {
+      thread_id: forge_provider_api::ThreadId::from(identity.clone()),
+    },
+    Some(bound.binding.id.clone()),
+    provider
+      .binding_collection
+      .session(&bound.binding.id)
+      .thread_configure(context.clone(), configuration),
+  )
+  .await;
+  if let Err(error) = &result
+    && error.primary_failure().is_some_and(|failure| {
+      failure.kind() == ProviderErrorKind::Persistence
+        && failure.disposition() == forge_provider_api::FailureDisposition::Invalidated
+    })
+  {
+    thread.closing.store(true, Ordering::Release);
+    bound.mark_retiring();
+    for callbacks in thread.turn_callbacks.lock().await.values() {
+      callbacks.cancel();
     }
-    result
+  }
+  result
 }
 
 fn update_thread_capabilities(
-    identity: &ThreadIdentity,
-    thread: &ProviderThread,
-    bound: &NativeBinding,
-    configured: &ConfiguredSession,
+  identity: &ThreadIdentity,
+  thread: &ProviderThread,
+  bound: &NativeBinding,
+  configured: &ConfiguredSession,
 ) -> Result<Option<ProviderSessionId>, ProviderError> {
-    let history = {
-        let mut state = thread
-            .event_progress
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.update_capabilities(configured.capabilities.clone());
-        bound.history(&state).cloned()
-    };
-    thread
-        .event_progress
-        .sender
-        .send(Ok(QueueItem::Event(provider::HarnessEvent::Host {
-            scope: EventScope::Binding {
-                thread_id: forge_provider_api::ThreadId::from(identity.clone()),
-            },
-            event: provider::HostEvent::CapabilitiesNegotiated {
-                binding_id: bound.binding.id.clone(),
-                manifest: configured.capabilities.clone(),
-                history: None,
-            },
-        })))
-        .map_err(|error| {
-            failure_with_source(
-                ProviderOperation::ThreadConfigure,
-                ProviderErrorKind::Transport,
-                error,
-            )
-        })?;
-    Ok(history)
+  let history = {
+    let mut state = thread
+      .event_progress
+      .state
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    state.update_capabilities(configured.capabilities.clone());
+    bound.history(&state).cloned()
+  };
+  thread
+    .event_progress
+    .sender
+    .send(Ok(QueueItem::Event(provider::HarnessEvent::Host {
+      scope: EventScope::Binding {
+        thread_id: forge_provider_api::ThreadId::from(identity.clone()),
+      },
+      event: provider::HostEvent::CapabilitiesNegotiated {
+        binding_id: bound.binding.id.clone(),
+        manifest: configured.capabilities.clone(),
+        history: None,
+      },
+    })))
+    .map_err(|error| {
+      failure_with_source(ProviderOperation::ThreadConfigure, ProviderErrorKind::Transport, error)
+    })?;
+  Ok(history)
 }

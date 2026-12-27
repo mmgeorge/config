@@ -1,177 +1,179 @@
 //! Read and write retained plan data within the calling history transaction.
-use crate::ensure;
-use crate::{Context, Result};
-use crate::{notice::PlanNotice, state_code::StateCode};
-use forge_exchange::timeline::TimelinePlacement;
-use forge_plan::{ExchangeAnchor, PlanLifecycleRecord};
-use forge_protocol::codec;
-use rusqlite::{Connection, OptionalExtension, params};
-use serde::Serialize;
+use {
+  crate::{Context, Result, ensure, notice::PlanNotice, state_code::StateCode},
+  forge_exchange::timeline::TimelinePlacement,
+  forge_plan::{ExchangeAnchor, PlanLifecycleRecord},
+  forge_protocol::codec,
+  rusqlite::{Connection, OptionalExtension, params},
+  serde::Serialize,
+};
 
-/// Read the task slot without losing the exact stored predecessor used by the task fence.
+/// Read the task slot without losing the exact stored predecessor used by the
+/// task fence.
 pub fn task_payload(connection: &Connection, id: &str) -> Result<Option<String>> {
-    crate::session::task_payload(connection, id)
-        .optional()?
-        .context("task session is unavailable")
+  crate::session::task_payload(connection, id)
+    .optional()?
+    .context("task session is unavailable")
 }
-/// Atomically replace the active slot only when its captured predecessor is still current.
+/// Atomically replace the active slot only when its captured predecessor is
+/// still current.
 pub fn commit_task(
-    connection: &Connection,
-    session_id: &str,
-    payload: Option<&str>,
-    previous_payload: Option<&str>,
-    now_ms: i64,
+  connection: &Connection,
+  session_id: &str,
+  payload: Option<&str>,
+  previous_payload: Option<&str>,
+  now_ms: i64,
 ) -> Result<usize> {
-    let updated = connection.execute(
-        "UPDATE session SET task = ?2, updated_at_ms = max(updated_at_ms, ?4)
+  let updated = connection.execute(
+    "UPDATE session SET task = ?2, updated_at_ms = max(updated_at_ms, ?4)
              WHERE id = ?1 AND deleted = 0 AND task IS ?3",
-        params![session_id, payload, previous_payload, now_ms,],
-    )?;
-    Ok(updated)
+    params![session_id, payload, previous_payload, now_ms,],
+  )?;
+  Ok(updated)
 }
 
 pub fn save_runtime(
-    connection: &Connection,
-    id: &str,
-    session_id: &str,
-    runtime: &impl Serialize,
+  connection: &Connection,
+  id: &str,
+  session_id: &str,
+  runtime: &impl Serialize,
 ) -> Result<()> {
-    connection.execute(
-        "UPDATE plan SET runtime_json = ?3 WHERE id = ?1 AND session_id = ?2",
-        params![id, session_id, codec::to_string(runtime)?],
-    )?;
-    Ok(())
+  connection.execute(
+    "UPDATE plan SET runtime_json = ?3 WHERE id = ?1 AND session_id = ?2",
+    params![id, session_id, codec::to_string(runtime)?],
+  )?;
+  Ok(())
 }
 
 pub fn delete(connection: &Connection, id: &str) -> Result<()> {
-    connection.execute("DELETE FROM plan WHERE id = ?1", [id])?;
-    Ok(())
+  connection.execute("DELETE FROM plan WHERE id = ?1", [id])?;
+  Ok(())
 }
 
 pub fn submission_placement(
-    connection: &Connection,
-    session_id: &str,
-    id: &str,
-    revision: u32,
+  connection: &Connection,
+  session_id: &str,
+  id: &str,
+  revision: u32,
 ) -> Result<Option<TimelinePlacement>> {
-    let row: Option<(i64, Option<String>)> = connection
-        .query_row(
-            "SELECT notice.exchange_id, json_extract(notice.detail_json, '$.anchor')
+  let row: Option<(i64, Option<String>)> = connection
+    .query_row(
+      "SELECT notice.exchange_id, json_extract(notice.detail_json, '$.anchor')
              FROM notice JOIN exchange ON exchange.id = notice.exchange_id
              WHERE notice.session_id = ?1 AND notice.plan_id = ?2 AND notice.plan_revision = ?3
                AND notice.kind = 10 AND notice.turn_id IS NOT NULL
                AND exchange.history_disposition = 0 AND exchange.retracted_at_ms IS NULL
              ORDER BY notice.display_at_ms DESC, notice.id DESC LIMIT 1",
-            params![session_id, id, revision],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?;
-    row.map(|(exchange_id, anchor)| {
-        let anchor: Option<ExchangeAnchor> = anchor.as_deref().map(codec::from_str).transpose()?;
-        Ok(TimelinePlacement::Exchange {
-            session_id: session_id.to_owned(),
-            exchange_id: exchange_id.to_string(),
-            node_count: anchor.map_or(0, |anchor| anchor.node_count),
-        })
+      params![session_id, id, revision],
+      |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .optional()?;
+  row
+    .map(|(exchange_id, anchor)| {
+      let anchor: Option<ExchangeAnchor> = anchor.as_deref().map(codec::from_str).transpose()?;
+      Ok(TimelinePlacement::Exchange {
+        session_id: session_id.to_owned(),
+        exchange_id: exchange_id.to_string(),
+        node_count: anchor.map_or(0, |anchor| anchor.node_count),
+      })
     })
     .transpose()
 }
 pub fn lifecycle(connection: &Connection, session_id: &str) -> Result<Vec<PlanLifecycleRecord>> {
-    let mut statement = connection.prepare_cached(
-        "SELECT coalesce(projected_detail_json, detail_json) FROM notice
+  let mut statement = connection.prepare_cached(
+    "SELECT coalesce(projected_detail_json, detail_json) FROM notice
              WHERE session_id = ?1 AND plan_id IS NOT NULL AND detail_json IS NOT NULL
                AND kind IN (10, 11, 12, 13, 14, 18, 19, 20)
              ORDER BY id",
-    )?;
-    statement
-        .query_map([session_id], |row| row.get::<_, String>(0))?
-        .map(|row| Ok(codec::from_str(&row?)?))
-        .collect()
+  )?;
+  statement
+    .query_map([session_id], |row| row.get::<_, String>(0))?
+    .map(|row| Ok(codec::from_str(&row?)?))
+    .collect()
 }
 
 /// Load the newest revision request for the exact plan and review revisions.
 pub fn latest_revision_request(
-    connection: &Connection,
-    session_id: &str,
-    plan_id: &str,
-    model_revision: u32,
-    user_revision: u32,
+  connection: &Connection,
+  session_id: &str,
+  plan_id: &str,
+  model_revision: u32,
+  user_revision: u32,
 ) -> Result<Option<PlanLifecycleRecord>> {
-    let detail: Option<String> = connection
-        .query_row(
-            "SELECT detail_json FROM notice
+  let detail: Option<String> = connection
+    .query_row(
+      "SELECT detail_json FROM notice
                  WHERE session_id = ?1 AND plan_id = ?2 AND plan_revision = ?3 AND kind = ?4
                    AND detail_json IS NOT NULL
                    AND json_extract(detail_json, '$.user_revision') = ?5
                  ORDER BY id DESC LIMIT 1",
-            params![
-                session_id,
-                plan_id,
-                model_revision,
-                StateCode(PlanNotice::RevisionRequested),
-                user_revision
-            ],
-            |row| row.get(0),
-        )
-        .optional()?;
-    Ok(detail.as_deref().map(codec::from_str).transpose()?)
+      params![
+        session_id,
+        plan_id,
+        model_revision,
+        StateCode(PlanNotice::RevisionRequested),
+        user_revision
+      ],
+      |row| row.get(0),
+    )
+    .optional()?;
+  Ok(detail.as_deref().map(codec::from_str).transpose()?)
 }
 
 pub fn anchor_revision(
-    transaction: &Connection,
-    session_id: &str,
-    exchange_id: &str,
-    decision: &str,
-    anchor: &ExchangeAnchor,
+  transaction: &Connection,
+  session_id: &str,
+  exchange_id: &str,
+  decision: &str,
+  anchor: &ExchangeAnchor,
 ) -> Result<()> {
-    let written = transaction.execute(
-        "UPDATE notice SET exchange_id = ?3,
+  let written = transaction.execute(
+    "UPDATE notice SET exchange_id = ?3,
                  projected_detail_json = json_set(detail_json, '$.anchor', json(?4))
              WHERE session_id = ?1 AND item_id = ?2 AND exchange_id IS NULL AND kind = 11",
-        params![session_id, decision, exchange_id, codec::to_string(anchor)?],
-    )?;
-    ensure!(
-        written == 1,
-        "revision request no longer awaits an exchange"
-    );
-    Ok(())
+    params![session_id, decision, exchange_id, codec::to_string(anchor)?],
+  )?;
+  ensure!(written == 1, "revision request no longer awaits an exchange");
+  Ok(())
 }
 pub fn unanchored_revision(
-    connection: &Connection,
-    session_id: &str,
-    id: &str,
-    user_revision: u32,
+  connection: &Connection,
+  session_id: &str,
+  id: &str,
+  user_revision: u32,
 ) -> Result<Option<String>> {
-    Ok(connection
-        .query_row(
-            "SELECT item_id FROM notice
+  Ok(
+    connection
+      .query_row(
+        "SELECT item_id FROM notice
              WHERE session_id = ?1 AND plan_id = ?2 AND kind = 11 AND exchange_id IS NULL
                AND json_extract(detail_json, '$.user_revision') = ?3
              ORDER BY display_at_ms DESC, id DESC LIMIT 1",
-            params![session_id, id, user_revision],
-            |row| row.get(0),
-        )
-        .optional()?)
+        params![session_id, id, user_revision],
+        |row| row.get(0),
+      )
+      .optional()?,
+  )
 }
 pub fn terminal_placement(
-    connection: &Connection,
-    session_id: &str,
-    request_id: &str,
+  connection: &Connection,
+  session_id: &str,
+  request_id: &str,
 ) -> Result<Option<TimelinePlacement>> {
-    let item_id = format!("{session_id}:terminal:{request_id}");
-    let exchange_id: Option<Option<i64>> = connection
-        .query_row(
-            "SELECT exchange_id FROM notice WHERE session_id = ?1 AND item_id = ?2 AND kind = 1",
-            params![session_id, item_id],
-            |row| row.get(0),
-        )
-        .optional()?;
-    Ok(exchange_id.map(|exchange_id| match exchange_id {
-        Some(exchange_id) => TimelinePlacement::Exchange {
-            session_id: session_id.to_owned(),
-            exchange_id: exchange_id.to_string(),
-            node_count: 0,
-        },
-        None => TimelinePlacement::session(session_id),
-    }))
+  let item_id = format!("{session_id}:terminal:{request_id}");
+  let exchange_id: Option<Option<i64>> = connection
+    .query_row(
+      "SELECT exchange_id FROM notice WHERE session_id = ?1 AND item_id = ?2 AND kind = 1",
+      params![session_id, item_id],
+      |row| row.get(0),
+    )
+    .optional()?;
+  Ok(exchange_id.map(|exchange_id| match exchange_id {
+    Some(exchange_id) => TimelinePlacement::Exchange {
+      session_id: session_id.to_owned(),
+      exchange_id: exchange_id.to_string(),
+      node_count: 0,
+    },
+    None => TimelinePlacement::session(session_id),
+  }))
 }

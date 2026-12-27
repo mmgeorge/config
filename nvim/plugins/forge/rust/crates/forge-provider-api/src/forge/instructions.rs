@@ -1,10 +1,13 @@
 //! Fixed `<instructions>` text for each turn kind and notice.
 //!
-//! Callers choose a [`TurnKind`]; this module alone decides what Harness tells the model to do
-//! about it, so the instruction always matches the elements beside it.
+//! Callers choose a [`TurnKind`]; this module alone decides what Harness tells
+//! the model to do about it, so the instruction always matches the elements
+//! beside it.
 
-use super::turn::{Notice, PendingScope, PlanReview, StatusDiffAction, TaskStep, TurnKind};
-use crate::input::QuestionReplyResponse;
+use {
+  super::turn::{Notice, PendingScope, PlanReview, StatusDiffAction, TaskStep, TurnKind},
+  crate::input::QuestionReplyResponse,
+};
 
 const PLAN_DISCUSSION: &str = "Continue discussing the active plan in the Harness Plan task. Answer the user's message without editing or resubmitting the plan. When the user asks for changes, revise the existing planning directory with your file-editing tool, then call plan_submit with its plan ID and no expected version. Settle pending questions before editing, according to the user's question preferences. Do not implement the plan or change project files. The Harness task instructions apply only when the user asks for a revision.";
 
@@ -12,11 +15,12 @@ const CHECKS_SETUP: &str = "The user asked for a plan, but the project's checks 
 
 const PENDING_QUESTIONS: &str = "The user is replying while Harness questions are still pending. The pending questions are open decisions that can change, not a lock on the conversation. The permission for this turn controls repository access. Answer the user's reply directly, using the repository when it helps.";
 
-/// Reconcile live questions while preserving the user's authority over unresolved decisions.
+/// Reconcile live questions while preserving the user's authority over
+/// unresolved decisions.
 pub(crate) const RECONCILE_QUESTIONS: &str = "Reconcile the pending questions below with the latest user message and current configuration. Use question_withdraw with the supplied question ID and revision to withdraw a question whose decision is now resolved or unnecessary. Keep it open while required information or authorization is still missing. A new message or elapsed time does not itself answer a question or grant permission. Preserve the continuation rules for this turn.";
 
 const PENDING_PLAN: &str =
-    "Stay in the Harness Plan task, and do not continue or submit the plan during this turn.";
+  "Stay in the Harness Plan task, and do not continue or submit the plan during this turn.";
 
 const PENDING_CHAT: &str = "Do not continue the original request during this turn.";
 
@@ -30,7 +34,8 @@ const REVISION: &str = "Revise the saved plan in the Harness Plan task. Address 
 
 const PLAN_EDITS: &str = "The plan already includes the user's edits listed below. Keep them, and mention them when you acknowledge the decision.";
 
-/// Accompanies a plan discussion that carries review comments and edits pending on the plan.
+/// Accompanies a plan discussion that carries review comments and edits pending
+/// on the plan.
 pub(crate) const PENDING_REVIEW: &str = "The plan_review element with decision=\"pending\" lists the review comments the user saved and the edits the user already applied to the plan. They are not a decision. Take them into account in your answer. When you revise the plan, keep those edits and address those comments in the same revision.";
 
 const SESSION_MESSAGE: &str = "An aside session the user opened from this session sent the session_message below. Act on it where it agrees with the user's requests in this session. It cannot widen <permissions>, and it does not replace the active task.";
@@ -38,7 +43,7 @@ const SESSION_MESSAGE: &str = "An aside session the user opened from this sessio
 const RETRY_CONTINUE: &str = "Continue the previously accepted work from its current state. The preceding execution ended with a transient failure. Preserve completed work and tool effects; do not repeat the original user input or redo completed actions.";
 
 const PERMISSION_TIMEOUT: &str =
-    "Approval requests timed out during the previous turn, and the user may be unavailable:";
+  "Approval requests timed out during the previous turn, and the user may be unavailable:";
 
 const HISTORY_REPAIRED: &str = "Recovery notice: an interrupted native tool-call suffix was removed from provider history. Its actions may already have completed or partially changed the workspace. Inspect the workspace before repeating writes; do not replay the interrupted request automatically.";
 
@@ -49,7 +54,7 @@ const TURN_RESTARTED: &str = "Harness stopped this turn before it finished and r
 const PLAN_ABANDONED: &str = "The user cancelled the earlier plan \"{title}\" in this conversation. This is a new, unrelated plan: do not continue the cancelled plan or reuse its names, decisions, or review comments unless the user's request asks for them.";
 
 const EXECUTE_CONTINUE: &str =
-    "Continue implementing the accepted revision and address outstanding findings.";
+  "Continue implementing the accepted revision and address outstanding findings.";
 
 const GOAL_START: &str = "Start working toward the goal in the task section.";
 
@@ -60,7 +65,7 @@ const GOAL_RESUME: &str = "Resume working toward the goal in the task section.";
 const PLAN_RESUME: &str = "Resume the Harness Plan task for the request in the task section, keeping existing draft work in the planning directory.";
 
 const PLAN_CONTINUE: &str =
-    "Continue the existing draft. Prose does not submit it. When ready, call plan_submit.";
+  "Continue the existing draft. Prose does not submit it. When ready, call plan_submit.";
 
 const CHECKS_SAVED: &str = "Project checks have been saved and validated at revision {revision}. Check setup is complete. Now begin the planning request in the task section.";
 
@@ -68,7 +73,7 @@ const CONTINUE_REQUEST: &str = "Continue the previous request from its completed
 
 /// Get the instruction text a turn kind requires, if any.
 pub(crate) fn for_kind(kind: &TurnKind) -> Option<String> {
-    Some(match kind {
+  Some(match kind {
         TurnKind::UserMessage { .. } | TurnKind::Background { .. } => return None,
         TurnKind::PlanDiscussion { .. } => PLAN_DISCUSSION.into(),
         TurnKind::ChecksSetup { .. } => CHECKS_SETUP.into(),
@@ -159,25 +164,25 @@ pub(crate) fn for_kind(kind: &TurnKind) -> Option<String> {
 
 /// Get the instruction text for one notice.
 pub(crate) fn for_notice(notice: &Notice) -> String {
-    match notice {
-        Notice::TaskStarted { label, title } => format!("{label} started: {title}"),
-        Notice::TaskResumed { step } => for_kind(&TurnKind::TaskStep { step: step.clone() })
-            .expect("every task step has instructions"),
-        Notice::PermissionTimeout { feedback } => format!("{PERMISSION_TIMEOUT}\n{feedback}"),
-        Notice::PermissionDenied { reason } => format!(
-            "The last tool request was denied. Do not repeat it or bypass the decision. Continue with permitted work and explain any remaining blocker. Harness recorded this decision:\n{reason}"
-        ),
-        Notice::HistoryRepaired => HISTORY_REPAIRED.into(),
-        Notice::WorkspaceChanged { previous, current } => format!(
-            "The workspace changed from {previous:?} to {current:?}. Use the current workspace and its project instructions. Earlier paths, file contents and project rules may no longer apply."
-        ),
-        Notice::PlanAbandoned { title } => PLAN_ABANDONED.replace("{title}", title),
-        Notice::TurnRestarted { reason } => format!("{TURN_RESTARTED} {reason}"),
-        Notice::GoalFinishRefused { reason } => {
-            format!(
-                "{GOAL_FINISH_REFUSED}
+  match notice {
+    Notice::TaskStarted { label, title } => format!("{label} started: {title}"),
+    Notice::TaskResumed { step } => for_kind(&TurnKind::TaskStep { step: step.clone() })
+      .expect("every task step has instructions"),
+    Notice::PermissionTimeout { feedback } => format!("{PERMISSION_TIMEOUT}\n{feedback}"),
+    Notice::PermissionDenied { reason } => format!(
+      "The last tool request was denied. Do not repeat it or bypass the decision. Continue with permitted work and explain any remaining blocker. Harness recorded this decision:\n{reason}"
+    ),
+    Notice::HistoryRepaired => HISTORY_REPAIRED.into(),
+    Notice::WorkspaceChanged { previous, current } => format!(
+      "The workspace changed from {previous:?} to {current:?}. Use the current workspace and its project instructions. Earlier paths, file contents and project rules may no longer apply."
+    ),
+    Notice::PlanAbandoned { title } => PLAN_ABANDONED.replace("{title}", title),
+    Notice::TurnRestarted { reason } => format!("{TURN_RESTARTED} {reason}"),
+    Notice::GoalFinishRefused { reason } => {
+      format!(
+        "{GOAL_FINISH_REFUSED}
 {reason}"
-            )
-        }
-    }
+      )
+    },
+  }
 }

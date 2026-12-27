@@ -18,7 +18,7 @@ T["startup on the same session retains the previous distinct visit per workspace
   eq(visits.previous(other), nil)
   visits.forget("first")
   eq(visits.previous(foo), nil)
-  visits.forget()
+  visits.forget(foo.id)
   package.loaded["forge.views.harness.session_visits"] = nil
   eq(require("forge.views.harness.session_visits").previous(first), nil)
 end

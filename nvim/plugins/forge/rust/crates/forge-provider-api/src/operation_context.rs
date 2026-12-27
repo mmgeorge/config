@@ -1,227 +1,250 @@
-//! Host-issued identities, optional deadlines, and explicit cancellation for retained operations.
+//! Host-issued identities, optional deadlines, and explicit cancellation for
+//! retained operations.
 
-use crate::{
+use {
+  crate::{
     FailureDisposition, OperationId, ProviderError, ProviderErrorKind, ProviderOperation,
     ProviderOperationError, ProviderPhase,
+  },
+  std::{sync::Arc, time::Duration},
+  tokio::{sync::watch, time::Instant},
 };
-use std::{sync::Arc, time::Duration};
-use tokio::sync::watch;
-use tokio::time::Instant;
 
-/// Retain one immutable host-issued operation identity and its explicit interruption policy.
-/// Clones denote the same operation. Dropping this value or a future awaiting the operation never
-/// cancels native work. This context is runtime-only: its monotonic deadline and
-/// cancellation-channel identity are not a cross-process recovery token.
+/// Retain one immutable host-issued operation identity and its explicit
+/// interruption policy. Clones denote the same operation. Dropping this value
+/// or a future awaiting the operation never cancels native work. This context
+/// is runtime-only: its monotonic deadline and cancellation-channel identity
+/// are not a cross-process recovery token.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OperationContext {
-    id: OperationId,
-    deadline: Option<Instant>,
-    cancellation: OperationCancellation,
+  id: OperationId,
+  deadline: Option<Instant>,
+  cancellation: OperationCancellation,
 }
 
 impl OperationContext {
-    /// Create a bounded operation from a validated host identity and explicit cancellation observer.
-    /// Reject zero timeout or monotonic timer overflow without starting work. The deadline is
-    /// captured once from the current monotonic clock; clones preserve that exact deadline.
-    pub fn new(
-        id: OperationId,
-        timeout: Duration,
-        cancellation: OperationCancellation,
-    ) -> Result<Self, OperationContextError> {
-        if timeout.is_zero() {
-            return Err(OperationContextError::ExpiryRequired);
-        }
-        let deadline = Instant::now()
-            .checked_add(timeout)
-            .ok_or(OperationContextError::TimerRange)?;
-        Ok(Self {
-            id,
-            deadline: Some(deadline),
-            cancellation,
-        })
+  /// Create a bounded operation from a validated host identity and explicit
+  /// cancellation observer. Reject zero timeout or monotonic timer overflow
+  /// without starting work. The deadline is captured once from the current
+  /// monotonic clock; clones preserve that exact deadline.
+  pub fn new(
+    id: OperationId,
+    timeout: Duration,
+    cancellation: OperationCancellation,
+  ) -> Result<Self, OperationContextError> {
+    if timeout.is_zero() {
+      return Err(OperationContextError::ExpiryRequired);
     }
+    let deadline = Instant::now()
+      .checked_add(timeout)
+      .ok_or(OperationContextError::TimerRange)?;
+    Ok(Self {
+      id,
+      deadline: Some(deadline),
+      cancellation,
+    })
+  }
 
-    /// Create an operation without an implicit duration limit, retaining explicit cancellation.
-    /// Use this for generation and input acceptance unless the caller selected a finite limit.
-    pub fn unbounded(id: OperationId, cancellation: OperationCancellation) -> Self {
-        Self {
-            id,
-            deadline: None,
-            cancellation,
-        }
+  /// Create an operation without an implicit duration limit, retaining explicit
+  /// cancellation. Use this for generation and input acceptance unless the
+  /// caller selected a finite limit.
+  pub fn unbounded(id: OperationId, cancellation: OperationCancellation) -> Self {
+    Self {
+      id,
+      deadline: None,
+      cancellation,
     }
+  }
 
-    /// Get the host-issued identity retained for the entire operation retry lifetime.
-    pub fn id(&self) -> &OperationId {
-        &self.id
-    }
+  /// Get the host-issued identity retained for the entire operation retry
+  /// lifetime.
+  pub fn id(&self) -> &OperationId {
+    &self.id
+  }
 
-    /// Get the original monotonic deadline, or None when duration is explicitly unbounded.
-    pub const fn deadline(&self) -> Option<Instant> {
-        self.deadline
-    }
+  /// Get the original monotonic deadline, or None when duration is explicitly
+  /// unbounded.
+  pub const fn deadline(&self) -> Option<Instant> {
+    self.deadline
+  }
 
-    /// Get the remaining original budget without restarting a timer at an internal phase.
-    /// None means no implicit expiry; Some(Duration::ZERO) means the finite budget elapsed.
-    pub fn remaining(&self) -> Option<Duration> {
-        self.deadline
-            .map(|deadline| deadline.saturating_duration_since(Instant::now()))
-    }
+  /// Get the remaining original budget without restarting a timer at an
+  /// internal phase. None means no implicit expiry; Some(Duration::ZERO) means
+  /// the finite budget elapsed.
+  pub fn remaining(&self) -> Option<Duration> {
+    self
+      .deadline
+      .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+  }
 
-    /// Restrict a fresh context to an enclosing command's original deadline before dispatch.
-    /// Call this before starting the operation.
-    pub fn bounded_by(mut self, deadline: Instant) -> Self {
-        self.deadline = Some(
-            self.deadline
-                .map_or(deadline, |existing| existing.min(deadline)),
-        );
-        self
-    }
+  /// Restrict a fresh context to an enclosing command's original deadline
+  /// before dispatch. Call this before starting the operation.
+  pub fn bounded_by(mut self, deadline: Instant) -> Self {
+    self.deadline = Some(
+      self
+        .deadline
+        .map_or(deadline, |existing| existing.min(deadline)),
+    );
+    self
+  }
 
-    /// Get the explicit interruption observer without acquiring cancellation authority.
-    pub fn cancellation(&self) -> &OperationCancellation {
-        &self.cancellation
-    }
+  /// Get the explicit interruption observer without acquiring cancellation
+  /// authority.
+  pub fn cancellation(&self) -> &OperationCancellation {
+    &self.cancellation
+  }
 
-    /// Reject a new operation before any native mutation when its deadline or cancellation is reached.
-    /// This proof applies only before dispatch; later interruption must preserve uncertain effects and cleanup ownership.
-    pub fn check_admission(&self, operation: ProviderOperation) -> Result<(), ProviderError> {
-        if self.cancellation.is_cancelled() {
-            return Err(OperationInterruption::Cancelled.failure(
-                operation,
-                ProviderPhase::Admission,
-                FailureDisposition::Unchanged,
-            ));
-        }
-        if self
-            .deadline
-            .is_some_and(|deadline| Instant::now() >= deadline)
-        {
-            return Err(OperationInterruption::DeadlineElapsed.failure(
-                operation,
-                ProviderPhase::Admission,
-                FailureDisposition::Unchanged,
-            ));
-        }
-        Ok(())
+  /// Reject a new operation before any native mutation when its deadline or
+  /// cancellation is reached. This proof applies only before dispatch; later
+  /// interruption must preserve uncertain effects and cleanup ownership.
+  pub fn check_admission(&self, operation: ProviderOperation) -> Result<(), ProviderError> {
+    if self.cancellation.is_cancelled() {
+      return Err(OperationInterruption::Cancelled.failure(
+        operation,
+        ProviderPhase::Admission,
+        FailureDisposition::Unchanged,
+      ));
     }
+    if self
+      .deadline
+      .is_some_and(|deadline| Instant::now() >= deadline)
+    {
+      return Err(OperationInterruption::DeadlineElapsed.failure(
+        operation,
+        ProviderPhase::Admission,
+        FailureDisposition::Unchanged,
+      ));
+    }
+    Ok(())
+  }
 
-    /// Observe explicit cancellation or deadline expiry while the adapter retains operation ownership.
-    /// When both are already ready, explicit cancellation takes precedence. This future only
-    /// observes; dropping it does not request interruption or drop any native worker.
-    pub async fn interrupted(&self) -> OperationInterruption {
-        tokio::select! {
-            biased;
-            _ = self.cancellation.cancelled() => OperationInterruption::Cancelled,
-            _ = async {
-                match self.deadline {
-                    Some(deadline) => tokio::time::sleep_until(deadline).await,
-                    None => std::future::pending().await,
-                }
-            } => OperationInterruption::DeadlineElapsed,
-        }
+  /// Observe explicit cancellation or deadline expiry while the adapter retains
+  /// operation ownership. When both are already ready, explicit cancellation
+  /// takes precedence. This future only observes; dropping it does not request
+  /// interruption or drop any native worker.
+  pub async fn interrupted(&self) -> OperationInterruption {
+    tokio::select! {
+        biased;
+        _ = self.cancellation.cancelled() => OperationInterruption::Cancelled,
+        _ = async {
+            match self.deadline {
+                Some(deadline) => tokio::time::sleep_until(deadline).await,
+                None => std::future::pending().await,
+            }
+        } => OperationInterruption::DeadlineElapsed,
     }
+  }
 }
 
-/// Reject an invalid finite deadline or a duration outside the runtime timer range.
+/// Reject an invalid finite deadline or a duration outside the runtime timer
+/// range.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum OperationContextError {
-    /// A finite operation timeout must be positive; use unbounded for no expiry.
-    #[error("provider operation timeout must be greater than zero")]
-    ExpiryRequired,
-    /// The configured timeout cannot be represented by the monotonic runtime clock.
-    #[error("provider operation timeout exceeds the timer range")]
-    TimerRange,
+  /// A finite operation timeout must be positive; use unbounded for no expiry.
+  #[error("provider operation timeout must be greater than zero")]
+  ExpiryRequired,
+  /// The configured timeout cannot be represented by the monotonic runtime
+  /// clock.
+  #[error("provider operation timeout exceeds the timer range")]
+  TimerRange,
 }
 
-/// Classify explicit interruption without implying whether native mutation occurred.
+/// Classify explicit interruption without implying whether native mutation
+/// occurred.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OperationInterruption {
-    /// The host explicitly requested interruption through its retained source.
-    Cancelled,
-    /// The immutable operation deadline elapsed.
-    DeadlineElapsed,
+  /// The host explicitly requested interruption through its retained source.
+  Cancelled,
+  /// The immutable operation deadline elapsed.
+  DeadlineElapsed,
 }
 
 impl OperationInterruption {
-    /// Preserve the actual requested operation, phase, and known effect disposition.
-    /// The caller supplies evidence for disposition; this conversion cannot determine whether
-    /// native dispatch or mutation occurred and must not infer Unchanged from a timeout.
-    pub fn failure(
-        self,
-        operation: ProviderOperation,
-        phase: ProviderPhase,
-        disposition: FailureDisposition,
-    ) -> ProviderError {
-        let kind = match self {
-            Self::Cancelled => ProviderErrorKind::Cancelled,
-            Self::DeadlineElapsed => ProviderErrorKind::Timeout,
-        };
-        ProviderOperationError::new(operation, kind)
-            .at_phase(phase, disposition)
-            .into()
-    }
+  /// Preserve the actual requested operation, phase, and known effect
+  /// disposition. The caller supplies evidence for disposition; this conversion
+  /// cannot determine whether native dispatch or mutation occurred and must not
+  /// infer Unchanged from a timeout.
+  pub fn failure(
+    self,
+    operation: ProviderOperation,
+    phase: ProviderPhase,
+    disposition: FailureDisposition,
+  ) -> ProviderError {
+    let kind = match self {
+      Self::Cancelled => ProviderErrorKind::Cancelled,
+      Self::DeadlineElapsed => ProviderErrorKind::Timeout,
+    };
+    ProviderOperationError::new(operation, kind)
+      .at_phase(phase, disposition)
+      .into()
+  }
 }
 
-/// Observe explicit host cancellation; source or observer disposal never requests it.
-/// Equality compares the identity of the cancellation channel, not its mutable requested state.
+/// Observe explicit host cancellation; source or observer disposal never
+/// requests it. Equality compares the identity of the cancellation channel, not
+/// its mutable requested state.
 #[derive(Clone, Debug)]
 pub struct OperationCancellation {
-    state: Arc<watch::Sender<bool>>,
+  state: Arc<watch::Sender<bool>>,
 }
 
 impl OperationCancellation {
-    /// Create explicit host authority and an independently clonable observation handle.
-    /// All clones share one sticky request; dropping any or every source does not request it.
-    pub fn channel() -> (OperationCancellationSource, Self) {
-        let state = Arc::new(watch::channel(false).0);
-        (
-            OperationCancellationSource {
-                state: state.clone(),
-            },
-            Self { state },
-        )
-    }
+  /// Create explicit host authority and an independently clonable observation
+  /// handle. All clones share one sticky request; dropping any or every source
+  /// does not request it.
+  pub fn channel() -> (OperationCancellationSource, Self) {
+    let state = Arc::new(watch::channel(false).0);
+    (
+      OperationCancellationSource {
+        state: state.clone(),
+      },
+      Self { state },
+    )
+  }
 
-    /// Get whether the host explicitly requested this operation's interruption.
-    pub fn is_cancelled(&self) -> bool {
-        *self.state.borrow()
-    }
+  /// Get whether the host explicitly requested this operation's interruption.
+  pub fn is_cancelled(&self) -> bool {
+    *self.state.borrow()
+  }
 
-    /// Await the sticky explicit request while retaining the channel independently of its source.
-    pub async fn cancelled(&self) {
-        let mut receiver = self.state.subscribe();
-        loop {
-            if *receiver.borrow_and_update() {
-                return;
-            }
-            receiver
-                .changed()
-                .await
-                .expect("operation observer retains its cancellation channel sender");
-        }
+  /// Await the sticky explicit request while retaining the channel
+  /// independently of its source.
+  pub async fn cancelled(&self) {
+    let mut receiver = self.state.subscribe();
+    loop {
+      if *receiver.borrow_and_update() {
+        return;
+      }
+      receiver
+        .changed()
+        .await
+        .expect("operation observer retains its cancellation channel sender");
     }
+  }
 }
 
 impl PartialEq for OperationCancellation {
-    /// Compare cancellation authority identity without reading its mutable requested state.
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.state, &other.state)
-    }
+  /// Compare cancellation authority identity without reading its mutable
+  /// requested state.
+  fn eq(&self, other: &Self) -> bool {
+    Arc::ptr_eq(&self.state, &other.state)
+  }
 }
 impl Eq for OperationCancellation {}
 
 /// Own explicit host authority to request one operation's interruption.
-/// Dropping every source leaves its observers uncancelled; call cancel to request interruption.
+/// Dropping every source leaves its observers uncancelled; call cancel to
+/// request interruption.
 #[derive(Clone, Debug)]
 pub struct OperationCancellationSource {
-    state: Arc<watch::Sender<bool>>,
+  state: Arc<watch::Sender<bool>>,
 }
 
 impl OperationCancellationSource {
-    /// Request interruption once; all current and future observers retain the same sticky request.
-    pub fn cancel(&self) {
-        self.state.send_replace(true);
-    }
+  /// Request interruption once; all current and future observers retain the
+  /// same sticky request.
+  pub fn cancel(&self) {
+    self.state.send_replace(true);
+  }
 }

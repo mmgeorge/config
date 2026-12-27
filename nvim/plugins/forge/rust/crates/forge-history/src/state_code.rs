@@ -1,59 +1,61 @@
 //! Encode domain facts using the original SQLite column discriminants.
 
-use forge_checks::CheckState;
-use forge_exchange::{
+use {
+  forge_checks::CheckState,
+  forge_exchange::{
     ExchangeOutcome, ExchangeState, HistoryDisposition,
     question::{QuestionMessageKind, QuestionRequirement},
     task::TaskKind,
     turn::MessageState,
+  },
+  forge_protocol::ResolutionSource,
+  forge_provider_api::ServiceTier,
+  rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, ValueRef},
 };
-use forge_protocol::ResolutionSource;
-use forge_provider_api::ServiceTier;
-use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
 
 /// An integer a stored-state decoder does not recognize.
 #[derive(Debug, Eq, PartialEq, thiserror::Error)]
 #[error("unknown {state} storage code {code}")]
 pub struct UnknownStateCodeError {
-    state: &'static str,
-    code: i64,
+  state: &'static str,
+  code: i64,
 }
 
 impl UnknownStateCodeError {
-    /// Create a decoding error for an unassigned value in a stored enum.
-    pub fn new(state: &'static str, code: i64) -> Self {
-        Self { state, code }
-    }
+  /// Create a decoding error for an unassigned value in a stored enum.
+  pub fn new(state: &'static str, code: i64) -> Self {
+    Self { state, code }
+  }
 }
 
 /// Map each domain variant to its assigned SQLite integer.
 pub trait StoredState: Copy {
-    /// Get the code assigned to this variant in the persisted schema.
-    fn storage_code(self) -> i64;
+  /// Get the code assigned to this variant in the persisted schema.
+  fn storage_code(self) -> i64;
 
-    /// Decode a code from SQLite, rejecting any value outside the known variants.
-    fn decode_storage_code(code: i64) -> Result<Self, UnknownStateCodeError>;
+  /// Decode a code from SQLite, rejecting any value outside the known variants.
+  fn decode_storage_code(code: i64) -> Result<Self, UnknownStateCodeError>;
 }
 
 /// Use a domain value as an integer-backed SQLite parameter or result.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StateCode<T>(
-    /// Decoded domain state.
-    pub T,
+  /// Decoded domain state.
+  pub T,
 );
 
 impl<T: StoredState> ToSql for StateCode<T> {
-    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
-        Ok(ToSqlOutput::from(self.0.storage_code()))
-    }
+  fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
+    Ok(ToSqlOutput::from(self.0.storage_code()))
+  }
 }
 
 impl<T: StoredState> FromSql for StateCode<T> {
-    fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
-        T::decode_storage_code(value.as_i64()?)
-            .map(Self)
-            .map_err(|error| FromSqlError::Other(Box::new(error)))
-    }
+  fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
+    T::decode_storage_code(value.as_i64()?)
+      .map(Self)
+      .map_err(|error| FromSqlError::Other(Box::new(error)))
+  }
 }
 
 #[macro_export]
@@ -79,12 +81,12 @@ macro_rules! stored_state {
 /// The persisted source of an exchange's opening.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OpeningKind {
-    /// The user submitted a prompt or structured reply.
-    User,
-    /// A task started in the exchange.
-    TaskStarted,
-    /// A task advanced through a new exchange.
-    TaskFollowUp,
+  /// The user submitted a prompt or structured reply.
+  User,
+  /// A task started in the exchange.
+  TaskStarted,
+  /// A task advanced through a new exchange.
+  TaskFollowUp,
 }
 
 stored_state!(OpeningKind {
@@ -135,15 +137,15 @@ stored_state!(ExchangeState {
 });
 
 impl StoredState for ExchangeOutcome {
-    fn storage_code(self) -> i64 {
-        self.state().storage_code()
-    }
+  fn storage_code(self) -> i64 {
+    self.state().storage_code()
+  }
 
-    fn decode_storage_code(code: i64) -> Result<Self, UnknownStateCodeError> {
-        let error = || UnknownStateCodeError::new("ExchangeOutcome", code);
-        let state = ExchangeState::decode_storage_code(code).map_err(|_| error())?;
-        Self::try_from(state).map_err(|_| error())
-    }
+  fn decode_storage_code(code: i64) -> Result<Self, UnknownStateCodeError> {
+    let error = || UnknownStateCodeError::new("ExchangeOutcome", code);
+    let state = ExchangeState::decode_storage_code(code).map_err(|_| error())?;
+    Self::try_from(state).map_err(|_| error())
+  }
 }
 
 stored_state!(MessageState {

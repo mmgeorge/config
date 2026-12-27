@@ -1,45 +1,48 @@
 use crate::{ToolDefinition, checks::is_tool as is_check_tool, lsp, session};
 
-/// Describe which tools the turn can advertise. The executor verifies authority again at dispatch.
+/// Describe which tools the turn can advertise. The executor verifies authority
+/// again at dispatch.
 #[derive(Default)]
 pub struct Eligibility {
-    pub root: bool,
-    pub discussion: bool,
-    pub plan_authoring: bool,
-    pub repository: bool,
-    pub aside: bool,
-    /// Presence enables configuration inspection. The value enables history inspection.
-    pub session: Option<bool>,
-    /// Presence enables checks. The value enables configuration edits.
-    pub checks: Option<bool>,
-    pub lsp: bool,
-    pub lsp_mutations: bool,
+  pub root: bool,
+  pub discussion: bool,
+  pub plan_authoring: bool,
+  pub repository: bool,
+  pub aside: bool,
+  /// Presence enables configuration inspection. The value enables history
+  /// inspection.
+  pub session: Option<bool>,
+  /// Presence enables checks. The value enables configuration edits.
+  pub checks: Option<bool>,
+  pub lsp: bool,
+  pub lsp_mutations: bool,
 }
 
 /// Keep discussion discovery and dispatch restricted to the same operations.
 pub fn allows_discussion_tool(name: &str) -> bool {
-    matches!(
-        name,
-        "question_ask" | "question_reply" | "question_revise" | "question_withdraw" | "plan_status"
-    ) || super::session::is_tool(name)
-        || matches!(name, super::config::NAME | super::report::CREATE)
-        || (super::lsp::is_tool(name) && !super::lsp::is_mutation(name))
+  matches!(
+    name,
+    "question_ask" | "question_reply" | "question_revise" | "question_withdraw" | "plan_status"
+  ) || super::session::is_tool(name)
+    || matches!(name, super::config::NAME | super::report::CREATE)
+    || (super::lsp::is_tool(name) && !super::lsp::is_mutation(name))
 }
-/// Identify inspections that remain available after a terminal request seals mutations.
+/// Identify inspections that remain available after a terminal request seals
+/// mutations.
 pub fn is_read_only(name: &str) -> bool {
-    super::repository::is_tool(name)
-        || super::session::is_tool(name)
-        || (super::lsp::is_tool(name) && !super::lsp::is_mutation(name))
-        || matches!(
-            name,
-            "plan_status"
-                | "harness_config"
-                | "check_status"
-                | "check_list"
-                | "check_detail"
-                | "check_definition_list"
-                | "check_definition_details"
-        )
+  super::repository::is_tool(name)
+    || super::session::is_tool(name)
+    || (super::lsp::is_tool(name) && !super::lsp::is_mutation(name))
+    || matches!(
+      name,
+      "plan_status"
+        | "harness_config"
+        | "check_status"
+        | "check_list"
+        | "check_detail"
+        | "check_definition_list"
+        | "check_definition_details"
+    )
 }
 
 /// List Forge tools shared by all provider adapters.
@@ -47,49 +50,52 @@ pub fn is_read_only(name: &str) -> bool {
 pub struct Catalog;
 
 impl Catalog {
-    /// Identify tools a child can inherit when the parent turn enables them.
-    pub fn allows_child(&self, name: &str) -> bool {
-        super::plan::allows_child(name) || super::repository::is_tool(name) || lsp::is_tool(name)
-    }
+  /// Identify tools a child can inherit when the parent turn enables them.
+  pub fn allows_child(&self, name: &str) -> bool {
+    super::plan::allows_child(name) || super::repository::is_tool(name) || lsp::is_tool(name)
+  }
 
-    /// Register a stable superset without granting invocation authority to disabled tools.
-    pub fn registration_definitions(&self, root: bool) -> Vec<ToolDefinition> {
-        Self::definitions()
-            .into_iter()
-            .filter(|definition| root || self.allows_child(definition.name))
-            .map(super::toolsets::with_requirement)
-            .collect()
-    }
+  /// Register a stable superset without granting invocation authority to
+  /// disabled tools.
+  pub fn registration_definitions(&self, root: bool) -> Vec<ToolDefinition> {
+    Self::definitions()
+      .into_iter()
+      .filter(|definition| root || self.allows_child(definition.name))
+      .map(super::toolsets::with_requirement)
+      .collect()
+  }
 
-    /// Build the complete list of tool definitions before applying provider restrictions.
-    pub fn definition_list(&self) -> Vec<ToolDefinition> {
-        Self::definitions()
-    }
+  /// Build the complete list of tool definitions before applying provider
+  /// restrictions.
+  pub fn definition_list(&self) -> Vec<ToolDefinition> {
+    Self::definitions()
+  }
 
-    fn definitions() -> Vec<ToolDefinition> {
-        [
-            super::repository::definitions(),
-            super::plan::definitions(),
-            super::questions::definitions(),
-            super::goals::definitions(),
-            super::checks::definitions(),
-            super::lsp::definitions(),
-            super::session::definitions(),
-            super::origin::definitions(),
-            vec![super::config::definition(), super::report::definition()],
-        ]
-        .into_iter()
-        .flatten()
-        .collect()
-    }
+  fn definitions() -> Vec<ToolDefinition> {
+    [
+      super::repository::definitions(),
+      super::plan::definitions(),
+      super::questions::definitions(),
+      super::goals::definitions(),
+      super::checks::definitions(),
+      super::lsp::definitions(),
+      super::session::definitions(),
+      super::origin::definitions(),
+      vec![super::config::definition(), super::report::definition()],
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+  }
 
-    /// Select definitions from captured availability and the task owner's workflow policy.
-    pub fn available(
-        &self,
-        eligibility: Eligibility,
-        allows_task: impl Fn(&str) -> bool,
-    ) -> Vec<ToolDefinition> {
-        Self::definitions().into_iter().filter(|definition| {
+  /// Select definitions from captured availability and the task owner's
+  /// workflow policy.
+  pub fn available(
+    &self,
+    eligibility: Eligibility,
+    allows_task: impl Fn(&str) -> bool,
+  ) -> Vec<ToolDefinition> {
+    Self::definitions().into_iter().filter(|definition| {
             let name = definition.name;
             if eligibility.discussion && !allows_discussion_tool(name) {
                 return false;
@@ -117,5 +123,5 @@ impl Catalog {
             }
             super::toolsets::with_requirement(definition)
         }).collect()
-    }
+  }
 }

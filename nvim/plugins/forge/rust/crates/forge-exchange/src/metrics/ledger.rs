@@ -1,561 +1,569 @@
-use super::{ThreadUsageBaseline, UsageSample, cumulative_increment, merge_call_report};
-use forge_provider_api::usage::TokenUsage;
-use forge_provider_api::{ModelCallId, ThreadId, TurnAddress, TurnUsageReport, UsageReportError};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::ops::Bound::{Excluded, Unbounded};
+use {
+  super::{ThreadUsageBaseline, UsageSample, cumulative_increment, merge_call_report},
+  forge_provider_api::{
+    ModelCallId, ThreadId, TurnAddress, TurnUsageReport, UsageReportError, usage::TokenUsage,
+  },
+  std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    ops::Bound::{Excluded, Unbounded},
+  },
+};
 
 /// The report's timestamp and its stable admission order for equal timestamps.
 pub(super) type ReportPosition = (i64, usize);
 pub(super) type UsageChanges = Vec<(TurnAddress, Option<TokenUsage>)>;
 
-/// Sum observations without losing missing values or overflowing the public u64 total.
+/// Sum observations without losing missing values or overflowing the public u64
+/// total.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct MeasurementTotal {
-    sum: u128,
-    count: usize,
-    missing: usize,
+  sum: u128,
+  count: usize,
+  missing: usize,
 }
 
 impl MeasurementTotal {
-    fn one(value: Option<u64>) -> Self {
-        Self {
-            sum: u128::from(value.unwrap_or_default()),
-            count: 1,
-            missing: usize::from(value.is_none()),
-        }
+  fn one(value: Option<u64>) -> Self {
+    Self {
+      sum: u128::from(value.unwrap_or_default()),
+      count: 1,
+      missing: usize::from(value.is_none()),
     }
+  }
 
-    fn plus(self, other: Self) -> Self {
-        Self {
-            sum: self.sum + other.sum,
-            count: self.count + other.count,
-            missing: self.missing + other.missing,
-        }
+  fn plus(self, other: Self) -> Self {
+    Self {
+      sum: self.sum + other.sum,
+      count: self.count + other.count,
+      missing: self.missing + other.missing,
     }
+  }
 
-    fn without(self, other: Self) -> Self {
-        Self {
-            sum: self.sum - other.sum,
-            count: self.count - other.count,
-            missing: self.missing - other.missing,
-        }
+  fn without(self, other: Self) -> Self {
+    Self {
+      sum: self.sum - other.sum,
+      count: self.count - other.count,
+      missing: self.missing - other.missing,
     }
+  }
 
-    fn value(self) -> Option<u64> {
-        (self.count != 0 && self.missing == 0)
-            .then(|| u64::try_from(self.sum).ok())
-            .flatten()
-    }
+  fn value(self) -> Option<u64> {
+    (self.count != 0 && self.missing == 0)
+      .then(|| u64::try_from(self.sum).ok())
+      .flatten()
+  }
 
-    pub(super) fn reported(self) -> (Option<u128>, bool) {
-        (
-            (self.count > self.missing).then_some(self.sum),
-            self.count == 0 || self.missing > 0,
-        )
-    }
+  pub(super) fn reported(self) -> (Option<u128>, bool) {
+    (
+      (self.count > self.missing).then_some(self.sum),
+      self.count == 0 || self.missing > 0,
+    )
+  }
 
-    fn replace(&mut self, value: Option<u64>, add: bool) {
-        let single = Self::one(value);
-        *self = if add {
-            self.plus(single)
-        } else {
-            self.without(single)
-        };
+  fn replace(&mut self, value: Option<u64>, add: bool) {
+    let single = Self::one(value);
+    *self = if add {
+      self.plus(single)
     }
+    else {
+      self.without(single)
+    };
+  }
 }
 
 #[derive(Clone, Debug, Default)]
 struct TokenTotal([MeasurementTotal; 4]);
 
 impl TokenTotal {
-    fn replace(&mut self, usage: &TokenUsage, add: bool) {
-        for (total, value) in self.0.iter_mut().zip([
-            usage.input,
-            usage.cached_input,
-            usage.reasoning,
-            usage.output,
-        ]) {
-            total.replace(value, add);
-        }
+  fn replace(&mut self, usage: &TokenUsage, add: bool) {
+    for (total, value) in self.0.iter_mut().zip([
+      usage.input,
+      usage.cached_input,
+      usage.reasoning,
+      usage.output,
+    ]) {
+      total.replace(value, add);
     }
+  }
 
-    fn value(&self) -> TokenUsage {
-        let [input, cached_input, reasoning, output] = self.0.map(MeasurementTotal::value);
-        TokenUsage {
-            input,
-            cached_input,
-            reasoning,
-            output,
-        }
+  fn value(&self) -> TokenUsage {
+    let [input, cached_input, reasoning, output] = self.0.map(MeasurementTotal::value);
+    TokenUsage {
+      input,
+      cached_input,
+      reasoning,
+      output,
     }
+  }
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct CallKey {
-    turn: TurnAddress,
-    identity: CallIdentity,
+  turn: TurnAddress,
+  identity: CallIdentity,
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 enum CallIdentity {
-    Report(usize),
-    Model(ModelCallId),
+  Report(usize),
+  Model(ModelCallId),
 }
 
 impl CallKey {
-    fn new(sample: &UsageSample, slot: usize) -> Self {
-        Self {
-            turn: sample.address.clone(),
-            identity: sample
-                .report
-                .model_call_id()
-                .clone()
-                .map_or(CallIdentity::Report(slot), CallIdentity::Model),
-        }
+  fn new(sample: &UsageSample, slot: usize) -> Self {
+    Self {
+      turn: sample.address.clone(),
+      identity: sample
+        .report
+        .model_call_id()
+        .clone()
+        .map_or(CallIdentity::Report(slot), CallIdentity::Model),
     }
+  }
 }
 
-/// All aliases agree on the measured fields they supply. The earliest report establishes order.
+/// All aliases agree on the measured fields they supply. The earliest report
+/// establishes order.
 #[derive(Clone, Debug)]
 struct Call {
-    position: ReportPosition,
-    report: TurnUsageReport,
-    first_usage: bool,
-    first_cumulative: bool,
-    supplied_usage: bool,
-    supplied_cumulative: bool,
-    contribution: Option<TokenUsage>,
+  position: ReportPosition,
+  report: TurnUsageReport,
+  first_usage: bool,
+  first_cumulative: bool,
+  supplied_usage: bool,
+  supplied_cumulative: bool,
+  contribution: Option<TokenUsage>,
 }
 
 impl Call {
-    fn new(report: &TurnUsageReport, slot: usize) -> Self {
-        let measured = has_token_measurement(report);
-        Self {
-            position: (*report.reported_at_ms(), slot),
-            report: report.clone(),
-            first_usage: report.usage().is_some(),
-            first_cumulative: report.cumulative().is_some(),
-            supplied_usage: measured && report.usage().is_some(),
-            supplied_cumulative: measured && report.cumulative().is_some(),
-            contribution: None,
-        }
+  fn new(report: &TurnUsageReport, slot: usize) -> Self {
+    let measured = has_token_measurement(report);
+    Self {
+      position: (*report.reported_at_ms(), slot),
+      report: report.clone(),
+      first_usage: report.usage().is_some(),
+      first_cumulative: report.cumulative().is_some(),
+      supplied_usage: measured && report.usage().is_some(),
+      supplied_cumulative: measured && report.cumulative().is_some(),
+      contribution: None,
     }
+  }
 
-    fn merge(&mut self, report: &TurnUsageReport, slot: usize) -> Result<(), UsageReportError> {
-        merge_call_report(&mut self.report, report)?;
-        let position = (*report.reported_at_ms(), slot);
-        if position <= self.position {
-            self.position = position;
-            self.first_usage = report.usage().is_some();
-            self.first_cumulative = report.cumulative().is_some();
-        }
-        // The earliest report retains empty token records. Aliases contribute those records
-        // only alongside measured token evidence. Track both so a new earliest alias can
-        // supersede an empty record without removing any known counts.
-        let measured = has_token_measurement(report);
-        self.supplied_usage |= measured && report.usage().is_some();
-        self.supplied_cumulative |= measured && report.cumulative().is_some();
-        Ok(())
+  fn merge(&mut self, report: &TurnUsageReport, slot: usize) -> Result<(), UsageReportError> {
+    merge_call_report(&mut self.report, report)?;
+    let position = (*report.reported_at_ms(), slot);
+    if position <= self.position {
+      self.position = position;
+      self.first_usage = report.usage().is_some();
+      self.first_cumulative = report.cumulative().is_some();
     }
+    // The earliest report retains empty token records. Aliases contribute those
+    // records only alongside measured token evidence. Track both so a new
+    // earliest alias can supersede an empty record without removing any known
+    // counts.
+    let measured = has_token_measurement(report);
+    self.supplied_usage |= measured && report.usage().is_some();
+    self.supplied_cumulative |= measured && report.cumulative().is_some();
+    Ok(())
+  }
 
-    fn cumulative(&self) -> Option<Cumulative> {
-        if self.first_cumulative || self.supplied_cumulative {
-            Some(Cumulative {
-                tokens: self.report.cumulative().clone().unwrap_or_default(),
-                total: *self.report.cumulative_total(),
-            })
-        } else {
-            None
-        }
+  fn cumulative(&self) -> Option<Cumulative> {
+    if self.first_cumulative || self.supplied_cumulative {
+      Some(Cumulative {
+        tokens: self.report.cumulative().clone().unwrap_or_default(),
+        total: *self.report.cumulative_total(),
+      })
     }
+    else {
+      None
+    }
+  }
 
-    fn compute(
-        &self,
-        previous: Option<&Cumulative>,
-        baseline: &[Cumulative],
-    ) -> Result<Option<TokenUsage>, UsageReportError> {
-        let mut usage = if self.first_usage || self.supplied_usage {
-            Some(self.report.usage().clone().unwrap_or_default())
-        } else {
-            None
-        };
-        let mut unchanged = false;
-        if let Some(current) = self.cumulative() {
-            if let Some(previous) = previous {
-                unchanged = current == *previous;
-                let reset = previous
-                    .total
-                    .zip(current.total)
-                    .is_some_and(|(previous, current)| current < previous);
-                if !unchanged && !reset {
-                    usage = Some(cumulative_increment(
-                        &current.tokens,
-                        &previous.tokens,
-                        usage.as_ref(),
-                    ));
-                }
-            } else {
-                unchanged = baseline.contains(&current);
-            }
-        }
-        let identified = self.report.model_call_id().is_some();
-        if unchanged && !identified {
-            return Ok(None);
-        }
-        let usage = usage.or_else(|| identified.then(TokenUsage::default));
-        if usage.as_ref().is_some_and(|usage| {
-            usage
-                .cached_input
-                .zip(usage.input)
-                .is_some_and(|(cached, input)| cached > input)
-                || usage
-                    .reasoning
-                    .zip(usage.output)
-                    .is_some_and(|(reasoning, output)| reasoning > output)
-        }) {
-            return Err(UsageReportError::InvalidTokenBreakdown);
-        }
-        Ok(usage)
+  fn compute(
+    &self,
+    previous: Option<&Cumulative>,
+    baseline: &[Cumulative],
+  ) -> Result<Option<TokenUsage>, UsageReportError> {
+    let mut usage = if self.first_usage || self.supplied_usage {
+      Some(self.report.usage().clone().unwrap_or_default())
     }
+    else {
+      None
+    };
+    let mut unchanged = false;
+    if let Some(current) = self.cumulative() {
+      if let Some(previous) = previous {
+        unchanged = current == *previous;
+        let reset = previous
+          .total
+          .zip(current.total)
+          .is_some_and(|(previous, current)| current < previous);
+        if !unchanged && !reset {
+          usage = Some(cumulative_increment(&current.tokens, &previous.tokens, usage.as_ref()));
+        }
+      }
+      else {
+        unchanged = baseline.contains(&current);
+      }
+    }
+    let identified = self.report.model_call_id().is_some();
+    if unchanged && !identified {
+      return Ok(None);
+    }
+    let usage = usage.or_else(|| identified.then(TokenUsage::default));
+    if usage.as_ref().is_some_and(|usage| {
+      usage
+        .cached_input
+        .zip(usage.input)
+        .is_some_and(|(cached, input)| cached > input)
+        || usage
+          .reasoning
+          .zip(usage.output)
+          .is_some_and(|(reasoning, output)| reasoning > output)
+    }) {
+      return Err(UsageReportError::InvalidTokenBreakdown);
+    }
+    Ok(usage)
+  }
 }
 
 fn has_token_measurement(report: &TurnUsageReport) -> bool {
-    let known = |usage: &TokenUsage| {
-        [
-            usage.input,
-            usage.cached_input,
-            usage.reasoning,
-            usage.output,
-        ]
-        .iter()
-        .any(Option::is_some)
-    };
-    report.usage().as_ref().is_some_and(known)
-        || report.cumulative().as_ref().is_some_and(known)
-        || report.cumulative_total().is_some()
+  let known = |usage: &TokenUsage| {
+    [
+      usage.input,
+      usage.cached_input,
+      usage.reasoning,
+      usage.output,
+    ]
+    .iter()
+    .any(Option::is_some)
+  };
+  report.usage().as_ref().is_some_and(known)
+    || report.cumulative().as_ref().is_some_and(known)
+    || report.cumulative_total().is_some()
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Cumulative {
-    tokens: TokenUsage,
-    total: Option<u64>,
+  tokens: TokenUsage,
+  total: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
 struct Snapshot {
-    call: CallKey,
-    cumulative: Cumulative,
+  call: CallKey,
+  cumulative: Cumulative,
 }
 
 #[derive(Clone, Debug, Default)]
 struct SnapshotChange {
-    removed: BTreeSet<ReportPosition>,
-    inserted: BTreeMap<ReportPosition, Snapshot>,
+  removed: BTreeSet<ReportPosition>,
+  inserted: BTreeMap<ReportPosition, Snapshot>,
 }
 
 impl SnapshotChange {
-    fn predecessor<'index>(
-        &'index self,
-        retained: Option<&'index BTreeMap<ReportPosition, Snapshot>>,
-        position: ReportPosition,
-    ) -> Option<&'index Snapshot> {
-        let retained = retained.and_then(|retained| {
-            retained
-                .range(..position)
-                .rev()
-                .find(|(key, _)| !self.removed.contains(key))
-        });
-        let inserted = self.inserted.range(..position).next_back();
-        retained
-            .into_iter()
-            .chain(inserted)
-            .max_by_key(|(key, _)| *key)
-            .map(|(_, snapshot)| snapshot)
-    }
+  fn predecessor<'index>(
+    &'index self,
+    retained: Option<&'index BTreeMap<ReportPosition, Snapshot>>,
+    position: ReportPosition,
+  ) -> Option<&'index Snapshot> {
+    let retained = retained.and_then(|retained| {
+      retained
+        .range(..position)
+        .rev()
+        .find(|(key, _)| !self.removed.contains(key))
+    });
+    let inserted = self.inserted.range(..position).next_back();
+    retained
+      .into_iter()
+      .chain(inserted)
+      .max_by_key(|(key, _)| *key)
+      .map(|(_, snapshot)| snapshot)
+  }
 
-    fn successor<'index>(
-        &'index self,
-        retained: Option<&'index BTreeMap<ReportPosition, Snapshot>>,
-        position: ReportPosition,
-    ) -> Option<&'index Snapshot> {
-        let retained = retained.and_then(|retained| {
-            retained
-                .range((Excluded(position), Unbounded))
-                .find(|(key, _)| !self.removed.contains(key))
-        });
-        let inserted = self.inserted.range((Excluded(position), Unbounded)).next();
-        retained
-            .into_iter()
-            .chain(inserted)
-            .min_by_key(|(key, _)| *key)
-            .map(|(_, snapshot)| snapshot)
-    }
+  fn successor<'index>(
+    &'index self,
+    retained: Option<&'index BTreeMap<ReportPosition, Snapshot>>,
+    position: ReportPosition,
+  ) -> Option<&'index Snapshot> {
+    let retained = retained.and_then(|retained| {
+      retained
+        .range((Excluded(position), Unbounded))
+        .find(|(key, _)| !self.removed.contains(key))
+    });
+    let inserted = self.inserted.range((Excluded(position), Unbounded)).next();
+    retained
+      .into_iter()
+      .chain(inserted)
+      .min_by_key(|(key, _)| *key)
+      .map(|(_, snapshot)| snapshot)
+  }
 }
 
 #[derive(Clone, Debug, Default)]
 struct TurnTotal {
-    token: TurnTokens,
-    usage_order: BTreeSet<ReportPosition>,
+  token: TurnTokens,
+  usage_order: BTreeSet<ReportPosition>,
 }
 
 #[derive(Clone, Debug, Default)]
 struct TurnTokens {
-    totals: TokenTotal,
-    cache_pair: [MeasurementTotal; 2],
+  totals: TokenTotal,
+  cache_pair: [MeasurementTotal; 2],
 }
 
 impl TurnTokens {
-    fn update(&mut self, usage: &TokenUsage, add: bool) {
-        self.totals.replace(usage, add);
-        let pair = usage.input.zip(usage.cached_input);
-        self.cache_pair[0].replace(pair.map(|(input, _)| input), add);
-        self.cache_pair[1].replace(pair.map(|(_, cached)| cached), add);
-    }
+  fn update(&mut self, usage: &TokenUsage, add: bool) {
+    self.totals.replace(usage, add);
+    let pair = usage.input.zip(usage.cached_input);
+    self.cache_pair[0].replace(pair.map(|(input, _)| input), add);
+    self.cache_pair[1].replace(pair.map(|(_, cached)| cached), add);
+  }
 
-    fn breakdown(&self) -> [MeasurementTotal; 6] {
-        let [input, cache, reasoning, output] = self.totals.0;
-        [
-            input,
-            output,
-            cache,
-            reasoning,
-            self.cache_pair[0],
-            self.cache_pair[1],
-        ]
-    }
+  fn breakdown(&self) -> [MeasurementTotal; 6] {
+    let [input, cache, reasoning, output] = self.totals.0;
+    [
+      input,
+      output,
+      cache,
+      reasoning,
+      self.cache_pair[0],
+      self.cache_pair[1],
+    ]
+  }
 }
 
 impl TurnTotal {
-    fn update(&mut self, call: &Call, add: bool) {
-        if let Some(usage) = &call.contribution {
-            self.token.update(usage, add);
-            if add {
-                self.usage_order.insert(call.position);
-            } else {
-                self.usage_order.remove(&call.position);
-            }
-        }
+  fn update(&mut self, call: &Call, add: bool) {
+    if let Some(usage) = &call.contribution {
+      self.token.update(usage, add);
+      if add {
+        self.usage_order.insert(call.position);
+      }
+      else {
+        self.usage_order.remove(&call.position);
+      }
     }
+  }
 
-    /// Get the turn's totals at its first charged report.
-    fn usage(&self) -> Option<(ReportPosition, TokenUsage)> {
-        let position = self.usage_order.first()?;
-        Some((*position, self.token.totals.value()))
-    }
+  /// Get the turn's totals at its first charged report.
+  fn usage(&self) -> Option<(ReportPosition, TokenUsage)> {
+    let position = self.usage_order.first()?;
+    Some((*position, self.token.totals.value()))
+  }
 }
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct AccountingChange {
-    calls: HashMap<CallKey, Option<Call>>,
-    snapshots: HashMap<ThreadId, SnapshotChange>,
+  calls: HashMap<CallKey, Option<Call>>,
+  snapshots: HashMap<ThreadId, SnapshotChange>,
 }
 
-/// Derived accounting indexes. The editor reads cached totals and durable history stores the
-/// accepted reports from which this index is restored.
+/// Derived accounting indexes. The editor reads cached totals and durable
+/// history stores the accepted reports from which this index is restored.
 #[derive(Clone, Debug, Default)]
 pub(super) struct AccountingIndex {
-    calls: HashMap<CallKey, Call>,
-    snapshots: HashMap<ThreadId, BTreeMap<ReportPosition, Snapshot>>,
-    inherited: HashMap<ThreadId, Vec<Cumulative>>,
-    turns: HashMap<TurnAddress, TurnTotal>,
-    tokens: TokenTotal,
-    /// Each turn's output count in report order.
-    outputs: BTreeMap<ReportPosition, Option<u64>>,
+  calls: HashMap<CallKey, Call>,
+  snapshots: HashMap<ThreadId, BTreeMap<ReportPosition, Snapshot>>,
+  inherited: HashMap<ThreadId, Vec<Cumulative>>,
+  turns: HashMap<TurnAddress, TurnTotal>,
+  tokens: TokenTotal,
+  /// Each turn's output count in report order.
+  outputs: BTreeMap<ReportPosition, Option<u64>>,
 }
 
 impl AccountingIndex {
-    pub(crate) fn new(baseline: &[ThreadUsageBaseline]) -> Self {
-        let mut inherited = HashMap::<_, Vec<_>>::new();
-        for previous in baseline {
-            inherited
-                .entry(previous.thread_id.clone())
-                .or_default()
-                .push(Cumulative {
-                    tokens: previous.cumulative.clone(),
-                    total: previous.cumulative_total,
-                });
+  pub(crate) fn new(baseline: &[ThreadUsageBaseline]) -> Self {
+    let mut inherited = HashMap::<_, Vec<_>>::new();
+    for previous in baseline {
+      inherited
+        .entry(previous.thread_id.clone())
+        .or_default()
+        .push(Cumulative {
+          tokens: previous.cumulative.clone(),
+          total: previous.cumulative_total,
+        });
+    }
+    Self {
+      inherited,
+      ..Self::default()
+    }
+  }
+
+  /// Merge affected aliases and validate only their own and adjacent cumulative
+  /// intervals.
+  pub(super) fn prepare<'sample>(
+    &self,
+    retained: &[UsageSample],
+    reports: impl IntoIterator<Item = (usize, &'sample UsageSample)>,
+  ) -> Result<AccountingChange, UsageReportError> {
+    let mut calls = HashMap::new();
+    for (slot, sample) in reports {
+      let key = CallKey::new(sample, slot);
+      if let Some(old) = retained.get(slot) {
+        let old = CallKey::new(old, slot);
+        if old != key {
+          calls.insert(old, None);
         }
-        Self {
-            inherited,
-            ..Self::default()
-        }
+      }
+      let call = calls
+        .entry(key)
+        .or_insert_with_key(|key| self.calls.get(key).cloned());
+      match call {
+        Some(call) => call.merge(&sample.report, slot)?,
+        None => *call = Some(Call::new(&sample.report, slot)),
+      }
     }
 
-    /// Merge affected aliases and validate only their own and adjacent cumulative intervals.
-    pub(super) fn prepare<'sample>(
-        &self,
-        retained: &[UsageSample],
-        reports: impl IntoIterator<Item = (usize, &'sample UsageSample)>,
-    ) -> Result<AccountingChange, UsageReportError> {
-        let mut calls = HashMap::new();
-        for (slot, sample) in reports {
-            let key = CallKey::new(sample, slot);
-            if let Some(old) = retained.get(slot) {
-                let old = CallKey::new(old, slot);
-                if old != key {
-                    calls.insert(old, None);
-                }
-            }
-            let call = calls
-                .entry(key)
-                .or_insert_with_key(|key| self.calls.get(key).cloned());
-            match call {
-                Some(call) => call.merge(&sample.report, slot)?,
-                None => *call = Some(Call::new(&sample.report, slot)),
-            }
-        }
-
-        let mut snapshots = HashMap::<_, SnapshotChange>::new();
-        for (key, call) in &calls {
-            let prior = self
-                .calls
-                .get(key)
-                .and_then(|call| call.cumulative().map(|value| (call.position, value)));
-            let next = call
-                .as_ref()
-                .and_then(|call| call.cumulative().map(|value| (call.position, value)));
-            if prior == next {
-                continue;
-            }
-            let change = snapshots.entry(key.turn.thread_id.clone()).or_default();
-            if let Some((position, _)) = prior {
-                change.removed.insert(position);
-            }
-            if let Some((position, cumulative)) = next {
-                change.inserted.insert(
-                    position,
-                    Snapshot {
-                        call: key.clone(),
-                        cumulative,
-                    },
-                );
-            }
-        }
-        for (thread, change) in &snapshots {
-            let retained = self.snapshots.get(thread);
-            for &position in change.removed.iter().chain(change.inserted.keys()) {
-                if let Some(next) = change.successor(retained, position) {
-                    calls
-                        .entry(next.call.clone())
-                        .or_insert_with(|| self.calls.get(&next.call).cloned());
-                }
-            }
-        }
-        let unchanged = SnapshotChange::default();
-        for (key, next) in &mut calls {
-            if let Some(call) = next {
-                let thread = &key.turn.thread_id;
-                let previous = snapshots
-                    .get(thread)
-                    .unwrap_or(&unchanged)
-                    .predecessor(self.snapshots.get(thread), call.position);
-                let baseline = self.inherited.get(thread).map_or(&[][..], Vec::as_slice);
-                call.contribution =
-                    call.compute(previous.map(|snapshot| &snapshot.cumulative), baseline)?;
-            }
-        }
-        Ok(AccountingChange { calls, snapshots })
+    let mut snapshots = HashMap::<_, SnapshotChange>::new();
+    for (key, call) in &calls {
+      let prior = self
+        .calls
+        .get(key)
+        .and_then(|call| call.cumulative().map(|value| (call.position, value)));
+      let next = call
+        .as_ref()
+        .and_then(|call| call.cumulative().map(|value| (call.position, value)));
+      if prior == next {
+        continue;
+      }
+      let change = snapshots.entry(key.turn.thread_id.clone()).or_default();
+      if let Some((position, _)) = prior {
+        change.removed.insert(position);
+      }
+      if let Some((position, cumulative)) = next {
+        change.inserted.insert(position, Snapshot {
+          call: key.clone(),
+          cumulative,
+        });
+      }
     }
-
-    pub(super) fn commit(&mut self, change: AccountingChange) -> UsageChanges {
-        let mut affected = HashMap::new();
-        for turn in change.calls.keys().map(|call| &call.turn) {
-            affected
-                .entry(turn.clone())
-                .or_insert_with(|| self.turns.get(turn).and_then(TurnTotal::usage));
+    for (thread, change) in &snapshots {
+      let retained = self.snapshots.get(thread);
+      for &position in change.removed.iter().chain(change.inserted.keys()) {
+        if let Some(next) = change.successor(retained, position) {
+          calls
+            .entry(next.call.clone())
+            .or_insert_with(|| self.calls.get(&next.call).cloned());
         }
-        for (position, usage) in affected.values().flatten() {
-            self.tokens.replace(usage, false);
-            self.outputs.remove(position);
-        }
-        // An anonymous report can move into an identified call at the same position.
-        // Retire all old contributions before installing their new order keys.
-        for key in change.calls.keys() {
-            if let Some(previous) = self.calls.remove(key) {
-                let turn = self
-                    .turns
-                    .get_mut(&key.turn)
-                    .expect("retained call has a turn");
-                turn.update(&previous, false);
-            }
-        }
-        for (key, call) in change.calls {
-            if let Some(call) = call {
-                let turn = self.turns.entry(key.turn.clone()).or_default();
-                turn.update(&call, true);
-                self.calls.insert(key, call);
-            }
-        }
-        for (thread, update) in change.snapshots {
-            let retained = self.snapshots.entry(thread).or_default();
-            for position in update.removed {
-                retained.remove(&position);
-            }
-            retained.extend(update.inserted);
-        }
-        let mut updates = Vec::new();
-        for (turn, previous) in affected {
-            let next = self.turns[&turn].usage();
-            if let Some((position, usage)) = &next {
-                self.tokens.replace(usage, true);
-                self.outputs.insert(*position, usage.output);
-            }
-            let previous = previous.map(|(_, usage)| usage);
-            let next = next.map(|(_, usage)| usage);
-            if previous != next {
-                updates.push((turn, next));
-            }
-        }
-        updates
+      }
     }
+    let unchanged = SnapshotChange::default();
+    for (key, next) in &mut calls {
+      if let Some(call) = next {
+        let thread = &key.turn.thread_id;
+        let previous = snapshots
+          .get(thread)
+          .unwrap_or(&unchanged)
+          .predecessor(self.snapshots.get(thread), call.position);
+        let baseline = self.inherited.get(thread).map_or(&[][..], Vec::as_slice);
+        call.contribution =
+          call.compute(previous.map(|snapshot| &snapshot.cumulative), baseline)?;
+      }
+    }
+    Ok(AccountingChange { calls, snapshots })
+  }
 
-    /// Sum output over the turns after the newest one whose output is unknown.
-    pub(crate) fn output(&self) -> Option<u64> {
-        let known = self.outputs.values().rev().map_while(|output| *output);
-        known
-            .map(u128::from)
-            .reduce(|sum, output| sum + output)
-            .and_then(|sum| u64::try_from(sum).ok())
+  pub(super) fn commit(&mut self, change: AccountingChange) -> UsageChanges {
+    let mut affected = HashMap::new();
+    for turn in change.calls.keys().map(|call| &call.turn) {
+      affected
+        .entry(turn.clone())
+        .or_insert_with(|| self.turns.get(turn).and_then(TurnTotal::usage));
     }
+    for (position, usage) in affected.values().flatten() {
+      self.tokens.replace(usage, false);
+      self.outputs.remove(position);
+    }
+    // An anonymous report can move into an identified call at the same
+    // position. Retire all old contributions before installing their new order
+    // keys.
+    for key in change.calls.keys() {
+      if let Some(previous) = self.calls.remove(key) {
+        let turn = self
+          .turns
+          .get_mut(&key.turn)
+          .expect("retained call has a turn");
+        turn.update(&previous, false);
+      }
+    }
+    for (key, call) in change.calls {
+      if let Some(call) = call {
+        let turn = self.turns.entry(key.turn.clone()).or_default();
+        turn.update(&call, true);
+        self.calls.insert(key, call);
+      }
+    }
+    for (thread, update) in change.snapshots {
+      let retained = self.snapshots.entry(thread).or_default();
+      for position in update.removed {
+        retained.remove(&position);
+      }
+      retained.extend(update.inserted);
+    }
+    let mut updates = Vec::new();
+    for (turn, previous) in affected {
+      let next = self.turns[&turn].usage();
+      if let Some((position, usage)) = &next {
+        self.tokens.replace(usage, true);
+        self.outputs.insert(*position, usage.output);
+      }
+      let previous = previous.map(|(_, usage)| usage);
+      let next = next.map(|(_, usage)| usage);
+      if previous != next {
+        updates.push((turn, next));
+      }
+    }
+    updates
+  }
 
-    pub(super) fn usage(&self) -> TokenUsage {
-        self.tokens.value()
-    }
+  /// Sum output over the turns after the newest one whose output is unknown.
+  pub(crate) fn output(&self) -> Option<u64> {
+    let known = self.outputs.values().rev().map_while(|output| *output);
+    known
+      .map(u128::from)
+      .reduce(|sum, output| sum + output)
+      .and_then(|sum| u64::try_from(sum).ok())
+  }
 
-    /// Get retained token categories and the input/cache pair on calls that report both.
-    pub(super) fn turn_breakdown(&self, address: &TurnAddress) -> [MeasurementTotal; 6] {
-        let Some(turn) = self.turns.get(address) else {
-            return Default::default();
-        };
-        turn.token.breakdown()
-    }
+  pub(super) fn usage(&self) -> TokenUsage {
+    self.tokens.value()
+  }
 
-    pub(crate) fn turn_usage(&self, address: &TurnAddress) -> Option<TokenUsage> {
-        self.turns.get(address)?.usage().map(|(_, usage)| usage)
-    }
+  /// Get retained token categories and the input/cache pair on calls that
+  /// report both.
+  pub(super) fn turn_breakdown(&self, address: &TurnAddress) -> [MeasurementTotal; 6] {
+    let Some(turn) = self.turns.get(address)
+    else {
+      return Default::default();
+    };
+    turn.token.breakdown()
+  }
 
-    pub(crate) fn thread_totals(
-        &self,
-        baseline: &[ThreadUsageBaseline],
-    ) -> Vec<ThreadUsageBaseline> {
-        let mut totals = baseline
-            .iter()
-            .filter(|previous| {
-                self.snapshots
-                    .get(&previous.thread_id)
-                    .is_none_or(BTreeMap::is_empty)
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        totals.extend(self.snapshots.iter().filter_map(|(thread_id, snapshots)| {
-            let cumulative = &snapshots.last_key_value()?.1.cumulative;
-            Some(ThreadUsageBaseline {
-                thread_id: thread_id.clone(),
-                cumulative: cumulative.tokens.clone(),
-                cumulative_total: cumulative.total,
-            })
-        }));
-        totals.sort_by(|left, right| left.thread_id.cmp(&right.thread_id));
-        totals
-    }
+  pub(crate) fn turn_usage(&self, address: &TurnAddress) -> Option<TokenUsage> {
+    self.turns.get(address)?.usage().map(|(_, usage)| usage)
+  }
+
+  pub(crate) fn thread_totals(&self, baseline: &[ThreadUsageBaseline]) -> Vec<ThreadUsageBaseline> {
+    let mut totals = baseline
+      .iter()
+      .filter(|previous| {
+        self
+          .snapshots
+          .get(&previous.thread_id)
+          .is_none_or(BTreeMap::is_empty)
+      })
+      .cloned()
+      .collect::<Vec<_>>();
+    totals.extend(self.snapshots.iter().filter_map(|(thread_id, snapshots)| {
+      let cumulative = &snapshots.last_key_value()?.1.cumulative;
+      Some(ThreadUsageBaseline {
+        thread_id: thread_id.clone(),
+        cumulative: cumulative.tokens.clone(),
+        cumulative_total: cumulative.total,
+      })
+    }));
+    totals.sort_by(|left, right| left.thread_id.cmp(&right.thread_id));
+    totals
+  }
 }

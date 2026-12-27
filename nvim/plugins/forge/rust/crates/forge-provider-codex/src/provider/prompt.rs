@@ -1,509 +1,509 @@
 //! Prepare a new turn and retain its owner through native admission.
 
-use super::CodexProvider;
-use super::background::{
-    invalidate_after_reader_failure, start_background_reader, stop_background_reader,
+use {
+  super::{
+    CodexProvider,
+    background::{
+      invalidate_after_reader_failure, start_background_reader, stop_background_reader,
+    },
+    callback::handle_native_request,
+    configure::{resolve_model, validate_model_selection},
+    input::{interrupt_and_fence, joined, native_input_id, record_receipt_failure, user_text},
+    session::{ActiveInvocation, AdmittingInput, CodexBinding, Revocation, TurnReply},
+    turn::{
+      CodexTurnDriver, NativeTurnAddress, NativeTurnId, NoticeParameters,
+      collect_settled_execution, settle_turn,
+    },
+  },
+  crate::{
+    error::failure,
+    security::CodexSecurity,
+    transport::{protocol::NativeMessage, requests, rpc::PendingRequest},
+  },
+  forge_provider_api::{
+    ProviderError,
+    error::{ProviderErrorKind, ProviderOperation},
+    input::PromptInput,
+    session::{BindingId, PromptRequest},
+  },
+  forge_provider_runtime::{
+    error::{LockUnpoisoned, now_ms},
+    running_operation,
+  },
+  serde::Deserialize,
+  std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+  },
+  tokio::sync::{Mutex, mpsc, watch},
 };
-use super::callback::handle_native_request;
-use super::configure::{resolve_model, validate_model_selection};
-use super::input::{
-    interrupt_and_fence, joined, native_input_id, record_receipt_failure, user_text,
-};
-use super::session::{ActiveInvocation, AdmittingInput, CodexBinding, Revocation, TurnReply};
-use super::turn::{
-    CodexTurnDriver, NativeTurnAddress, NativeTurnId, NoticeParameters, collect_settled_execution,
-    settle_turn,
-};
-use crate::error::failure;
-use crate::security::CodexSecurity;
-use crate::transport::protocol::NativeMessage;
-use crate::transport::requests;
-use crate::transport::rpc::PendingRequest;
-use forge_provider_api::ProviderError;
-use forge_provider_api::error::{ProviderErrorKind, ProviderOperation};
-use forge_provider_api::input::PromptInput;
-use forge_provider_api::session::{BindingId, PromptRequest};
-use forge_provider_runtime::error::{LockUnpoisoned, now_ms};
-use forge_provider_runtime::running_operation;
-use serde::Deserialize;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use tokio::sync::{Mutex, mpsc, watch};
 
 async fn submit(
-    adapter: &CodexProvider,
-    binding: &BindingId,
-    request: PromptRequest,
-    operation_id: String,
-    pending: &forge_provider_runtime::pending_input::PendingInput,
+  adapter: &CodexProvider,
+  binding: &BindingId,
+  request: PromptRequest,
+  operation_id: String,
+  pending: &forge_provider_runtime::pending_input::PendingInput,
 ) -> Result<(), ProviderError> {
-    let session = super::session::binding(adapter, binding).await?;
-    session.check_input_admission(ProviderOperation::TurnStart)?;
-    pending.check_admission(ProviderOperation::TurnStart)?;
-    if session.stream.lock().await.is_some() {
-        return Err(failure(
-            ProviderOperation::TurnStart,
-            ProviderErrorKind::ResourceConflict,
-        ));
-    }
-    forge_provider_runtime::prompt::validate_binding(&request, binding, &session.owner)?;
-    validate_model_selection(&request.configuration.model)?;
-    let security = CodexSecurity::new(&request.configuration.access)?;
-    if session.isolated
-        && (!request.tools.is_empty()
-            || request.tool_endpoint.is_some()
-            || !matches!(
-                request.input.kind(),
-                forge_provider_api::forge::TurnKind::Background {
-                    input: PromptInput::Text(_)
-                } | forge_provider_api::forge::TurnKind::UserMessage {
-                    input: PromptInput::Text(_)
-                }
-            )
-            || !request.recovered_inputs.is_empty())
-    {
-        return Err(failure(
-            ProviderOperation::TurnStart,
-            ProviderErrorKind::Policy,
-        ));
-    }
-    let _admission = tokio::select! {
-        biased;
-        () = pending.cancelled() => return Err(pending.check_admission(ProviderOperation::TurnStart).expect_err("input admission cancellation is sticky")),
-        admission = session.admission.lock() => admission,
-    };
-    pending.check_admission(ProviderOperation::TurnStart)?;
-    running_operation::check()?;
-    session.check_input_admission(ProviderOperation::TurnStart)?;
-    // The previous turn may still be settling. Nothing of this prompt has been sent yet, so Stop
-    // can abandon the wait and a failed settlement leaves the draft unsent.
-    unless_cancelled(pending, async {
-        collect_settled_execution(&session)
-            .await
-            .map_err(|error| ProviderError::InputNotConsumed(Some(Box::new(error))))
-    })
-    .await?;
-    let mut active = session.active.lock().await;
-    if active.is_some() {
-        return Err(failure(
-            ProviderOperation::TurnStart,
-            ProviderErrorKind::ExecutionActive,
-        ));
-    }
-    let admitting = Arc::new(AdmittingInput {
-        scope: request.scope.clone(),
-        operation_id,
-        native_may_exist: AtomicBool::new(false),
-        cancel: AtomicBool::new(false),
-        done: watch::channel(false).0,
-    });
-    *session.admitting.lock().await = Some(admitting.clone());
-    pending.registered();
-    stop_background_reader(&session).await?;
-    tokio::select! {
-        biased;
-        () = pending.cancelled() => return Err(pending.check_admission(ProviderOperation::TurnStart).expect_err("input admission cancellation is sticky")),
-        result = request.turn_guard.before_send(&request.scope) => result?,
-    }
-    session
-        .normalization
-        .lock()
-        .await
-        .bind(Some(request.scope.clone()));
-    // Codex carries `<permissions>`, `<instructions>`, and `<task>` in one developer message;
-    // the turn's data elements start the user input, followed by the user's own words.
-    let blocks = request.blocks(forge_provider_api::forge::ContextChannel::DeveloperMessage);
-    let current = joined([blocks.user.clone(), user_text(&request.input)]);
-    let recovered = request
-        .recovered_inputs
-        .iter()
-        .map(|recovered| (&recovered.input, user_text(&recovered.input)));
-    let prompt = forge_provider_api::input::recovered_text(&current, recovered);
-    let attachments = request
-        .recovered_inputs
-        .iter()
-        .flat_map(|recovered| recovered.attachments.iter())
-        .chain(request.attachments.iter());
-    let mut native_input = crate::attachments::input(prompt, attachments);
-    let inputs = request
-        .recovered_inputs
-        .iter()
-        .map(|recovered| &recovered.input)
-        .chain(std::iter::once(&request.input));
-    for input in inputs {
-        if let Some(PromptInput::Skill { name, .. }) = input.user_input() {
-            let rpc = session.rpc.lock().await;
-            let resources = session.resources.lock().await;
-            let path = unless_cancelled(
-                pending,
-                resources.skill_path(&rpc, &session.workspace, name),
-            )
-            .await?;
-            native_input.push(crate::attachments::Input::Skill {
-                name: name.to_owned(),
-                path,
-            });
+  let session = super::session::binding(adapter, binding).await?;
+  session.check_input_admission(ProviderOperation::TurnStart)?;
+  pending.check_admission(ProviderOperation::TurnStart)?;
+  if session.stream.lock().await.is_some() {
+    return Err(failure(ProviderOperation::TurnStart, ProviderErrorKind::ResourceConflict));
+  }
+  forge_provider_runtime::prompt::validate_binding(&request, binding, &session.owner)?;
+  validate_model_selection(&request.configuration.model)?;
+  let security = CodexSecurity::new(&request.configuration.access)?;
+  if session.isolated
+    && (!request.tools.is_empty()
+      || request.tool_endpoint.is_some()
+      || !matches!(
+        request.input.kind(),
+        forge_provider_api::forge::TurnKind::Background {
+          input: PromptInput::Text(_)
+        } | forge_provider_api::forge::TurnKind::UserMessage {
+          input: PromptInput::Text(_)
         }
+      )
+      || !request.recovered_inputs.is_empty())
+  {
+    return Err(failure(ProviderOperation::TurnStart, ProviderErrorKind::Policy));
+  }
+  let _admission = tokio::select! {
+      biased;
+      () = pending.cancelled() => return Err(pending.check_admission(ProviderOperation::TurnStart).expect_err("input admission cancellation is sticky")),
+      admission = session.admission.lock() => admission,
+  };
+  pending.check_admission(ProviderOperation::TurnStart)?;
+  running_operation::check()?;
+  session.check_input_admission(ProviderOperation::TurnStart)?;
+  // The previous turn may still be settling. Nothing of this prompt has been
+  // sent yet, so Stop can abandon the wait and a failed settlement leaves the
+  // draft unsent.
+  unless_cancelled(pending, async {
+    collect_settled_execution(&session)
+      .await
+      .map_err(|error| ProviderError::InputNotConsumed(Some(Box::new(error))))
+  })
+  .await?;
+  let mut active = session.active.lock().await;
+  if active.is_some() {
+    return Err(failure(ProviderOperation::TurnStart, ProviderErrorKind::ExecutionActive));
+  }
+  let admitting = Arc::new(AdmittingInput {
+    scope: request.scope.clone(),
+    operation_id,
+    native_may_exist: AtomicBool::new(false),
+    cancel: AtomicBool::new(false),
+    done: watch::channel(false).0,
+  });
+  *session.admitting.lock().await = Some(admitting.clone());
+  pending.registered();
+  stop_background_reader(&session).await?;
+  tokio::select! {
+      biased;
+      () = pending.cancelled() => return Err(pending.check_admission(ProviderOperation::TurnStart).expect_err("input admission cancellation is sticky")),
+      result = request.turn_guard.before_send(&request.scope) => result?,
+  }
+  session
+    .normalization
+    .lock()
+    .await
+    .bind(Some(request.scope.clone()));
+  // Codex carries `<permissions>`, `<instructions>`, and `<task>` in one
+  // developer message; the turn's data elements start the user input, followed
+  // by the user's own words.
+  let blocks = request.blocks(forge_provider_api::forge::ContextChannel::DeveloperMessage);
+  let current = joined([blocks.user.clone(), user_text(&request.input)]);
+  let recovered = request
+    .recovered_inputs
+    .iter()
+    .map(|recovered| (&recovered.input, user_text(&recovered.input)));
+  let prompt = forge_provider_api::input::recovered_text(&current, recovered);
+  let attachments = request
+    .recovered_inputs
+    .iter()
+    .flat_map(|recovered| recovered.attachments.iter())
+    .chain(request.attachments.iter());
+  let mut native_input = crate::attachments::input(prompt, attachments);
+  let inputs = request
+    .recovered_inputs
+    .iter()
+    .map(|recovered| &recovered.input)
+    .chain(std::iter::once(&request.input));
+  for input in inputs {
+    if let Some(PromptInput::Skill { name, .. }) = input.user_input() {
+      let rpc = session.rpc.lock().await;
+      let resources = session.resources.lock().await;
+      let path =
+        unless_cancelled(pending, resources.skill_path(&rpc, &session.workspace, name)).await?;
+      native_input.push(crate::attachments::Input::Skill {
+        name: name.to_owned(),
+        path,
+      });
     }
-    let rpc = session.rpc.lock().await;
-    let model = unless_cancelled(
-        pending,
-        resolve_model(
-            &rpc,
-            &request.configuration.model,
-            ProviderOperation::TurnStart,
-        ),
-    )
-    .await?;
-    drop(rpc);
-    // Harness tracks which standing sections the thread already accepted, so the
-    // developer message is empty when nothing changed and the input has no instructions.
-    let developer = Some(blocks.lead)
-        .filter(|block| !block.is_empty())
-        .into_iter()
-        .collect::<Vec<_>>();
-    let thread_id = session.history_id();
-    let rpc = session.rpc.lock().await;
-    let mut developer_messages = session.developer_messages.lock().await;
-    let injected = unless_cancelled(
-        pending,
-        developer_messages.inject(&rpc, &thread_id, &developer, || {
-            // An injection persists native history, so the thread can no longer be
-            // replaced as unused even if the turn never starts.
-            session.history.lock_unpoisoned().establish();
-        }),
-    )
-    .await?;
-    drop(developer_messages);
-    drop(rpc);
-    if !injected {
-        // Without developer injection, the instruction block starts the user input instead.
-        native_input.insert(
-            0,
-            crate::attachments::Input::Text {
-                text: developer.concat(),
-            },
-        );
-    }
-    let native_agents = session.native_agents.load(Ordering::Acquire);
-    if native_agents && !model.supports_v2 {
-        return Err(failure(
-            ProviderOperation::TurnStart,
-            ProviderErrorKind::Policy,
-        ));
-    }
-    let params = requests::StartTurn::new(
-        thread_id.as_str(),
-        native_input,
-        native_input_id(&request.submission_id, &request.attempt_id),
-        &model,
-        &session.system_instructions,
-        security.turn(&session.workspace, session.isolated),
-        native_agents,
-    );
-    let native_confirmation = session
-        .native_confirmation
-        .lock()
-        .await
-        .as_ref()
-        .filter(|confirmation| confirmation.model_id.as_str() == model.model)
-        .cloned();
-    if let Err(error) = request.receipt.clone().record_sending().await {
-        return Err(record_receipt_failure(request.receipt.clone(), error).await);
-    }
-    if let Err(error) = pending.check_admission(ProviderOperation::TurnStart) {
+  }
+  let rpc = session.rpc.lock().await;
+  let model = unless_cancelled(
+    pending,
+    resolve_model(&rpc, &request.configuration.model, ProviderOperation::TurnStart),
+  )
+  .await?;
+  drop(rpc);
+  // Harness tracks which standing sections the thread already accepted, so the
+  // developer message is empty when nothing changed and the input has no
+  // instructions.
+  let developer = Some(blocks.lead)
+    .filter(|block| !block.is_empty())
+    .into_iter()
+    .collect::<Vec<_>>();
+  let thread_id = session.history_id();
+  let rpc = session.rpc.lock().await;
+  let mut developer_messages = session.developer_messages.lock().await;
+  let injected = unless_cancelled(
+    pending,
+    developer_messages.inject(&rpc, &thread_id, &developer, || {
+      // An injection persists native history, so the thread can no longer be
+      // replaced as unused even if the turn never starts.
+      session.history.lock_unpoisoned().establish();
+    }),
+  )
+  .await?;
+  drop(developer_messages);
+  drop(rpc);
+  if !injected {
+    // Without developer injection, the instruction block starts the user input
+    // instead.
+    native_input.insert(0, crate::attachments::Input::Text {
+      text: developer.concat(),
+    });
+  }
+  let native_agents = session.native_agents.load(Ordering::Acquire);
+  if native_agents && !model.supports_v2 {
+    return Err(failure(ProviderOperation::TurnStart, ProviderErrorKind::Policy));
+  }
+  let params = requests::StartTurn::new(
+    thread_id.as_str(),
+    native_input,
+    native_input_id(&request.submission_id, &request.attempt_id),
+    &model,
+    &session.system_instructions,
+    security.turn(&session.workspace, session.isolated),
+    native_agents,
+  );
+  let native_confirmation = session
+    .native_confirmation
+    .lock()
+    .await
+    .as_ref()
+    .filter(|confirmation| confirmation.model_id.as_str() == model.model)
+    .cloned();
+  if let Err(error) = request.receipt.clone().record_sending().await {
+    return Err(record_receipt_failure(request.receipt.clone(), error).await);
+  }
+  if let Err(error) = pending.check_admission(ProviderOperation::TurnStart) {
+    request
+      .receipt
+      .clone()
+      .record_rejected(error.clone())
+      .await?;
+    return Err(error);
+  }
+  session.history.lock_unpoisoned().establish();
+  admitting.native_may_exist.store(true, Ordering::Release);
+  let early_events = session.rpc.lock().await.buffer_thread_events();
+  let pending_request = match session
+    .rpc
+    .lock()
+    .await
+    .send_request("turn/start", params)
+    .await
+  {
+    Ok(pending_request) => pending_request,
+    Err(error) => {
+      if matches!(&error, ProviderError::Failure { failure, .. } if failure.phase() == forge_provider_api::ProviderPhase::Admission && failure.disposition() == forge_provider_api::FailureDisposition::Unchanged)
+      {
+        admitting.native_may_exist.store(false, Ordering::Release);
         request
-            .receipt
-            .clone()
-            .record_rejected(error.clone())
-            .await?;
-        return Err(error);
-    }
-    session.history.lock_unpoisoned().establish();
-    admitting.native_may_exist.store(true, Ordering::Release);
-    let early_events = session.rpc.lock().await.buffer_thread_events();
-    let pending_request = match session
-        .rpc
-        .lock()
-        .await
-        .send_request("turn/start", params)
-        .await
-    {
-        Ok(pending_request) => pending_request,
-        Err(error) => {
-            if matches!(&error, ProviderError::Failure { failure, .. } if failure.phase() == forge_provider_api::ProviderPhase::Admission && failure.disposition() == forge_provider_api::FailureDisposition::Unchanged)
-            {
-                admitting.native_may_exist.store(false, Ordering::Release);
-                request
-                    .receipt
-                    .clone()
-                    .record_rejected(error.clone())
-                    .await?;
-                return Err(ProviderError::InputNotConsumed(Some(Box::new(error))));
-            }
-            return Err(record_receipt_failure(request.receipt.clone(), error).await);
-        }
-    };
-    request.send.confirm();
-    let request = Arc::new(request);
-    let NativeAdmission {
-        turn_id,
-        initial_messages,
-        started_at_ms: native_started_at_ms,
-    } = match await_admission(&session, &request, pending_request).await {
-        Ok(admitted) => admitted,
-        Err(error) => {
-            if matches!(&error, ProviderError::Failure { failure, .. } if failure.kind() == ProviderErrorKind::Rejected && failure.disposition() == forge_provider_api::FailureDisposition::Unchanged)
-            {
-                admitting.native_may_exist.store(false, Ordering::Release);
-                request
-                    .receipt
-                    .clone()
-                    .record_rejected(error.clone())
-                    .await?;
-                return Err(ProviderError::InputNotConsumed(Some(Box::new(error))));
-            }
-            return Err(record_receipt_failure(request.receipt.clone(), error).await);
-        }
-    };
-    if let Err(error) = request.receipt.clone().record_accepted().await {
-        let error = record_receipt_failure(request.receipt.clone(), error).await;
-        // The interrupt locks the empty slot that this admission holds.
-        drop(active);
-        return Err(interrupt_and_fence(&session, turn_id.as_str(), error).await);
-    }
-    let native_address = NativeTurnAddress {
-        thread_id: session.history_id().as_str().to_owned(),
-        turn_id: NativeTurnId::new(turn_id.clone())?,
-    };
-    session
-        .rpc
-        .lock()
-        .await
-        .bind_turn(&native_address.thread_id, native_address.turn_id.as_str());
-    let address = match session.normalization.lock().await.admit_turn(
-        &native_address.thread_id,
-        native_address.turn_id.as_str(),
-        &request.scope,
-    ) {
-        Ok(address) => address,
-        Err(error) => {
-            drop(active);
-            return Err(interrupt_and_fence(&session, turn_id.as_str(), error).await);
-        }
-    };
-    let settlement = match session
-        .settlements
-        .reserve(&request.scope, request.input_coverage())
-    {
-        Ok(settlement) => settlement,
-        Err(error) => {
-            drop(active);
-            return Err(interrupt_and_fence(&session, turn_id.as_str(), error).await);
-        }
-    };
-    let (cancel, receiver) = mpsc::unbounded_channel();
-    if admitting.cancel.load(Ordering::Acquire) || session.is_fenced() {
-        let _ = cancel.send(());
-    }
-    let (turn_updates, _) = watch::channel(Some(turn_id.clone()));
-    let cleanup_errors = Arc::new(Mutex::new(Vec::new()));
-    let active_invocation = ActiveInvocation {
-        scope: request.scope.clone(),
-        native_turn_id: turn_id,
-        turn_updates,
-        cancel,
-        task: None,
-        cleanup_errors: cleanup_errors.clone(),
-    };
-    *active = Some(active_invocation);
-    let turn = forge_provider_runtime::turn_runner::RetainedTurn::spawn(
-        Arc::new(CodexTurnDriver {
-            session: session.clone(),
-            started_at_ms: native_started_at_ms,
-            early_events: Mutex::new(early_events),
-            native_confirmation,
-            request,
-            address: address.clone(),
-            native_address,
-            cancel: Mutex::new(Some(receiver)),
-            initial_messages: Mutex::new(Some(initial_messages)),
-            cleanup_errors,
-        }),
-        session.sink.clone(),
-        address,
-    );
-    let task = match turn {
-        Ok(turn) => Arc::new(turn),
-        Err(error) => {
-            settlement.complete(Err(error.clone()), session.sink.watermark());
-            return Err(error);
-        }
-    };
-    active.as_mut().expect("active execution was inserted").task = Some(task.clone());
-    *session.last_settlement.lock().await = Some(settlement.clone());
+          .receipt
+          .clone()
+          .record_rejected(error.clone())
+          .await?;
+        return Err(ProviderError::InputNotConsumed(Some(Box::new(error))));
+      }
+      return Err(record_receipt_failure(request.receipt.clone(), error).await);
+    },
+  };
+  request.send.confirm();
+  let request = Arc::new(request);
+  let NativeAdmission {
+    turn_id,
+    initial_messages,
+    started_at_ms: native_started_at_ms,
+  } = match await_admission(&session, &request, pending_request).await {
+    Ok(admitted) => admitted,
+    Err(error) => {
+      if matches!(&error, ProviderError::Failure { failure, .. } if failure.kind() == ProviderErrorKind::Rejected && failure.disposition() == forge_provider_api::FailureDisposition::Unchanged)
+      {
+        admitting.native_may_exist.store(false, Ordering::Release);
+        request
+          .receipt
+          .clone()
+          .record_rejected(error.clone())
+          .await?;
+        return Err(ProviderError::InputNotConsumed(Some(Box::new(error))));
+      }
+      return Err(record_receipt_failure(request.receipt.clone(), error).await);
+    },
+  };
+  if let Err(error) = request.receipt.clone().record_accepted().await {
+    let error = record_receipt_failure(request.receipt.clone(), error).await;
+    // The interrupt locks the empty slot that this admission holds.
     drop(active);
-    tokio::spawn(settle_turn(session.clone(), task.clone(), settlement));
-    task.started().await
+    return Err(interrupt_and_fence(&session, turn_id.as_str(), error).await);
+  }
+  let native_address = NativeTurnAddress {
+    thread_id: session.history_id().as_str().to_owned(),
+    turn_id: NativeTurnId::new(turn_id.clone())?,
+  };
+  session
+    .rpc
+    .lock()
+    .await
+    .bind_turn(&native_address.thread_id, native_address.turn_id.as_str());
+  let address = match session.normalization.lock().await.admit_turn(
+    &native_address.thread_id,
+    native_address.turn_id.as_str(),
+    &request.scope,
+  ) {
+    Ok(address) => address,
+    Err(error) => {
+      drop(active);
+      return Err(interrupt_and_fence(&session, turn_id.as_str(), error).await);
+    },
+  };
+  let settlement = match session
+    .settlements
+    .reserve(&request.scope, request.input_coverage())
+  {
+    Ok(settlement) => settlement,
+    Err(error) => {
+      drop(active);
+      return Err(interrupt_and_fence(&session, turn_id.as_str(), error).await);
+    },
+  };
+  let (cancel, receiver) = mpsc::unbounded_channel();
+  if admitting.cancel.load(Ordering::Acquire) || session.is_fenced() {
+    let _ = cancel.send(());
+  }
+  let (turn_updates, _) = watch::channel(Some(turn_id.clone()));
+  let cleanup_errors = Arc::new(Mutex::new(Vec::new()));
+  let active_invocation = ActiveInvocation {
+    scope: request.scope.clone(),
+    native_turn_id: turn_id,
+    turn_updates,
+    cancel,
+    task: None,
+    cleanup_errors: cleanup_errors.clone(),
+  };
+  *active = Some(active_invocation);
+  let turn = forge_provider_runtime::turn_runner::RetainedTurn::spawn(
+    Arc::new(CodexTurnDriver {
+      session: session.clone(),
+      started_at_ms: native_started_at_ms,
+      early_events: Mutex::new(early_events),
+      native_confirmation,
+      request,
+      address: address.clone(),
+      native_address,
+      cancel: Mutex::new(Some(receiver)),
+      initial_messages: Mutex::new(Some(initial_messages)),
+      cleanup_errors,
+    }),
+    session.sink.clone(),
+    address,
+  );
+  let task = match turn {
+    Ok(turn) => Arc::new(turn),
+    Err(error) => {
+      settlement.complete(Err(error.clone()), session.sink.watermark());
+      return Err(error);
+    },
+  };
+  active.as_mut().expect("active execution was inserted").task = Some(task.clone());
+  *session.last_settlement.lock().await = Some(settlement.clone());
+  drop(active);
+  tokio::spawn(settle_turn(session.clone(), task.clone(), settlement));
+  task.started().await
 }
 
-/// Complete pending-admission bookkeeping even if the caller stopped waiting for input acceptance.
+/// Complete pending-admission bookkeeping even if the caller stopped waiting
+/// for input acceptance.
 pub(super) async fn submit_input(
-    adapter: &CodexProvider,
-    binding: &BindingId,
-    request: PromptRequest,
-    pending: forge_provider_runtime::pending_input::PendingInput,
+  adapter: &CodexProvider,
+  binding: &BindingId,
+  request: PromptRequest,
+  pending: forge_provider_runtime::pending_input::PendingInput,
 ) -> Result<(), ProviderError> {
-    let scope = request.scope.clone();
-    let operation_id = running_operation::current()
-        .expect("input submission has an operation owner")
-        .context
-        .id()
-        .as_str()
-        .to_owned();
-    let mut result = submit(adapter, binding, request, operation_id.clone(), &pending)
-        .await;
-    drop(pending);
-    if let Ok(session) = super::session::binding(adapter, binding).await {
-        let mut admitting = session.admitting.lock().await;
-        if admitting
-            .as_ref()
-            .is_some_and(|admitting| admitting.operation_id == operation_id)
-        {
-            if let Err(error) = &result {
-                let native_may_exist = admitting.as_ref().is_some_and(|admitting| {
-                    admitting.native_may_exist.load(Ordering::Acquire)
-                });
-                if native_may_exist {
-                    session.revoke(Revocation::Fenced);
-                    // An installed turn settles its own reservation.
-                    if let Ok(settlement) = session.settlements.reserve(&scope, Vec::new()) {
-                        settlement.complete(Err(error.clone()), session.sink.watermark());
-                    }
-                } else if !session.is_fenced() {
-                    // No native invocation was installed. Restore the event reader for prior
-                    // background work before publishing no-future-registration to cancel.
-                    let restored = match start_background_reader(&session).await {
-                        Ok(Some(start)) => start.send(()).map_err(|_| {
-                            failure(ProviderOperation::TurnStart, ProviderErrorKind::Runtime)
-                                .with_source(crate::error::CodexError::ProtocolInvariant(
-                                    "background reader start receiver was dropped",
-                                ))
-                        }),
-                        Ok(None) => Ok(()),
-                        Err(error) => Err(error),
-                    };
-                    if let Err(restore_error) = restored {
-                        let restore_error = invalidate_after_reader_failure(
-                            &session,
-                            restore_error,
-                            forge_provider_api::ExecutionError::ResultUnconfirmed,
-                        )
-                        .await;
-                        result = Err(error.clone().with_secondary(restore_error));
-                    }
-                }
-            }
-            if let Some(admitting) = admitting.take() {
-                admitting.done.send_replace(true);
-            }
+  let scope = request.scope.clone();
+  let operation_id = running_operation::current()
+    .expect("input submission has an operation owner")
+    .context
+    .id()
+    .as_str()
+    .to_owned();
+  let mut result = submit(adapter, binding, request, operation_id.clone(), &pending).await;
+  drop(pending);
+  if let Ok(session) = super::session::binding(adapter, binding).await {
+    let mut admitting = session.admitting.lock().await;
+    if admitting
+      .as_ref()
+      .is_some_and(|admitting| admitting.operation_id == operation_id)
+    {
+      if let Err(error) = &result {
+        let native_may_exist = admitting
+          .as_ref()
+          .is_some_and(|admitting| admitting.native_may_exist.load(Ordering::Acquire));
+        if native_may_exist {
+          session.revoke(Revocation::Fenced);
+          // An installed turn settles its own reservation.
+          if let Ok(settlement) = session.settlements.reserve(&scope, Vec::new()) {
+            settlement.complete(Err(error.clone()), session.sink.watermark());
+          }
         }
+        else if !session.is_fenced() {
+          // No native invocation was installed. Restore the event reader for
+          // prior background work before publishing no-future-registration to
+          // cancel.
+          let restored = match start_background_reader(&session).await {
+            Ok(Some(start)) => start.send(()).map_err(|_| {
+              failure(ProviderOperation::TurnStart, ProviderErrorKind::Runtime).with_source(
+                crate::error::CodexError::ProtocolInvariant(
+                  "background reader start receiver was dropped",
+                ),
+              )
+            }),
+            Ok(None) => Ok(()),
+            Err(error) => Err(error),
+          };
+          if let Err(restore_error) = restored {
+            let restore_error = invalidate_after_reader_failure(
+              &session,
+              restore_error,
+              forge_provider_api::ExecutionError::ResultUnconfirmed,
+            )
+            .await;
+            result = Err(error.clone().with_secondary(restore_error));
+          }
+        }
+      }
+      if let Some(admitting) = admitting.take() {
+        admitting.done.send_replace(true);
+      }
     }
-    // The native event reader can finish on interruption before the retained
-    // supervisor selects its interruption hook. This worker still owns collection
-    // of a dispatched attempt whose native turn identity never became available.
-    let interrupted = running_operation::current().is_some_and(|native| {
-        native.changed()
-            && native
-                .context
-                .check_admission(ProviderOperation::TurnStart)
-                .is_err()
-    });
-    if result.is_err() && interrupted {
-        let cleanup =
-            running_operation::scope(None, super::interrupt::collect_interrupted_input(adapter, binding, &scope))
-                .await;
-        return match (result, cleanup) {
-            (Err(primary), Err(secondary)) => Err(primary.with_secondary(secondary)),
-            (result, Ok(())) => result,
-            (Ok(_), Err(error)) => Err(error),
-        };
-    }
-    result
+  }
+  // The native event reader can finish on interruption before the retained
+  // supervisor selects its interruption hook. This worker still owns collection
+  // of a dispatched attempt whose native turn identity never became available.
+  let interrupted = running_operation::current().is_some_and(|native| {
+    native.changed()
+      && native
+        .context
+        .check_admission(ProviderOperation::TurnStart)
+        .is_err()
+  });
+  if result.is_err() && interrupted {
+    let cleanup = running_operation::scope(
+      None,
+      super::interrupt::collect_interrupted_input(adapter, binding, &scope),
+    )
+    .await;
+    return match (result, cleanup) {
+      (Err(primary), Err(secondary)) => Err(primary.with_secondary(secondary)),
+      (result, Ok(())) => result,
+      (Ok(_), Err(error)) => Err(error),
+    };
+  }
+  result
 }
 
-/// Read model and skill metadata or send thread context until the input is cancelled.
+/// Read model and skill metadata or send thread context until the input is
+/// cancelled.
 ///
-/// Before `turn/start`, the adapter asks the runtime for its model list, resolves skill paths,
-/// and injects the turn's context items. A loaded runtime can take many seconds to answer, and
-/// `cancel_invocation` waits for the preparing input to finish, so an unraced request held a
-/// cancelled turn's stop until the runtime answered. No `turn/start` has been written while these
-/// run, so abandoning the reply leaves no native turn; the runtime's late answer finds no waiter.
-/// An injection that may still land has already marked the thread's history as established.
+/// Before `turn/start`, the adapter asks the runtime for its model list,
+/// resolves skill paths, and injects the turn's context items. A loaded runtime
+/// can take many seconds to answer, and `cancel_invocation` waits for the
+/// preparing input to finish, so an unraced request held a cancelled turn's
+/// stop until the runtime answered. No `turn/start` has been written while
+/// these run, so abandoning the reply leaves no native turn; the runtime's late
+/// answer finds no waiter. An injection that may still land has already marked
+/// the thread's history as established.
 async fn unless_cancelled<Output>(
-    pending: &forge_provider_runtime::pending_input::PendingInput,
-    request: impl std::future::Future<Output = Result<Output, ProviderError>>,
+  pending: &forge_provider_runtime::pending_input::PendingInput,
+  request: impl std::future::Future<Output = Result<Output, ProviderError>>,
 ) -> Result<Output, ProviderError> {
-    tokio::select! {
-        biased;
-        () = pending.cancelled() => Err(pending
-            .check_admission(ProviderOperation::TurnStart)
-            .expect_err("input admission cancellation is sticky")),
-        result = request => result,
-    }
+  tokio::select! {
+      biased;
+      () = pending.cancelled() => Err(pending
+          .check_admission(ProviderOperation::TurnStart)
+          .expect_err("input admission cancellation is sticky")),
+      result = request => result,
+  }
 }
 
-/// Preserve the confirmed native start identity independently of receipt persistence.
+/// Preserve the confirmed native start identity independently of receipt
+/// persistence.
 struct NativeAdmission {
-    turn_id: String,
-    initial_messages: Vec<NativeMessage>,
-    started_at_ms: i64,
+  turn_id: String,
+  initial_messages: Vec<NativeMessage>,
+  started_at_ms: i64,
 }
 
-/// Observe exact native admission without making cancellation depend on its RPC acknowledgement.
+/// Observe exact native admission without making cancellation depend on its RPC
+/// acknowledgement.
 async fn await_admission(
-    session: &CodexBinding,
-    request: &Arc<PromptRequest>,
-    pending: PendingRequest,
+  session: &CodexBinding,
+  request: &Arc<PromptRequest>,
+  pending: PendingRequest,
 ) -> Result<NativeAdmission, ProviderError> {
-    let rpc = session.rpc.lock().await.shared();
-    let response = pending.wait::<TurnReply>(ProviderOperation::TurnStart);
-    tokio::pin!(response);
-    let thread_id = session.history_id();
-    let mut initial_messages = Vec::new();
-    loop {
-        tokio::select! {
-            result = &mut response => {
-                let result = result?;
-                let result = result.map_err(|source| failure(ProviderOperation::TurnStart, ProviderErrorKind::Protocol).with_source(source))?;
-                let turn_id = result.turn.id;
-                if turn_id.is_empty() {
-                    return Err(failure(ProviderOperation::TurnStart, ProviderErrorKind::Protocol));
-                }
+  let rpc = session.rpc.lock().await.shared();
+  let response = pending.wait::<TurnReply>(ProviderOperation::TurnStart);
+  tokio::pin!(response);
+  let thread_id = session.history_id();
+  let mut initial_messages = Vec::new();
+  loop {
+    tokio::select! {
+        result = &mut response => {
+            let result = result?;
+            let result = result.map_err(|source| failure(ProviderOperation::TurnStart, ProviderErrorKind::Protocol).with_source(source))?;
+            let turn_id = result.turn.id;
+            if turn_id.is_empty() {
+                return Err(failure(ProviderOperation::TurnStart, ProviderErrorKind::Protocol));
+            }
+            return Ok(NativeAdmission { turn_id, initial_messages, started_at_ms: now_ms() });
+        }
+        message = rpc.receive() => {
+            let message = message?;
+            let method = Some(message.method.as_str());
+            let id = message.id.as_ref();
+            if method == Some("account/chatgptAuthTokens/refresh") && id.is_some() {
+                handle_native_request(session, request, message, None).await?;
+                continue;
+            }
+            let params = NoticeParameters::deserialize(&message.params).unwrap_or_default();
+            let turn_id = if method == Some("turn/started")
+                && params.thread_id == Some(thread_id.as_str()) {
+                params.turn_id().filter(|id| !id.is_empty()).map(str::to_owned)
+            } else { None };
+            initial_messages.push(message);
+            if let Some(turn_id) = turn_id {
+                // Admission owns a previously settled slot and its sole ordered reader. The preceding
+                // invocation's start precedes its consumed terminal; no successor or goal scheduler
+                // can create another start while this exact attempt owns the admission mutex.
+                // Returning drops the pending reply, which retires its native ID.
                 return Ok(NativeAdmission { turn_id, initial_messages, started_at_ms: now_ms() });
             }
-            message = rpc.receive() => {
-                let message = message?;
-                let method = Some(message.method.as_str());
-                let id = message.id.as_ref();
-                if method == Some("account/chatgptAuthTokens/refresh") && id.is_some() {
-                    handle_native_request(session, request, message, None).await?;
-                    continue;
-                }
-                let params = NoticeParameters::deserialize(&message.params).unwrap_or_default();
-                let turn_id = if method == Some("turn/started")
-                    && params.thread_id == Some(thread_id.as_str()) {
-                    params.turn_id().filter(|id| !id.is_empty()).map(str::to_owned)
-                } else { None };
-                initial_messages.push(message);
-                if let Some(turn_id) = turn_id {
-                    // Admission owns a previously settled slot and its sole ordered reader. The preceding
-                    // invocation's start precedes its consumed terminal; no successor or goal scheduler
-                    // can create another start while this exact attempt owns the admission mutex.
-                    // Returning drops the pending reply, which retires its native ID.
-                    return Ok(NativeAdmission { turn_id, initial_messages, started_at_ms: now_ms() });
-                }
-            }
         }
     }
+  }
 }

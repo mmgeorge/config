@@ -1,291 +1,315 @@
-//! Preserve one resolved adapter and the exact identity of each native generation.
-use crate::ownership::{ChildAgentBinding, NativeBindingStatus, OwnershipRegistry};
-use forge_provider_api::{
+//! Preserve one resolved adapter and the exact identity of each native
+//! generation.
+use {
+  crate::ownership::{ChildAgentBinding, NativeBindingStatus, OwnershipRegistry},
+  forge_provider_api::{
     BindingId, ProviderError, ProviderEvent, ProviderOperation,
     provider::Provider as NativeProvider,
+  },
+  forge_thread_identity::{ThreadIdentity, ThreadScope},
+  std::{collections::HashMap, sync::Arc},
 };
-use forge_thread_identity::{ThreadIdentity, ThreadScope};
-use std::{collections::HashMap, sync::Arc};
 
-/// Retain ambiguous native generations until provider-wide collection proves all resources closed.
+/// Retain ambiguous native generations until provider-wide collection proves
+/// all resources closed.
 pub struct BindingCollection {
-    lease: forge_provider_api::registry::ProviderLease,
-    retired_bindings: std::sync::Mutex<HashMap<ThreadIdentity, BindingId>>,
-    ownership: std::sync::Mutex<HashMap<BindingId, Arc<std::sync::Mutex<OwnershipRegistry>>>>,
-    owner_admission: std::sync::Mutex<HashMap<ThreadIdentity, Arc<tokio::sync::RwLock<()>>>>,
+  lease: forge_provider_api::registry::ProviderLease,
+  retired_bindings: std::sync::Mutex<HashMap<ThreadIdentity, BindingId>>,
+  ownership: std::sync::Mutex<HashMap<BindingId, Arc<std::sync::Mutex<OwnershipRegistry>>>>,
+  owner_admission: std::sync::Mutex<HashMap<ThreadIdentity, Arc<tokio::sync::RwLock<()>>>>,
 
-    fence: Arc<std::sync::atomic::AtomicBool>,
+  fence: Arc<std::sync::atomic::AtomicBool>,
 
-    collected: std::sync::atomic::AtomicBool,
-    changed: tokio::sync::Notify,
+  collected: std::sync::atomic::AtomicBool,
+  changed: tokio::sync::Notify,
 }
 impl BindingCollection {
-    /// Bind the resolved provider, its descriptor and optional test control to one admission fence.
-    pub fn new(
-        lease: forge_provider_api::registry::ProviderLease,
-        fence: Arc<std::sync::atomic::AtomicBool>,
-    ) -> Self {
-        Self {
-            lease,
-            fence,
-            retired_bindings: Default::default(),
-            ownership: Default::default(),
-            owner_admission: Default::default(),
+  /// Bind the resolved provider, its descriptor and optional test control to
+  /// one admission fence.
+  pub fn new(
+    lease: forge_provider_api::registry::ProviderLease,
+    fence: Arc<std::sync::atomic::AtomicBool>,
+  ) -> Self {
+    Self {
+      lease,
+      fence,
+      retired_bindings: Default::default(),
+      ownership: Default::default(),
+      owner_admission: Default::default(),
 
-            collected: Default::default(),
-            changed: Default::default(),
+      collected: Default::default(),
+      changed: Default::default(),
+    }
+  }
+
+  /// Validate the original binding after any asynchronous fork preparation.
+  pub fn fork_source(
+    &self,
+    source: &forge_provider_api::ForkSource,
+  ) -> Result<&dyn NativeProvider, ProviderError> {
+    use forge_provider_api::ForkSource;
+    let binding = match source {
+      ForkSource::Binding(id) => Some(id),
+      ForkSource::Checkpoint { .. } => None,
+    };
+    self.lease.admit(ProviderOperation::ThreadFork, binding)
+  }
+
+  /// Reject late opens once instance disposal has started.
+  pub fn opener(&self) -> Result<&dyn NativeProvider, ProviderError> {
+    self.lease.admit(ProviderOperation::ThreadOpen, None)
+  }
+
+  /// Borrow the instance lease for native operations and metadata.
+  pub fn lease(&self) -> &forge_provider_api::registry::ProviderLease {
+    &self.lease
+  }
+
+  /// Wake each retained relay after successful provider-wide collection.
+  pub fn confirm_collection(&self) {
+    self
+      .collected
+      .store(true, std::sync::atomic::Ordering::Release);
+    self.changed.notify_waiters();
+  }
+
+  /// Register a waiter before inspecting the stream or its stop boundary.
+  pub fn changed(&self) -> tokio::sync::futures::Notified<'_> {
+    self.changed.notified()
+  }
+
+  /// Forget an old close receipt when a new host session takes ownership.
+  pub fn begin_owner(&self, owner: &ThreadIdentity) {
+    self
+      .retired_bindings
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .remove(owner);
+  }
+
+  /// Retain the last collection result for repeated close requests.
+  pub fn record_retired(&self, owner: &ThreadIdentity, binding: BindingId) {
+    self
+      .retired_bindings
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .insert(owner.clone(), binding);
+  }
+
+  /// Get the generation whose close was already collected.
+  pub fn retired_binding(&self, owner: &ThreadIdentity) -> Option<BindingId> {
+    self
+      .retired_bindings
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .get(owner)
+      .cloned()
+  }
+
+  /// Reserve the sole registry for a generation and quarantine any duplicate.
+  pub fn register(
+    &self,
+    binding: &BindingId,
+    owner: &ThreadIdentity,
+  ) -> Option<Arc<std::sync::Mutex<OwnershipRegistry>>> {
+    let ownership =
+      Arc::new(std::sync::Mutex::new(OwnershipRegistry::new(binding.clone(), owner.clone())));
+    let admitted = {
+      let mut registrations = self
+        .ownership
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      match registrations.entry(binding.clone()) {
+        std::collections::hash_map::Entry::Vacant(entry) if !self.ambiguous(binding) => {
+          entry.insert(ownership.clone());
+          true
+        },
+        std::collections::hash_map::Entry::Vacant(_) => false,
+        std::collections::hash_map::Entry::Occupied(_) => false,
+      }
+    };
+    if !admitted {
+      self.session(binding).quarantine();
+      self.reject();
+      return None;
+    }
+    Some(ownership)
+  }
+
+  /// Retrieve the exact registry retained for the native generation.
+  pub fn registry(
+    &self,
+    binding: &BindingId,
+  ) -> Result<Arc<std::sync::Mutex<OwnershipRegistry>>, ProviderError> {
+    self
+      .ownership
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .get(binding)
+      .cloned()
+      .ok_or_else(|| {
+        ProviderError::Execution(forge_provider_api::ExecutionError::ownership_conflict())
+      })
+  }
+
+  /// Disable mutable metadata updates for a retired generation.
+  pub fn retire(&self, binding: &BindingId) {
+    self.session(binding).retire();
+    if let Some(registry) = self
+      .ownership
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .get(binding)
+    {
+      registry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .retire();
+    }
+  }
+
+  /// Get the owner's admission lock, forgetting locks that nobody holds or
+  /// awaits.
+  pub fn owner_lock(&self, owner: &ThreadIdentity) -> Arc<tokio::sync::RwLock<()>> {
+    let mut locks = self
+      .owner_admission
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Only the map retains an idle lock, so a later operation can safely start
+    // a fresh one.
+    locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+    locks.entry(owner.clone()).or_default().clone()
+  }
+
+  /// Validate exact original provenance before applying mutable native session
+  /// metadata.
+  pub fn binding_source_status(
+    &self,
+    binding: &BindingId,
+    owner: &ThreadIdentity,
+    thread: Option<&forge_provider_api::ThreadId>,
+  ) -> Result<NativeBindingStatus, ProviderError> {
+    let ownership = self.registry(binding)?;
+    let status = ownership
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .source_status(owner, thread)?;
+    Ok(
+      if self.fence.load(std::sync::atomic::Ordering::Acquire) || self.ambiguous(binding) {
+        NativeBindingStatus::RetiredKnown
+      }
+      else {
+        status
+      },
+    )
+  }
+
+  /// Resolve host publications only to an exact previously registered native
+  /// child scope.
+  pub fn child_scope(
+    &self,
+    scope: &forge_provider_api::InvocationScope,
+  ) -> Result<ChildAgentBinding, ProviderError> {
+    let rejected =
+      || ProviderError::Execution(forge_provider_api::ExecutionError::ownership_conflict());
+    let registrations = self
+      .ownership
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .values()
+      .cloned()
+      .collect::<Vec<_>>();
+    let mut matched = None;
+    for registration in registrations {
+      let proof = registration
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .child_binding(scope.thread_id(), &scope.turn_id);
+      if let Ok(proof) = proof
+        && proof.turn() == scope
+      {
+        if matched.is_some() {
+          return Err(rejected());
         }
+        matched = Some(proof);
+      }
     }
+    matched.ok_or_else(rejected)
+  }
 
-    /// Validate the original binding after any asynchronous fork preparation.
-    pub fn fork_source(
-        &self,
-        source: &forge_provider_api::ForkSource,
-    ) -> Result<&dyn NativeProvider, ProviderError> {
-        use forge_provider_api::ForkSource;
-        let binding = match source {
-            ForkSource::Binding(id) => Some(id),
-            ForkSource::Checkpoint { .. } => None,
-        };
-        self.lease.admit(ProviderOperation::ThreadFork, binding)
+  /// Reserve one returned native generation before completion bookkeeping may
+  /// attempt cleanup.
+  pub fn observe_returned(&self, binding: &BindingId) -> bool {
+    if self.lease.claim(binding) {
+      return true;
     }
+    self.reject();
+    false
+  }
 
-    /// Reject late opens once instance disposal has started.
-    pub fn opener(&self) -> Result<&dyn NativeProvider, ProviderError> {
-        self.lease.admit(ProviderOperation::ThreadOpen, None)
-    }
+  /// Fence all per-binding authority once an identifier no longer selects one
+  /// native resource.
+  fn reject(&self) {
+    self.fence.store(true, std::sync::atomic::Ordering::Release);
+    self.changed.notify_waiters();
+  }
 
-    /// Borrow the instance lease for native operations and metadata.
-    pub fn lease(&self) -> &forge_provider_api::registry::ProviderLease {
-        &self.lease
-    }
-    /// Wake each retained relay after successful provider-wide collection.
-    pub fn confirm_collection(&self) {
-        self.collected
-            .store(true, std::sync::atomic::Ordering::Release);
-        self.changed.notify_waiters();
-    }
+  /// Get whether provider-wide shutdown has confirmed all native resources
+  /// collected.
+  pub fn collected(&self) -> bool {
+    self.collected.load(std::sync::atomic::Ordering::Acquire)
+  }
 
-    /// Register a waiter before inspecting the stream or its stop boundary.
-    pub fn changed(&self) -> tokio::sync::futures::Notified<'_> {
-        self.changed.notified()
-    }
+  /// Get whether this identifier no longer uniquely identifies native cleanup
+  /// authority.
+  pub fn ambiguous(&self, binding: &BindingId) -> bool {
+    self.session(binding).ambiguous()
+  }
 
-    /// Forget an old close receipt when a new host session takes ownership.
-    pub fn begin_owner(&self, owner: &ThreadIdentity) {
-        self.retired_bindings
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(owner);
-    }
+  pub fn session(&self, binding: &BindingId) -> forge_provider_api::registry::ProviderSession {
+    self.lease.session(binding)
+  }
 
-    /// Retain the last collection result for repeated close requests.
-    pub fn record_retired(&self, owner: &ThreadIdentity, binding: BindingId) {
-        self.retired_bindings
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(owner.clone(), binding);
-    }
+  pub fn lost(&self) -> bool {
+    self.lease.invalidated()
+  }
 
-    /// Get the generation whose close was already collected.
-    pub fn retired_binding(&self, owner: &ThreadIdentity) -> Option<BindingId> {
-        self.retired_bindings
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(owner)
-            .cloned()
+  /// Wait for provider-wide collection or the loss of this instance.
+  pub async fn wait_for_collection(&self) {
+    loop {
+      let changed = self.changed.notified();
+      tokio::pin!(changed);
+      changed.as_mut().enable();
+      if self.collected.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+      }
+      changed.await;
     }
-
-    /// Reserve the sole registry for a generation and quarantine any duplicate.
-    pub fn register(
-        &self,
-        binding: &BindingId,
-        owner: &ThreadIdentity,
-    ) -> Option<Arc<std::sync::Mutex<OwnershipRegistry>>> {
-        let ownership = Arc::new(std::sync::Mutex::new(OwnershipRegistry::new(
-            binding.clone(),
-            owner.clone(),
-        )));
-        let admitted = {
-            let mut registrations = self
-                .ownership
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            match registrations.entry(binding.clone()) {
-                std::collections::hash_map::Entry::Vacant(entry) if !self.ambiguous(binding) => {
-                    entry.insert(ownership.clone());
-                    true
-                }
-                std::collections::hash_map::Entry::Vacant(_) => false,
-                std::collections::hash_map::Entry::Occupied(_) => false,
-            }
-        };
-        if !admitted {
-            self.session(binding).quarantine();
-            self.reject();
-            return None;
-        }
-        Some(ownership)
-    }
-
-    /// Retrieve the exact registry retained for the native generation.
-    pub fn registry(
-        &self,
-        binding: &BindingId,
-    ) -> Result<Arc<std::sync::Mutex<OwnershipRegistry>>, ProviderError> {
-        self.ownership
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(binding)
-            .cloned()
-            .ok_or_else(|| {
-                ProviderError::Execution(forge_provider_api::ExecutionError::ownership_conflict())
-            })
-    }
-
-    /// Disable mutable metadata updates for a retired generation.
-    pub fn retire(&self, binding: &BindingId) {
-        self.session(binding).retire();
-        if let Some(registry) = self
-            .ownership
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(binding)
-        {
-            registry
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .retire();
-        }
-    }
-
-    /// Get the owner's admission lock, forgetting locks that nobody holds or awaits.
-    pub fn owner_lock(&self, owner: &ThreadIdentity) -> Arc<tokio::sync::RwLock<()>> {
-        let mut locks = self
-            .owner_admission
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // Only the map retains an idle lock, so a later operation can safely start a fresh one.
-        locks.retain(|_, lock| Arc::strong_count(lock) > 1);
-        locks.entry(owner.clone()).or_default().clone()
-    }
-
-    /// Validate exact original provenance before applying mutable native session metadata.
-    pub fn binding_source_status(
-        &self,
-        binding: &BindingId,
-        owner: &ThreadIdentity,
-        thread: Option<&forge_provider_api::ThreadId>,
-    ) -> Result<NativeBindingStatus, ProviderError> {
-        let ownership = self.registry(binding)?;
-        let status = ownership
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .source_status(owner, thread)?;
-        Ok(
-            if self.fence.load(std::sync::atomic::Ordering::Acquire) || self.ambiguous(binding) {
-                NativeBindingStatus::RetiredKnown
-            } else {
-                status
-            },
-        )
-    }
-    /// Resolve host publications only to an exact previously registered native child scope.
-    pub fn child_scope(
-        &self,
-        scope: &forge_provider_api::InvocationScope,
-    ) -> Result<ChildAgentBinding, ProviderError> {
-        let rejected =
-            || ProviderError::Execution(forge_provider_api::ExecutionError::ownership_conflict());
-        let registrations = self
-            .ownership
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .values()
-            .cloned()
-            .collect::<Vec<_>>();
-        let mut matched = None;
-        for registration in registrations {
-            let proof = registration
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .child_binding(scope.thread_id(), &scope.turn_id);
-            if let Ok(proof) = proof
-                && proof.turn() == scope
-            {
-                if matched.is_some() {
-                    return Err(rejected());
-                }
-                matched = Some(proof);
-            }
-        }
-        matched.ok_or_else(rejected)
-    }
-
-    /// Reserve one returned native generation before completion bookkeeping may attempt cleanup.
-    pub fn observe_returned(&self, binding: &BindingId) -> bool {
-        if self.lease.claim(binding) {
-            return true;
-        }
-        self.reject();
-        false
-    }
-    /// Fence all per-binding authority once an identifier no longer selects one native resource.
-    fn reject(&self) {
-        self.fence.store(true, std::sync::atomic::Ordering::Release);
-        self.changed.notify_waiters();
-    }
-    /// Get whether provider-wide shutdown has confirmed all native resources collected.
-    pub fn collected(&self) -> bool {
-        self.collected.load(std::sync::atomic::Ordering::Acquire)
-    }
-    /// Get whether this identifier no longer uniquely identifies native cleanup authority.
-    pub fn ambiguous(&self, binding: &BindingId) -> bool {
-        self.session(binding).ambiguous()
-    }
-
-    pub fn session(&self, binding: &BindingId) -> forge_provider_api::registry::ProviderSession {
-        self.lease.session(binding)
-    }
-
-    pub fn lost(&self) -> bool {
-        self.lease.invalidated()
-    }
-    /// Wait for provider-wide collection or the loss of this instance.
-    pub async fn wait_for_collection(&self) {
-        loop {
-            let changed = self.changed.notified();
-            tokio::pin!(changed);
-            changed.as_mut().enable();
-            if self.collected.load(std::sync::atomic::Ordering::Acquire) {
-                return;
-            }
-            changed.await;
-        }
-    }
+  }
 }
 
-/// Identify child traffic outside this binding's independent invocation authority.
+/// Identify child traffic outside this binding's independent invocation
+/// authority.
 pub fn is_native_child_event(owner: &ThreadIdentity, event: &ProviderEvent) -> bool {
-    let thread = match event {
-        ProviderEvent::Agent {
-            event: forge_provider_api::AgentEvent::Interaction(interaction),
-            ..
-        } => &interaction.thread_id,
-        ProviderEvent::Agent { .. } => return true,
-        ProviderEvent::Thread { thread_id, .. }
-        | ProviderEvent::Turn { thread_id, .. }
-        | ProviderEvent::Item { thread_id, .. } => thread_id,
-        ProviderEvent::Provider {
-            event: forge_provider_api::ProviderConnectionEvent::Warning(warning),
-        } => match &warning.scope {
-            forge_provider_api::WarningScope::Agent { .. } => return true,
-            forge_provider_api::WarningScope::Thread { thread_id }
-            | forge_provider_api::WarningScope::Turn { thread_id, .. } => thread_id,
-            forge_provider_api::WarningScope::Provider => return false,
-        },
-        ProviderEvent::Provider { .. } => return false,
-    };
-    ThreadIdentity::from_thread_id(thread)
-        .is_ok_and(|candidate| candidate.session_id() == owner.session_id() && candidate != *owner)
+  let thread = match event {
+    ProviderEvent::Agent {
+      event: forge_provider_api::AgentEvent::Interaction(interaction),
+      ..
+    } => &interaction.thread_id,
+    ProviderEvent::Agent { .. } => return true,
+    ProviderEvent::Thread { thread_id, .. }
+    | ProviderEvent::Turn { thread_id, .. }
+    | ProviderEvent::Item { thread_id, .. } => thread_id,
+    ProviderEvent::Provider {
+      event: forge_provider_api::ProviderConnectionEvent::Warning(warning),
+    } => match &warning.scope {
+      forge_provider_api::WarningScope::Agent { .. } => return true,
+      forge_provider_api::WarningScope::Thread { thread_id }
+      | forge_provider_api::WarningScope::Turn { thread_id, .. } => thread_id,
+      forge_provider_api::WarningScope::Provider => return false,
+    },
+    ProviderEvent::Provider { .. } => return false,
+  };
+  ThreadIdentity::from_thread_id(thread)
+    .is_ok_and(|candidate| candidate.session_id() == owner.session_id() && candidate != *owner)
 }

@@ -1,316 +1,325 @@
 //! Capture, analyze and install syntax for the current transcript.
-use std::collections::HashMap;
-use std::path::Path;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use {
+  super::{Records, SessionTimeline, linked_diff},
+  crate::error::Result,
+  forge_buffer::{
+    block::{BlockMetadata, BufferBlock},
+    identity::{DocumentId, TargetId},
+  },
+  forge_diff_view::code::{CodeCaptures, MarkdownCodeSource, analyze_code},
+  forge_markdown::markdown::LinkedCodeFence,
+  forge_syntax::syntax::SourceAnalysis,
+  forge_transcript::{Transcript, source_excerpt::MarkdownSyntax},
+  std::{
+    collections::HashMap,
+    path::Path,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+  },
+};
 
-use super::{Records, SessionTimeline, linked_diff};
-use crate::error::Result;
-use forge_buffer::block::{BlockMetadata, BufferBlock};
-use forge_buffer::identity::{DocumentId, TargetId};
-use forge_diff_view::code::analyze_code;
-use forge_diff_view::code::{CodeCaptures, MarkdownCodeSource};
-use forge_markdown::markdown::LinkedCodeFence;
-use forge_syntax::syntax::SourceAnalysis;
-use forge_transcript::{Transcript, source_excerpt::MarkdownSyntax};
-
-/// Analyze a manual request without holding the timeline lock across provider or file access.
+/// Analyze a manual request without holding the timeline lock across provider
+/// or file access.
 pub(crate) async fn highlight(
-    timeline: &Mutex<SessionTimeline>,
+  timeline: &Mutex<SessionTimeline>,
+  document: &DocumentId,
+  engine: &Arc<SourceAnalysis>,
+  workspace: Option<&Path>,
+  convert: Option<&crate::markdown_math::MarkdownMath>,
+  reader: linked_diff::Reader<'_>,
+) -> Result<()> {
+  let (source, lifetime) = {
+    let mut timeline = SessionTimeline::lock(timeline)?;
+    let Some(source) = SyntaxSource::next(&mut timeline, document)?
+    else {
+      return Ok(());
+    };
+    (source, Arc::clone(&timeline.document_lifetime))
+  };
+  let analysis = source.analyze(engine, workspace, convert, reader).await?;
+  let mut timeline = SessionTimeline::lock(timeline)?;
+  if Arc::ptr_eq(&lifetime, &timeline.document_lifetime) {
+    source.install(&mut timeline, analysis)?;
+  }
+  Ok(())
+}
+
+/// Markdown waiting for syntax, with the exchange whose changes its links can
+/// show.
+pub(crate) struct SyntaxSource {
+  markdown: MarkdownSyntax,
+  exchange: Option<String>,
+}
+
+impl SyntaxSource {
+  /// Capture the next source. Prefer untouched work before retrying an
+  /// unfinished source.
+  pub(crate) fn next(
+    timeline: &mut SessionTimeline,
     document: &DocumentId,
+  ) -> Result<Option<Self>> {
+    timeline.flush_document()?;
+    let open = Transcript::document_mut(&mut timeline.open, document)?;
+    let Some(source) = select_source(open, &timeline.records, false)
+      .or_else(|| select_source(open, &timeline.records, true))
+    else {
+      return Ok(None);
+    };
+    open.start_highlight(source.markdown.target.clone());
+    Ok(Some(source))
+  }
+
+  /// Analyze immutable source outside the timeline lock.
+  pub(crate) async fn analyze(
+    &self,
     engine: &Arc<SourceAnalysis>,
     workspace: Option<&Path>,
     convert: Option<&crate::markdown_math::MarkdownMath>,
     reader: linked_diff::Reader<'_>,
-) -> Result<()> {
-    let (source, lifetime) = {
-        let mut timeline = SessionTimeline::lock(timeline)?;
-        let Some(source) = SyntaxSource::next(&mut timeline, document)? else {
-            return Ok(());
-        };
-        (source, Arc::clone(&timeline.document_lifetime))
+  ) -> Result<SyntaxAnalysis> {
+    let Self {
+      markdown: source,
+      exchange,
+    } = self;
+    let mut analysis = analyze_markdown(source, engine, workspace, convert).await?;
+    if let Some(proposal) = &source.suggestion {
+      analysis.suggestion = Some(
+        super::resolve_suggestion(
+          &proposal.edit,
+          &proposal.target,
+          workspace,
+          source.buffer.as_deref(),
+          source.applied,
+          engine,
+          reader.engine,
+        )
+        .await?,
+      );
+    }
+    if let Some(exchange) = exchange {
+      analysis.linked_diff = reader
+        .resolve(exchange, &source.block, &source.linked_diff)
+        .await;
+    }
+    Ok(analysis)
+  }
+
+  /// Discard results if the source changed while analysis was running.
+  pub(crate) fn install(
+    self,
+    timeline: &mut SessionTimeline,
+    mut analysis: SyntaxAnalysis,
+  ) -> Result<()> {
+    let Some(open) = timeline.open.as_mut()
+    else {
+      return Ok(());
     };
-    let analysis = source.analyze(engine, workspace, convert, reader).await?;
-    let mut timeline = SessionTimeline::lock(timeline)?;
-    if Arc::ptr_eq(&lifetime, &timeline.document_lifetime) {
-        source.install(&mut timeline, analysis)?;
+    let source = self.markdown;
+    if install_markdown(open, &source, &mut analysis)?
+      || open.syntax.get(&source.target) != Some(&source)
+    {
+      return Ok(());
     }
+    open.apply_highlights(analysis.block)?;
+    open.complete_markdown_highlight(source);
     Ok(())
+  }
 }
 
-/// Markdown waiting for syntax, with the exchange whose changes its links can show.
-pub(crate) struct SyntaxSource {
-    markdown: MarkdownSyntax,
-    exchange: Option<String>,
-}
-
-impl SyntaxSource {
-    /// Capture the next source. Prefer untouched work before retrying an unfinished source.
-    pub(crate) fn next(
-        timeline: &mut SessionTimeline,
-        document: &DocumentId,
-    ) -> Result<Option<Self>> {
-        timeline.flush_document()?;
-        let open = Transcript::document_mut(&mut timeline.open, document)?;
-        let Some(source) = select_source(open, &timeline.records, false)
-            .or_else(|| select_source(open, &timeline.records, true))
-        else {
-            return Ok(None);
-        };
-        open.start_highlight(source.markdown.target.clone());
-        Ok(Some(source))
-    }
-
-    /// Analyze immutable source outside the timeline lock.
-    pub(crate) async fn analyze(
-        &self,
-        engine: &Arc<SourceAnalysis>,
-        workspace: Option<&Path>,
-        convert: Option<&crate::markdown_math::MarkdownMath>,
-        reader: linked_diff::Reader<'_>,
-    ) -> Result<SyntaxAnalysis> {
-        let Self {
-            markdown: source,
-            exchange,
-        } = self;
-        let mut analysis = analyze_markdown(source, engine, workspace, convert).await?;
-        if let Some(proposal) = &source.suggestion {
-            analysis.suggestion = Some(
-                super::resolve_suggestion(
-                    &proposal.edit,
-                    &proposal.target,
-                    workspace,
-                    source.buffer.as_deref(),
-                    source.applied,
-                    engine,
-                    reader.engine,
-                )
-                .await?,
-            );
-        }
-        if let Some(exchange) = exchange {
-            analysis.linked_diff = reader
-                .resolve(exchange, &source.block, &source.linked_diff)
-                .await;
-        }
-        Ok(analysis)
-    }
-
-    /// Discard results if the source changed while analysis was running.
-    pub(crate) fn install(
-        self,
-        timeline: &mut SessionTimeline,
-        mut analysis: SyntaxAnalysis,
-    ) -> Result<()> {
-        let Some(open) = timeline.open.as_mut() else {
-            return Ok(());
-        };
-        let source = self.markdown;
-        if install_markdown(open, &source, &mut analysis)?
-            || open.syntax.get(&source.target) != Some(&source)
-        {
-            return Ok(());
-        }
-        open.apply_highlights(analysis.block)?;
-        open.complete_markdown_highlight(source);
-        Ok(())
-    }
-}
-
-/// Results that a syntax worker can install after checking its document lifetime.
+/// Results that a syntax worker can install after checking its document
+/// lifetime.
 #[derive(Default)]
 pub(crate) struct SyntaxAnalysis {
-    suggestion: Option<forge_diff_view::view::suggestion::Preview>,
-    linked_diff: forge_transcript::source_excerpt::LinkedDiffMap,
-    code: HashMap<MarkdownCodeSource, CodeCaptures>,
-    block: Vec<BufferBlock>,
-    excerpt: Vec<(
-        LinkedCodeFence,
-        Result<Option<super::source_excerpt::ExcerptContext>>,
-    )>,
-    math: HashMap<String, String>,
+  suggestion: Option<forge_diff_view::view::suggestion::Preview>,
+  linked_diff: forge_transcript::source_excerpt::LinkedDiffMap,
+  code: HashMap<MarkdownCodeSource, CodeCaptures>,
+  block: Vec<BufferBlock>,
+  excerpt: Vec<(LinkedCodeFence, Result<Option<super::source_excerpt::ExcerptContext>>)>,
+  math: HashMap<String, String>,
 }
 
 /// Reserve the live document's syntax queue while the worker owns the token.
 pub(crate) fn reserve_queue(timeline: &mut SessionTimeline) -> Option<(DocumentId, Arc<()>)> {
-    timeline.open.as_mut()?.reserve_highlight_worker()
+  timeline.open.as_mut()?.reserve_highlight_worker()
 }
 
 /// Check whether the worker still owns the open document's syntax queue.
 pub(crate) fn owns_queue(timeline: &SessionTimeline, token: &Arc<()>) -> bool {
-    timeline
-        .open
-        .as_ref()
-        .is_some_and(|open| open.owns_highlight_worker(token))
+  timeline
+    .open
+    .as_ref()
+    .is_some_and(|open| open.owns_highlight_worker(token))
 }
 
 /// Identify unanalysed sources without cloning the captured work.
 pub(super) fn pending(open: &Transcript, timeline: &Records) -> bool {
-    pending_markdown(open, timeline).next().is_some()
+  pending_markdown(open, timeline).next().is_some()
 }
 
 fn select_source(open: &Transcript, timeline: &Records, retry: bool) -> Option<SyntaxSource> {
-    let eligible = |target: &TargetId| retry || !open.highlight_running(target);
-    let (_, source) = pending_markdown(open, timeline).find(|(target, _)| eligible(target))?;
-    Some(SyntaxSource {
-        markdown: source.clone(),
-        exchange: linked_diff_exchange(source, open).map(str::to_owned),
-    })
+  let eligible = |target: &TargetId| retry || !open.highlight_running(target);
+  let (_, source) = pending_markdown(open, timeline).find(|(target, _)| eligible(target))?;
+  Some(SyntaxSource {
+    markdown: source.clone(),
+    exchange: linked_diff_exchange(source, open).map(str::to_owned),
+  })
 }
 
 fn pending_markdown<'a>(
-    open: &'a Transcript,
-    timeline: &'a Records,
+  open: &'a Transcript,
+  timeline: &'a Records,
 ) -> impl Iterator<Item = (&'a TargetId, &'a MarkdownSyntax)> {
-    open.syntax.iter().filter(move |(target, job)| {
-        !open.highlight_ready(target) && markdown_syntax_ready(job, open, timeline)
-    })
+  open.syntax.iter().filter(move |(target, job)| {
+    !open.highlight_ready(target) && markdown_syntax_ready(job, open, timeline)
+  })
 }
 
 fn markdown_syntax_ready(job: &MarkdownSyntax, open: &Transcript, timeline: &Records) -> bool {
-    let pending = job.suggestion.is_some()
-        || !job.code.is_empty()
-        || !job.linked_fence.is_empty()
-        || !job.linked_diff.is_empty()
-        || !job.math.is_empty();
-    pending
-        && !linked_diff_exchange(job, open)
-            .and_then(|id| timeline.exchange(id))
-            .is_some_and(|exchange| !exchange.is_finished())
+  let pending = job.suggestion.is_some()
+    || !job.code.is_empty()
+    || !job.linked_fence.is_empty()
+    || !job.linked_diff.is_empty()
+    || !job.math.is_empty();
+  pending
+    && !linked_diff_exchange(job, open)
+      .and_then(|id| timeline.exchange(id))
+      .is_some_and(|exchange| !exchange.is_finished())
 }
 
 fn linked_diff_exchange<'a>(job: &MarkdownSyntax, open: &'a Transcript) -> Option<&'a str> {
-    if job.linked_diff.is_empty() {
-        return None;
-    }
-    open.transcript
-        .document
-        .block(&job.block)?
-        .metadata
-        .transcript_exchange
-        .as_deref()
+  if job.linked_diff.is_empty() {
+    return None;
+  }
+  open
+    .transcript
+    .document
+    .block(&job.block)?
+    .metadata
+    .transcript_exchange
+    .as_deref()
 }
 
 fn install_markdown(
-    open: &mut Transcript,
-    job: &MarkdownSyntax,
-    analysis: &mut SyntaxAnalysis,
+  open: &mut Transcript,
+  job: &MarkdownSyntax,
+  analysis: &mut SyntaxAnalysis,
 ) -> Result<bool> {
-    let Some(current) = open.syntax.get(&job.target) else {
-        return Ok(false);
-    };
-    let exact = current == job;
-    if exact {
-        open.excerpts
-            .code
-            .extend(std::mem::take(&mut analysis.code));
+  let Some(current) = open.syntax.get(&job.target)
+  else {
+    return Ok(false);
+  };
+  let exact = current == job;
+  if exact {
+    open
+      .excerpts
+      .code
+      .extend(std::mem::take(&mut analysis.code));
+  }
+  let Some(message) = &current.message
+  else {
+    return Ok(false);
+  };
+  let mut matched = false;
+  if exact && let (Some(proposal), Some(preview)) = (&job.suggestion, analysis.suggestion.take()) {
+    open
+      .excerpts
+      .preview_set(job.block.clone(), proposal.clone(), preview);
+    matched = true;
+  }
+  if exact && !analysis.linked_diff.is_empty() {
+    open
+      .excerpts
+      .linked_diff
+      .entry(job.block.clone())
+      .or_default()
+      .extend(std::mem::take(&mut analysis.linked_diff));
+    matched = true;
+  }
+  // A later delta can append to the message while its fences are being
+  // analyzed.
+  for (fence, context) in std::mem::take(&mut analysis.excerpt) {
+    if current.linked_fence.contains(&fence) {
+      match context {
+        Ok(context) => {
+          open.excerpts.remember(&job.block, fence, context);
+          matched = true;
+        },
+        Err(error) => tracing::warn!(error = %error, "optional source excerpt unavailable"),
+      }
     }
-    let Some(message) = &current.message else {
-        return Ok(false);
-    };
-    let mut matched = false;
-    if exact && let (Some(proposal), Some(preview)) = (&job.suggestion, analysis.suggestion.take())
-    {
-        open.excerpts
-            .preview_set(job.block.clone(), proposal.clone(), preview);
-        matched = true;
+  }
+  // Math can reflow its surroundings. Reanalyze syntax against the replacement
+  // rows.
+  if exact && !analysis.math.is_empty() {
+    open
+      .excerpts
+      .math
+      .entry(job.block.clone())
+      .or_default()
+      .extend(std::mem::take(&mut analysis.math));
+    matched = true;
+  }
+  let Some(previous) = open
+    .transcript
+    .document
+    .block(&job.block)
+    .filter(|_| matched)
+  else {
+    return Ok(false);
+  };
+  let mut replacement = open
+    .excerpts
+    .render_message(previous, message, Some(current.role), current.indent, open.width(), None)?
+    .at_message_offset(current.origin);
+  if let Some(next) = &mut replacement.syntax {
+    next.refresh = current.refresh;
+    if !exact {
+      next.buffer = current.buffer.clone();
+      next.applied = current.applied;
     }
-    if exact && !analysis.linked_diff.is_empty() {
-        open.excerpts
-            .linked_diff
-            .entry(job.block.clone())
-            .or_default()
-            .extend(std::mem::take(&mut analysis.linked_diff));
-        matched = true;
-    }
-    // A later delta can append to the message while its fences are being analyzed.
-    for (fence, context) in std::mem::take(&mut analysis.excerpt) {
-        if current.linked_fence.contains(&fence) {
-            match context {
-                Ok(context) => {
-                    open.excerpts.remember(&job.block, fence, context);
-                    matched = true;
-                }
-                Err(error) => tracing::warn!(error = %error, "optional source excerpt unavailable"),
-            }
-        }
-    }
-    // Math can reflow its surroundings. Reanalyze syntax against the replacement rows.
-    if exact && !analysis.math.is_empty() {
-        open.excerpts
-            .math
-            .entry(job.block.clone())
-            .or_default()
-            .extend(std::mem::take(&mut analysis.math));
-        matched = true;
-    }
-    let Some(previous) = open
-        .transcript
-        .document
-        .block(&job.block)
-        .filter(|_| matched)
-    else {
-        return Ok(false);
-    };
-    let mut replacement = open
-        .excerpts
-        .render_message(
-            previous,
-            message,
-            Some(current.role),
-            current.indent,
-            open.width(),
-            None,
-        )?
-        .at_message_offset(current.origin);
-    if let Some(next) = &mut replacement.syntax {
-        next.refresh = current.refresh;
-        if !exact {
-            next.buffer = current.buffer.clone();
-            next.applied = current.applied;
-        }
-    }
-    let changed = open.replace_message(replacement.into(), None)?;
-    if exact && job.suggestion.is_some() {
-        open.complete_highlight(job.target.clone());
-    }
-    if changed {
-        open.queue_section_refresh();
-    }
-    Ok(true)
+  }
+  let changed = open.replace_message(replacement.into(), None)?;
+  if exact && job.suggestion.is_some() {
+    open.complete_highlight(job.target.clone());
+  }
+  if changed {
+    open.queue_section_refresh();
+  }
+  Ok(true)
 }
 
-/// Map code-language captures onto literal rows without altering displayed Markdown.
+/// Map code-language captures onto literal rows without altering displayed
+/// Markdown.
 async fn analyze_markdown(
-    job: &MarkdownSyntax,
-    engine: &Arc<SourceAnalysis>,
-    workspace: Option<&Path>,
-    convert: Option<&crate::markdown_math::MarkdownMath>,
+  job: &MarkdownSyntax,
+  engine: &Arc<SourceAnalysis>,
+  workspace: Option<&Path>,
+  convert: Option<&crate::markdown_math::MarkdownMath>,
 ) -> Result<SyntaxAnalysis> {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let mut block = BufferBlock {
-        id: job.block.clone(),
-        text: job.text.clone(),
-        metadata: BlockMetadata::default(),
-    };
-    let code = analyze_code(&mut block, &job.code, engine, deadline).await?;
-    let mut excerpt = Vec::new();
-    if let Some(workspace) = workspace {
-        for fence in job.linked_fence.iter() {
-            let context = super::source_excerpt::context(workspace, fence, engine, deadline).await;
-            excerpt.push((fence.clone(), context));
-        }
+  let deadline = Instant::now() + Duration::from_secs(10);
+  let mut block = BufferBlock {
+    id: job.block.clone(),
+    text: job.text.clone(),
+    metadata: BlockMetadata::default(),
+  };
+  let code = analyze_code(&mut block, &job.code, engine, deadline).await?;
+  let mut excerpt = Vec::new();
+  if let Some(workspace) = workspace {
+    for fence in job.linked_fence.iter() {
+      let context = super::source_excerpt::context(workspace, fence, engine, deadline).await;
+      excerpt.push((fence.clone(), context));
     }
-    let math = match convert {
-        Some(converter) => converter.resolve(&job.math).await,
-        None => HashMap::new(),
-    };
-    Ok(SyntaxAnalysis {
-        suggestion: None,
-        code,
-        block: vec![block],
-        excerpt,
-        math,
-        linked_diff: HashMap::new(),
-    })
+  }
+  let math = match convert {
+    Some(converter) => converter.resolve(&job.math).await,
+    None => HashMap::new(),
+  };
+  Ok(SyntaxAnalysis {
+    suggestion: None,
+    code,
+    block: vec![block],
+    excerpt,
+    math,
+    linked_diff: HashMap::new(),
+  })
 }

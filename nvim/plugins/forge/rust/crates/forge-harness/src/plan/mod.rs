@@ -1,87 +1,54 @@
 //! Shared plan data, transitions, and file-backed artifacts.
 
-pub use forge_plan::ExchangeAnchor;
-pub use forge_plan::ExchangeBoundary;
-pub use forge_plan::ExchangePlanEvent;
-pub use forge_plan::ExecutionRevision;
-pub use forge_plan::PlanAnnotation;
-pub use forge_plan::PlanAnnotationInput;
-pub use forge_plan::PlanAnnotationSubject;
-pub use forge_plan::PlanEventContent;
-pub use forge_plan::PlanLifecycleKind;
-pub use forge_plan::PlanLifecycleRecord;
-pub use forge_plan::PlanQuestion;
-pub use forge_plan::PlanQuestionOption;
-pub use forge_plan::PlanQuestionResponse;
-pub use forge_plan::PlanQuestionSet;
-pub use forge_plan::PlanSection;
-pub use forge_plan::PlanTestSelection;
-pub(crate) use forge_plan::PlanViolation;
-pub use forge_plan::calls::FunctionBehavior;
-pub use forge_plan::calls::FunctionBody;
-pub(crate) use forge_plan::design;
-pub use forge_plan::design::DeclarationDesign;
-pub use forge_plan::design::DeclarationFile;
-pub(crate) use forge_plan::design::PlanSourceDrift;
-pub use forge_plan::design_artifact;
-pub use forge_plan::design_artifact::PlanArtifact;
-pub use forge_plan::design_artifact::authored_text as design_artifact_text;
-pub use forge_plan::design_document::DesignWalkthroughComment;
-pub use forge_plan::digest;
-pub use forge_plan::document;
-pub use forge_plan::document::*;
-pub(crate) use forge_plan::references;
-pub(crate) use forge_plan::resolution_deadline;
-pub use forge_plan::test_selection;
-
-pub(crate) use forge_plan_review::design_review;
-pub(crate) use forge_plan_review::review_cache;
-pub(crate) use forge_plan_review::revision;
+pub use forge_plan::{
+  ExchangeAnchor, ExchangeBoundary, ExchangePlanEvent, ExecutionRevision, PlanAnnotation,
+  PlanAnnotationInput, PlanAnnotationSubject, PlanEventContent, PlanLifecycleKind,
+  PlanLifecycleRecord, PlanQuestion, PlanQuestionOption, PlanQuestionResponse, PlanQuestionSet,
+  PlanSection, PlanTestSelection,
+  calls::{FunctionBehavior, FunctionBody},
+  design::{DeclarationDesign, DeclarationFile},
+  design_artifact::{self, PlanArtifact, authored_text as design_artifact_text},
+  design_document::DesignWalkthroughComment,
+  digest,
+  document::{self, *},
+  test_selection,
+};
+pub(crate) use {
+  forge_plan::{
+    PlanViolation,
+    design::{self, PlanSourceDrift},
+    references, resolution_deadline,
+  },
+  forge_plan_review::{design_review, review_cache, revision},
+};
 
 mod checks;
-pub(crate) use forge_plan_review::DefinitionLocation;
-pub(crate) use forge_plan_review::WorkspaceDefinition;
+pub(crate) use forge_plan_review::{DefinitionLocation, WorkspaceDefinition};
 mod prompt;
 pub(crate) use review_cache::PlanReviewRevision;
 pub(crate) mod review_document;
-pub use forge_plan::PlanExecutionLifecycleEvent;
-pub use forge_plan::PlanExecutionLifecycleRecord;
-pub use forge_plan::PlanExecutionRecord;
-pub use forge_plan::PlanExecutionState;
+pub use forge_plan::{
+  PlanExecutionLifecycleEvent, PlanExecutionLifecycleRecord, PlanExecutionRecord,
+  PlanExecutionState,
+};
 pub mod state_machine;
-pub use forge_plan_review::PlanNavigationIndex;
-pub(crate) use forge_plan_review::RenderedPlan;
-pub(crate) use prompt::PlanPrompt;
-pub(crate) use prompt::removed_test_edits;
-pub(crate) use prompt::step as task_step;
-pub(crate) use prompt::with_unplaced_comments;
-
-pub(crate) use forge_plan::PlanElicitation;
-pub use forge_plan::PlanState;
+pub(crate) use {
+  forge_plan::PlanElicitation,
+  forge_plan_review::RenderedPlan,
+  prompt::{PlanPrompt, removed_test_edits, step as task_step, with_unplaced_comments},
+};
+pub use {forge_plan::PlanState, forge_plan_review::PlanNavigationIndex};
 mod record;
-pub(crate) use record::ArtifactSummary;
-pub(crate) use record::PlanGeneration;
 pub use record::PlanRecord;
-pub(crate) use record::PlanReview;
 #[cfg(test)]
 pub(crate) use record::fixture_plan;
+pub(crate) use record::{ArtifactSummary, PlanGeneration, PlanReview};
 
 mod file_store;
-pub(crate) use file_store::PlanAuthoringScope;
-pub use file_store::PlanCacheCounts;
-pub(crate) use file_store::PlanCheckSelection;
-pub use file_store::PlanFileStore;
-pub(crate) use file_store::PlanFileWrite;
-pub(crate) use file_store::PlanRevisionWrite;
-pub use file_store::ReviewAnnotation;
-pub(crate) use file_store::WorkspaceDesign;
-pub use file_store::analysis;
-pub(crate) use file_store::capture_store;
-pub(crate) use file_store::comparison;
-pub(crate) use file_store::implementation_report;
-pub(crate) use file_store::remove_session_plan_files;
-pub(crate) use file_store::remove_unreachable_submitted_revision;
-pub(crate) use file_store::resolve_annotations;
-pub(crate) use file_store::review_comments::saved_review_comments;
-pub(crate) use file_store::review_source;
-pub(crate) use file_store::workspace_source;
+pub(crate) use file_store::{
+  PlanAuthoringScope, PlanCheckSelection, PlanFileWrite, PlanRevisionWrite, WorkspaceDesign,
+  capture_store, comparison, implementation_report, remove_session_plan_files,
+  remove_unreachable_submitted_revision, resolve_annotations,
+  review_comments::saved_review_comments, review_source, workspace_source,
+};
+pub use file_store::{PlanCacheCounts, PlanFileStore, ReviewAnnotation, analysis};

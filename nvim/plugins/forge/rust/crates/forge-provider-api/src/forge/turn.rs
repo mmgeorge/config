@@ -1,783 +1,800 @@
-//! One input's Harness content: why the turn happens and the elements that reason implies.
+//! One input's Harness content: why the turn happens and the elements that
+//! reason implies.
 //!
-//! A [`TurnInput`] holds exactly one [`TurnKind`]. The kind decides which elements render and
-//! which fixed `<instructions>` accompany them, so callers never write instruction text and cannot
-//! combine elements that do not belong together. User text exists only in the kinds where the
-//! user typed something, and it is never wrapped.
+//! A [`TurnInput`] holds exactly one [`TurnKind`]. The kind decides which
+//! elements render and which fixed `<instructions>` accompany them, so callers
+//! never write instruction text and cannot combine elements that do not belong
+//! together. User text exists only in the kinds where the user typed something,
+//! and it is never wrapped.
 
-use serde::{Deserialize, Serialize};
-
-use super::{instructions, writer::Writer};
-use crate::input::{PromptInput, QuestionReply, QuestionReplyResponse};
+use {
+  super::{instructions, writer::Writer},
+  crate::input::{PromptInput, QuestionReply, QuestionReplyResponse},
+  serde::{Deserialize, Serialize},
+};
 
 /// Harness content of one logical input.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct TurnInput {
-    /// Boxed so the many queues and records that carry an input stay small.
-    kind: Box<TurnKind>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    notices: Vec<Notice>,
-    /// Review comments and edits still pending on the plan a discussion message concerns.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pending_review: Option<PendingPlanReview>,
-    /// User messages carried forward because the interrupted invocation did not confirm them.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    restarted_steering: Vec<(String, String)>,
-    /// Current open questions captured when this message is submitted.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    open_questions: Option<PendingQuestions>,
-    #[serde(
-        default,
-        rename = "plan_completion_refusal",
-        skip_serializing_if = "Option::is_none"
-    )]
-    plan_rejection: Option<String>,
+  /// Boxed so the many queues and records that carry an input stay small.
+  kind: Box<TurnKind>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  notices: Vec<Notice>,
+  /// Review comments and edits still pending on the plan a discussion message
+  /// concerns.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pending_review: Option<PendingPlanReview>,
+  /// User messages carried forward because the interrupted invocation did not
+  /// confirm them.
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  restarted_steering: Vec<(String, String)>,
+  /// Current open questions captured when this message is submitted.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  open_questions: Option<PendingQuestions>,
+  #[serde(
+    default,
+    rename = "plan_completion_refusal",
+    skip_serializing_if = "Option::is_none"
+  )]
+  plan_rejection: Option<String>,
 }
 
 /// Why one turn happens.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TurnKind {
-    /// The user typed a message, including the first planning request and planning feedback.
-    UserMessage { input: PromptInput },
-    /// The user typed while a submitted plan awaits review.
-    PlanDiscussion { input: PromptInput },
-    /// The user asked for a plan, but the project's checks must be configured first.
-    ChecksSetup { input: PromptInput },
-    /// The user typed in chat while questions are still open.
-    PendingQuestions {
-        input: PromptInput,
-        questions: PendingQuestions,
-        scope: PendingScope,
-    },
-    /// The user asked about or requested edits to a captured Status diff.
-    StatusDiff {
-        input: PromptInput,
-        action: StatusDiffAction,
-        context: StatusDiffContext,
-    },
-    /// The user responded to one question in the question UI.
-    QuestionResponse { response: QuestionReply },
-    /// Carry a complete set of question answers in one provider input.
-    QuestionBatch { responses: Vec<QuestionReply> },
-    /// The user decided on a submitted plan.
-    PlanReview { review: PlanReview },
-    /// A requested check completed and its collected result is ready.
-    CheckResult { result: super::CheckResult },
-    /// Another session, such as an aside, sent this session a message.
-    SessionMessage { message: SessionMessage },
-    /// An approval request timed out while no task could continue.
-    PermissionTimeout { feedback: String },
-    /// Harness starts or resumes a task step on its own.
-    TaskStep { step: TaskStep },
-    /// A Background generation request: plain text, outside the `<forge>` protocol.
-    Background { input: PromptInput },
+  /// The user typed a message, including the first planning request and
+  /// planning feedback.
+  UserMessage { input: PromptInput },
+  /// The user typed while a submitted plan awaits review.
+  PlanDiscussion { input: PromptInput },
+  /// The user asked for a plan, but the project's checks must be configured
+  /// first.
+  ChecksSetup { input: PromptInput },
+  /// The user typed in chat while questions are still open.
+  PendingQuestions {
+    input: PromptInput,
+    questions: PendingQuestions,
+    scope: PendingScope,
+  },
+  /// The user asked about or requested edits to a captured Status diff.
+  StatusDiff {
+    input: PromptInput,
+    action: StatusDiffAction,
+    context: StatusDiffContext,
+  },
+  /// The user responded to one question in the question UI.
+  QuestionResponse { response: QuestionReply },
+  /// Carry a complete set of question answers in one provider input.
+  QuestionBatch { responses: Vec<QuestionReply> },
+  /// The user decided on a submitted plan.
+  PlanReview { review: PlanReview },
+  /// A requested check completed and its collected result is ready.
+  CheckResult { result: super::CheckResult },
+  /// Another session, such as an aside, sent this session a message.
+  SessionMessage { message: SessionMessage },
+  /// An approval request timed out while no task could continue.
+  PermissionTimeout { feedback: String },
+  /// Harness starts or resumes a task step on its own.
+  TaskStep { step: TaskStep },
+  /// A Background generation request: plain text, outside the `<forge>`
+  /// protocol.
+  Background { input: PromptInput },
 }
 
 /// Select the fixed instruction for one Status diff request.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StatusDiffAction {
-    /// Make the requested changes within the session's permissions.
-    RequestChanges,
+  /// Make the requested changes within the session's permissions.
+  RequestChanges,
 }
 
 /// Side of the original Status comparison captured for a discussion.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StatusDiffSide {
-    /// File before the change.
-    Old,
-    /// File after the change.
-    New,
+  /// File before the change.
+  Old,
+  /// File after the change.
+  New,
 }
 
-/// Evidence captured from the Status view for one turn, not an instruction source.
+/// Evidence captured from the Status view for one turn, not an instruction
+/// source.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct StatusDiffContext {
-    /// Repository and diff location described by the view.
-    pub location: String,
-    /// Captured lines from the original diff.
-    pub excerpt: Vec<String>,
-    /// Still-unchanged quote inserted by the editor from the current Visual selection.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub quote: Option<String>,
-    /// Earlier messages on this discussion branch, oldest first.
-    pub thread: Vec<StatusDiffExchange>,
-    /// Identity of the Status anchor that will link to the admitted request.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source: Option<StatusDiffSource>,
+  /// Repository and diff location described by the view.
+  pub location: String,
+  /// Captured lines from the original diff.
+  pub excerpt: Vec<String>,
+  /// Still-unchanged quote inserted by the editor from the current Visual
+  /// selection.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub quote: Option<String>,
+  /// Earlier messages on this discussion branch, oldest first.
+  pub thread: Vec<StatusDiffExchange>,
+  /// Identity of the Status anchor that will link to the admitted request.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub source: Option<StatusDiffSource>,
 }
 
 /// Address of a change request within one Status comparison.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct StatusDiffSource {
-    /// Scope branch-review handoffs without changing ordinary Status history.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub checkout: Option<String>,
-    pub workspace: String,
-    pub base: String,
-    pub path: String,
-    pub fingerprint: String,
-    /// Original file and selection used to reposition the card after edits.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub snapshot: Option<StatusDiffSnapshot>,
+  /// Scope branch-review handoffs without changing ordinary Status history.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub checkout: Option<String>,
+  pub workspace: String,
+  pub base: String,
+  pub path: String,
+  pub fingerprint: String,
+  /// Original file and selection used to reposition the card after edits.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub snapshot: Option<StatusDiffSnapshot>,
 }
 
-/// Immutable placement evidence shared by Status discussions and change requests.
+/// Immutable placement evidence shared by Status discussions and change
+/// requests.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct StatusDiffSnapshot {
-    /// Git object ID of the captured file in Forge's private object store.
-    pub blob: String,
-    /// Comparison side that supplied the file.
-    pub side: StatusDiffSide,
-    /// One-based inclusive selection in the captured file. File headings omit it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub line_range: Option<[u64; 2]>,
+  /// Git object ID of the captured file in Forge's private object store.
+  pub blob: String,
+  /// Comparison side that supplied the file.
+  pub side: StatusDiffSide,
+  /// One-based inclusive selection in the captured file. File headings omit it.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub line_range: Option<[u64; 2]>,
 }
 
 /// A prior request and its replies on a Status discussion branch.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct StatusDiffExchange {
-    /// Earlier user request.
-    pub request: String,
-    /// Earlier assistant replies in display order.
-    pub replies: Vec<String>,
+  /// Earlier user request.
+  pub request: String,
+  /// Earlier assistant replies in display order.
+  pub replies: Vec<String>,
 }
 
 /// Harness-started task steps, each with fixed instruction text.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "step", rename_all = "snake_case")]
 pub enum TaskStep {
-    ExecuteContinue,
-    GoalStart,
-    GoalContinue,
-    GoalResume,
-    PlanResume,
-    PlanContinue {
-        turn: u32,
-        max_turns: u32,
-    },
-    ChecksSaved {
-        revision: String,
-    },
-    ContinueRequest,
-    /// Continue accepted work after a transient provider failure ended its execution.
-    RetryContinue,
+  ExecuteContinue,
+  GoalStart,
+  GoalContinue,
+  GoalResume,
+  PlanResume,
+  PlanContinue {
+    turn: u32,
+    max_turns: u32,
+  },
+  ChecksSaved {
+    revision: String,
+  },
+  ContinueRequest,
+  /// Continue accepted work after a transient provider failure ended its
+  /// execution.
+  RetryContinue,
 }
 
 /// Which workflow a pending-question discussion belongs to.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PendingScope {
-    /// The questions belong to a Plan task, which must not continue during the discussion.
-    Plan,
-    /// The questions belong to an ordinary request, which must not continue during the discussion.
-    #[serde(rename = "conversation")]
-    Chat,
+  /// The questions belong to a Plan task, which must not continue during the
+  /// discussion.
+  Plan,
+  /// The questions belong to an ordinary request, which must not continue
+  /// during the discussion.
+  #[serde(rename = "conversation")]
+  Chat,
 }
 
 /// Open questions shown while the user discusses them instead of answering.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct PendingQuestions {
-    pub questions: Vec<PendingQuestion>,
+  pub questions: Vec<PendingQuestion>,
 }
 
 /// One open question with its choices and any answer already recorded.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct PendingQuestion {
-    pub id: String,
-    /// Current revision required by question tools, absent for a plan review question.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub revision: Option<u64>,
-    pub header: String,
-    pub question: String,
-    pub options: Vec<QuestionOption>,
-    pub allow_freeform: bool,
-    /// The response recorded so far, if any.
-    pub answer: Option<String>,
+  pub id: String,
+  /// Current revision required by question tools, absent for a plan review
+  /// question.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub revision: Option<u64>,
+  pub header: String,
+  pub question: String,
+  pub options: Vec<QuestionOption>,
+  pub allow_freeform: bool,
+  /// The response recorded so far, if any.
+  pub answer: Option<String>,
 }
 
 /// One choice offered for a question.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct QuestionOption {
-    pub label: String,
-    pub description: String,
-    pub recommended: bool,
+  pub label: String,
+  pub description: String,
+  pub recommended: bool,
 }
 
 /// The user's decision on a submitted plan.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "decision", rename_all = "snake_case")]
 pub enum PlanReview {
-    Accepted {
-        /// Accepted semantic revision the implementer will use.
-        revision: u32,
-        #[serde(default)]
-        edits: Vec<PlanEdit>,
-    },
-    ChangesRequested {
-        feedback: ReviewFeedback,
-        #[serde(default)]
-        edits: Vec<PlanEdit>,
-    },
+  Accepted {
+    /// Accepted semantic revision the implementer will use.
+    revision: u32,
+    #[serde(default)]
+    edits: Vec<PlanEdit>,
+  },
+  ChangesRequested {
+    feedback: ReviewFeedback,
+    #[serde(default)]
+    edits: Vec<PlanEdit>,
+  },
 }
 
 /// A change request's overall comment and annotated review excerpt.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ReviewFeedback {
-    overall: Option<String>,
-    comments: String,
+  overall: Option<String>,
+  comments: String,
 }
 
 impl ReviewFeedback {
-    /// Build feedback with an overall comment, review comments, or both.
-    pub fn new(overall: Option<String>, comments: String) -> Option<Self> {
-        let overall = overall.filter(|text| !text.trim().is_empty());
-        (overall.is_some() || !comments.trim().is_empty()).then_some(Self { overall, comments })
-    }
+  /// Build feedback with an overall comment, review comments, or both.
+  pub fn new(overall: Option<String>, comments: String) -> Option<Self> {
+    let overall = overall.filter(|text| !text.trim().is_empty());
+    (overall.is_some() || !comments.trim().is_empty()).then_some(Self { overall, comments })
+  }
 }
 
-/// Review comments the user saved and edits the user applied to a plan under review, before
-/// any decision on it.
+/// Review comments the user saved and edits the user applied to a plan under
+/// review, before any decision on it.
 ///
-/// A plan discussion carries them in the form a revision request uses, so a revision the
-/// discussion leads to keeps the edits and answers the comments.
+/// A plan discussion carries them in the form a revision request uses, so a
+/// revision the discussion leads to keeps the edits and answers the comments.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct PendingPlanReview {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    feedback: Option<ReviewFeedback>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    edits: Vec<PlanEdit>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  feedback: Option<ReviewFeedback>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  edits: Vec<PlanEdit>,
 }
 
 impl PendingPlanReview {
-    /// Build pending review content, or `None` when there are neither comments nor edits.
-    pub fn new(feedback: Option<ReviewFeedback>, edits: Vec<PlanEdit>) -> Option<Self> {
-        (feedback.is_some() || !edits.is_empty()).then_some(Self { feedback, edits })
-    }
+  /// Build pending review content, or `None` when there are neither comments
+  /// nor edits.
+  pub fn new(feedback: Option<ReviewFeedback>, edits: Vec<PlanEdit>) -> Option<Self> {
+    (feedback.is_some() || !edits.is_empty()).then_some(Self { feedback, edits })
+  }
 }
 
 /// One edit the user applied with the review tools.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PlanEdit {
-    Rename {
-        from: String,
-        to: String,
-    },
-    RemoveTest {
-        file: String,
-        name: String,
-    },
-    SetCheckInvocations {
-        invocations: Vec<forge_protocol::checks::Invocation>,
-    },
+  Rename {
+    from: String,
+    to: String,
+  },
+  RemoveTest {
+    file: String,
+    name: String,
+  },
+  SetCheckInvocations {
+    invocations: Vec<forge_protocol::checks::Invocation>,
+  },
 }
 
 impl std::fmt::Display for PlanEdit {
-    /// Describe the edit in one line for transcripts and tool responses.
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Rename { from, to } => write!(formatter, "Renamed {from} to {to}"),
-            Self::RemoveTest { file, name } => {
-                write!(formatter, "Removed planned test {file}::{name}")
-            }
-            Self::SetCheckInvocations { invocations } => write!(
-                formatter,
-                "Set {} explicit plan check invocations",
-                invocations.len()
-            ),
-        }
+  /// Describe the edit in one line for transcripts and tool responses.
+  fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    match self {
+      Self::Rename { from, to } => write!(formatter, "Renamed {from} to {to}"),
+      Self::RemoveTest { file, name } => {
+        write!(formatter, "Removed planned test {file}::{name}")
+      },
+      Self::SetCheckInvocations { invocations } => {
+        write!(formatter, "Set {} explicit plan check invocations", invocations.len())
+      },
     }
+  }
 }
 
 /// A message another session sent this one.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct SessionMessage {
-    pub from_session_id: String,
-    /// The sender's display name; empty when it has none.
-    pub from_session_name: String,
-    pub text: String,
+  pub from_session_id: String,
+  /// The sender's display name; empty when it has none.
+  pub from_session_name: String,
+  pub text: String,
 }
 
 impl SessionMessage {
-    /// Name the sender for transcripts: its display name with its ID, or its ID alone.
-    fn sender(&self) -> String {
-        if self.from_session_name.is_empty() {
-            self.from_session_id.clone()
-        } else {
-            format!("\"{}\" ({})", self.from_session_name, self.from_session_id)
-        }
+  /// Name the sender for transcripts: its display name with its ID, or its ID
+  /// alone.
+  fn sender(&self) -> String {
+    if self.from_session_name.is_empty() {
+      self.from_session_id.clone()
     }
+    else {
+      format!("\"{}\" ({})", self.from_session_name, self.from_session_id)
+    }
+  }
 
-    fn write(&self, writer: &mut Writer) {
-        let mut attributes = vec![("from_session_id", self.from_session_id.clone())];
-        if !self.from_session_name.is_empty() {
-            attributes.push(("from_session_name", self.from_session_name.clone()));
-        }
-        writer.element("session_message", &attributes, &self.text);
+  fn write(&self, writer: &mut Writer) {
+    let mut attributes = vec![("from_session_id", self.from_session_id.clone())];
+    if !self.from_session_name.is_empty() {
+      attributes.push(("from_session_name", self.from_session_name.clone()));
     }
+    writer.element("session_message", &attributes, &self.text);
+  }
 }
 
 /// A side condition any turn can carry.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Notice {
-    /// This turn starts a task; `label` names its kind, such as `Plan` or `Goal`.
-    TaskStarted { label: String, title: String },
-    /// The user resumed the task with a message of their own; the step says how to resume.
-    TaskResumed { step: TaskStep },
-    /// Approval requests timed out during the previous turn.
-    PermissionTimeout { feedback: String },
-    /// A rejected tool ended the previous turn before the model could answer.
-    PermissionDenied { reason: String },
-    /// The provider removed an interrupted tool-call suffix from its history.
-    HistoryRepaired,
-    /// A saved thread resumed in a different checkout.
-    WorkspaceChanged { previous: String, current: String },
-    /// The user cancelled or rejected the previous plan in this thread, so the new plan
-    /// must not continue it.
-    PlanAbandoned { title: String },
-    /// Harness refused the goal completion the previous turn requested; the goal is still active.
-    #[serde(rename = "goal_completion_refused")]
-    GoalFinishRefused { reason: String },
-    /// Harness stopped this turn before it finished, for example to compact the thread or
-    /// to apply a configuration change, and runs it again with the same input. `reason` says
-    /// how to continue, such as which permissions changed.
-    TurnRestarted { reason: String },
+  /// This turn starts a task; `label` names its kind, such as `Plan` or `Goal`.
+  TaskStarted { label: String, title: String },
+  /// The user resumed the task with a message of their own; the step says how
+  /// to resume.
+  TaskResumed { step: TaskStep },
+  /// Approval requests timed out during the previous turn.
+  PermissionTimeout { feedback: String },
+  /// A rejected tool ended the previous turn before the model could answer.
+  PermissionDenied { reason: String },
+  /// The provider removed an interrupted tool-call suffix from its history.
+  HistoryRepaired,
+  /// A saved thread resumed in a different checkout.
+  WorkspaceChanged { previous: String, current: String },
+  /// The user cancelled or rejected the previous plan in this thread, so the
+  /// new plan must not continue it.
+  PlanAbandoned { title: String },
+  /// Harness refused the goal completion the previous turn requested; the goal
+  /// is still active.
+  #[serde(rename = "goal_completion_refused")]
+  GoalFinishRefused { reason: String },
+  /// Harness stopped this turn before it finished, for example to compact the
+  /// thread or to apply a configuration change, and runs it again with the same
+  /// input. `reason` says how to continue, such as which permissions changed.
+  TurnRestarted { reason: String },
 }
 
 impl TurnInput {
-    pub fn plan_rejection(&self) -> Option<&str> {
-        self.plan_rejection.as_deref()
-    }
+  pub fn plan_rejection(&self) -> Option<&str> {
+    self.plan_rejection.as_deref()
+  }
 
-    /// Build input for one turn kind.
-    pub fn new(kind: TurnKind) -> Self {
-        Self {
-            kind: Box::new(kind),
-            notices: Vec::new(),
-            pending_review: None,
-            restarted_steering: Vec::new(),
-            open_questions: None,
-            plan_rejection: None,
-        }
+  /// Build input for one turn kind.
+  pub fn new(kind: TurnKind) -> Self {
+    Self {
+      kind: Box::new(kind),
+      notices: Vec::new(),
+      pending_review: None,
+      restarted_steering: Vec::new(),
+      open_questions: None,
+      plan_rejection: None,
     }
+  }
 
-    /// Build ordinary user input.
-    pub fn user(input: PromptInput) -> Self {
-        Self::new(TurnKind::UserMessage { input })
+  /// Build ordinary user input.
+  pub fn user(input: PromptInput) -> Self {
+    Self::new(TurnKind::UserMessage { input })
+  }
+
+  /// Get the turn kind.
+  pub fn kind(&self) -> &TurnKind {
+    &self.kind
+  }
+
+  /// Get the open decisions attached to the current input.
+  pub fn open_questions(&self) -> Option<&PendingQuestions> {
+    self.open_questions.as_ref()
+  }
+
+  /// Refresh or clear the input's open decisions without replacing its message.
+  pub fn set_open_questions(&mut self, questions: PendingQuestions) {
+    self.open_questions = (!questions.questions.is_empty()).then_some(questions);
+  }
+
+  /// Reclassify ordinary user input without dropping restart steering or other
+  /// turn context.
+  pub fn retype_user_message(mut self, kind: impl FnOnce(PromptInput) -> TurnKind) -> Self {
+    let mut source = self.kind;
+    if let TurnKind::UserMessage { input } = *source {
+      *source = kind(input);
     }
+    self.kind = source;
+    self
+  }
 
-    /// Get the turn kind.
-    pub fn kind(&self) -> &TurnKind {
-        &self.kind
+  /// Get the side conditions this turn carries.
+  pub fn notices(&self) -> &[Notice] {
+    &self.notices
+  }
+
+  /// Explain why the previous exchange did not complete the accepted plan.
+  pub fn record_plan_rejection(&mut self, reason: String) {
+    self.plan_rejection = Some(reason);
+  }
+
+  /// Carry the review comments and edits still pending on the plan under
+  /// review.
+  ///
+  /// Only a plan discussion concerns a plan under review; a decision carries
+  /// its own `PlanReview`, so every other kind is returned unchanged.
+  pub fn with_pending_review(mut self, review: Option<PendingPlanReview>) -> Self {
+    if matches!(*self.kind, TurnKind::PlanDiscussion { .. }) {
+      self.pending_review = review;
     }
+    self
+  }
 
-    /// Get the open decisions attached to the current input.
-    pub fn open_questions(&self) -> Option<&PendingQuestions> {
-        self.open_questions.as_ref()
+  /// Replace the steering accompanying a restart, in original delivery order.
+  pub fn set_restarted_steering(&mut self, messages: Vec<(String, String)>) {
+    self.restarted_steering = messages;
+  }
+
+  /// Get the logical input identities included in this replacement request.
+  pub fn restarted_steering_ids(&self) -> impl Iterator<Item = &str> {
+    self.restarted_steering.iter().map(|(id, _)| id.as_str())
+  }
+
+  /// Get the check result this input delivers.
+  pub fn check_result(&self) -> Option<&super::CheckResult> {
+    match self.kind() {
+      TurnKind::CheckResult { result } => Some(result),
+      _ => None,
     }
+  }
 
-    /// Refresh or clear the input's open decisions without replacing its message.
-    pub fn set_open_questions(&mut self, questions: PendingQuestions) {
-        self.open_questions = (!questions.questions.is_empty()).then_some(questions);
+  /// Add a side condition.
+  pub fn push_notice(&mut self, notice: Notice) {
+    if !self.notices.contains(&notice) {
+      self.notices.push(notice);
     }
+  }
 
-    /// Reclassify ordinary user input without dropping restart steering or other turn context.
-    pub fn retype_user_message(mut self, kind: impl FnOnce(PromptInput) -> TurnKind) -> Self {
-        let mut source = self.kind;
-        if let TurnKind::UserMessage { input } = *source {
-            *source = kind(input);
-        }
-        self.kind = source;
-        self
+  /// Get the user's own input, which adapters send unwrapped after the turn's
+  /// blocks.
+  pub fn user_input(&self) -> Option<&PromptInput> {
+    match self.kind.as_ref() {
+      TurnKind::UserMessage { input }
+      | TurnKind::PlanDiscussion { input }
+      | TurnKind::ChecksSetup { input }
+      | TurnKind::PendingQuestions { input, .. }
+      | TurnKind::StatusDiff { input, .. }
+      | TurnKind::Background { input } => Some(input),
+      TurnKind::QuestionResponse { .. }
+      | TurnKind::QuestionBatch { .. }
+      | TurnKind::PlanReview { .. }
+      | TurnKind::CheckResult { .. }
+      | TurnKind::SessionMessage { .. }
+      | TurnKind::PermissionTimeout { .. }
+      | TurnKind::TaskStep { .. } => None,
     }
+  }
 
-    /// Get the side conditions this turn carries.
-    pub fn notices(&self) -> &[Notice] {
-        &self.notices
+  /// Replace the user's own input, keeping the kind; used to neutralize user
+  /// text.
+  pub fn map_user_input(&mut self, map: impl FnOnce(PromptInput) -> PromptInput) {
+    let slot = match self.kind.as_mut() {
+      TurnKind::UserMessage { input }
+      | TurnKind::PlanDiscussion { input }
+      | TurnKind::ChecksSetup { input }
+      | TurnKind::PendingQuestions { input, .. }
+      | TurnKind::StatusDiff { input, .. }
+      | TurnKind::Background { input } => input,
+      _ => return,
+    };
+    let input = std::mem::replace(slot, PromptInput::Text(String::new()));
+    *slot = map(input);
+  }
+
+  /// Report whether this is a Background request, which renders outside the
+  /// protocol.
+  pub(crate) fn is_background(&self) -> bool {
+    matches!(*self.kind, TurnKind::Background { .. })
+  }
+
+  /// Describe the turn for transcripts and logs: the user's text, or a short
+  /// label.
+  pub fn label(&self) -> String {
+    match self.kind.as_ref() {
+      TurnKind::UserMessage { input }
+      | TurnKind::PlanDiscussion { input }
+      | TurnKind::ChecksSetup { input }
+      | TurnKind::PendingQuestions { input, .. }
+      | TurnKind::StatusDiff { input, .. }
+      | TurnKind::Background { input } => input.display_text(),
+      TurnKind::QuestionBatch { responses } => Self::question_batch_label(responses.iter()),
+      TurnKind::QuestionResponse { response } => reply_text(response).to_owned(),
+      TurnKind::PlanReview {
+        review: PlanReview::Accepted { .. },
+      } => "Plan accepted".into(),
+      TurnKind::PlanReview {
+        review: PlanReview::ChangesRequested { .. },
+      } => "Revision requested".into(),
+      TurnKind::CheckResult { result } => Self::check_result_label(&result.run_id, result.state),
+      TurnKind::SessionMessage { message } => {
+        format!("Message from aside session {}:\n\n{}", message.sender(), message.text)
+      },
+      TurnKind::PermissionTimeout { .. } => "An approval timed out".into(),
+      TurnKind::TaskStep { step } => match step {
+        TaskStep::ExecuteContinue => "Implement continued",
+        TaskStep::GoalStart => "Goal started",
+        TaskStep::GoalContinue => "Goal continued",
+        TaskStep::GoalResume => "Goal resumed",
+        TaskStep::PlanResume => "Planning resumed",
+        TaskStep::PlanContinue { .. } => "Planning continued",
+        TaskStep::ChecksSaved { .. } => "Project checks saved",
+        TaskStep::ContinueRequest => "Request continued",
+        TaskStep::RetryContinue => "Request retried",
+      }
+      .into(),
     }
+  }
 
-    /// Explain why the previous exchange did not complete the accepted plan.
-    pub fn record_plan_rejection(&mut self, reason: String) {
-        self.plan_rejection = Some(reason);
+  /// Describe a check result by its run and outcome.
+  pub fn check_result_label(run_id: &str, state: super::CheckResultState) -> String {
+    format!("Check {run_id} {}", state.as_str())
+  }
+
+  /// Describe an ordered batch using its question headings and reply text.
+  pub fn question_batch_label<'reply>(
+    replies: impl IntoIterator<Item = &'reply QuestionReply>,
+  ) -> String {
+    let mut label = String::new();
+    for (index, reply) in replies.into_iter().enumerate() {
+      if index != 0 {
+        label.push_str("\n\n");
+      }
+      label.push_str(&reply.question);
+      label.push_str(": ");
+      label.push_str(reply_text(reply));
     }
+    label
+  }
 
-    /// Carry the review comments and edits still pending on the plan under review.
-    ///
-    /// Only a plan discussion concerns a plan under review; a decision carries its own
-    /// `PlanReview`, so every other kind is returned unchanged.
-    pub fn with_pending_review(mut self, review: Option<PendingPlanReview>) -> Self {
-        if matches!(*self.kind, TurnKind::PlanDiscussion { .. }) {
-            self.pending_review = review;
-        }
-        self
+  /// Write the elements that carry instruction authority: `<instructions>`
+  /// only.
+  pub(crate) fn write_instructions(&self, writer: &mut Writer) {
+    let mut parts = Vec::new();
+    if let Some(text) = instructions::for_kind(&self.kind) {
+      parts.push(text);
     }
-
-    /// Replace the steering accompanying a restart, in original delivery order.
-    pub fn set_restarted_steering(&mut self, messages: Vec<(String, String)>) {
-        self.restarted_steering = messages;
+    if self.pending_review.is_some() {
+      parts.push(instructions::PENDING_REVIEW.into());
     }
-
-    /// Get the logical input identities included in this replacement request.
-    pub fn restarted_steering_ids(&self) -> impl Iterator<Item = &str> {
-        self.restarted_steering.iter().map(|(id, _)| id.as_str())
+    if self.open_questions.is_some() {
+      parts.push(instructions::RECONCILE_QUESTIONS.into());
     }
-
-    /// Get the check result this input delivers.
-    pub fn check_result(&self) -> Option<&super::CheckResult> {
-        match self.kind() {
-            TurnKind::CheckResult { result } => Some(result),
-            _ => None,
-        }
+    for notice in &self.notices {
+      parts.push(instructions::for_notice(notice));
     }
-
-    /// Add a side condition.
-    pub fn push_notice(&mut self, notice: Notice) {
-        if !self.notices.contains(&notice) {
-            self.notices.push(notice);
-        }
-    }
-
-    /// Get the user's own input, which adapters send unwrapped after the turn's blocks.
-    pub fn user_input(&self) -> Option<&PromptInput> {
-        match self.kind.as_ref() {
-            TurnKind::UserMessage { input }
-            | TurnKind::PlanDiscussion { input }
-            | TurnKind::ChecksSetup { input }
-            | TurnKind::PendingQuestions { input, .. }
-            | TurnKind::StatusDiff { input, .. }
-            | TurnKind::Background { input } => Some(input),
-            TurnKind::QuestionResponse { .. }
-            | TurnKind::QuestionBatch { .. }
-            | TurnKind::PlanReview { .. }
-            | TurnKind::CheckResult { .. }
-            | TurnKind::SessionMessage { .. }
-            | TurnKind::PermissionTimeout { .. }
-            | TurnKind::TaskStep { .. } => None,
-        }
-    }
-
-    /// Replace the user's own input, keeping the kind; used to neutralize user text.
-    pub fn map_user_input(&mut self, map: impl FnOnce(PromptInput) -> PromptInput) {
-        let slot = match self.kind.as_mut() {
-            TurnKind::UserMessage { input }
-            | TurnKind::PlanDiscussion { input }
-            | TurnKind::ChecksSetup { input }
-            | TurnKind::PendingQuestions { input, .. }
-            | TurnKind::StatusDiff { input, .. }
-            | TurnKind::Background { input } => input,
-            _ => return,
-        };
-        let input = std::mem::replace(slot, PromptInput::Text(String::new()));
-        *slot = map(input);
-    }
-
-    /// Report whether this is a Background request, which renders outside the protocol.
-    pub(crate) fn is_background(&self) -> bool {
-        matches!(*self.kind, TurnKind::Background { .. })
-    }
-
-    /// Describe the turn for transcripts and logs: the user's text, or a short label.
-    pub fn label(&self) -> String {
-        match self.kind.as_ref() {
-            TurnKind::UserMessage { input }
-            | TurnKind::PlanDiscussion { input }
-            | TurnKind::ChecksSetup { input }
-            | TurnKind::PendingQuestions { input, .. }
-            | TurnKind::StatusDiff { input, .. }
-            | TurnKind::Background { input } => input.display_text(),
-            TurnKind::QuestionBatch { responses } => Self::question_batch_label(responses.iter()),
-            TurnKind::QuestionResponse { response } => reply_text(response).to_owned(),
-            TurnKind::PlanReview {
-                review: PlanReview::Accepted { .. },
-            } => "Plan accepted".into(),
-            TurnKind::PlanReview {
-                review: PlanReview::ChangesRequested { .. },
-            } => "Revision requested".into(),
-            TurnKind::CheckResult { result } => {
-                Self::check_result_label(&result.run_id, result.state)
-            }
-            TurnKind::SessionMessage { message } => format!(
-                "Message from aside session {}:\n\n{}",
-                message.sender(),
-                message.text
-            ),
-            TurnKind::PermissionTimeout { .. } => "An approval timed out".into(),
-            TurnKind::TaskStep { step } => match step {
-                TaskStep::ExecuteContinue => "Implement continued",
-                TaskStep::GoalStart => "Goal started",
-                TaskStep::GoalContinue => "Goal continued",
-                TaskStep::GoalResume => "Goal resumed",
-                TaskStep::PlanResume => "Planning resumed",
-                TaskStep::PlanContinue { .. } => "Planning continued",
-                TaskStep::ChecksSaved { .. } => "Project checks saved",
-                TaskStep::ContinueRequest => "Request continued",
-                TaskStep::RetryContinue => "Request retried",
-            }
-            .into(),
-        }
-    }
-
-    /// Describe a check result by its run and outcome.
-    pub fn check_result_label(run_id: &str, state: super::CheckResultState) -> String {
-        format!("Check {run_id} {}", state.as_str())
-    }
-
-    /// Describe an ordered batch using its question headings and reply text.
-    pub fn question_batch_label<'reply>(
-        replies: impl IntoIterator<Item = &'reply QuestionReply>,
-    ) -> String {
-        let mut label = String::new();
-        for (index, reply) in replies.into_iter().enumerate() {
-            if index != 0 {
-                label.push_str("\n\n");
-            }
-            label.push_str(&reply.question);
-            label.push_str(": ");
-            label.push_str(reply_text(reply));
-        }
-        label
-    }
-
-    /// Write the elements that carry instruction authority: `<instructions>` only.
-    pub(crate) fn write_instructions(&self, writer: &mut Writer) {
-        let mut parts = Vec::new();
-        if let Some(text) = instructions::for_kind(&self.kind) {
-            parts.push(text);
-        }
-        if self.pending_review.is_some() {
-            parts.push(instructions::PENDING_REVIEW.into());
-        }
-        if self.open_questions.is_some() {
-            parts.push(instructions::RECONCILE_QUESTIONS.into());
-        }
-        for notice in &self.notices {
-            parts.push(instructions::for_notice(notice));
-        }
-        if let Some(reason) = self.plan_rejection.as_deref() {
-            parts.push(format!(
+    if let Some(reason) = self.plan_rejection.as_deref() {
+      parts.push(format!(
                 "Harness refused the previous plan_complete request. Address the reason below before requesting completion again:\n{reason}"
             ));
-        }
-        if !self.restarted_steering.is_empty() {
-            parts.push("Apply the user's steering messages in order to the interrupted request. They may already have reached the previous turn; do not repeat completed actions.".into());
-        }
-        writer.element("instructions", &[], &parts.join("\n\n"));
     }
+    if !self.restarted_steering.is_empty() {
+      parts.push("Apply the user's steering messages in order to the interrupted request. They may already have reached the previous turn; do not repeat completed actions.".into());
+    }
+    writer.element("instructions", &[], &parts.join("\n\n"));
+  }
 
-    /// Write the elements that report what the user said or what happened.
-    pub(crate) fn write_data(&self, writer: &mut Writer) {
-        if let Some(questions) = &self.open_questions {
-            questions.write(writer);
-        }
-        for (_, text) in &self.restarted_steering {
-            writer.element("steering_message", &[], text);
-        }
-        match self.kind.as_ref() {
-            TurnKind::PendingQuestions { questions, .. } => {
-                if self.open_questions.is_none() {
-                    questions.write(writer);
-                }
-            }
-            TurnKind::StatusDiff { context, .. } => {
-                writer.open("status_diff", &[]);
-                writer.element("location", &[], &context.location);
-                writer.element("excerpt", &[], &context.excerpt.join("\n"));
-                if let Some(quote) = &context.quote {
-                    writer.element("quote", &[], quote);
-                }
-                for exchange in &context.thread {
-                    writer.open("earlier_exchange", &[]);
-                    writer.element("request", &[], &exchange.request);
-                    for reply in &exchange.replies {
-                        writer.element("reply", &[], reply);
-                    }
-                    writer.close();
-                }
-                writer.close();
-            }
-            TurnKind::QuestionResponse { response } => write_question_response(response, writer),
-            TurnKind::QuestionBatch { responses } => {
-                for response in responses {
-                    write_question_response(response, writer);
-                }
-            }
-            TurnKind::PlanReview { review } => review.write(writer),
-            TurnKind::CheckResult { result } => result.write(writer),
-            TurnKind::SessionMessage { message } => message.write(writer),
-            TurnKind::UserMessage { .. }
-            | TurnKind::PlanDiscussion { .. }
-            | TurnKind::ChecksSetup { .. }
-            | TurnKind::PermissionTimeout { .. }
-            | TurnKind::TaskStep { .. }
-            | TurnKind::Background { .. } => {}
-        }
-        if let Some(review) = &self.pending_review {
-            write_plan_review(writer, "pending", review.feedback.as_ref(), &review.edits);
-        }
+  /// Write the elements that report what the user said or what happened.
+  pub(crate) fn write_data(&self, writer: &mut Writer) {
+    if let Some(questions) = &self.open_questions {
+      questions.write(writer);
     }
+    for (_, text) in &self.restarted_steering {
+      writer.element("steering_message", &[], text);
+    }
+    match self.kind.as_ref() {
+      TurnKind::PendingQuestions { questions, .. } => {
+        if self.open_questions.is_none() {
+          questions.write(writer);
+        }
+      },
+      TurnKind::StatusDiff { context, .. } => {
+        writer.open("status_diff", &[]);
+        writer.element("location", &[], &context.location);
+        writer.element("excerpt", &[], &context.excerpt.join("\n"));
+        if let Some(quote) = &context.quote {
+          writer.element("quote", &[], quote);
+        }
+        for exchange in &context.thread {
+          writer.open("earlier_exchange", &[]);
+          writer.element("request", &[], &exchange.request);
+          for reply in &exchange.replies {
+            writer.element("reply", &[], reply);
+          }
+          writer.close();
+        }
+        writer.close();
+      },
+      TurnKind::QuestionResponse { response } => write_question_response(response, writer),
+      TurnKind::QuestionBatch { responses } => {
+        for response in responses {
+          write_question_response(response, writer);
+        }
+      },
+      TurnKind::PlanReview { review } => review.write(writer),
+      TurnKind::CheckResult { result } => result.write(writer),
+      TurnKind::SessionMessage { message } => message.write(writer),
+      TurnKind::UserMessage { .. }
+      | TurnKind::PlanDiscussion { .. }
+      | TurnKind::ChecksSetup { .. }
+      | TurnKind::PermissionTimeout { .. }
+      | TurnKind::TaskStep { .. }
+      | TurnKind::Background { .. } => {},
+    }
+    if let Some(review) = &self.pending_review {
+      write_plan_review(writer, "pending", review.feedback.as_ref(), &review.edits);
+    }
+  }
 }
 
 impl From<String> for TurnInput {
-    /// Build ordinary user text input.
-    fn from(text: String) -> Self {
-        Self::user(PromptInput::Text(text))
-    }
+  /// Build ordinary user text input.
+  fn from(text: String) -> Self {
+    Self::user(PromptInput::Text(text))
+  }
 }
 
 impl From<&str> for TurnInput {
-    /// Build ordinary user text input.
-    fn from(text: &str) -> Self {
-        Self::user(PromptInput::Text(text.to_owned()))
-    }
+  /// Build ordinary user text input.
+  fn from(text: &str) -> Self {
+    Self::user(PromptInput::Text(text.to_owned()))
+  }
 }
 
 impl PendingQuestions {
-    fn write(&self, writer: &mut Writer) {
-        writer.open("pending_questions", &[]);
-        for question in &self.questions {
-            let mut attributes = vec![
-                ("id", question.id.clone()),
-                ("header", question.header.clone()),
-            ];
-            if let Some(revision) = question.revision {
-                attributes.push(("revision", revision.to_string()));
-            }
-            if !question.allow_freeform {
-                attributes.push(("freeform", "false".into()));
-            }
-            writer.open("question", &attributes);
-            writer.text(&question.question);
-            for option in &question.options {
-                let mut attributes = vec![("label", option.label.clone())];
-                if option.recommended {
-                    attributes.push(("recommended", "true".into()));
-                }
-                if option.description.trim().is_empty() {
-                    writer.empty("option", &attributes);
-                } else {
-                    writer.element("option", &attributes, &option.description);
-                }
-            }
-            if let Some(answer) = &question.answer {
-                writer.element("answer", &[], answer);
-            }
-            writer.close();
+  fn write(&self, writer: &mut Writer) {
+    writer.open("pending_questions", &[]);
+    for question in &self.questions {
+      let mut attributes = vec![
+        ("id", question.id.clone()),
+        ("header", question.header.clone()),
+      ];
+      if let Some(revision) = question.revision {
+        attributes.push(("revision", revision.to_string()));
+      }
+      if !question.allow_freeform {
+        attributes.push(("freeform", "false".into()));
+      }
+      writer.open("question", &attributes);
+      writer.text(&question.question);
+      for option in &question.options {
+        let mut attributes = vec![("label", option.label.clone())];
+        if option.recommended {
+          attributes.push(("recommended", "true".into()));
         }
-        writer.close();
+        if option.description.trim().is_empty() {
+          writer.empty("option", &attributes);
+        }
+        else {
+          writer.element("option", &attributes, &option.description);
+        }
+      }
+      if let Some(answer) = &question.answer {
+        writer.element("answer", &[], answer);
+      }
+      writer.close();
     }
+    writer.close();
+  }
 }
 
 impl PlanReview {
-    fn write(&self, writer: &mut Writer) {
-        match self {
-            Self::Accepted { edits, .. } => write_plan_review(writer, "accepted", None, edits),
-            Self::ChangesRequested { feedback, edits } => {
-                write_plan_review(writer, "changes_requested", Some(feedback), edits)
-            }
-        }
+  fn write(&self, writer: &mut Writer) {
+    match self {
+      Self::Accepted { edits, .. } => write_plan_review(writer, "accepted", None, edits),
+      Self::ChangesRequested { feedback, edits } => {
+        write_plan_review(writer, "changes_requested", Some(feedback), edits)
+      },
     }
+  }
 
-    /// Report whether the user applied review edits.
-    pub(crate) fn has_edits(&self) -> bool {
-        match self {
-            Self::Accepted { edits, .. } | Self::ChangesRequested { edits, .. } => {
-                !edits.is_empty()
-            }
-        }
+  /// Report whether the user applied review edits.
+  pub(crate) fn has_edits(&self) -> bool {
+    match self {
+      Self::Accepted { edits, .. } | Self::ChangesRequested { edits, .. } => !edits.is_empty(),
     }
+  }
 }
 
-/// Write one `<plan_review>` element with its comments and the edits the user applied.
+/// Write one `<plan_review>` element with its comments and the edits the user
+/// applied.
 fn write_plan_review(
-    writer: &mut Writer,
-    decision: &str,
-    feedback: Option<&ReviewFeedback>,
-    edits: &[PlanEdit],
+  writer: &mut Writer,
+  decision: &str,
+  feedback: Option<&ReviewFeedback>,
+  edits: &[PlanEdit],
 ) {
-    writer.open("plan_review", &[("decision", decision.into())]);
-    if let Some(feedback) = feedback {
-        if let Some(overall) = &feedback.overall {
-            writer.element("overall", &[], overall);
-        }
-        writer.element("comments", &[], &feedback.comments);
+  writer.open("plan_review", &[("decision", decision.into())]);
+  if let Some(feedback) = feedback {
+    if let Some(overall) = &feedback.overall {
+      writer.element("overall", &[], overall);
     }
-    if !edits.is_empty() {
-        writer.open("plan_edits", &[]);
-        for edit in edits {
-            match edit {
-                PlanEdit::Rename { from, to } => {
-                    writer.empty("rename", &[("from", from.clone()), ("to", to.clone())])
-                }
-                PlanEdit::RemoveTest { file, name } => writer.empty(
-                    "remove_test",
-                    &[("file", file.clone()), ("name", name.clone())],
-                ),
-                PlanEdit::SetCheckInvocations { invocations } => writer.element(
-                    "set_check_invocations",
-                    &[],
-                    &serde_json::to_string(invocations).expect("serializable check invocations"),
-                ),
-            }
-        }
-        writer.close();
+    writer.element("comments", &[], &feedback.comments);
+  }
+  if !edits.is_empty() {
+    writer.open("plan_edits", &[]);
+    for edit in edits {
+      match edit {
+        PlanEdit::Rename { from, to } => {
+          writer.empty("rename", &[("from", from.clone()), ("to", to.clone())])
+        },
+        PlanEdit::RemoveTest { file, name } => {
+          writer.empty("remove_test", &[("file", file.clone()), ("name", name.clone())])
+        },
+        PlanEdit::SetCheckInvocations { invocations } => writer.element(
+          "set_check_invocations",
+          &[],
+          &serde_json::to_string(invocations).expect("serializable check invocations"),
+        ),
+      }
     }
     writer.close();
+  }
+  writer.close();
 }
 
 /// Write one `<question_response>`.
 fn reply_text(reply: &QuestionReply) -> &str {
-    match &reply.response {
-        QuestionReplyResponse::Answer { answer, .. }
-        | QuestionReplyResponse::Correction { answer, .. } => answer,
-        QuestionReplyResponse::Clarification { text, .. } => text,
-    }
+  match &reply.response {
+    QuestionReplyResponse::Answer { answer, .. }
+    | QuestionReplyResponse::Correction { answer, .. } => answer,
+    QuestionReplyResponse::Clarification { text, .. } => text,
+  }
 }
 
 fn write_question_response(reply: &QuestionReply, writer: &mut Writer) {
-    let kind = match &reply.response {
-        QuestionReplyResponse::Answer { .. } => "answer",
-        QuestionReplyResponse::Correction { .. } => "correction",
-        QuestionReplyResponse::Clarification { .. } => "clarification",
-    };
-    writer.open(
-        "question_response",
-        &[
-            ("id", reply.question_id.clone()),
-            ("revision", reply.revision.to_string()),
-            ("kind", kind.into()),
-        ],
-    );
-    writer.element("question", &[], &reply.question);
-    match &reply.response {
-        QuestionReplyResponse::Answer { answer, .. }
-        | QuestionReplyResponse::Correction { answer, .. } => {
-            writer.element("answer", &[], answer);
+  let kind = match &reply.response {
+    QuestionReplyResponse::Answer { .. } => "answer",
+    QuestionReplyResponse::Correction { .. } => "correction",
+    QuestionReplyResponse::Clarification { .. } => "clarification",
+  };
+  writer.open("question_response", &[
+    ("id", reply.question_id.clone()),
+    ("revision", reply.revision.to_string()),
+    ("kind", kind.into()),
+  ]);
+  writer.element("question", &[], &reply.question);
+  match &reply.response {
+    QuestionReplyResponse::Answer { answer, .. }
+    | QuestionReplyResponse::Correction { answer, .. } => {
+      writer.element("answer", &[], answer);
+    },
+    QuestionReplyResponse::Clarification { options, text, .. } => {
+      writer.open("options", &[]);
+      for option in options {
+        let mut attributes = vec![("id", option.id.clone()), ("label", option.label.clone())];
+        if option.recommended {
+          attributes.push(("recommended", "true".into()));
         }
-        QuestionReplyResponse::Clarification { options, text, .. } => {
-            writer.open("options", &[]);
-            for option in options {
-                let mut attributes =
-                    vec![("id", option.id.clone()), ("label", option.label.clone())];
-                if option.recommended {
-                    attributes.push(("recommended", "true".into()));
-                }
-                if option.description.trim().is_empty() {
-                    writer.empty("option", &attributes);
-                } else {
-                    writer.element("option", &attributes, &option.description);
-                }
-            }
-            writer.close();
-            writer.element("clarification", &[], text);
+        if option.description.trim().is_empty() {
+          writer.empty("option", &attributes);
         }
-    }
-    writer.close();
+        else {
+          writer.element("option", &attributes, &option.description);
+        }
+      }
+      writer.close();
+      writer.element("clarification", &[], text);
+    },
+  }
+  writer.close();
 }

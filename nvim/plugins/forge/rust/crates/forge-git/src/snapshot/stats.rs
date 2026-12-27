@@ -1,295 +1,299 @@
-use forge_diff::source::DocumentPair;
-use std::time::Instant;
-
-use crate::error::Result;
-use forge_syntax::source::{Representation, SourceVersion};
-
-use super::count_cache::{
-    CountEntry, CountInput, CountStamp, LineStatsCache, MAX_COUNT_BYTES, MAX_COUNT_ENTRIES,
-};
-use super::{
+use {
+  super::{
     ChangeKind, LineStats, LineStatsTiming, PathSnapshot, PathState, WorktreeLineCount,
     WorktreeStamp,
-};
-use crate::{
+    count_cache::{
+      CountEntry, CountInput, CountStamp, LineStatsCache, MAX_COUNT_BYTES, MAX_COUNT_ENTRIES,
+    },
+  },
+  crate::{
     RepositoryIdentity,
     content::{
-        ContentBatch, ContentOrigin, ContentResult, ContentSource, FileContent, WorktreeConversion,
+      ContentBatch, ContentOrigin, ContentResult, ContentSource, FileContent, WorktreeConversion,
     },
+    error::Result,
+  },
+  forge_diff::source::DocumentPair,
+  forge_syntax::source::{Representation, SourceVersion},
+  std::time::Instant,
 };
 
 pub(crate) fn collect(
-    local: &gix::Repository,
-    identity: &RepositoryIdentity,
-    paths: &mut [PathSnapshot],
-    count_cache: Option<&LineStatsCache>,
-    skip_line_stats: bool,
-    check: &mut dyn FnMut() -> Result<()>,
+  local: &gix::Repository,
+  identity: &RepositoryIdentity,
+  paths: &mut [PathSnapshot],
+  count_cache: Option<&LineStatsCache>,
+  skip_line_stats: bool,
+  check: &mut dyn FnMut() -> Result<()>,
 ) -> Result<LineStatsTiming> {
-    let mut timing = LineStatsTiming::default();
-    if skip_line_stats {
-        check()?;
-        timing.skipped = true;
-        for path in paths {
-            for staged in [false, true] {
-                timing.skipped_pairs += usize::from(eligible(&path.change, staged));
-            }
-            path.change.staged_stats = LineStats::Unknown;
-            path.change.unstaged_stats = LineStats::Unknown;
-            path.worktree_count = None;
-        }
-        timing.eligible_pairs = timing.skipped_pairs;
-        return Ok(timing);
-    }
-    let epoch = count_cache.map_or(0, LineStatsCache::epoch);
-    let mut pending = Vec::new();
-    let mut pending_bytes = 0;
-    let mut batch = ContentBatch::new(local, identity);
-    let empty = SourceVersion::new(Vec::new(), Representation::GitCanonical)?;
+  let mut timing = LineStatsTiming::default();
+  if skip_line_stats {
+    check()?;
+    timing.skipped = true;
     for path in paths {
-        path.worktree_count = None;
-        let eligible_pairs =
-            usize::from(eligible(&path.change, false)) + usize::from(eligible(&path.change, true));
-        if eligible_pairs == 0 {
-            continue;
-        }
-        let mut opaque = false;
-        for source in path.change.source_paths() {
-            if batch.is_lfs(source, check)? {
-                opaque = true;
-                break;
-            }
-        }
-        if opaque {
-            path.change.staged_stats = LineStats::Lfs;
-            path.change.unstaged_stats = LineStats::Lfs;
-            timing.eligible_pairs += eligible_pairs;
-            timing.skipped_pairs += eligible_pairs;
-            continue;
-        }
-        // Keep only this path's index allocation between its two comparisons.
-        let mut index_content = None;
-        for staged in [false, true] {
-            if !eligible(&path.change, staged) {
-                continue;
-            }
-            check()?;
-            timing.eligible_pairs += 1;
-            let count_key = (path.change.path.clone(), staged);
-            let input = CountInput::new(&path.change, staged);
-            if let Some(cached) = count_cache.and_then(|cache| cache.get(&count_key))
-                && cached.input == input
-            {
-                let started = Instant::now();
-                let matches = if staged {
-                    true
-                } else if let Some(root) = &identity.worktree_root {
-                    Some(CountStamp::read(root, &path.change.path)?) == cached.worktree
-                } else {
-                    false
-                };
-                timing.count_metadata_us += started.elapsed().as_micros();
-                if matches {
-                    timing.count_cache_hits += 1;
-                    if staged {
-                        path.change.staged_stats = cached.count;
-                    } else {
-                        path.change.unstaged_stats = cached.count;
-                        path.worktree_count = cached.worktree_blob.map(|blob| WorktreeLineCount {
-                            statistics: cached.count,
-                            blob,
-                        });
-                    }
-                    continue;
-                }
-            }
-            let started = Instant::now();
-            let pair = source_pair(
-                &mut batch,
-                &path.change,
-                staged,
-                &empty,
-                &mut index_content,
-                check,
-            )?;
-            if staged {
-                timing.staged_source_us += started.elapsed().as_micros();
-            } else {
-                timing.worktree_source_us += started.elapsed().as_micros();
-            }
-            let Some((source, origin)) = pair else {
-                continue;
-            };
-            if !staged
-                && path.worktree == super::WorktreeStamp::Unchecked
-                && let ContentOrigin::Worktree { stamp, .. } = &origin
-            {
-                path.worktree = stamp.clone();
-            }
-            let worktree_blob = if staged || count_cache.is_none() {
-                None
-            } else if matches!(origin, ContentOrigin::Supplied) {
-                path.worktree = WorktreeStamp::Missing;
-                Some(gix::ObjectId::null(local.object_hash()))
-            } else {
-                Some(gix::objs::compute_hash(
-                    local.object_hash(),
-                    gix::objs::Kind::Blob,
-                    source.new_side().bytes(),
-                )?)
-            };
-            timing.source_bytes += source.old().bytes().len() + source.new_side().bytes().len();
-            let started = Instant::now();
-            let fast = source.old().bytes().is_empty()
-                || source.new_side().bytes().is_empty()
-                || source.old().bytes() == source.new_side().bytes();
-            let counts = forge_diff::compute_counts(&source);
-            if fast {
-                timing.fast_count_pairs += 1;
-            } else {
-                timing.compared_pairs += 1;
-            }
-            timing.diff_us += started.elapsed().as_micros();
-            let count = LineStats::Exact {
-                added: counts.added,
-                deleted: counts.deleted,
-            };
-            if staged {
-                path.change.staged_stats = count
-            } else {
-                path.change.unstaged_stats = count;
-                path.worktree_count = worktree_blob.map(|blob| WorktreeLineCount {
-                    statistics: count,
-                    blob,
-                });
-            }
-            if count_cache.is_some() {
-                let entry = CountEntry {
-                    input,
-                    worktree: if staged {
-                        None
-                    } else {
-                        CountStamp::acquired(&path.worktree)
-                    },
-                    count,
-                    worktree_blob,
-                };
-                let bytes = entry.retained_bytes(&count_key);
-                if pending.len() < MAX_COUNT_ENTRIES && pending_bytes + bytes <= MAX_COUNT_BYTES {
-                    pending_bytes += bytes;
-                    pending.push((count_key, entry));
-                }
-            }
-        }
+      for staged in [false, true] {
+        timing.skipped_pairs += usize::from(eligible(&path.change, staged));
+      }
+      path.change.staged_stats = LineStats::Unknown;
+      path.change.unstaged_stats = LineStats::Unknown;
+      path.worktree_count = None;
     }
-    let started = Instant::now();
-    batch.verify(check)?;
-    if let Some(cache) = count_cache {
-        for (key, entry) in pending {
-            cache.insert(epoch, key, entry);
-        }
+    timing.eligible_pairs = timing.skipped_pairs;
+    return Ok(timing);
+  }
+  let epoch = count_cache.map_or(0, LineStatsCache::epoch);
+  let mut pending = Vec::new();
+  let mut pending_bytes = 0;
+  let mut batch = ContentBatch::new(local, identity);
+  let empty = SourceVersion::new(Vec::new(), Representation::GitCanonical)?;
+  for path in paths {
+    path.worktree_count = None;
+    let eligible_pairs =
+      usize::from(eligible(&path.change, false)) + usize::from(eligible(&path.change, true));
+    if eligible_pairs == 0 {
+      continue;
     }
-    timing.verification_us = started.elapsed().as_micros();
-    timing.conversion_setup_us = batch.conversion_setup_us;
-    timing.source_reads = batch.source_reads;
-    Ok(timing)
+    let mut opaque = false;
+    for source in path.change.source_paths() {
+      if batch.is_lfs(source, check)? {
+        opaque = true;
+        break;
+      }
+    }
+    if opaque {
+      path.change.staged_stats = LineStats::Lfs;
+      path.change.unstaged_stats = LineStats::Lfs;
+      timing.eligible_pairs += eligible_pairs;
+      timing.skipped_pairs += eligible_pairs;
+      continue;
+    }
+    // Keep only this path's index allocation between its two comparisons.
+    let mut index_content = None;
+    for staged in [false, true] {
+      if !eligible(&path.change, staged) {
+        continue;
+      }
+      check()?;
+      timing.eligible_pairs += 1;
+      let count_key = (path.change.path.clone(), staged);
+      let input = CountInput::new(&path.change, staged);
+      if let Some(cached) = count_cache.and_then(|cache| cache.get(&count_key))
+        && cached.input == input
+      {
+        let started = Instant::now();
+        let matches = if staged {
+          true
+        }
+        else if let Some(root) = &identity.worktree_root {
+          Some(CountStamp::read(root, &path.change.path)?) == cached.worktree
+        }
+        else {
+          false
+        };
+        timing.count_metadata_us += started.elapsed().as_micros();
+        if matches {
+          timing.count_cache_hits += 1;
+          if staged {
+            path.change.staged_stats = cached.count;
+          }
+          else {
+            path.change.unstaged_stats = cached.count;
+            path.worktree_count = cached.worktree_blob.map(|blob| WorktreeLineCount {
+              statistics: cached.count,
+              blob,
+            });
+          }
+          continue;
+        }
+      }
+      let started = Instant::now();
+      let pair = source_pair(&mut batch, &path.change, staged, &empty, &mut index_content, check)?;
+      if staged {
+        timing.staged_source_us += started.elapsed().as_micros();
+      }
+      else {
+        timing.worktree_source_us += started.elapsed().as_micros();
+      }
+      let Some((source, origin)) = pair
+      else {
+        continue;
+      };
+      if !staged
+        && path.worktree == super::WorktreeStamp::Unchecked
+        && let ContentOrigin::Worktree { stamp, .. } = &origin
+      {
+        path.worktree = stamp.clone();
+      }
+      let worktree_blob = if staged || count_cache.is_none() {
+        None
+      }
+      else if matches!(origin, ContentOrigin::Supplied) {
+        path.worktree = WorktreeStamp::Missing;
+        Some(gix::ObjectId::null(local.object_hash()))
+      }
+      else {
+        Some(gix::objs::compute_hash(
+          local.object_hash(),
+          gix::objs::Kind::Blob,
+          source.new_side().bytes(),
+        )?)
+      };
+      timing.source_bytes += source.old().bytes().len() + source.new_side().bytes().len();
+      let started = Instant::now();
+      let fast = source.old().bytes().is_empty()
+        || source.new_side().bytes().is_empty()
+        || source.old().bytes() == source.new_side().bytes();
+      let counts = forge_diff::compute_counts(&source);
+      if fast {
+        timing.fast_count_pairs += 1;
+      }
+      else {
+        timing.compared_pairs += 1;
+      }
+      timing.diff_us += started.elapsed().as_micros();
+      let count = LineStats::Exact {
+        added: counts.added,
+        deleted: counts.deleted,
+      };
+      if staged {
+        path.change.staged_stats = count
+      }
+      else {
+        path.change.unstaged_stats = count;
+        path.worktree_count = worktree_blob.map(|blob| WorktreeLineCount {
+          statistics: count,
+          blob,
+        });
+      }
+      if count_cache.is_some() {
+        let entry = CountEntry {
+          input,
+          worktree: if staged {
+            None
+          }
+          else {
+            CountStamp::acquired(&path.worktree)
+          },
+          count,
+          worktree_blob,
+        };
+        let bytes = entry.retained_bytes(&count_key);
+        if pending.len() < MAX_COUNT_ENTRIES && pending_bytes + bytes <= MAX_COUNT_BYTES {
+          pending_bytes += bytes;
+          pending.push((count_key, entry));
+        }
+      }
+    }
+  }
+  let started = Instant::now();
+  batch.verify(check)?;
+  if let Some(cache) = count_cache {
+    for (key, entry) in pending {
+      cache.insert(epoch, key, entry);
+    }
+  }
+  timing.verification_us = started.elapsed().as_micros();
+  timing.conversion_setup_us = batch.conversion_setup_us;
+  timing.source_reads = batch.source_reads;
+  Ok(timing)
 }
 
 fn eligible(record: &super::PathRecord, staged: bool) -> bool {
-    if record.submodule.is_some() {
-        return false;
-    }
-    match record.state {
-        PathState::Tracked { .. } => {
-            (if staged {
-                record.staged
-            } else {
-                record.unstaged
-            }) != ChangeKind::Unchanged
-        }
-        PathState::Untracked => !staged,
-        _ => false,
-    }
+  if record.submodule.is_some() {
+    return false;
+  }
+  match record.state {
+    PathState::Tracked { .. } => {
+      (if staged {
+        record.staged
+      }
+      else {
+        record.unstaged
+      }) != ChangeKind::Unchanged
+    },
+    PathState::Untracked => !staged,
+    _ => false,
+  }
 }
 
 fn source_pair(
-    batch: &mut ContentBatch,
-    record: &super::PathRecord,
-    staged: bool,
-    empty: &SourceVersion,
-    index_content: &mut Option<Option<FileContent>>,
-    check: &mut dyn FnMut() -> Result<()>,
-) -> Result<
-    Option<(
-        DocumentPair<forge_syntax::source::SourceVersion>,
-        ContentOrigin,
-    )>,
-> {
-    let old = match &record.state {
-        PathState::Tracked { head, index, .. } => {
-            if index_content.is_none() {
-                *index_content = Some(object_source(batch, index, empty, check)?);
-            }
-            if staged {
-                object_source(batch, head, empty, check)?
-            } else {
-                index_content.clone().flatten()
-            }
-        }
-        PathState::Untracked => Some(FileContent {
-            source: empty.clone(),
-            origin: ContentOrigin::Supplied,
-        }),
-        _ => return Ok(None),
-    };
-    let Some(old) = old else { return Ok(None) };
-    let new = if staged {
+  batch: &mut ContentBatch,
+  record: &super::PathRecord,
+  staged: bool,
+  empty: &SourceVersion,
+  index_content: &mut Option<Option<FileContent>>,
+  check: &mut dyn FnMut() -> Result<()>,
+) -> Result<Option<(DocumentPair<forge_syntax::source::SourceVersion>, ContentOrigin)>> {
+  let old = match &record.state {
+    PathState::Tracked { head, index, .. } => {
+      if index_content.is_none() {
+        *index_content = Some(object_source(batch, index, empty, check)?);
+      }
+      if staged {
+        object_source(batch, head, empty, check)?
+      }
+      else {
         index_content.clone().flatten()
-    } else {
-        source(
-            batch,
-            ContentSource::Worktree {
-                path: record.path.clone(),
-                conversion: WorktreeConversion::GitCanonical,
-            },
-            empty,
-            check,
-        )?
-    };
-    Ok(new.map(|new| (DocumentPair::Both(old.source, new.source), new.origin)))
+      }
+    },
+    PathState::Untracked => Some(FileContent {
+      source: empty.clone(),
+      origin: ContentOrigin::Supplied,
+    }),
+    _ => return Ok(None),
+  };
+  let Some(old) = old
+  else {
+    return Ok(None);
+  };
+  let new = if staged {
+    index_content.clone().flatten()
+  }
+  else {
+    source(
+      batch,
+      ContentSource::Worktree {
+        path: record.path.clone(),
+        conversion: WorktreeConversion::GitCanonical,
+      },
+      empty,
+      check,
+    )?
+  };
+  Ok(new.map(|new| (DocumentPair::Both(old.source, new.source), new.origin)))
 }
 
 fn object_source(
-    batch: &mut ContentBatch,
-    state: &super::ObjectState,
-    empty: &SourceVersion,
-    check: &mut dyn FnMut() -> Result<()>,
+  batch: &mut ContentBatch,
+  state: &super::ObjectState,
+  empty: &SourceVersion,
+  check: &mut dyn FnMut() -> Result<()>,
 ) -> Result<Option<FileContent>> {
-    if state.mode == 0 || state.object.is_null() {
-        return Ok(Some(FileContent {
-            source: empty.clone(),
-            origin: ContentOrigin::Supplied,
-        }));
-    }
-    if state.mode == 0o160000 {
-        return Ok(None);
-    }
-    source(batch, ContentSource::Object(state.object), empty, check)
+  if state.mode == 0 || state.object.is_null() {
+    return Ok(Some(FileContent {
+      source: empty.clone(),
+      origin: ContentOrigin::Supplied,
+    }));
+  }
+  if state.mode == 0o160000 {
+    return Ok(None);
+  }
+  source(batch, ContentSource::Object(state.object), empty, check)
 }
 
 fn source(
-    batch: &mut ContentBatch,
-    source: ContentSource,
-    empty: &SourceVersion,
-    check: &mut dyn FnMut() -> Result<()>,
+  batch: &mut ContentBatch,
+  source: ContentSource,
+  empty: &SourceVersion,
+  check: &mut dyn FnMut() -> Result<()>,
 ) -> Result<Option<FileContent>> {
-    match batch.acquire(source, check)? {
-        ContentResult::Ready(content) => Ok(Some(content)),
-        ContentResult::Missing => Ok(Some(FileContent {
-            source: empty.clone(),
-            origin: ContentOrigin::Supplied,
-        })),
-        ContentResult::Binary(_) | ContentResult::Unavailable(_) => Ok(None),
-        ContentResult::Failed(error) => Err(error),
-    }
+  match batch.acquire(source, check)? {
+    ContentResult::Ready(content) => Ok(Some(content)),
+    ContentResult::Missing => Ok(Some(FileContent {
+      source: empty.clone(),
+      origin: ContentOrigin::Supplied,
+    })),
+    ContentResult::Binary(_) | ContentResult::Unavailable(_) => Ok(None),
+    ContentResult::Failed(error) => Err(error),
+  }
 }

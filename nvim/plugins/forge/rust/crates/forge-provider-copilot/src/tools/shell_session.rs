@@ -1,26 +1,31 @@
-//! Keep native shell tasks outside the model session's autonomous notification queue.
+//! Keep native shell tasks outside the model session's autonomous notification
+//! queue.
 
-use forge_provider_api::error::combine_errors;
-use std::collections::HashMap;
-use std::path::PathBuf;
-use std::sync::{Arc, Weak};
-use std::time::Duration;
-
-use crate::tools::shell_tools::Arguments;
-use copilot_sdk::{CreateSessionOptions, SessionId};
-use forge_provider_api::terminal::{BackgroundTerminal, TerminalId, TerminalInventory};
-use forge_provider_api::{
+use {
+  crate::{
+    client::CopilotClient, provider::callbacks::CallbackRouter, tools::shell_tools::Arguments,
+  },
+  copilot_sdk::{CreateSessionOptions, SessionId},
+  forge_provider_api::{
     ProviderError, ProviderErrorKind, ProviderEventSink, ProviderOperation, ThreadId,
+    error::combine_errors,
+    terminal::{BackgroundTerminal, TerminalId, TerminalInventory},
+  },
+  forge_provider_runtime::error::failure,
+  futures_util::{
+    FutureExt,
+    future::{BoxFuture, Shared},
+  },
+  serde::Deserialize,
+  sha2::{Digest, Sha256},
+  std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{Arc, Weak},
+    time::Duration,
+  },
+  tokio::sync::{Mutex, watch},
 };
-use futures_util::FutureExt;
-use futures_util::future::{BoxFuture, Shared};
-use serde::Deserialize;
-use sha2::{Digest, Sha256};
-use tokio::sync::{Mutex, watch};
-
-use crate::client::CopilotClient;
-use crate::provider::callbacks::CallbackRouter;
-use forge_provider_runtime::error::failure;
 
 const OPEN_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -31,1302 +36,1296 @@ pub(crate) type CloseResult = Shared<BoxFuture<'static, Result<(), ProviderError
 
 #[derive(Clone)]
 struct Startup {
-    result: StartupResult,
-    id: SessionId,
-    client: CopilotClient,
-    deadline: tokio::time::Instant,
-    workspace: PathBuf,
+  result: StartupResult,
+  id: SessionId,
+  client: CopilotClient,
+  deadline: tokio::time::Instant,
+  workspace: PathBuf,
 }
 
 #[derive(Clone)]
 struct ShellConnection {
-    client: CopilotClient,
-    workspace: PathBuf,
+  client: CopilotClient,
+  workspace: PathBuf,
 }
 
 enum Admission {
-    Open,
-    Closed,
+  Open,
+  Closed,
 }
 
 #[derive(Default)]
 enum CollectionPhase {
-    #[default]
-    Pending,
-    Complete,
+  #[default]
+  Pending,
+  Complete,
 }
 
 #[derive(Default)]
 struct CleanupProgress {
-    tasks: CollectionPhase,
-    reader: CollectionPhase,
-    disconnect: CollectionPhase,
-    workers: CollectionPhase,
+  tasks: CollectionPhase,
+  reader: CollectionPhase,
+  disconnect: CollectionPhase,
+  workers: CollectionPhase,
 }
 
 #[derive(Clone)]
 struct RetainedCall {
-    id: uuid::Uuid,
-    result: CallResult,
-    abort: tokio::task::AbortHandle,
-    tool: crate::tools::shell_tools::ShellTool,
-    launch: watch::Receiver<LaunchDisposition>,
-    /// Never marked seen, so it reports any revocation published after this call was admitted.
-    revocation: watch::Receiver<()>,
+  id: uuid::Uuid,
+  result: CallResult,
+  abort: tokio::task::AbortHandle,
+  tool: crate::tools::shell_tools::ShellTool,
+  launch: watch::Receiver<LaunchDisposition>,
+  /// Never marked seen, so it reports any revocation published after this call
+  /// was admitted.
+  revocation: watch::Receiver<()>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
 enum LaunchDisposition {
-    NotStarted,
-    InFlight,
-    Acknowledged,
-    Uncertain,
+  NotStarted,
+  InFlight,
+  Acknowledged,
+  Uncertain,
 }
 
 struct State {
-    admission: Admission,
-    connection: Option<ShellConnection>,
-    startup: Option<Startup>,
-    calls: Vec<RetainedCall>,
-    helper_id: Option<SessionId>,
-    cleanup: Option<CloseResult>,
+  admission: Admission,
+  connection: Option<ShellConnection>,
+  startup: Option<Startup>,
+  calls: Vec<RetainedCall>,
+  helper_id: Option<SessionId>,
+  cleanup: Option<CloseResult>,
 }
 
-/// Bind every issued shell handle to its immutable auxiliary session generation.
+/// Bind every issued shell handle to its immutable auxiliary session
+/// generation.
 #[derive(Clone)]
 struct ShellTarget {
-    session: SessionId,
-    native_id: String,
-    launch_call: String,
-    output_epoch: u64,
-    read_epoch: u64,
+  session: SessionId,
+  native_id: String,
+  launch_call: String,
+  output_epoch: u64,
+  read_epoch: u64,
 }
 
-/// Retain a binding's native shells independently of model turns and configuration replacement.
+/// Retain a binding's native shells independently of model turns and
+/// configuration replacement.
 pub(crate) struct ShellSession {
-    state: Mutex<State>,
-    callbacks: Weak<CallbackRouter>,
-    publisher: Arc<crate::terminal::TerminalPublisher>,
-    terminal_source: crate::terminal::TerminalSourceHandle,
-    handles: Mutex<HashMap<TerminalId, ShellTarget>>,
-    interruption: watch::Sender<u64>,
-    cancellation: watch::Sender<()>,
-    cleanup_factory: std::sync::OnceLock<Arc<crate::runtime::CopilotRuntime>>,
-    history_cleanup: crate::history_cleanup::HistoryCleanup,
+  state: Mutex<State>,
+  callbacks: Weak<CallbackRouter>,
+  publisher: Arc<crate::terminal::TerminalPublisher>,
+  terminal_source: crate::terminal::TerminalSourceHandle,
+  handles: Mutex<HashMap<TerminalId, ShellTarget>>,
+  interruption: watch::Sender<u64>,
+  cancellation: watch::Sender<()>,
+  cleanup_factory: std::sync::OnceLock<Arc<crate::runtime::CopilotRuntime>>,
+  history_cleanup: crate::history_cleanup::HistoryCleanup,
 }
 
-/// Expose only tool execution on a session whose model queue remains permanently paused.
+/// Expose only tool execution on a session whose model queue remains
+/// permanently paused.
 struct PausedShell {
-    session: Arc<copilot_sdk::session::Session>,
-    client: CopilotClient,
-    reader: Mutex<Option<tokio::task::JoinHandle<()>>>,
-    shutdown: watch::Sender<bool>,
-    inventory: watch::Sender<TerminalInventory>,
-    activity: watch::Sender<u64>,
-    admitted: Result<(), ProviderError>,
-    cleanup: Mutex<CleanupProgress>,
-    refreshing: Mutex<()>,
-    workspace: PathBuf,
+  session: Arc<copilot_sdk::session::Session>,
+  client: CopilotClient,
+  reader: Mutex<Option<tokio::task::JoinHandle<()>>>,
+  shutdown: watch::Sender<bool>,
+  inventory: watch::Sender<TerminalInventory>,
+  activity: watch::Sender<u64>,
+  admitted: Result<(), ProviderError>,
+  cleanup: Mutex<CleanupProgress>,
+  refreshing: Mutex<()>,
+  workspace: PathBuf,
 }
 
-/// Classify a native shell result with the runtime's `ToolResultType` vocabulary.
+/// Classify a native shell result with the runtime's `ToolResultType`
+/// vocabulary.
 ///
-/// A rejected permission returns `denied` when the rejection carries feedback, such as the
-/// reason Harness gives for a user denial, an expired approval, or an approval mode, and
-/// `rejected` without feedback, as for a cancelled request.
+/// A rejected permission returns `denied` when the rejection carries feedback,
+/// such as the reason Harness gives for a user denial, an expired approval, or
+/// an approval mode, and `rejected` without feedback, as for a cancelled
+/// request.
 #[derive(Clone, Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
 enum NativeOutcome {
-    Success,
-    Failure,
-    Timeout,
-    Rejected,
-    Denied,
-    /// A kind newer than this adapter, reported to the model as a failure.
-    #[serde(other)]
-    Unrecognized,
+  Success,
+  Failure,
+  Timeout,
+  Rejected,
+  Denied,
+  /// A kind newer than this adapter, reported to the model as a failure.
+  #[serde(other)]
+  Unrecognized,
 }
 
 impl NativeOutcome {
-    /// Name the outcome on the model session's tool-result wire.
-    fn wire_name(&self) -> &'static str {
-        match self {
-            Self::Success => "success",
-            Self::Failure | Self::Unrecognized => "failure",
-            Self::Timeout => "timeout",
-            Self::Rejected => "rejected",
-            Self::Denied => "denied",
-        }
+  /// Name the outcome on the model session's tool-result wire.
+  fn wire_name(&self) -> &'static str {
+    match self {
+      Self::Success => "success",
+      Self::Failure | Self::Unrecognized => "failure",
+      Self::Timeout => "timeout",
+      Self::Rejected => "rejected",
+      Self::Denied => "denied",
     }
+  }
 }
 
 /// Retain actual command output separately from its native classification.
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct NativeToolResult {
-    text_result_for_llm: String,
-    result_type: NativeOutcome,
-    #[serde(default)]
-    error: Option<String>,
+  text_result_for_llm: String,
+  result_type: NativeOutcome,
+  #[serde(default)]
+  error: Option<String>,
 }
 
 impl NativeToolResult {
-    /// Hand the model the native classification and text unchanged.
-    ///
-    /// The model session reports the kind as the completed tool's error code, so a rejected
-    /// launch keeps `denied` or `rejected`, which the event decoder records as a denial, and
-    /// its text keeps the rejection feedback.
-    pub(crate) fn into_sdk(self) -> copilot_sdk::ToolResult {
-        let result = copilot_sdk::ToolResultExpanded::new(
-            self.text_result_for_llm,
-            self.result_type.wire_name(),
-        );
-        copilot_sdk::ToolResult::Expanded(match self.error {
-            Some(error) => result.with_error(error),
-            None => result,
-        })
-    }
+  /// Hand the model the native classification and text unchanged.
+  ///
+  /// The model session reports the kind as the completed tool's error code, so
+  /// a rejected launch keeps `denied` or `rejected`, which the event decoder
+  /// records as a denial, and its text keeps the rejection feedback.
+  pub(crate) fn into_sdk(self) -> copilot_sdk::ToolResult {
+    let result =
+      copilot_sdk::ToolResultExpanded::new(self.text_result_for_llm, self.result_type.wire_name());
+    copilot_sdk::ToolResult::Expanded(match self.error {
+      Some(error) => result.with_error(error),
+      None => result,
+    })
+  }
 }
 
 impl ShellSession {
-    /// Create a dormant owner before the model session can expose shell tools.
-    pub(crate) fn new(
-        callbacks: Weak<CallbackRouter>,
-        owner: ThreadId,
-        sink: ProviderEventSink,
-    ) -> Self {
-        let (interruption, _) = watch::channel(0);
-        let (cancellation, _) = watch::channel(());
-        let publisher = crate::terminal::TerminalPublisher::new(owner, sink);
-        let terminal_source = publisher.source(crate::terminal::TerminalSource::Helper);
-        Self {
-            state: Mutex::new(State {
-                admission: Admission::Open,
-                connection: None,
-                startup: None,
-                calls: Vec::new(),
-                helper_id: None,
-                cleanup: None,
-            }),
-            callbacks,
-            publisher,
-            terminal_source,
-            handles: Mutex::new(HashMap::new()),
-            interruption,
-            cancellation,
-            cleanup_factory: std::sync::OnceLock::new(),
-            history_cleanup: Default::default(),
+  /// Create a dormant owner before the model session can expose shell tools.
+  pub(crate) fn new(
+    callbacks: Weak<CallbackRouter>,
+    owner: ThreadId,
+    sink: ProviderEventSink,
+  ) -> Self {
+    let (interruption, _) = watch::channel(0);
+    let (cancellation, _) = watch::channel(());
+    let publisher = crate::terminal::TerminalPublisher::new(owner, sink);
+    let terminal_source = publisher.source(crate::terminal::TerminalSource::Helper);
+    Self {
+      state: Mutex::new(State {
+        admission: Admission::Open,
+        connection: None,
+        startup: None,
+        calls: Vec::new(),
+        helper_id: None,
+        cleanup: None,
+      }),
+      callbacks,
+      publisher,
+      terminal_source,
+      handles: Mutex::new(HashMap::new()),
+      interruption,
+      cancellation,
+      cleanup_factory: std::sync::OnceLock::new(),
+      history_cleanup: Default::default(),
+    }
+  }
+
+  /// Share the binding's combined terminal publisher with its main native
+  /// reader.
+  pub(crate) fn publisher(&self) -> Arc<crate::terminal::TerminalPublisher> {
+    self.publisher.clone()
+  }
+
+  /// Retain the transport without allocating a helper until the first shell
+  /// operation.
+  pub(crate) async fn set_connection(
+    &self,
+    client: CopilotClient,
+    workspace: PathBuf,
+    main_session_id: &str,
+  ) -> Result<(), ProviderError> {
+    let mut state = self.state.lock().await;
+    if matches!(state.admission, Admission::Closed) {
+      return Err(failure(ProviderOperation::ThreadOpen, ProviderErrorKind::BindingClosed));
+    }
+    let id = helper_identity(main_session_id);
+    if state.startup.is_none() {
+      state.helper_id = Some(id);
+    }
+    else if state.helper_id.as_ref() != Some(&id) {
+      return Err(failure(ProviderOperation::ThreadConfigure, ProviderErrorKind::ResourceConflict));
+    }
+    state.connection = Some(ShellConnection { client, workspace });
+    Ok(())
+  }
+
+  /// Retain a dormant independent transport factory for history cleanup after
+  /// native process loss.
+  pub(crate) fn set_cleanup_runtime(&self, runtime: crate::runtime::CopilotRuntime) {
+    let _ = self.cleanup_factory.set(Arc::new(runtime));
+  }
+
+  /// Release foreground waits when steering or cancellation gives the model
+  /// another instruction.
+  pub(crate) fn interrupt_waits(&self) {
+    self
+      .interruption
+      .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
+  }
+
+  /// Revoke a pending native permission independently of its host response
+  /// future.
+  pub(crate) fn cancel_waits(&self) {
+    // Publish the revocation before the wake, so a launch released from its
+    // foreground wait always observes that its invocation was stopped rather
+    // than steered.
+    self.cancellation.send_replace(());
+    self.interrupt_waits();
+  }
+
+  /// Wait for the launches a stopped invocation still owned to stop their
+  /// native tasks.
+  ///
+  /// The turn's collection calls this before it reports completion, so the
+  /// inventory without those tasks is published first. Launches no revocation
+  /// reached are not awaited: their foreground waits belong to a live
+  /// invocation.
+  pub(crate) async fn settle_revoked_launches(&self) {
+    let revoked = self
+      .state
+      .lock()
+      .await
+      .calls
+      .iter()
+      .filter(|call| call.tool.is_command() && call.revocation.has_changed().unwrap_or(true))
+      .map(|call| call.result.clone())
+      .collect::<Vec<_>>();
+    for call in revoked {
+      let _ = call.await;
+    }
+  }
+
+  /// Observe cancellation without lending a callback authority from another
+  /// invocation.
+  pub(crate) fn cancellation(&self) -> watch::Receiver<()> {
+    self.cancellation.subscribe()
+  }
+
+  /// Identify a private history already tied to the current main native
+  /// identity.
+  pub(crate) async fn started(&self) -> bool {
+    self.state.lock().await.startup.is_some()
+  }
+
+  /// Read the last observed native task inventory without creating a helper.
+  pub(crate) async fn snapshot(&self) -> Result<TerminalInventory, ProviderError> {
+    let startup = self.state.lock().await.startup.clone();
+    let Some(startup) = startup
+    else {
+      return Ok(TerminalInventory::complete(Vec::new()));
+    };
+    let shell = tokio::time::timeout_at(startup.deadline, startup.result)
+      .await
+      .map_err(|_| failure(ProviderOperation::ThreadOpen, ProviderErrorKind::Timeout))??;
+    shell.admitted.clone()?;
+    let snapshot = shell.inventory.borrow().clone();
+    Ok(snapshot)
+  }
+
+  /// Stop only a terminal handle issued by this binding's auxiliary generation.
+  pub(crate) async fn terminate(self: &Arc<Self>, id: &TerminalId) -> Result<(), ProviderError> {
+    let shell = self.ready().await?;
+    let target = self
+      .target(&shell, id, ProviderOperation::TerminalTerminate)
+      .await?;
+    if !shell
+      .inventory
+      .borrow()
+      .terminal
+      .iter()
+      .any(|terminal| &terminal.id == id)
+    {
+      return Err(failure(ProviderOperation::TerminalTerminate, ProviderErrorKind::Rejected));
+    }
+    self
+      .stop_task(&shell, &target.native_id, ProviderOperation::TerminalTerminate)
+      .await
+  }
+
+  /// Stop one native task of this helper and publish the inventory without it.
+  async fn stop_task(
+    &self,
+    shell: &PausedShell,
+    native_id: &str,
+    operation: ProviderOperation,
+  ) -> Result<(), ProviderError> {
+    let stopped = crate::transport::request::typed(
+      "session.tasks.cancel",
+      shell
+        .session
+        .rpc()
+        .tasks()
+        .cancel(copilot_sdk::rpc::TasksCancelRequest {
+          id: native_id.to_owned(),
+        }),
+    )
+    .await
+    .map(|_| ())
+    .map_err(|error| crate::error::sdk_failure(operation, ProviderErrorKind::Runtime, error));
+    // The inventory is re-read even after a failed stop, so it reports what
+    // still runs.
+    let refreshed = self.refresh(shell).await;
+    stopped.and(refreshed)
+  }
+
+  /// Check only this helper's issued handles before resolving a terminal
+  /// operation.
+  pub(crate) async fn owns(&self, id: &TerminalId) -> bool {
+    self.handles.lock().await.contains_key(id)
+  }
+
+  /// Revoke allocation synchronously with its state, then collect retained
+  /// startup and native tasks.
+  #[cfg(test)]
+  pub(crate) async fn close(self: &Arc<Self>) -> Result<(), ProviderError> {
+    self.start_close().await.await
+  }
+
+  /// Start retained helper cleanup before a caller begins independent
+  /// main-session collection.
+  pub(crate) async fn start_close(self: &Arc<Self>) -> CloseResult {
+    self.cancel_waits();
+    let mut state = self.state.lock().await;
+    state.admission = Admission::Closed;
+    if let Some(cleanup) = &state.cleanup
+      && !matches!(cleanup.peek(), Some(Err(_)))
+    {
+      return cleanup.clone();
+    }
+    let owner = self.clone();
+    let task = tokio::spawn(async move { owner.close_owned().await });
+    let cleanup = async move {
+      task
+        .await
+        .map_err(|_| failure(ProviderOperation::ThreadClose, ProviderErrorKind::Runtime))?
+    }
+    .boxed()
+    .shared();
+    state.cleanup = Some(cleanup.clone());
+    cleanup
+  }
+
+  /// Collect each independent resource phase without abandoning siblings after
+  /// one failure.
+  async fn close_owned(&self) -> Result<(), ProviderError> {
+    self.cancel_waits();
+    let (startup, mut calls) = {
+      let mut state = self.state.lock().await;
+      state.admission = Admission::Closed;
+      (state.startup.clone(), state.calls.clone())
+    };
+    let Some(startup) = startup
+    else {
+      for call in calls {
+        let _ = call.result.await;
+      }
+      return Ok(());
+    };
+    let shell = match startup.result.await {
+      Ok(shell) => shell,
+      Err(_) => {
+        for call in calls {
+          let _ = call.result.await;
         }
-    }
-
-    /// Share the binding's combined terminal publisher with its main native reader.
-    pub(crate) fn publisher(&self) -> Arc<crate::terminal::TerminalPublisher> {
-        self.publisher.clone()
-    }
-
-    /// Retain the transport without allocating a helper until the first shell operation.
-    pub(crate) async fn set_connection(
-        &self,
-        client: CopilotClient,
-        workspace: PathBuf,
-        main_session_id: &str,
-    ) -> Result<(), ProviderError> {
-        let mut state = self.state.lock().await;
-        if matches!(state.admission, Admission::Closed) {
-            return Err(failure(
-                ProviderOperation::ThreadOpen,
-                ProviderErrorKind::BindingClosed,
-            ));
+        self
+          .history_cleanup
+          .delete(
+            &startup.client,
+            &startup.id,
+            &startup.workspace.to_string_lossy(),
+            self.cleanup_factory.get().map(Arc::as_ref),
+          )
+          .await?;
+        return Ok(());
+      },
+    };
+    shell.shutdown.send_replace(true);
+    // Keep independent completion proofs; history deletion is never a
+    // substitute for teardown.
+    let mut cleanup = shell.cleanup.lock().await;
+    let mut failures = Vec::new();
+    let pending_launch = calls.iter().any(|call| {
+      call.tool.is_command()
+        && matches!(
+          *call.launch.borrow(),
+          LaunchDisposition::InFlight | LaunchDisposition::Uncertain
+        )
+    });
+    if matches!(cleanup.tasks, CollectionPhase::Pending) {
+      if shell.client.generation.is_collected() {
+        cleanup.tasks = CollectionPhase::Complete;
+      }
+      else {
+        let mut task_failures = Vec::new();
+        match native_tasks(&shell).await {
+          Ok(tasks) => {
+            for id in tasks {
+              if let Err(error) = crate::transport::request::typed(
+                "session.tasks.cancel",
+                shell
+                  .session
+                  .rpc()
+                  .tasks()
+                  .cancel(copilot_sdk::rpc::TasksCancelRequest {
+                    id: id.as_str().to_owned(),
+                  }),
+              )
+              .await
+              {
+                task_failures.push(crate::error::sdk_failure(
+                  ProviderOperation::ThreadClose,
+                  ProviderErrorKind::Runtime,
+                  error,
+                ));
+              }
+            }
+          },
+          Err(error) => task_failures.push(error),
         }
-        let id = helper_identity(main_session_id);
-        if state.startup.is_none() {
-            state.helper_id = Some(id);
-        } else if state.helper_id.as_ref() != Some(&id) {
-            return Err(failure(
-                ProviderOperation::ThreadConfigure,
-                ProviderErrorKind::ResourceConflict,
-            ));
+        match native_tasks(&shell).await {
+          Ok(tasks) if tasks.is_empty() && !pending_launch => {
+            cleanup.tasks = CollectionPhase::Complete;
+            failures.extend(task_failures);
+          },
+          Ok(tasks) if tasks.is_empty() => {
+            failures.extend(task_failures);
+          },
+          Ok(_) => {
+            failures.extend(task_failures);
+            failures
+              .push(failure(ProviderOperation::ThreadClose, ProviderErrorKind::ResourceConflict));
+          },
+          Err(error) => {
+            failures.extend(task_failures);
+            failures.push(error);
+          },
         }
-        state.connection = Some(ShellConnection { client, workspace });
-        Ok(())
+      }
     }
-
-    /// Retain a dormant independent transport factory for history cleanup after native process loss.
-    pub(crate) fn set_cleanup_runtime(&self, runtime: crate::runtime::CopilotRuntime) {
-        let _ = self.cleanup_factory.set(Arc::new(runtime));
+    if matches!(cleanup.reader, CollectionPhase::Pending) {
+      let mut reader = shell.reader.lock().await;
+      if let Some(reader) = reader.as_mut()
+        && reader.await.is_err()
+      {
+        failures.push(failure(ProviderOperation::ThreadClose, ProviderErrorKind::Runtime));
+      }
+      reader.take();
+      cleanup.reader = CollectionPhase::Complete;
     }
-
-    /// Release foreground waits when steering or cancellation gives the model another instruction.
-    pub(crate) fn interrupt_waits(&self) {
-        self.interruption
-            .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
+    if pending_launch && !shell.client.generation.is_collected() {
+      for call in calls.iter_mut().filter(|call| call.tool.is_command()) {
+        loop {
+          let disposition = *call.launch.borrow_and_update();
+          match disposition {
+            LaunchDisposition::NotStarted | LaunchDisposition::Acknowledged => break,
+            LaunchDisposition::Uncertain => {
+              failures.push(ProviderError::Execution(
+                forge_provider_api::ExecutionError::EventStreamClosed,
+              ));
+              break;
+            },
+            LaunchDisposition::InFlight => {
+              if call.launch.changed().await.is_err() {
+                failures.push(ProviderError::Execution(
+                  forge_provider_api::ExecutionError::EventStreamClosed,
+                ));
+                break;
+              }
+            },
+          }
+        }
+      }
+      if shell.client.generation.is_collected() {
+        cleanup.tasks = CollectionPhase::Complete;
+      }
+      else if calls.iter().all(|call| {
+        !call.tool.is_command()
+          || matches!(
+            *call.launch.borrow(),
+            LaunchDisposition::NotStarted | LaunchDisposition::Acknowledged
+          )
+      }) {
+        match collect_native_tasks(&shell).await {
+          Ok(()) => cleanup.tasks = CollectionPhase::Complete,
+          Err(error) => failures.push(error),
+        }
+      }
     }
-
-    /// Revoke a pending native permission independently of its host response future.
-    pub(crate) fn cancel_waits(&self) {
-        // Publish the revocation before the wake, so a launch released from its foreground
-        // wait always observes that its invocation was stopped rather than steered.
-        self.cancellation.send_replace(());
-        self.interrupt_waits();
+    if matches!(cleanup.disconnect, CollectionPhase::Pending)
+      && matches!(cleanup.tasks, CollectionPhase::Complete)
+    {
+      if shell.client.generation.is_collected() {
+        shell.session.stop_event_loop().await;
+        cleanup.disconnect = CollectionPhase::Complete;
+      }
+      else {
+        match shell.session.disconnect().await {
+          Ok(()) => cleanup.disconnect = CollectionPhase::Complete,
+          Err(error) => failures.push(crate::error::sdk_failure(
+            ProviderOperation::ThreadClose,
+            ProviderErrorKind::Transport,
+            error,
+          )),
+        }
+      }
     }
+    if matches!(cleanup.tasks, CollectionPhase::Complete)
+      && matches!(cleanup.disconnect, CollectionPhase::Complete)
+    {
+      // Only detach and positive task collection make a withheld native reply
+      // safe to abandon.
+      for call in calls {
+        if call.result.peek().is_none() {
+          call.abort.abort();
+        }
+        let _ = call.result.await;
+      }
+      self.state.lock().await.calls.clear();
+      cleanup.workers = CollectionPhase::Complete;
+    }
+    if matches!(cleanup.tasks, CollectionPhase::Complete)
+      && matches!(cleanup.reader, CollectionPhase::Complete)
+      && matches!(cleanup.disconnect, CollectionPhase::Complete)
+      && matches!(cleanup.workers, CollectionPhase::Complete)
+    {
+      if let Err(error) = self
+        .history_cleanup
+        .delete(
+          &shell.client,
+          shell.session.id(),
+          &shell.workspace.to_string_lossy(),
+          self.cleanup_factory.get().map(Arc::as_ref),
+        )
+        .await
+      {
+        failures.push(error);
+      }
+    }
+    else if failures.is_empty() {
+      failures.push(failure(ProviderOperation::ThreadClose, ProviderErrorKind::ResourceConflict));
+    }
+    combine_errors(failures)
+  }
 
-    /// Wait for the launches a stopped invocation still owned to stop their native tasks.
-    ///
-    /// The turn's collection calls this before it reports completion, so the inventory
-    /// without those tasks is published first. Launches no revocation reached are not
-    /// awaited: their foreground waits belong to a live invocation.
-    pub(crate) async fn settle_revoked_launches(&self) {
-        let revoked = self
+  /// Find an auxiliary CLI already started by retained shell history cleanup.
+  pub(crate) fn history_runtime(&self) -> Option<Arc<crate::runtime::CopilotRuntime>> {
+    self.history_cleanup.active_runtime()
+  }
+
+  /// Route a shell tool through native permissions while keeping model
+  /// notification work paused.
+  pub(crate) async fn execute(
+    self: &Arc<Self>,
+    call_id: &str,
+    tool: crate::tools::shell_tools::ShellTool,
+    arguments: crate::tools::shell_tools::Arguments,
+  ) -> Result<NativeToolResult, ProviderError> {
+    let call = {
+      let mut state = self.state.lock().await;
+      if matches!(state.admission, Admission::Closed) {
+        return Err(failure(ProviderOperation::TurnStart, ProviderErrorKind::BindingClosed));
+      }
+      // A launch whose delivery is uncertain stays retained for collection at
+      // close, but it does not refuse later launches, which carry their own
+      // identities.
+      let owner = self.clone();
+      let call_id = call_id.to_owned();
+      let id = uuid::Uuid::new_v4();
+      let (launch, disposition) = watch::channel(LaunchDisposition::NotStarted);
+      let revocation = self.cancellation.subscribe();
+      let revoked = revocation.clone();
+      let task = tokio::spawn(async move {
+        let result = owner
+          .execute_owned(&call_id, tool, arguments, &launch, revoked)
+          .await;
+        if *launch.borrow() != LaunchDisposition::Uncertain {
+          owner
             .state
             .lock()
             .await
             .calls
-            .iter()
-            .filter(|call| call.tool.is_command() && call.revocation.has_changed().unwrap_or(true))
-            .map(|call| call.result.clone())
-            .collect::<Vec<_>>();
-        for call in revoked {
-            let _ = call.await;
+            .retain(|current| current.id != id);
         }
-    }
+        result
+      });
+      let abort = task.abort_handle();
+      let call = async move {
+        task
+          .await
+          .map_err(|_| failure(ProviderOperation::TurnStart, ProviderErrorKind::Runtime))?
+      }
+      .boxed()
+      .shared();
+      state.calls.push(RetainedCall {
+        id,
+        result: call.clone(),
+        abort,
+        tool,
+        launch: disposition,
+        revocation,
+      });
+      call
+    };
+    call.await
+  }
 
-    /// Observe cancellation without lending a callback authority from another invocation.
-    pub(crate) fn cancellation(&self) -> watch::Receiver<()> {
-        self.cancellation.subscribe()
+  /// Retain native handoff and its response independently of the SDK callback
+  /// awaiter's lifetime.
+  async fn execute_owned(
+    self: &Arc<Self>,
+    call_id: &str,
+    tool: crate::tools::shell_tools::ShellTool,
+    mut arguments: Arguments,
+    launch: &watch::Sender<LaunchDisposition>,
+    revoked: watch::Receiver<()>,
+  ) -> Result<NativeToolResult, ProviderError> {
+    let callbacks = self
+      .callbacks
+      .upgrade()
+      .ok_or_else(|| failure(ProviderOperation::TurnStart, ProviderErrorKind::BindingClosed))?;
+    callbacks.before_shell_native(call_id).await?;
+    let mut interrupted = self.interruption.subscribe();
+    let shell = self.ready().await?;
+    callbacks.before_shell_native(call_id).await?;
+    let name = tool.name();
+    let command = tool.is_command();
+    let mut wait = Duration::ZERO;
+    if let Arguments::Launch(args) = &mut arguments {
+      let (id, seconds) = args.use_async_launch();
+      wait = Duration::try_from_secs_f64(seconds)
+        .map_err(|_| failure(ProviderOperation::TurnStart, ProviderErrorKind::Rejected))?;
+      let id = TerminalId::new(id)?;
+      {
+        let mut handles = self.handles.lock().await;
+        if handles.contains_key(&id) {
+          return Err(failure(ProviderOperation::TurnStart, ProviderErrorKind::OperationConflict));
+        }
+        handles.insert(id.clone(), ShellTarget {
+          session: shell.session.id().clone(),
+          native_id: id.as_str().to_owned(),
+          launch_call: call_id.to_owned(),
+          output_epoch: 0,
+          read_epoch: 0,
+        });
+      }
     }
-
-    /// Identify a private history already tied to the current main native identity.
-    pub(crate) async fn started(&self) -> bool {
-        self.state.lock().await.startup.is_some()
-    }
-
-    /// Read the last observed native task inventory without creating a helper.
-    pub(crate) async fn snapshot(&self) -> Result<TerminalInventory, ProviderError> {
-        let startup = self.state.lock().await.startup.clone();
-        let Some(startup) = startup else {
-            return Ok(TerminalInventory::complete(Vec::new()));
-        };
-        let shell = tokio::time::timeout_at(startup.deadline, startup.result)
-            .await
-            .map_err(|_| failure(ProviderOperation::ThreadOpen, ProviderErrorKind::Timeout))??;
-        shell.admitted.clone()?;
-        let snapshot = shell.inventory.borrow().clone();
-        Ok(snapshot)
-    }
-
-    /// Stop only a terminal handle issued by this binding's auxiliary generation.
-    pub(crate) async fn terminate(self: &Arc<Self>, id: &TerminalId) -> Result<(), ProviderError> {
-        let shell = self.ready().await?;
-        let target = self
-            .target(&shell, id, ProviderOperation::TerminalTerminate)
-            .await?;
-        if !shell
+    else if let Some(id) = arguments.shell_id() {
+      let id = TerminalId::new(id)?;
+      let target = self
+        .target(&shell, &id, ProviderOperation::TurnStart)
+        .await?;
+      if let Some(delay) = arguments.delay() {
+        let delay = Duration::try_from_secs_f64(delay)
+          .map_err(|_| failure(ProviderOperation::TurnStart, ProviderErrorKind::Rejected))?;
+        if target.output_epoch == target.read_epoch && !delay.is_zero() {
+          let mut activity = shell.activity.subscribe();
+          let active = shell
             .inventory
             .borrow()
             .terminal
             .iter()
-            .any(|terminal| &terminal.id == id)
-        {
-            return Err(failure(
-                ProviderOperation::TerminalTerminate,
-                ProviderErrorKind::Rejected,
-            ));
+            .any(|terminal| terminal.id == id);
+          if active {
+            tokio::select! {
+                _ = activity.changed() => {},
+                _ = tokio::time::sleep(delay) => {},
+                _ = interrupted.changed() => {},
+            }
+          }
         }
-        self.stop_task(
-            &shell,
-            &target.native_id,
-            ProviderOperation::TerminalTerminate,
-        )
-        .await
+      }
+      arguments.target(target.native_id);
     }
-
-    /// Stop one native task of this helper and publish the inventory without it.
-    async fn stop_task(
-        &self,
-        shell: &PausedShell,
-        native_id: &str,
-        operation: ProviderOperation,
-    ) -> Result<(), ProviderError> {
-        let stopped = crate::transport::request::typed(
-            "session.tasks.cancel",
-            shell
-                .session
-                .rpc()
-                .tasks()
-                .cancel(copilot_sdk::rpc::TasksCancelRequest {
-                    id: native_id.to_owned(),
-                }),
-        )
-        .await
-        .map(|_| ())
-        .map_err(|error| crate::error::sdk_failure(operation, ProviderErrorKind::Runtime, error));
-        // The inventory is re-read even after a failed stop, so it reports what still runs.
-        let refreshed = self.refresh(shell).await;
-        stopped.and(refreshed)
+    if let Err(error) = callbacks.before_shell_native(call_id).await {
+      if command && let Some(id) = arguments.shell_id() {
+        self.handles.lock().await.remove(&TerminalId::new(id)?);
+      }
+      return Err(error);
     }
-
-    /// Check only this helper's issued handles before resolving a terminal operation.
-    pub(crate) async fn owns(&self, id: &TerminalId) -> bool {
-        self.handles.lock().await.contains_key(id)
-    }
-
-    /// Revoke allocation synchronously with its state, then collect retained startup and native tasks.
-    #[cfg(test)]
-    pub(crate) async fn close(self: &Arc<Self>) -> Result<(), ProviderError> {
-        self.start_close().await.await
-    }
-
-    /// Start retained helper cleanup before a caller begins independent main-session collection.
-    pub(crate) async fn start_close(self: &Arc<Self>) -> CloseResult {
-        self.cancel_waits();
-        let mut state = self.state.lock().await;
-        state.admission = Admission::Closed;
-        if let Some(cleanup) = &state.cleanup
-            && !matches!(cleanup.peek(), Some(Err(_)))
-        {
-            return cleanup.clone();
+    let result = self
+      .invoke(&shell, call_id, name, &arguments, command.then_some(launch))
+      .await?;
+    self.refresh(&shell).await?;
+    if command && !wait.is_zero() && result.result_type == NativeOutcome::Success {
+      let id = arguments
+        .shell_id()
+        .expect("shell launch installs its opaque handle");
+      let mut inventory = shell.inventory.subscribe();
+      let complete = async {
+        loop {
+          if !inventory
+            .borrow()
+            .terminal
+            .iter()
+            .any(|task| task.id.as_str() == id)
+          {
+            break;
+          }
+          if inventory.changed().await.is_err() {
+            break;
+          }
         }
-        let owner = self.clone();
-        let task = tokio::spawn(async move { owner.close_owned().await });
-        let cleanup = async move {
-            task.await
-                .map_err(|_| failure(ProviderOperation::ThreadClose, ProviderErrorKind::Runtime))?
+      };
+      tokio::select! {
+          _ = complete => {},
+          _ = tokio::time::sleep(wait) => {},
+          _ = interrupted.changed() => {},
+      }
+      // A stopped invocation still owns this foreground wait, so its command
+      // stops with it. Steering only releases the wait, and a launch whose wait
+      // already ended is a background terminal that outlives the turn.
+      if revoked.has_changed().unwrap_or(true) {
+        let running = shell
+          .inventory
+          .borrow()
+          .terminal
+          .iter()
+          .any(|task| task.id.as_str() == id);
+        // A command that already exited has no task left to stop.
+        if running {
+          let processes = command_processes(&shell, id).await;
+          self
+            .stop_task(&shell, id, ProviderOperation::TurnInterrupt)
+            .await?;
+          stop_surviving_processes(processes).await;
+        }
+        return Err(ProviderError::Cancelled);
+      }
+      callbacks.before_shell_native(call_id).await?;
+      let result = self
+        .invoke(&shell, call_id, tool.read_name(), &Arguments::read(id), None)
+        .await?;
+      self.mark_read(id).await;
+      return Ok(result);
+    }
+    if tool.is_read()
+      && let Some(id) = arguments.shell_id()
+    {
+      self.mark_read(id).await;
+    }
+    Ok(result)
+  }
+
+  /// Record which native output prefix the explicit read consumed without
+  /// retaining its text.
+  async fn mark_read(&self, native_id: &str) {
+    for target in self.handles.lock().await.values_mut() {
+      if target.native_id == native_id {
+        target.read_epoch = target.output_epoch;
+      }
+    }
+  }
+
+  /// Get or start one retained helper allocation under the binding's admission
+  /// fence.
+  async fn ready(self: &Arc<Self>) -> Result<Arc<PausedShell>, ProviderError> {
+    let startup = {
+      let mut state = self.state.lock().await;
+      if matches!(state.admission, Admission::Closed) {
+        return Err(failure(ProviderOperation::TurnStart, ProviderErrorKind::BindingClosed));
+      }
+      if let Some(startup) = &state.startup {
+        startup.clone()
+      }
+      else {
+        let connection = state.connection.clone().ok_or_else(|| {
+          failure(ProviderOperation::ThreadOpen, ProviderErrorKind::Initialization)
+        })?;
+        let owner = Arc::downgrade(self);
+        let callbacks = self.callbacks.clone();
+        let cancellation = self.cancellation.subscribe();
+        let id = state
+          .helper_id
+          .clone()
+          .expect("prepared shell owns its deterministic private history identity");
+        let client = connection.client.clone();
+        let workspace = connection.workspace.clone();
+        let native_id = id.clone();
+        let task =
+          tokio::spawn(
+            async move { open(connection, native_id, owner, callbacks, cancellation).await },
+          );
+        let result = async move {
+          task
+            .await
+            .map_err(|_| failure(ProviderOperation::ThreadOpen, ProviderErrorKind::Runtime))?
         }
         .boxed()
         .shared();
-        state.cleanup = Some(cleanup.clone());
-        cleanup
-    }
-
-    /// Collect each independent resource phase without abandoning siblings after one failure.
-    async fn close_owned(&self) -> Result<(), ProviderError> {
-        self.cancel_waits();
-        let (startup, mut calls) = {
-            let mut state = self.state.lock().await;
-            state.admission = Admission::Closed;
-            (state.startup.clone(), state.calls.clone())
+        let startup = Startup {
+          result,
+          id,
+          client,
+          workspace,
+          deadline: tokio::time::Instant::now() + OPEN_TIMEOUT,
         };
-        let Some(startup) = startup else {
-            for call in calls {
-                let _ = call.result.await;
-            }
-            return Ok(());
-        };
-        let shell = match startup.result.await {
-            Ok(shell) => shell,
-            Err(_) => {
-                for call in calls {
-                    let _ = call.result.await;
-                }
-                self.history_cleanup
-                    .delete(
-                        &startup.client,
-                        &startup.id,
-                        &startup.workspace.to_string_lossy(),
-                        self.cleanup_factory.get().map(Arc::as_ref),
-                    )
-                    .await?;
-                return Ok(());
-            }
-        };
-        shell.shutdown.send_replace(true);
-        // Keep independent completion proofs; history deletion is never a substitute for teardown.
-        let mut cleanup = shell.cleanup.lock().await;
-        let mut failures = Vec::new();
-        let pending_launch = calls.iter().any(|call| {
-            call.tool.is_command()
-                && matches!(
-                    *call.launch.borrow(),
-                    LaunchDisposition::InFlight | LaunchDisposition::Uncertain
-                )
-        });
-        if matches!(cleanup.tasks, CollectionPhase::Pending) {
-            if shell.client.generation.is_collected() {
-                cleanup.tasks = CollectionPhase::Complete;
-            } else {
-                let mut task_failures = Vec::new();
-                match native_tasks(&shell).await {
-                    Ok(tasks) => {
-                        for id in tasks {
-                            if let Err(error) = crate::transport::request::typed(
-                                "session.tasks.cancel",
-                                shell.session.rpc().tasks().cancel(
-                                    copilot_sdk::rpc::TasksCancelRequest {
-                                        id: id.as_str().to_owned(),
-                                    },
-                                ),
-                            )
-                            .await
-                            {
-                                task_failures.push(crate::error::sdk_failure(
-                                    ProviderOperation::ThreadClose,
-                                    ProviderErrorKind::Runtime,
-                                    error,
-                                ));
-                            }
-                        }
-                    }
-                    Err(error) => task_failures.push(error),
-                }
-                match native_tasks(&shell).await {
-                    Ok(tasks) if tasks.is_empty() && !pending_launch => {
-                        cleanup.tasks = CollectionPhase::Complete;
-                        failures.extend(task_failures);
-                    }
-                    Ok(tasks) if tasks.is_empty() => {
-                        failures.extend(task_failures);
-                    }
-                    Ok(_) => {
-                        failures.extend(task_failures);
-                        failures.push(failure(
-                            ProviderOperation::ThreadClose,
-                            ProviderErrorKind::ResourceConflict,
-                        ));
-                    }
-                    Err(error) => {
-                        failures.extend(task_failures);
-                        failures.push(error);
-                    }
-                }
-            }
-        }
-        if matches!(cleanup.reader, CollectionPhase::Pending) {
-            let mut reader = shell.reader.lock().await;
-            if let Some(reader) = reader.as_mut()
-                && reader.await.is_err()
-            {
-                failures.push(failure(
-                    ProviderOperation::ThreadClose,
-                    ProviderErrorKind::Runtime,
-                ));
-            }
-            reader.take();
-            cleanup.reader = CollectionPhase::Complete;
-        }
-        if pending_launch && !shell.client.generation.is_collected() {
-            for call in calls.iter_mut().filter(|call| call.tool.is_command()) {
-                loop {
-                    let disposition = *call.launch.borrow_and_update();
-                    match disposition {
-                        LaunchDisposition::NotStarted | LaunchDisposition::Acknowledged => break,
-                        LaunchDisposition::Uncertain => {
-                            failures.push(ProviderError::Execution(
-                                forge_provider_api::ExecutionError::EventStreamClosed,
-                            ));
-                            break;
-                        }
-                        LaunchDisposition::InFlight => {
-                            if call.launch.changed().await.is_err() {
-                                failures.push(ProviderError::Execution(
-                                    forge_provider_api::ExecutionError::EventStreamClosed,
-                                ));
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-            if shell.client.generation.is_collected() {
-                cleanup.tasks = CollectionPhase::Complete;
-            } else if calls.iter().all(|call| {
-                !call.tool.is_command()
-                    || matches!(
-                        *call.launch.borrow(),
-                        LaunchDisposition::NotStarted | LaunchDisposition::Acknowledged
-                    )
-            }) {
-                match collect_native_tasks(&shell).await {
-                    Ok(()) => cleanup.tasks = CollectionPhase::Complete,
-                    Err(error) => failures.push(error),
-                }
-            }
-        }
-        if matches!(cleanup.disconnect, CollectionPhase::Pending)
-            && matches!(cleanup.tasks, CollectionPhase::Complete)
-        {
-            if shell.client.generation.is_collected() {
-                shell.session.stop_event_loop().await;
-                cleanup.disconnect = CollectionPhase::Complete;
-            } else {
-                match shell.session.disconnect().await {
-                    Ok(()) => cleanup.disconnect = CollectionPhase::Complete,
-                    Err(error) => failures.push(crate::error::sdk_failure(
-                        ProviderOperation::ThreadClose,
-                        ProviderErrorKind::Transport,
-                        error,
-                    )),
-                }
-            }
-        }
-        if matches!(cleanup.tasks, CollectionPhase::Complete)
-            && matches!(cleanup.disconnect, CollectionPhase::Complete)
-        {
-            // Only detach and positive task collection make a withheld native reply safe to abandon.
-            for call in calls {
-                if call.result.peek().is_none() {
-                    call.abort.abort();
-                }
-                let _ = call.result.await;
-            }
-            self.state.lock().await.calls.clear();
-            cleanup.workers = CollectionPhase::Complete;
-        }
-        if matches!(cleanup.tasks, CollectionPhase::Complete)
-            && matches!(cleanup.reader, CollectionPhase::Complete)
-            && matches!(cleanup.disconnect, CollectionPhase::Complete)
-            && matches!(cleanup.workers, CollectionPhase::Complete)
-        {
-            if let Err(error) = self
-                .history_cleanup
-                .delete(
-                    &shell.client,
-                    shell.session.id(),
-                    &shell.workspace.to_string_lossy(),
-                    self.cleanup_factory.get().map(Arc::as_ref),
-                )
-                .await
-            {
-                failures.push(error);
-            }
-        } else if failures.is_empty() {
-            failures.push(failure(
-                ProviderOperation::ThreadClose,
-                ProviderErrorKind::ResourceConflict,
-            ));
-        }
-        combine_errors(failures)
-    }
-
-    /// Find an auxiliary CLI already started by retained shell history cleanup.
-    pub(crate) fn history_runtime(&self) -> Option<Arc<crate::runtime::CopilotRuntime>> {
-        self.history_cleanup.active_runtime()
-    }
-
-    /// Route a shell tool through native permissions while keeping model notification work paused.
-    pub(crate) async fn execute(
-        self: &Arc<Self>,
-        call_id: &str,
-        tool: crate::tools::shell_tools::ShellTool,
-        arguments: crate::tools::shell_tools::Arguments,
-    ) -> Result<NativeToolResult, ProviderError> {
-        let call = {
-            let mut state = self.state.lock().await;
-            if matches!(state.admission, Admission::Closed) {
-                return Err(failure(
-                    ProviderOperation::TurnStart,
-                    ProviderErrorKind::BindingClosed,
-                ));
-            }
-            // A launch whose delivery is uncertain stays retained for collection at close, but it
-            // does not refuse later launches, which carry their own identities.
-            let owner = self.clone();
-            let call_id = call_id.to_owned();
-            let id = uuid::Uuid::new_v4();
-            let (launch, disposition) = watch::channel(LaunchDisposition::NotStarted);
-            let revocation = self.cancellation.subscribe();
-            let revoked = revocation.clone();
-            let task = tokio::spawn(async move {
-                let result = owner
-                    .execute_owned(&call_id, tool, arguments, &launch, revoked)
-                    .await;
-                if *launch.borrow() != LaunchDisposition::Uncertain {
-                    owner
-                        .state
-                        .lock()
-                        .await
-                        .calls
-                        .retain(|current| current.id != id);
-                }
-                result
-            });
-            let abort = task.abort_handle();
-            let call = async move {
-                task.await.map_err(|_| {
-                    failure(ProviderOperation::TurnStart, ProviderErrorKind::Runtime)
-                })?
-            }
-            .boxed()
-            .shared();
-            state.calls.push(RetainedCall {
-                id,
-                result: call.clone(),
-                abort,
-                tool,
-                launch: disposition,
-                revocation,
-            });
-            call
-        };
-        call.await
-    }
-
-    /// Retain native handoff and its response independently of the SDK callback awaiter's lifetime.
-    async fn execute_owned(
-        self: &Arc<Self>,
-        call_id: &str,
-        tool: crate::tools::shell_tools::ShellTool,
-        mut arguments: Arguments,
-        launch: &watch::Sender<LaunchDisposition>,
-        revoked: watch::Receiver<()>,
-    ) -> Result<NativeToolResult, ProviderError> {
-        let callbacks = self.callbacks.upgrade().ok_or_else(|| {
-            failure(
-                ProviderOperation::TurnStart,
-                ProviderErrorKind::BindingClosed,
-            )
-        })?;
-        callbacks.before_shell_native(call_id).await?;
-        let mut interrupted = self.interruption.subscribe();
-        let shell = self.ready().await?;
-        callbacks.before_shell_native(call_id).await?;
-        let name = tool.name();
-        let command = tool.is_command();
-        let mut wait = Duration::ZERO;
-        if let Arguments::Launch(args) = &mut arguments {
-            let (id, seconds) = args.use_async_launch();
-            wait = Duration::try_from_secs_f64(seconds)
-                .map_err(|_| failure(ProviderOperation::TurnStart, ProviderErrorKind::Rejected))?;
-            let id = TerminalId::new(id)?;
-            {
-                let mut handles = self.handles.lock().await;
-                if handles.contains_key(&id) {
-                    return Err(failure(
-                        ProviderOperation::TurnStart,
-                        ProviderErrorKind::OperationConflict,
-                    ));
-                }
-                handles.insert(
-                    id.clone(),
-                    ShellTarget {
-                        session: shell.session.id().clone(),
-                        native_id: id.as_str().to_owned(),
-                        launch_call: call_id.to_owned(),
-                        output_epoch: 0,
-                        read_epoch: 0,
-                    },
-                );
-            }
-        } else if let Some(id) = arguments.shell_id() {
-            let id = TerminalId::new(id)?;
-            let target = self
-                .target(&shell, &id, ProviderOperation::TurnStart)
-                .await?;
-            if let Some(delay) = arguments.delay() {
-                let delay = Duration::try_from_secs_f64(delay).map_err(|_| {
-                    failure(ProviderOperation::TurnStart, ProviderErrorKind::Rejected)
-                })?;
-                if target.output_epoch == target.read_epoch && !delay.is_zero() {
-                    let mut activity = shell.activity.subscribe();
-                    let active = shell
-                        .inventory
-                        .borrow()
-                        .terminal
-                        .iter()
-                        .any(|terminal| terminal.id == id);
-                    if active {
-                        tokio::select! {
-                            _ = activity.changed() => {},
-                            _ = tokio::time::sleep(delay) => {},
-                            _ = interrupted.changed() => {},
-                        }
-                    }
-                }
-            }
-            arguments.target(target.native_id);
-        }
-        if let Err(error) = callbacks.before_shell_native(call_id).await {
-            if command && let Some(id) = arguments.shell_id() {
-                self.handles.lock().await.remove(&TerminalId::new(id)?);
-            }
-            return Err(error);
-        }
-        let result = self
-            .invoke(&shell, call_id, name, &arguments, command.then_some(launch))
-            .await?;
-        self.refresh(&shell).await?;
-        if command && !wait.is_zero() && result.result_type == NativeOutcome::Success {
-            let id = arguments
-                .shell_id()
-                .expect("shell launch installs its opaque handle");
-            let mut inventory = shell.inventory.subscribe();
-            let complete = async {
-                loop {
-                    if !inventory
-                        .borrow()
-                        .terminal
-                        .iter()
-                        .any(|task| task.id.as_str() == id)
-                    {
-                        break;
-                    }
-                    if inventory.changed().await.is_err() {
-                        break;
-                    }
-                }
-            };
-            tokio::select! {
-                _ = complete => {},
-                _ = tokio::time::sleep(wait) => {},
-                _ = interrupted.changed() => {},
-            }
-            // A stopped invocation still owns this foreground wait, so its command stops with
-            // it. Steering only releases the wait, and a launch whose wait already ended is a
-            // background terminal that outlives the turn.
-            if revoked.has_changed().unwrap_or(true) {
-                let running = shell
-                    .inventory
-                    .borrow()
-                    .terminal
-                    .iter()
-                    .any(|task| task.id.as_str() == id);
-                // A command that already exited has no task left to stop.
-                if running {
-                    let processes = command_processes(&shell, id).await;
-                    self.stop_task(&shell, id, ProviderOperation::TurnInterrupt)
-                        .await?;
-                    stop_surviving_processes(processes).await;
-                }
-                return Err(ProviderError::Cancelled);
-            }
-            callbacks.before_shell_native(call_id).await?;
-            let result = self
-                .invoke(
-                    &shell,
-                    call_id,
-                    tool.read_name(),
-                    &Arguments::read(id),
-                    None,
-                )
-                .await?;
-            self.mark_read(id).await;
-            return Ok(result);
-        }
-        if tool.is_read()
-            && let Some(id) = arguments.shell_id()
-        {
-            self.mark_read(id).await;
-        }
-        Ok(result)
-    }
-
-    /// Record which native output prefix the explicit read consumed without retaining its text.
-    async fn mark_read(&self, native_id: &str) {
-        for target in self.handles.lock().await.values_mut() {
-            if target.native_id == native_id {
-                target.read_epoch = target.output_epoch;
-            }
-        }
-    }
-
-    /// Get or start one retained helper allocation under the binding's admission fence.
-    async fn ready(self: &Arc<Self>) -> Result<Arc<PausedShell>, ProviderError> {
-        let startup = {
-            let mut state = self.state.lock().await;
-            if matches!(state.admission, Admission::Closed) {
-                return Err(failure(
-                    ProviderOperation::TurnStart,
-                    ProviderErrorKind::BindingClosed,
-                ));
-            }
-            if let Some(startup) = &state.startup {
-                startup.clone()
-            } else {
-                let connection = state.connection.clone().ok_or_else(|| {
-                    failure(
-                        ProviderOperation::ThreadOpen,
-                        ProviderErrorKind::Initialization,
-                    )
-                })?;
-                let owner = Arc::downgrade(self);
-                let callbacks = self.callbacks.clone();
-                let cancellation = self.cancellation.subscribe();
-                let id = state
-                    .helper_id
-                    .clone()
-                    .expect("prepared shell owns its deterministic private history identity");
-                let client = connection.client.clone();
-                let workspace = connection.workspace.clone();
-                let native_id = id.clone();
-                let task = tokio::spawn(async move {
-                    open(connection, native_id, owner, callbacks, cancellation).await
-                });
-                let result = async move {
-                    task.await.map_err(|_| {
-                        failure(ProviderOperation::ThreadOpen, ProviderErrorKind::Runtime)
-                    })?
-                }
-                .boxed()
-                .shared();
-                let startup = Startup {
-                    result,
-                    id,
-                    client,
-                    workspace,
-                    deadline: tokio::time::Instant::now() + OPEN_TIMEOUT,
-                };
-                state.startup = Some(startup.clone());
-                startup
-            }
-        };
-        let shell = tokio::time::timeout_at(startup.deadline, startup.result)
-            .await
-            .map_err(|_| failure(ProviderOperation::ThreadOpen, ProviderErrorKind::Timeout))??;
-        shell.admitted.clone()?;
-        if matches!(self.state.lock().await.admission, Admission::Closed) {
-            return Err(failure(
-                ProviderOperation::TurnStart,
-                ProviderErrorKind::BindingClosed,
-            ));
-        }
-        shell.client.ensure_healthy()?;
-        Ok(shell)
-    }
-
-    /// Resolve an issued handle without allowing native task IDs from another helper generation.
-    async fn target(
-        &self,
-        shell: &PausedShell,
-        id: &TerminalId,
-        operation: ProviderOperation,
-    ) -> Result<ShellTarget, ProviderError> {
-        self.handles
-            .lock()
-            .await
-            .get(id)
-            .filter(|target| target.session == shell.session.id())
-            .cloned()
-            .ok_or_else(|| failure(operation, ProviderErrorKind::Rejected))
-    }
-
-    /// Invoke only the native shell tool set, preserving its structured permission pipeline.
-    async fn invoke(
-        &self,
-        shell: &PausedShell,
-        call_id: &str,
-        name: &str,
-        arguments: &Arguments,
-        launch: Option<&watch::Sender<LaunchDisposition>>,
-    ) -> Result<NativeToolResult, ProviderError> {
-        shell.client.ensure_healthy()?;
-        {
-            let state = self.state.lock().await;
-            if matches!(state.admission, Admission::Closed) {
-                return Err(failure(
-                    ProviderOperation::TurnStart,
-                    ProviderErrorKind::BindingClosed,
-                ));
-            }
-            if let Some(launch) = launch {
-                launch.send_replace(LaunchDisposition::InFlight);
-            }
-        }
-        #[derive(serde::Serialize)]
-        #[serde(rename_all = "camelCase")]
-        struct ExecuteTool<'a> {
-            session_id: &'a str,
-            name: &'a str,
-            arguments: &'a Arguments,
-            tool_call_id: &'a str,
-        }
-        let reply = crate::transport::request::call(
-            &shell.client.inner,
-            "session.tools.execute",
-            Some(ExecuteTool {
-                session_id: shell.session.id().as_ref(),
-                name,
-                arguments,
-                tool_call_id: call_id,
-            }),
-        )
-        .await;
-        // Any reply settles the launch, even one this adapter cannot decode; only a lost reply
-        // leaves unknown whether the runtime started the command.
-        if let Some(launch) = launch {
-            launch.send_replace(if reply.is_ok() {
-                LaunchDisposition::Acknowledged
-            } else {
-                LaunchDisposition::Uncertain
-            });
-        }
-        let value = reply.map_err(|error| {
-            crate::error::sdk_failure(
-                ProviderOperation::TurnStart,
-                ProviderErrorKind::Transport,
-                error,
-            )
-        })?;
-        value.map_err(|_| failure(ProviderOperation::TurnStart, ProviderErrorKind::Protocol))
-    }
-
-    /// Publish binding-owned task changes without admitting a model execution.
-    async fn refresh(&self, shell: &PausedShell) -> Result<(), ProviderError> {
-        let _refreshing = shell.refreshing.lock().await;
-        let mut shutdown = shell.shutdown.subscribe();
-        if *shutdown.borrow() {
-            return Ok(());
-        }
-        let tasks_api = shell.session.rpc().tasks();
-        let tasks = tokio::select! {
-            _ = shutdown.changed() => return Ok(()),
-            result = crate::transport::request::typed("session.tasks.list", tasks_api.list()) => result.map_err(|error| crate::error::sdk_failure(ProviderOperation::TerminalList, ProviderErrorKind::Transport, error))?,
-        };
-        let native =
-            crate::task::parse_snapshot(tasks.tasks.iter().map(crate::transport::wire::fields))
-                .map_err(|error| {
-                    forge_provider_api::ProviderOperationError::terminal_inventory(
-                        ProviderOperation::TerminalList,
-                        error,
-                    )
-                })?;
-        let handles = self.handles.lock().await;
-        let terminal = native
-            .terminal
-            .into_iter()
-            .filter_map(|task| {
-                handles
-                    .iter()
-                    .find(|(_, target)| {
-                        target.session == *shell.session.id()
-                            && target.native_id == task.id.as_str()
-                    })
-                    .map(|(id, _)| BackgroundTerminal {
-                        id: id.clone(),
-                        command: task.command,
-                    })
-            })
-            .collect();
-        drop(handles);
-        let snapshot = TerminalInventory::complete(terminal);
-        if *shell.inventory.borrow() != snapshot {
-            shell.inventory.send_replace(snapshot.clone());
-            tokio::select! {
-                _ = shutdown.changed() => {},
-                result = self.terminal_source.publish(snapshot) => { result?; }
-            }
-        }
-        Ok(())
-    }
-}
-
-/// Allocate private history and acquire its permanent queue pause before exposing execution.
-async fn open(
-    connection: ShellConnection,
-    id: SessionId,
-    owner: Weak<ShellSession>,
-    callbacks: Weak<CallbackRouter>,
-    cancellation: watch::Receiver<()>,
-) -> Result<Arc<PausedShell>, ProviderError> {
-    if callbacks.upgrade().is_none() {
-        return Err(failure(
-            ProviderOperation::ThreadOpen,
-            ProviderErrorKind::BindingClosed,
-        ));
-    }
-    // Main-history exclusivity is established before a tool can reach this lazy allocation.
-    // A fresh runtime may collect only this deterministic, adapter-owned stale helper history.
-    if let Err(error) = connection.client.inner.delete_session(&id).await
-        && !matches!(
-            error.kind(),
-            copilot_sdk::ErrorKind::Session(copilot_sdk::SessionErrorKind::NotFound(_))
-        )
-    {
-        return Err(crate::error::sdk_failure(
-            ProviderOperation::ThreadOpen,
-            ProviderErrorKind::Transport,
-            error,
-        ));
-    }
-    let mut config = CreateSessionOptions::default();
-    let inherited_mcp = connection
-        .client
-        .discover_mcp(&connection.workspace.to_string_lossy())
-        .await?;
-    config.session_id = Some(id.clone());
-    config.working_directory = Some(connection.workspace.clone());
-    let family = if cfg!(windows) {
-        [
-            "powershell",
-            "read_powershell",
-            "stop_powershell",
-            "list_powershell",
-        ]
-    } else {
-        ["bash", "read_bash", "stop_bash", "list_bash"]
+        state.startup = Some(startup.clone());
+        startup
+      }
     };
-    config.tools.available_tools = Some(family.into_iter().map(str::to_owned).collect());
-    config.enable_config_discovery = Some(false);
-    config.skills.enabled = Some(false);
-    // Pin the tools-only skill selection. Runtime 1.0.103 materializes the native
-    // offered tool set when this post-create option is applied in CLI mode.
-    config.skills.included_builtin_skills = Some(Vec::new());
-    config.hooks.enable_repository_hooks = Some(false);
-    config.instructions.skip_custom_instructions = Some(true);
-    config.mcp.servers = Some(Default::default());
-    config.mcp.disabled_servers = Some(
-        inherited_mcp
-            .into_iter()
-            .map(|server| server.name)
-            .collect(),
-    );
-    config.execution.autopilot = Some(copilot_sdk::types::AutopilotOptions {
-        continuation_enabled: Some(false),
-        max_continues: Some(0),
-    });
-    config.events.buffer_capacity = Some(forge_protocol::MAX_PENDING_FRAMES);
-    config.permissions.on_request = Some(crate::tools::permissions::shell_handler(
-        callbacks.clone(),
-        cancellation,
-    ));
-    config.hooks.handlers = Some(crate::tools::permissions::shell_checkpoint_hooks(callbacks));
-    let session = Arc::new(
-        connection
-            .client
-            .inner
-            .create_session(config)
-            .await
-            .map_err(|error| {
-                crate::error::sdk_failure(
-                    ProviderOperation::ThreadOpen,
-                    ProviderErrorKind::Initialization,
-                    error,
-                )
-            })?,
-    );
-    let admitted = crate::transport::request::typed(
-        "session.queue.setDrainPaused",
-        session
-            .rpc()
-            .queue()
-            .set_drain_paused(copilot_sdk::rpc::QueueSetDrainPausedRequest { paused: true }),
-    )
-    .await
-    .map_err(|error| {
-        crate::error::sdk_failure(
-            ProviderOperation::ThreadOpen,
-            ProviderErrorKind::Protocol,
-            error,
-        )
-    });
-    let mut subscription = session.subscribe();
-    let (shutdown, mut stopped) = watch::channel(false);
-    let (inventory, _) = watch::channel(TerminalInventory::complete(Vec::new()));
-    let (activity, _) = watch::channel(0);
-    let shell = Arc::new(PausedShell {
-        session,
-        client: connection.client,
-        reader: Mutex::new(None),
-        shutdown,
-        inventory,
-        activity,
-        admitted,
-        cleanup: Mutex::new(CleanupProgress::default()),
-        refreshing: Mutex::new(()),
-        workspace: connection.workspace,
-    });
-    let weak_shell = Arc::downgrade(&shell);
-    let reader = tokio::spawn(async move {
-        loop {
-            let event = tokio::select! { _ = stopped.changed() => break, event = subscription.recv() => event };
-            let Some(shell) = weak_shell.upgrade() else {
-                break;
-            };
-            let Ok(event) = event else {
-                if !shell.client.generation.disconnected()
-                    && let Some(owner) = owner.upgrade()
-                {
-                    owner
-                        .publisher
-                        .fail(forge_provider_api::ExecutionError::EventStreamClosed);
-                }
-                break;
-            };
-            tracing::trace!(
-                target: "forge::record",
-                event_name = "provider.notification",
-                provider = "copilot",
-                direction = "incoming",
-                method = %event.event_type,
-                thread_id = %shell.session.id(),
-            );
-            if event.event_type == "assistant.turn_start" {
-                if let Some(owner) = owner.upgrade() {
-                    owner
-                        .publisher
-                        .fail(forge_provider_api::ExecutionError::UnexpectedExecution);
-                }
-                break;
-            }
-            if event.event_type == "session.background_tasks_changed" {
-                let Some(owner) = owner.upgrade() else {
-                    break;
-                };
-                if owner.refresh(&shell).await.is_err() {
-                    if !shell.client.generation.disconnected() {
-                        owner
-                            .publisher
-                            .fail(forge_provider_api::ExecutionError::InvalidRequiredEvent);
-                    }
-                    break;
-                }
-                shell
-                    .activity
-                    .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
-            }
-            if event.event_type == "tool.shell_output" {
-                let Some(owner) = owner.upgrade() else {
-                    break;
-                };
-                if let Some(call) =
-                    crate::transport::wire::fields::<crate::transport::wire::Identity>(&event.data)
-                        .tool_call_id
-                {
-                    for target in owner.handles.lock().await.values_mut() {
-                        if target.launch_call == call {
-                            target.output_epoch = target.output_epoch.wrapping_add(1);
-                        }
-                    }
-                    shell
-                        .activity
-                        .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
-                }
-            }
-        }
-    });
-    *shell.reader.lock().await = Some(reader);
+    let shell = tokio::time::timeout_at(startup.deadline, startup.result)
+      .await
+      .map_err(|_| failure(ProviderOperation::ThreadOpen, ProviderErrorKind::Timeout))??;
+    shell.admitted.clone()?;
+    if matches!(self.state.lock().await.admission, Admission::Closed) {
+      return Err(failure(ProviderOperation::TurnStart, ProviderErrorKind::BindingClosed));
+    }
+    shell.client.ensure_healthy()?;
     Ok(shell)
+  }
+
+  /// Resolve an issued handle without allowing native task IDs from another
+  /// helper generation.
+  async fn target(
+    &self,
+    shell: &PausedShell,
+    id: &TerminalId,
+    operation: ProviderOperation,
+  ) -> Result<ShellTarget, ProviderError> {
+    self
+      .handles
+      .lock()
+      .await
+      .get(id)
+      .filter(|target| target.session == shell.session.id())
+      .cloned()
+      .ok_or_else(|| failure(operation, ProviderErrorKind::Rejected))
+  }
+
+  /// Invoke only the native shell tool set, preserving its structured
+  /// permission pipeline.
+  async fn invoke(
+    &self,
+    shell: &PausedShell,
+    call_id: &str,
+    name: &str,
+    arguments: &Arguments,
+    launch: Option<&watch::Sender<LaunchDisposition>>,
+  ) -> Result<NativeToolResult, ProviderError> {
+    shell.client.ensure_healthy()?;
+    {
+      let state = self.state.lock().await;
+      if matches!(state.admission, Admission::Closed) {
+        return Err(failure(ProviderOperation::TurnStart, ProviderErrorKind::BindingClosed));
+      }
+      if let Some(launch) = launch {
+        launch.send_replace(LaunchDisposition::InFlight);
+      }
+    }
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ExecuteTool<'a> {
+      session_id: &'a str,
+      name: &'a str,
+      arguments: &'a Arguments,
+      tool_call_id: &'a str,
+    }
+    let reply = crate::transport::request::call(
+      &shell.client.inner,
+      "session.tools.execute",
+      Some(ExecuteTool {
+        session_id: shell.session.id().as_ref(),
+        name,
+        arguments,
+        tool_call_id: call_id,
+      }),
+    )
+    .await;
+    // Any reply settles the launch, even one this adapter cannot decode; only a
+    // lost reply leaves unknown whether the runtime started the command.
+    if let Some(launch) = launch {
+      launch.send_replace(if reply.is_ok() {
+        LaunchDisposition::Acknowledged
+      }
+      else {
+        LaunchDisposition::Uncertain
+      });
+    }
+    let value = reply.map_err(|error| {
+      crate::error::sdk_failure(ProviderOperation::TurnStart, ProviderErrorKind::Transport, error)
+    })?;
+    value.map_err(|_| failure(ProviderOperation::TurnStart, ProviderErrorKind::Protocol))
+  }
+
+  /// Publish binding-owned task changes without admitting a model execution.
+  async fn refresh(&self, shell: &PausedShell) -> Result<(), ProviderError> {
+    let _refreshing = shell.refreshing.lock().await;
+    let mut shutdown = shell.shutdown.subscribe();
+    if *shutdown.borrow() {
+      return Ok(());
+    }
+    let tasks_api = shell.session.rpc().tasks();
+    let tasks = tokio::select! {
+        _ = shutdown.changed() => return Ok(()),
+        result = crate::transport::request::typed("session.tasks.list", tasks_api.list()) => result.map_err(|error| crate::error::sdk_failure(ProviderOperation::TerminalList, ProviderErrorKind::Transport, error))?,
+    };
+    let native = crate::task::parse_snapshot(
+      tasks.tasks.iter().map(crate::transport::wire::fields),
+    )
+    .map_err(|error| {
+      forge_provider_api::ProviderOperationError::terminal_inventory(
+        ProviderOperation::TerminalList,
+        error,
+      )
+    })?;
+    let handles = self.handles.lock().await;
+    let terminal = native
+      .terminal
+      .into_iter()
+      .filter_map(|task| {
+        handles
+          .iter()
+          .find(|(_, target)| {
+            target.session == *shell.session.id() && target.native_id == task.id.as_str()
+          })
+          .map(|(id, _)| BackgroundTerminal {
+            id: id.clone(),
+            command: task.command,
+          })
+      })
+      .collect();
+    drop(handles);
+    let snapshot = TerminalInventory::complete(terminal);
+    if *shell.inventory.borrow() != snapshot {
+      shell.inventory.send_replace(snapshot.clone());
+      tokio::select! {
+          _ = shutdown.changed() => {},
+          result = self.terminal_source.publish(snapshot) => { result?; }
+      }
+    }
+    Ok(())
+  }
 }
 
-/// Read authoritative live native tasks for collection without relying on a presentation cache.
+/// Allocate private history and acquire its permanent queue pause before
+/// exposing execution.
+async fn open(
+  connection: ShellConnection,
+  id: SessionId,
+  owner: Weak<ShellSession>,
+  callbacks: Weak<CallbackRouter>,
+  cancellation: watch::Receiver<()>,
+) -> Result<Arc<PausedShell>, ProviderError> {
+  if callbacks.upgrade().is_none() {
+    return Err(failure(ProviderOperation::ThreadOpen, ProviderErrorKind::BindingClosed));
+  }
+  // Main-history exclusivity is established before a tool can reach this lazy
+  // allocation. A fresh runtime may collect only this deterministic,
+  // adapter-owned stale helper history.
+  if let Err(error) = connection.client.inner.delete_session(&id).await
+    && !matches!(
+      error.kind(),
+      copilot_sdk::ErrorKind::Session(copilot_sdk::SessionErrorKind::NotFound(_))
+    )
+  {
+    return Err(crate::error::sdk_failure(
+      ProviderOperation::ThreadOpen,
+      ProviderErrorKind::Transport,
+      error,
+    ));
+  }
+  let mut config = CreateSessionOptions::default();
+  let inherited_mcp = connection
+    .client
+    .discover_mcp(&connection.workspace.to_string_lossy())
+    .await?;
+  config.session_id = Some(id.clone());
+  config.working_directory = Some(connection.workspace.clone());
+  let family = if cfg!(windows) {
+    [
+      "powershell",
+      "read_powershell",
+      "stop_powershell",
+      "list_powershell",
+    ]
+  }
+  else {
+    ["bash", "read_bash", "stop_bash", "list_bash"]
+  };
+  config.tools.available_tools = Some(family.into_iter().map(str::to_owned).collect());
+  config.enable_config_discovery = Some(false);
+  config.skills.enabled = Some(false);
+  // Pin the tools-only skill selection. Runtime 1.0.103 materializes the native
+  // offered tool set when this post-create option is applied in CLI mode.
+  config.skills.included_builtin_skills = Some(Vec::new());
+  config.hooks.enable_repository_hooks = Some(false);
+  config.instructions.skip_custom_instructions = Some(true);
+  config.mcp.servers = Some(Default::default());
+  config.mcp.disabled_servers = Some(
+    inherited_mcp
+      .into_iter()
+      .map(|server| server.name)
+      .collect(),
+  );
+  config.execution.autopilot = Some(copilot_sdk::types::AutopilotOptions {
+    continuation_enabled: Some(false),
+    max_continues: Some(0),
+  });
+  config.events.buffer_capacity = Some(forge_protocol::MAX_PENDING_FRAMES);
+  config.permissions.on_request =
+    Some(crate::tools::permissions::shell_handler(callbacks.clone(), cancellation));
+  config.hooks.handlers = Some(crate::tools::permissions::shell_checkpoint_hooks(callbacks));
+  let session = Arc::new(
+    connection
+      .client
+      .inner
+      .create_session(config)
+      .await
+      .map_err(|error| {
+        crate::error::sdk_failure(
+          ProviderOperation::ThreadOpen,
+          ProviderErrorKind::Initialization,
+          error,
+        )
+      })?,
+  );
+  let admitted = crate::transport::request::typed(
+    "session.queue.setDrainPaused",
+    session
+      .rpc()
+      .queue()
+      .set_drain_paused(copilot_sdk::rpc::QueueSetDrainPausedRequest { paused: true }),
+  )
+  .await
+  .map_err(|error| {
+    crate::error::sdk_failure(ProviderOperation::ThreadOpen, ProviderErrorKind::Protocol, error)
+  });
+  let mut subscription = session.subscribe();
+  let (shutdown, mut stopped) = watch::channel(false);
+  let (inventory, _) = watch::channel(TerminalInventory::complete(Vec::new()));
+  let (activity, _) = watch::channel(0);
+  let shell = Arc::new(PausedShell {
+    session,
+    client: connection.client,
+    reader: Mutex::new(None),
+    shutdown,
+    inventory,
+    activity,
+    admitted,
+    cleanup: Mutex::new(CleanupProgress::default()),
+    refreshing: Mutex::new(()),
+    workspace: connection.workspace,
+  });
+  let weak_shell = Arc::downgrade(&shell);
+  let reader = tokio::spawn(async move {
+    loop {
+      let event =
+        tokio::select! { _ = stopped.changed() => break, event = subscription.recv() => event };
+      let Some(shell) = weak_shell.upgrade()
+      else {
+        break;
+      };
+      let Ok(event) = event
+      else {
+        if !shell.client.generation.disconnected()
+          && let Some(owner) = owner.upgrade()
+        {
+          owner
+            .publisher
+            .fail(forge_provider_api::ExecutionError::EventStreamClosed);
+        }
+        break;
+      };
+      tracing::trace!(
+          target: "forge::record",
+          event_name = "provider.notification",
+          provider = "copilot",
+          direction = "incoming",
+          method = %event.event_type,
+          thread_id = %shell.session.id(),
+      );
+      if event.event_type == "assistant.turn_start" {
+        if let Some(owner) = owner.upgrade() {
+          owner
+            .publisher
+            .fail(forge_provider_api::ExecutionError::UnexpectedExecution);
+        }
+        break;
+      }
+      if event.event_type == "session.background_tasks_changed" {
+        let Some(owner) = owner.upgrade()
+        else {
+          break;
+        };
+        if owner.refresh(&shell).await.is_err() {
+          if !shell.client.generation.disconnected() {
+            owner
+              .publisher
+              .fail(forge_provider_api::ExecutionError::InvalidRequiredEvent);
+          }
+          break;
+        }
+        shell
+          .activity
+          .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
+      }
+      if event.event_type == "tool.shell_output" {
+        let Some(owner) = owner.upgrade()
+        else {
+          break;
+        };
+        if let Some(call) =
+          crate::transport::wire::fields::<crate::transport::wire::Identity>(&event.data)
+            .tool_call_id
+        {
+          for target in owner.handles.lock().await.values_mut() {
+            if target.launch_call == call {
+              target.output_epoch = target.output_epoch.wrapping_add(1);
+            }
+          }
+          shell
+            .activity
+            .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
+        }
+      }
+    }
+  });
+  *shell.reader.lock().await = Some(reader);
+  Ok(shell)
+}
+
+/// Read authoritative live native tasks for collection without relying on a
+/// presentation cache.
 async fn native_tasks(shell: &PausedShell) -> Result<Vec<TerminalId>, ProviderError> {
-    let tasks =
-        crate::transport::request::typed("session.tasks.list", shell.session.rpc().tasks().list())
-            .await
-            .map_err(|error| {
-                crate::error::sdk_failure(
-                    ProviderOperation::ThreadClose,
-                    ProviderErrorKind::Transport,
-                    error,
-                )
-            })?;
-    crate::task::copilot_task_identities(tasks.tasks.iter().map(crate::transport::wire::fields))
-        .map_err(|error| {
-            forge_provider_api::ProviderOperationError::terminal_inventory(
-                ProviderOperation::ThreadClose,
-                error,
-            )
-            .at_phase(
-                forge_provider_api::ProviderPhase::Collection,
-                forge_provider_api::FailureDisposition::Invalidated,
-            )
-            .into()
-        })
+  let tasks =
+    crate::transport::request::typed("session.tasks.list", shell.session.rpc().tasks().list())
+      .await
+      .map_err(|error| {
+        crate::error::sdk_failure(
+          ProviderOperation::ThreadClose,
+          ProviderErrorKind::Transport,
+          error,
+        )
+      })?;
+  crate::task::copilot_task_identities(tasks.tasks.iter().map(crate::transport::wire::fields))
+    .map_err(|error| {
+      forge_provider_api::ProviderOperationError::terminal_inventory(
+        ProviderOperation::ThreadClose,
+        error,
+      )
+      .at_phase(
+        forge_provider_api::ProviderPhase::Collection,
+        forge_provider_api::FailureDisposition::Invalidated,
+      )
+      .into()
+    })
 }
 
 /// Capture a running command's own processes while its wrapper is still alive.
 ///
-/// Copilot runs each command through a per-command wrapper (`pwsh -Command` on Windows) and
-/// reports that wrapper's id as the shell task's `pid`. `session.tasks.cancel` stops the wrapper
-/// but not what it started, so a command such as `nu -c "sleep 60sec"` outlives its interrupted
-/// turn with a dead parent. The tree can be found only before the wrapper exits. Any failure to
-/// read it leaves the command to Copilot's own cancellation, which is the behavior without this.
+/// Copilot runs each command through a per-command wrapper (`pwsh -Command` on
+/// Windows) and reports that wrapper's id as the shell task's `pid`.
+/// `session.tasks.cancel` stops the wrapper but not what it started, so a
+/// command such as `nu -c "sleep 60sec"` outlives its interrupted turn with a
+/// dead parent. The tree can be found only before the wrapper exits. Any
+/// failure to read it leaves the command to Copilot's own cancellation, which
+/// is the behavior without this.
 async fn command_processes(
-    shell: &PausedShell,
-    native_id: &str,
+  shell: &PausedShell,
+  native_id: &str,
 ) -> Vec<forge_process::process_tree::ProcessIdentity> {
-    let progress = crate::transport::request::typed(
-        "session.tasks.getProgress",
-        shell
-            .session
-            .rpc()
-            .tasks()
-            .get_progress(copilot_sdk::rpc::TasksGetProgressRequest {
-                id: native_id.to_owned(),
-            }),
-    )
-    .await;
-    let Some(wrapper) = progress
+  let progress = crate::transport::request::typed(
+    "session.tasks.getProgress",
+    shell
+      .session
+      .rpc()
+      .tasks()
+      .get_progress(copilot_sdk::rpc::TasksGetProgressRequest {
+        id: native_id.to_owned(),
+      }),
+  )
+  .await;
+  let Some(wrapper) = progress
+    .ok()
+    .and_then(|progress| {
+      #[derive(serde::Deserialize)]
+      struct Progress {
+        pid: u64,
+      }
+      serde_json::from_value::<Progress>(progress.progress)
         .ok()
-        .and_then(|progress| {
-            #[derive(serde::Deserialize)]
-            struct Progress {
-                pid: u64,
-            }
-            serde_json::from_value::<Progress>(progress.progress)
-                .ok()
-                .map(|progress| progress.pid)
-        })
-        .and_then(|pid| u32::try_from(pid).ok())
-    else {
-        return Vec::new();
-    };
-    let owner = std::process::id();
-    let selected = tokio::task::spawn_blocking(move || {
-        forge_process::process_tree::snapshot()
-            .map(|table| forge_process::process_tree::command_descendants(&table, wrapper, owner))
+        .map(|progress| progress.pid)
     })
-    .await;
-    match selected {
-        Ok(Ok(processes)) => processes,
-        Ok(Err(_)) => Vec::new(),
-        Err(_) => Vec::new(),
-    }
+    .and_then(|pid| u32::try_from(pid).ok())
+  else {
+    return Vec::new();
+  };
+  let owner = std::process::id();
+  let selected = tokio::task::spawn_blocking(move || {
+    forge_process::process_tree::snapshot()
+      .map(|table| forge_process::process_tree::command_descendants(&table, wrapper, owner))
+  })
+  .await;
+  match selected {
+    Ok(Ok(processes)) => processes,
+    Ok(Err(_)) => Vec::new(),
+    Err(_) => Vec::new(),
+  }
 }
 
-/// Stop captured command processes that outlived their wrapper's cancellation, deepest first.
+/// Stop captured command processes that outlived their wrapper's cancellation,
+/// deepest first.
 async fn stop_surviving_processes(processes: Vec<forge_process::process_tree::ProcessIdentity>) {
-    if processes.is_empty() {
-        return;
+  if processes.is_empty() {
+    return;
+  }
+  let _ = tokio::task::spawn_blocking(move || {
+    for process in processes {
+      let _ = forge_process::process_tree::terminate(process);
     }
-    let _ = tokio::task::spawn_blocking(move || {
-        for process in processes {
-            let _ = forge_process::process_tree::terminate(process);
-        }
-    })
-    .await;
+  })
+  .await;
 }
 
-/// Collect every currently visible task and require a fresh absence proof after cancellation.
+/// Collect every currently visible task and require a fresh absence proof after
+/// cancellation.
 async fn collect_native_tasks(shell: &PausedShell) -> Result<(), ProviderError> {
-    let mut failures = Vec::new();
-    for id in native_tasks(shell).await? {
-        if let Err(error) = crate::transport::request::typed(
-            "session.tasks.cancel",
-            shell
-                .session
-                .rpc()
-                .tasks()
-                .cancel(copilot_sdk::rpc::TasksCancelRequest {
-                    id: id.as_str().to_owned(),
-                }),
-        )
-        .await
-        {
-            failures.push(crate::error::sdk_failure(
-                ProviderOperation::ThreadClose,
-                ProviderErrorKind::Runtime,
-                error,
-            ));
-        }
-    }
-    if native_tasks(shell).await?.is_empty() {
-        return combine_errors(failures);
-    }
-    failures.push(failure(
+  let mut failures = Vec::new();
+  for id in native_tasks(shell).await? {
+    if let Err(error) = crate::transport::request::typed(
+      "session.tasks.cancel",
+      shell
+        .session
+        .rpc()
+        .tasks()
+        .cancel(copilot_sdk::rpc::TasksCancelRequest {
+          id: id.as_str().to_owned(),
+        }),
+    )
+    .await
+    {
+      failures.push(crate::error::sdk_failure(
         ProviderOperation::ThreadClose,
-        ProviderErrorKind::ResourceConflict,
-    ));
-    combine_errors(failures)
+        ProviderErrorKind::Runtime,
+        error,
+      ));
+    }
+  }
+  if native_tasks(shell).await?.is_empty() {
+    return combine_errors(failures);
+  }
+  failures.push(failure(ProviderOperation::ThreadClose, ProviderErrorKind::ResourceConflict));
+  combine_errors(failures)
 }
 
-/// Derive reserved private history from the main native session without persisting another schema.
+/// Derive reserved private history from the main native session without
+/// persisting another schema.
 fn helper_identity(main_session_id: &str) -> SessionId {
-    let mut hash = Sha256::new();
-    hash.update(b"forge-copilot-shell-v1\0");
-    hash.update(main_session_id.as_bytes());
-    let digest = hash.finalize();
-    let mut bytes = [0; 16];
-    bytes.copy_from_slice(&digest[..16]);
-    SessionId::new(uuid::Uuid::from_bytes(bytes).to_string())
+  let mut hash = Sha256::new();
+  hash.update(b"forge-copilot-shell-v1\0");
+  hash.update(main_session_id.as_bytes());
+  let digest = hash.finalize();
+  let mut bytes = [0; 16];
+  bytes.copy_from_slice(&digest[..16]);
+  SessionId::new(uuid::Uuid::from_bytes(bytes).to_string())
 }
 
 #[cfg(test)]

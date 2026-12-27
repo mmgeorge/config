@@ -1,45 +1,51 @@
-//! Shared tool calls from a provider to Forge, with replies returned to the model.
+//! Shared tool calls from a provider to Forge, with replies returned to the
+//! model.
 
-use crate::ProviderError;
-use async_trait::async_trait;
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use std::sync::Arc;
+use {
+  crate::ProviderError,
+  async_trait::async_trait,
+  serde::{Deserialize, Serialize},
+  serde_json::Value,
+  std::sync::Arc,
+};
 
 /// Describe one host tool independently of its native provider transport.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ToolDefinition {
-    /// Stable tool name advertised to the model.
-    pub name: &'static str,
-    /// Instructions for selecting and invoking the tool.
-    pub description: &'static str,
-    /// JSON Schema for the tool's arguments.
-    #[serde(rename = "inputSchema")]
-    pub input_schema: schemars::Schema,
+  /// Stable tool name advertised to the model.
+  pub name: &'static str,
+  /// Instructions for selecting and invoking the tool.
+  pub description: &'static str,
+  /// JSON Schema for the tool's arguments.
+  #[serde(rename = "inputSchema")]
+  pub input_schema: schemars::Schema,
 }
 
-// Schema compares its JSON object or boolean structurally. Replay keys require total equality.
+// Schema compares its JSON object or boolean structurally. Replay keys require
+// total equality.
 impl Eq for ToolDefinition {}
 
-/// Identify one provider-authenticated tool request within its invocation scope.
+/// Identify one provider-authenticated tool request within its invocation
+/// scope.
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct ToolCallId(String);
 
 impl ToolCallId {
-    /// Create a tool-call identity from the adapter's authenticated request envelope.
-    pub fn new(value: impl Into<String>) -> Result<Self, InvalidToolCallIdError> {
-        let value = value.into();
-        if value.trim().is_empty() {
-            return Err(InvalidToolCallIdError);
-        }
-        Ok(Self(value))
+  /// Create a tool-call identity from the adapter's authenticated request
+  /// envelope.
+  pub fn new(value: impl Into<String>) -> Result<Self, InvalidToolCallIdError> {
+    let value = value.into();
+    if value.trim().is_empty() {
+      return Err(InvalidToolCallIdError);
     }
+    Ok(Self(value))
+  }
 
-    /// Get the opaque normalized identity for correlation and retained replay.
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
+  /// Get the opaque normalized identity for correlation and retained replay.
+  pub fn as_str(&self) -> &str {
+    &self.0
+  }
 }
 
 /// Reject absent tool-call identity before host effects can be admitted.
@@ -48,142 +54,155 @@ impl ToolCallId {
 pub struct InvalidToolCallIdError;
 
 impl TryFrom<String> for ToolCallId {
-    type Error = InvalidToolCallIdError;
-    /// Validate a serialized identity through the same adapter boundary.
-    fn try_from(value: String) -> Result<Self, Self::Error> {
-        Self::new(value)
-    }
+  type Error = InvalidToolCallIdError;
+
+  /// Validate a serialized identity through the same adapter boundary.
+  fn try_from(value: String) -> Result<Self, Self::Error> {
+    Self::new(value)
+  }
 }
 
 impl From<ToolCallId> for String {
-    /// Preserve the exact normalized spelling in retained records.
-    fn from(value: ToolCallId) -> Self {
-        value.0
-    }
+  /// Preserve the exact normalized spelling in retained records.
+  fn from(value: ToolCallId) -> Self {
+    value.0
+  }
 }
 
 /// Carry a model tool call without host task or plan authority.
 #[derive(Clone, Debug)]
 pub struct ToolCall {
-    /// Identity supplied by the adapter, never extracted from model arguments.
-    pub id: ToolCallId,
-    /// Normalized native tool item when the adapter has positively correlated it.
-    pub item_id: Option<crate::ItemId>,
-    /// Name of the advertised host tool.
-    pub name: String,
-    /// Arguments supplied by the model, shared with receipts and validated by the tool owner.
-    pub arguments: Arc<Value>,
+  /// Identity supplied by the adapter, never extracted from model arguments.
+  pub id: ToolCallId,
+  /// Normalized native tool item when the adapter has positively correlated it.
+  pub item_id: Option<crate::ItemId>,
+  /// Name of the advertised host tool.
+  pub name: String,
+  /// Arguments supplied by the model, shared with receipts and validated by the
+  /// tool owner.
+  pub arguments: Arc<Value>,
 }
 
 impl ToolCall {
-    /// Compare the model input after the transport has matched the call identity.
-    /// A later native item correlation does not change the requested operation.
-    pub fn same_input(&self, other: &Self) -> bool {
-        self.name == other.name && self.arguments == other.arguments
-    }
+  /// Compare the model input after the transport has matched the call identity.
+  /// A later native item correlation does not change the requested operation.
+  pub fn same_input(&self, other: &Self) -> bool {
+    self.name == other.name && self.arguments == other.arguments
+  }
 
-    /// Create a host call before the adapter correlates it with a native tool item.
-    pub fn new(
-        id: ToolCallId,
-        name: impl Into<String>,
-        arguments: impl Serialize,
-    ) -> serde_json::Result<Self> {
-        Ok(Self {
-            id,
-            item_id: None,
-            name: name.into(),
-            arguments: Arc::new(serde_json::to_value(arguments)?),
-        })
-    }
+  /// Create a host call before the adapter correlates it with a native tool
+  /// item.
+  pub fn new(
+    id: ToolCallId,
+    name: impl Into<String>,
+    arguments: impl Serialize,
+  ) -> serde_json::Result<Self> {
+    Ok(Self {
+      id,
+      item_id: None,
+      name: name.into(),
+      arguments: Arc::new(serde_json::to_value(arguments)?),
+    })
+  }
 }
 
 /// Classify a completed host tool call for the provider's native result.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ToolOutcome {
-    /// The tool did what was asked; its text is the answer, even when the answer is negative.
-    Succeeded,
-    /// The host refused or failed the request; its text is the reason the model reads.
-    Failed,
+  /// The tool did what was asked; its text is the answer, even when the answer
+  /// is negative.
+  Succeeded,
+  /// The host refused or failed the request; its text is the reason the model
+  /// reads.
+  Failed,
 }
 
 /// Carry a host tool's model-visible text together with its outcome.
 ///
-/// Adapters report `Failed` through the native failure field (Claude `isError`, Codex
-/// `success: false`, Copilot `resultType: "failure"`), so the provider and the timeline show a
-/// failed call with its reason instead of a success whose text happens to describe an error.
+/// Adapters report `Failed` through the native failure field (Claude `isError`,
+/// Codex `success: false`, Copilot `resultType: "failure"`), so the provider
+/// and the timeline show a failed call with its reason instead of a success
+/// whose text happens to describe an error.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ToolReply {
-    /// Text returned to the model.
-    pub text: String,
-    /// Whether the call succeeded or was refused.
-    pub outcome: ToolOutcome,
+  /// Text returned to the model.
+  pub text: String,
+  /// Whether the call succeeded or was refused.
+  pub outcome: ToolOutcome,
 }
 
 impl ToolReply {
-    /// Build a successful reply.
-    pub fn succeeded(text: impl Into<String>) -> Self {
-        Self {
-            text: text.into(),
-            outcome: ToolOutcome::Succeeded,
-        }
+  /// Build a successful reply.
+  pub fn succeeded(text: impl Into<String>) -> Self {
+    Self {
+      text: text.into(),
+      outcome: ToolOutcome::Succeeded,
     }
+  }
 
-    /// Build a refused or failed reply whose text states the reason.
-    pub fn failed(text: impl Into<String>) -> Self {
-        Self {
-            text: text.into(),
-            outcome: ToolOutcome::Failed,
-        }
+  /// Build a refused or failed reply whose text states the reason.
+  pub fn failed(text: impl Into<String>) -> Self {
+    Self {
+      text: text.into(),
+      outcome: ToolOutcome::Failed,
     }
+  }
 
-    /// Get whether the host refused or failed the call.
-    pub fn is_failure(&self) -> bool {
-        self.outcome == ToolOutcome::Failed
-    }
+  /// Get whether the host refused or failed the call.
+  pub fn is_failure(&self) -> bool {
+    self.outcome == ToolOutcome::Failed
+  }
 }
 
-/// Execute host tools while their authority and mutable state remain with the host.
+/// Execute host tools while their authority and mutable state remain with the
+/// host.
 #[async_trait]
 pub trait ProviderTools: Send + Sync {
-    /// Admit and execute a model call, returning its text and whether the host refused it.
-    ///
-    /// An `Err` is a transport or authority failure without model-visible text.
-    async fn call(
-        &self,
-        scope: &crate::InvocationScope,
-        call: ToolCall,
-    ) -> Result<ToolReply, ProviderError>;
+  /// Admit and execute a model call, returning its text and whether the host
+  /// refused it.
+  ///
+  /// An `Err` is a transport or authority failure without model-visible text.
+  async fn call(
+    &self,
+    scope: &crate::InvocationScope,
+    call: ToolCall,
+  ) -> Result<ToolReply, ProviderError>;
 
-    /// Admit a call received through the host's HTTP MCP endpoint.
-    ///
-    /// The endpoint has no native permission receipt, so the host can enforce policy at this
-    /// boundary. Implementations without a distinct HTTP transport reuse the normal call path.
-    async fn call_http_reply(
-        &self,
-        scope: &crate::InvocationScope,
-        call: ToolCall,
-    ) -> Result<ToolReply, ProviderError> {
-        self.call(scope, call).await
-    }
+  /// Admit a call received through the host's HTTP MCP endpoint.
+  ///
+  /// The endpoint has no native permission receipt, so the host can enforce
+  /// policy at this boundary. Implementations without a distinct HTTP transport
+  /// reuse the normal call path.
+  async fn call_http_reply(
+    &self,
+    scope: &crate::InvocationScope,
+    call: ToolCall,
+  ) -> Result<ToolReply, ProviderError> {
+    self.call(scope, call).await
+  }
 
-    /// Execute for an independently registered native child using its original parent authority.
-    /// Hosts must explicitly support this boundary; root execution is never a fallback.
-    async fn call_child_tool(
-        &self,
-        _parent: &crate::InvocationScope,
-        _child: &crate::TurnAddress,
-        _call: ToolCall,
-    ) -> Result<ToolReply, ProviderError> {
-        Err(crate::ProviderOperationError::new(
-            crate::ProviderOperation::TurnStart,
-            crate::ProviderErrorKind::Authorization,
-        )
-        .into())
-    }
+  /// Execute for an independently registered native child using its original
+  /// parent authority. Hosts must explicitly support this boundary; root
+  /// execution is never a fallback.
+  async fn call_child_tool(
+    &self,
+    _parent: &crate::InvocationScope,
+    _child: &crate::TurnAddress,
+    _call: ToolCall,
+  ) -> Result<ToolReply, ProviderError> {
+    Err(
+      crate::ProviderOperationError::new(
+        crate::ProviderOperation::TurnStart,
+        crate::ProviderErrorKind::Authorization,
+      )
+      .into(),
+    )
+  }
 
-    /// Explain to the model why a tool registered for the thread is unavailable in this
-    /// invocation. Adapters with a fixed tool catalog return it when the model calls such a tool.
-    fn unavailable_reason(&self, name: &str) -> String {
-        format!("`{name}` is not available in this turn.")
-    }
+  /// Explain to the model why a tool registered for the thread is unavailable
+  /// in this invocation. Adapters with a fixed tool catalog return it when the
+  /// model calls such a tool.
+  fn unavailable_reason(&self, name: &str) -> String {
+    format!("`{name}` is not available in this turn.")
+  }
 }

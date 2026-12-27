@@ -1,6 +1,6 @@
 use crate::comparison::{
-    ComparisonError,
-    state::{ComparisonContext, ComparisonState},
+  ComparisonError,
+  state::{ComparisonContext, ComparisonState},
 };
 
 pub(crate) mod literal;
@@ -11,11 +11,11 @@ pub(crate) mod passes;
 pub(crate) mod rules;
 
 pub(crate) fn run(
-    context: &ComparisonContext<'_>,
-    state: &mut ComparisonState,
+  context: &ComparisonContext<'_>,
+  state: &mut ComparisonState,
 ) -> Result<(), ComparisonError> {
-    passes::tokenize(context, state)?;
-    passes::align(context, state)?;
-    passes::refine(context, state)?;
-    operands::retain(context, state)
+  passes::tokenize(context, state)?;
+  passes::align(context, state)?;
+  passes::refine(context, state)?;
+  operands::retain(context, state)
 }

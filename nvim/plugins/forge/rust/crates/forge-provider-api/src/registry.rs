@@ -4,9 +4,11 @@ mod catalog;
 mod lease;
 mod source;
 
-pub use catalog::{CatalogError, ProviderCatalog, ProviderResolutionError};
-pub use lease::instances::{ProviderInstanceRegistry, SessionRuntimeKey};
-pub use lease::{
+pub use {
+  catalog::{CatalogError, ProviderCatalog, ProviderResolutionError},
+  lease::{
     InstanceLossReporter, InstanceProcesses, ProviderLease, ProviderSession, RegisteredProvider,
+    instances::{ProviderInstanceRegistry, SessionRuntimeKey},
+  },
+  source::{ProviderPurpose, ProviderSource},
 };
-pub use source::{ProviderPurpose, ProviderSource};

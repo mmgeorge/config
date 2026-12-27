@@ -1,4 +1,5 @@
-//! Binding execution, resource ownership and normalization shared by native adapters.
+//! Binding execution, resource ownership and normalization shared by native
+//! adapters.
 
 pub mod agent;
 pub mod dedicated;

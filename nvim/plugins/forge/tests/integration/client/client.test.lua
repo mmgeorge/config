@@ -33,24 +33,6 @@ T["a nested editor event loop cannot acknowledge a frame twice"] = function()
   eq({ bytes, frames }, { 9, 2 })
 end
 
-T["explicit pruning reports the result from a separate process"] = function()
-  local client = require("forge.client")
-  local notices = notify.capture()
-  local executable = "forge-prune-fixture"
-  stub(require("forge.builder"), "binary_path", function() return executable end)
-  stub(vim.fn, "executable", function(path) return path == executable and 1 or 0 end)
-  stub(vim, "system", function(command, _, complete)
-    eq(command, {
-      executable, "prune", "--data-root", vim.fs.joinpath(vim.fn.stdpath("data"), "forge", "harness"),
-    })
-    complete({ code = 0, stdout = '{"removed_objects":2}', stderr = "" })
-    return {}
-  end)
-  client.prune_history()
-  wait_until(function() return #notices > 0 end, "prune did not report a result")
-  eq(notices:messages(), { "History pruned. Removed 2 objects." })
-end
-
 ---@param on_request fun(request: { id: integer, method: string, params: table })
 local function mock_host(on_request)
   local client = require("forge.client")
@@ -98,6 +80,42 @@ local function mock_host(on_request)
     }
   end)
   return host
+end
+
+T["explicit pruning reports partial cleanup and leaves the host running"] = function()
+  local client = require("forge.client")
+  local maintenance = require("forge.views.harness.history_maintenance")
+  local notices, request = notify.capture(), nil
+  local host = mock_host(function(received) request = received end)
+  local started
+  client.host_start(function() started = true end)
+  wait_until(function() return started end, "host did not start")
+  local generation = client.host_get_generation()
+  maintenance.prune()
+  wait_until(function() return request end, "prune did not reach the host")
+  eq(request.method, "history.prune")
+  host.emit({ id = request.id, result = {
+    removed_versions = { 13 }, skipped_versions = { 14 }, removed_objects = vim.NIL, current_failure = vim.NIL,
+    version_failures = { { version = 15, message = "Access denied" } },
+  } })
+  wait_until(function() return #notices > 0 end, "prune did not report a result")
+  eq(notices:messages(), { "Removed history versions 13.\nCurrent history is in use. Object cleanup was deferred."
+    .. "\nHistory versions still in use: 14.\nCould not prune history v15. Access denied" })
+  eq({ host.launches, client.host_get_generation() }, { 1, generation })
+end
+
+T["pruning reports a current history error alongside reclaimed versions"] = function()
+  local maintenance = require("forge.views.harness.history_maintenance")
+  local notices, request = notify.capture(), nil
+  local host = mock_host(function(received) request = received end)
+  maintenance.prune()
+  wait_until(function() return request end, "prune did not reach the host")
+  host.emit({ id = request.id, result = {
+    removed_versions = { 13 }, skipped_versions = {}, removed_objects = vim.NIL,
+    version_failures = {}, current_failure = "History database is unreadable",
+  } })
+  wait_until(function() return #notices > 0 end, "prune did not report a result")
+  eq(notices:messages(), { "Removed history versions 13.\nCould not prune current history. History database is unreadable" })
 end
 
 T["session initialization reports plugin source locations"] = function()
@@ -341,32 +359,6 @@ T["multipart_reply_waits_for_its_end_marker_without_blocking_other_requests"] = 
   wait_until(function() return #replies >= 2 end, "completed transfer did not reach the callback")
   isolation.drain_scheduled_work()
   eq(replies, { { index = 2, result = { revision = 2 } }, { index = 1, result = body } })
-end
-
-T["partial history clearing retires only cleared views"] = function()
-  local client, session = require("forge.client"), require("forge.session")
-  require("forge.views.harness")
-  local navigation = require("forge.views.harness.session_navigation")
-  local executable = "garden-history-fixture"
-  local notices = notify.capture()
-  stub(require("forge.builder"), "binary_path", function() return executable end)
-  stub(vim.fn, "executable", function(path) return path == executable and 1 or 0 end)
-  local view = session.new_harness_state()
-  view.session = { id = "garden" }
-  session.harness_by_id.garden = view
-  stub(vim, "system", function(_, _, complete)
-    complete({ code = 1, stdout = vim.json.encode({
-      current_cleared = true, retained = { { path = "older", message = "still open" } },
-    }), stderr = "" })
-    return {}
-  end)
-  local failure
-  client.history_clear(function(error_message) failure = error_message end, navigation.history_clear)
-  wait_until(function() return failure ~= nil end, "partial history clear did not finish")
-  eq(failure, "older: still open")
-  eq(notices:messages(), { "History clear failed: older: still open" })
-  eq(session.harness_by_id.garden, nil)
-  eq(view.session, nil)
 end
 
 T["an unconfirmed command reports an unknown outcome under its original identity"] = function()

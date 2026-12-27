@@ -1,19 +1,19 @@
-use std::{
-    path::{Path, PathBuf},
-    time::Duration,
-};
-
-use serde::{Deserialize, Serialize};
-use tokio::io::AsyncReadExt;
 #[cfg(unix)]
 use tokio::net::UnixListener;
 #[cfg(windows)]
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
-use uuid::Uuid;
-
-use super::{
+use {
+  super::{
     AdapterContext, AdapterError, ProcessSpec, RunExit, TestItemId, TestSelection,
     events::{JsonLines, TestEvent, TestEventSink},
+  },
+  serde::{Deserialize, Serialize},
+  std::{
+    path::{Path, PathBuf},
+    time::Duration,
+  },
+  tokio::io::AsyncReadExt,
+  uuid::Uuid,
 };
 
 const REPORTER: &str = include_str!("vitest.mjs");
@@ -21,183 +21,185 @@ const REPORTER: &str = include_str!("vitest.mjs");
 #[derive(Serialize)]
 #[serde(tag = "type", content = "values", rename_all = "snake_case")]
 enum VitestScope<'a> {
-    Files(&'a [PathBuf]),
-    Filters(&'a [String]),
-    Cases(&'a [TestItemId]),
+  Files(&'a [PathBuf]),
+  Filters(&'a [String]),
+  Cases(&'a [TestItemId]),
 }
 
-/// Run a pnpm package's installed Vitest and receive its reporter events over local IPC.
+/// Run a pnpm package's installed Vitest and receive its reporter events over
+/// local IPC.
 pub struct VitestAdapter;
 
 impl VitestAdapter {
-    /// Run one selection in the configured package. Resolve all files, case IDs or
-    /// literal full-name substrings before executing any tests.
-    pub async fn run_scoped(
-        &self,
-        context: &AdapterContext<'_>,
-        files: &[PathBuf],
-        filters: &[String],
-        selection: &TestSelection,
-        events: &mut TestEventSink,
-    ) -> Result<RunExit, AdapterError> {
-        let scope = match (files, filters, selection.ids.as_slice()) {
-            ([], [], []) => None,
-            (_, [], []) => Some(VitestScope::Files(files)),
-            ([], _, []) => Some(VitestScope::Filters(filters)),
-            ([], [], ids) => Some(VitestScope::Cases(ids)),
-            _ => {
-                return Err(AdapterError::Selection(
-                    "select Vitest files, filters or case IDs separately".into(),
-                ));
-            }
-        };
-        // Keep the socket path short, independent of the session and worktree paths.
-        let directory = tempfile::Builder::new()
-            .prefix("fv")
-            .tempdir()
-            .map_err(AdapterError::Storage)?;
-        let reporter = directory.path().join("reporter.mjs");
-        tokio::fs::write(&reporter, REPORTER)
-            .await
-            .map_err(AdapterError::Storage)?;
-        let token = Uuid::new_v4();
-        let (endpoint, listener) = endpoint_bind(directory.path())?;
-        let env = vec![
-            ("FORGE_VITEST_ENDPOINT".into(), endpoint),
-            ("FORGE_VITEST_TOKEN".into(), token.to_string()),
-            (
-                "FORGE_VITEST_WORKSPACE".into(),
-                path_argument(context.workspace)?,
-            ),
-            ("VITEST_HEADLESS".into(), "1".into()),
-        ];
-        let args = if let Some(scope) = scope {
-            let script = directory.path().join("cases.mjs");
-            tokio::fs::write(&script, include_str!("vitest_cases.mjs"))
-                .await
-                .map_err(AdapterError::Storage)?;
-            let encoded = serde_json::to_vec(&scope)
-                .map_err(|error| AdapterError::source("encode Vitest selection", error))?;
-            tokio::fs::write(directory.path().join("selection.json"), encoded)
-                .await
-                .map_err(AdapterError::Storage)?;
-            vec!["exec".into(), "node".into(), path_argument(&script)?]
-        } else {
-            vec![
-                "exec".into(),
-                "vitest".into(),
-                "run".into(),
-                "--browser.headless".into(),
-                "--passWithNoTests=false".into(),
-                "--includeTaskLocation".into(),
-                "--reporter=default".into(),
-                format!("--reporter={}", cli_path(&reporter)?),
-            ]
-        };
+  /// Run one selection in the configured package. Resolve all files, case IDs
+  /// or literal full-name substrings before executing any tests.
+  pub async fn run_scoped(
+    &self,
+    context: &AdapterContext<'_>,
+    files: &[PathBuf],
+    filters: &[String],
+    selection: &TestSelection,
+    events: &mut TestEventSink,
+  ) -> Result<RunExit, AdapterError> {
+    let scope = match (files, filters, selection.ids.as_slice()) {
+      ([], [], []) => None,
+      (_, [], []) => Some(VitestScope::Files(files)),
+      ([], _, []) => Some(VitestScope::Filters(filters)),
+      ([], [], ids) => Some(VitestScope::Cases(ids)),
+      _ => {
+        return Err(AdapterError::Selection(
+          "select Vitest files, filters or case IDs separately".into(),
+        ));
+      },
+    };
+    // Keep the socket path short, independent of the session and worktree
+    // paths.
+    let directory = tempfile::Builder::new()
+      .prefix("fv")
+      .tempdir()
+      .map_err(AdapterError::Storage)?;
+    let reporter = directory.path().join("reporter.mjs");
+    tokio::fs::write(&reporter, REPORTER)
+      .await
+      .map_err(AdapterError::Storage)?;
+    let token = Uuid::new_v4();
+    let (endpoint, listener) = endpoint_bind(directory.path())?;
+    let env = vec![
+      ("FORGE_VITEST_ENDPOINT".into(), endpoint),
+      ("FORGE_VITEST_TOKEN".into(), token.to_string()),
+      ("FORGE_VITEST_WORKSPACE".into(), path_argument(context.workspace)?),
+      ("VITEST_HEADLESS".into(), "1".into()),
+    ];
+    let args = if let Some(scope) = scope {
+      let script = directory.path().join("cases.mjs");
+      tokio::fs::write(&script, include_str!("vitest_cases.mjs"))
+        .await
+        .map_err(AdapterError::Storage)?;
+      let encoded = serde_json::to_vec(&scope)
+        .map_err(|error| AdapterError::source("encode Vitest selection", error))?;
+      tokio::fs::write(directory.path().join("selection.json"), encoded)
+        .await
+        .map_err(AdapterError::Storage)?;
+      vec!["exec".into(), "node".into(), path_argument(&script)?]
+    }
+    else {
+      vec![
+        "exec".into(),
+        "vitest".into(),
+        "run".into(),
+        "--browser.headless".into(),
+        "--passWithNoTests=false".into(),
+        "--includeTaskLocation".into(),
+        "--reporter=default".into(),
+        format!("--reporter={}", cli_path(&reporter)?),
+      ]
+    };
 
-        // Drain regular logs and events concurrently so neither channel can stall the child.
-        let mut process = context
-            .processes
-            .spawn(ProcessSpec {
-                program: "pnpm",
-                args: &args,
-                directory: context.directory,
-                env: &env,
-                stdin: None,
-                log_stdout: true,
-            })
-            .await?;
-        let stream = events_read(listener, context, token, events);
-        tokio::pin!(stream);
-        tokio::select! {
-            biased;
-            result = &mut stream => {
-                if result.is_err() { process.cancel(); }
-                let exited = process.wait().await;
-                match (result, exited) {
-                    (Err(error), Err(cleanup)) => Err(error.with_secondary(cleanup)),
-                    (Err(error), Ok(_)) => Err(error),
-                    (Ok(()), result) => result,
-                }
-            }
-            exited = process.collect() => {
-                let exited = exited?;
-                // A failed launch may never connect. A finished CLI cannot supply new events,
-                // but the socket may still have buffered records to drain.
-                match tokio::time::timeout(Duration::from_secs(1), &mut stream).await {
-                    Ok(Ok(())) => {}
-                    Ok(Err(_)) | Err(_) if !exited.exit.success => {
-                        return Err(AdapterError::Command {
-                            command: forge_checks::adapter::VITEST_COMMAND.into(),
-                            code: exited.exit.code,
-                            stderr: exited.stderr(),
-                        });
-                    }
-                    Ok(Err(error)) => return Err(error),
-                    Err(_) => return Err(AdapterError::Protocol(
-                        "Vitest exited without delivering a complete reporter stream".into(),
-                    )),
-                }
-                Ok(exited.exit)
+    // Drain regular logs and events concurrently so neither channel can stall
+    // the child.
+    let mut process = context
+      .processes
+      .spawn(ProcessSpec {
+        program: "pnpm",
+        args: &args,
+        directory: context.directory,
+        env: &env,
+        stdin: None,
+        log_stdout: true,
+      })
+      .await?;
+    let stream = events_read(listener, context, token, events);
+    tokio::pin!(stream);
+    tokio::select! {
+        biased;
+        result = &mut stream => {
+            if result.is_err() { process.cancel(); }
+            let exited = process.wait().await;
+            match (result, exited) {
+                (Err(error), Err(cleanup)) => Err(error.with_secondary(cleanup)),
+                (Err(error), Ok(_)) => Err(error),
+                (Ok(()), result) => result,
             }
         }
+        exited = process.collect() => {
+            let exited = exited?;
+            // A failed launch may never connect. A finished CLI cannot supply new events,
+            // but the socket may still have buffered records to drain.
+            match tokio::time::timeout(Duration::from_secs(1), &mut stream).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) | Err(_) if !exited.exit.success => {
+                    return Err(AdapterError::Command {
+                        command: forge_checks::adapter::VITEST_COMMAND.into(),
+                        code: exited.exit.code,
+                        stderr: exited.stderr(),
+                    });
+                }
+                Ok(Err(error)) => return Err(error),
+                Err(_) => return Err(AdapterError::Protocol(
+                    "Vitest exited without delivering a complete reporter stream".into(),
+                )),
+            }
+            Ok(exited.exit)
+        }
     }
+  }
 }
 
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum ReporterRecord {
-    Hello { token: Uuid },
-    Event(TestEvent),
+  Hello { token: Uuid },
+  Event(TestEvent),
 }
 
-/// Read a single authenticated reporter stream, preserving partial records until EOF.
+/// Read a single authenticated reporter stream, preserving partial records
+/// until EOF.
 async fn events_read(
-    listener: Listener,
-    context: &AdapterContext<'_>,
-    expected: Uuid,
-    events: &mut TestEventSink,
+  listener: Listener,
+  context: &AdapterContext<'_>,
+  expected: Uuid,
+  events: &mut TestEventSink,
 ) -> Result<(), AdapterError> {
-    #[cfg(unix)]
-    let (mut stream, _) = listener.accept().await.map_err(AdapterError::Process)?;
-    #[cfg(windows)]
-    let mut stream = {
-        listener.connect().await.map_err(AdapterError::Process)?;
-        listener
-    };
-    let mut decoder = JsonLines::new();
-    let mut connected = false;
-    let mut bytes = [0; 8192];
-    loop {
-        let count = stream
-            .read(&mut bytes)
-            .await
-            .map_err(AdapterError::Process)?;
-        if count == 0 {
-            break;
-        }
-        decoder.push(&bytes[..count], |record| match record {
-            ReporterRecord::Hello { token } if !connected && token == expected => {
-                connected = true;
-                Ok(())
-            }
-            ReporterRecord::Event(event) if connected => {
-                events.accept(event)?;
-                context.processes.watchdog().update();
-                Ok(())
-            }
-            ReporterRecord::Hello { .. } | ReporterRecord::Event(_) => Err(AdapterError::Protocol(
-                "invalid Vitest reporter handshake".into(),
-            )),
-        })?;
+  #[cfg(unix)]
+  let (mut stream, _) = listener.accept().await.map_err(AdapterError::Process)?;
+  #[cfg(windows)]
+  let mut stream = {
+    listener.connect().await.map_err(AdapterError::Process)?;
+    listener
+  };
+  let mut decoder = JsonLines::new();
+  let mut connected = false;
+  let mut bytes = [0; 8192];
+  loop {
+    let count = stream
+      .read(&mut bytes)
+      .await
+      .map_err(AdapterError::Process)?;
+    if count == 0 {
+      break;
     }
-    decoder.finish()?;
-    if !connected {
-        return Err(AdapterError::Protocol(
-            "Vitest reporter disconnected before its handshake".into(),
-        ));
-    }
-    Ok(())
+    decoder.push(&bytes[..count], |record| match record {
+      ReporterRecord::Hello { token } if !connected && token == expected => {
+        connected = true;
+        Ok(())
+      },
+      ReporterRecord::Event(event) if connected => {
+        events.accept(event)?;
+        context.processes.watchdog().update();
+        Ok(())
+      },
+      ReporterRecord::Hello { .. } | ReporterRecord::Event(_) => {
+        Err(AdapterError::Protocol("invalid Vitest reporter handshake".into()))
+      },
+    })?;
+  }
+  decoder.finish()?;
+  if !connected {
+    return Err(AdapterError::Protocol(
+      "Vitest reporter disconnected before its handshake".into(),
+    ));
+  }
+  Ok(())
 }
 
 #[cfg(unix)]
@@ -205,147 +207,152 @@ type Listener = UnixListener;
 #[cfg(windows)]
 type Listener = NamedPipeServer;
 
-/// Reserve a local endpoint before starting pnpm so the reporter can connect immediately.
+/// Reserve a local endpoint before starting pnpm so the reporter can connect
+/// immediately.
 #[cfg(unix)]
 fn endpoint_bind(directory: &Path) -> Result<(String, Listener), AdapterError> {
-    let path = directory.join("events.sock");
-    let address = path_argument(&path)?;
-    let listener = UnixListener::bind(&path).map_err(AdapterError::Process)?;
-    Ok((address, listener))
+  let path = directory.join("events.sock");
+  let address = path_argument(&path)?;
+  let listener = UnixListener::bind(&path).map_err(AdapterError::Process)?;
+  Ok((address, listener))
 }
 
 /// Reserve a unique Windows named pipe and exclude remote clients.
 #[cfg(windows)]
 fn endpoint_bind(_directory: &Path) -> Result<(String, Listener), AdapterError> {
-    let address = format!(r"\\.\pipe\forge-vitest-{}", Uuid::new_v4());
-    let listener = ServerOptions::new()
-        .first_pipe_instance(true)
-        .reject_remote_clients(true)
-        .create(&address)
-        .map_err(AdapterError::Process)?;
-    Ok((address, listener))
+  let address = format!(r"\\.\pipe\forge-vitest-{}", Uuid::new_v4());
+  let listener = ServerOptions::new()
+    .first_pipe_instance(true)
+    .reject_remote_clients(true)
+    .create(&address)
+    .map_err(AdapterError::Process)?;
+  Ok((address, listener))
 }
 
 /// Reject paths that cannot be represented losslessly in the launch arguments.
 fn path_argument(path: &Path) -> Result<String, AdapterError> {
-    path.to_str()
-        .map(str::to_owned)
-        .ok_or_else(|| AdapterError::Selection(format!("non-UTF-8 Vitest path: {path:?}")))
+  path
+    .to_str()
+    .map(str::to_owned)
+    .ok_or_else(|| AdapterError::Selection(format!("non-UTF-8 Vitest path: {path:?}")))
 }
 
 /// Format a path for Vite's slash-separated module IDs.
 fn cli_path(path: &Path) -> Result<String, AdapterError> {
-    let path = path_argument(path)?;
-    #[cfg(windows)]
-    let path = path.replace('\\', "/");
-    Ok(path)
+  let path = path_argument(path)?;
+  #[cfg(windows)]
+  let path = path.replace('\\', "/");
+  Ok(path)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::AdapterProcesses;
-    use tokio::{
-        io::{AsyncWrite, AsyncWriteExt},
-        sync::watch,
-        time::Instant,
+  use {
+    super::*,
+    crate::AdapterProcesses,
+    tokio::{
+      io::{AsyncWrite, AsyncWriteExt},
+      sync::watch,
+      time::Instant,
+    },
+  };
+
+  #[test]
+  fn exact_cases_preserve_distinct_tasks_and_reject_module_ids()
+  -> Result<(), Box<dyn std::error::Error>> {
+    let selection = forge_checks::adapter::vitest_cases(&[
+      "case:2_0".into(),
+      "case:1_0".into(),
+      "case:2_0".into(),
+    ])?;
+    assert_eq!(
+      selection
+        .ids
+        .iter()
+        .map(|id| id.as_str())
+        .collect::<Vec<_>>(),
+      ["case:1_0", "case:2_0"]
+    );
+    assert!(forge_checks::adapter::vitest_cases(&["module:1".into()]).is_err());
+    assert!(forge_checks::adapter::vitest_cases(&[]).is_err());
+    Ok(())
+  }
+
+  /// Observe progress before EOF and isolate two simultaneous reporter streams.
+  #[tokio::test]
+  async fn vitest_streams_cases_before_exit_and_isolates_runs()
+  -> Result<(), Box<dyn std::error::Error>> {
+    tokio::time::timeout(Duration::from_secs(3), async {
+      tokio::try_join!(reporter_run("first"), reporter_run("second"))?;
+      Ok::<_, Box<dyn std::error::Error>>(())
+    })
+    .await??;
+    Ok(())
+  }
+
+  /// Exercise the IPC reader against a peer that waits for live progress before
+  /// finishing.
+  async fn reporter_run(id: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempfile::Builder::new().prefix("fv").tempdir()?;
+    let (endpoint, listener) = endpoint_bind(directory.path())?;
+    let token = Uuid::new_v4();
+    let (_cancel, stopped) = watch::channel(false);
+    let processes = AdapterProcesses::new(stopped, Instant::now() + Duration::from_secs(3));
+    let context = AdapterContext {
+      workspace: directory.path(),
+      directory: directory.path(),
+      processes: &processes,
+      scratch: directory.path(),
     };
-
-    #[test]
-    fn exact_cases_preserve_distinct_tasks_and_reject_module_ids()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let selection = forge_checks::adapter::vitest_cases(&[
-            "case:2_0".into(),
-            "case:1_0".into(),
-            "case:2_0".into(),
-        ])?;
-        assert_eq!(
-            selection
-                .ids
-                .iter()
-                .map(|id| id.as_str())
-                .collect::<Vec<_>>(),
-            ["case:1_0", "case:2_0"]
-        );
-        assert!(forge_checks::adapter::vitest_cases(&["module:1".into()]).is_err());
-        assert!(forge_checks::adapter::vitest_cases(&[]).is_err());
-        Ok(())
-    }
-
-    /// Observe progress before EOF and isolate two simultaneous reporter streams.
-    #[tokio::test]
-    async fn vitest_streams_cases_before_exit_and_isolates_runs()
-    -> Result<(), Box<dyn std::error::Error>> {
-        tokio::time::timeout(Duration::from_secs(3), async {
-            tokio::try_join!(reporter_run("first"), reporter_run("second"))?;
-            Ok::<_, Box<dyn std::error::Error>>(())
-        })
-        .await??;
-        Ok(())
-    }
-
-    /// Exercise the IPC reader against a peer that waits for live progress before finishing.
-    async fn reporter_run(id: &str) -> Result<(), Box<dyn std::error::Error>> {
-        let directory = tempfile::Builder::new().prefix("fv").tempdir()?;
-        let (endpoint, listener) = endpoint_bind(directory.path())?;
-        let token = Uuid::new_v4();
-        let (_cancel, stopped) = watch::channel(false);
-        let processes = AdapterProcesses::new(stopped, Instant::now() + Duration::from_secs(3));
-        let context = AdapterContext {
-            workspace: directory.path(),
-            directory: directory.path(),
-            processes: &processes,
-            scratch: directory.path(),
-        };
-        let mut events = TestEventSink::new(TestSelection::default());
-        let mut progress = events.progress_subscribe();
-        let report = async {
-            let mut socket = reporter_connect(&endpoint).await?;
-            let first = format!(
-                "{{\"token\":\"{token}\"}}\n\
+    let mut events = TestEventSink::new(TestSelection::default());
+    let mut progress = events.progress_subscribe();
+    let report = async {
+      let mut socket = reporter_connect(&endpoint).await?;
+      let first = format!(
+        "{{\"token\":\"{token}\"}}\n\
                  {{\"event\":\"collected\",\"items\":[{{\"id\":\"{id}\",\"case\":true,\"label\":\"case\"}}]}}\n\
                  {{\"event\":\"started\",\"id\":\"{id}\"}}\n"
-            );
-            socket.write_all(first.as_bytes()).await?;
-            progress
-                .wait_for(|progress| !progress.running.is_empty())
-                .await?;
-            let snapshot = progress.borrow_and_update();
-            assert_eq!(snapshot.running[0].as_str(), id);
-            assert_eq!(snapshot.total, None);
-            drop(snapshot);
+      );
+      socket.write_all(first.as_bytes()).await?;
+      progress
+        .wait_for(|progress| !progress.running.is_empty())
+        .await?;
+      let snapshot = progress.borrow_and_update();
+      assert_eq!(snapshot.running[0].as_str(), id);
+      assert_eq!(snapshot.total, None);
+      drop(snapshot);
 
-            let final_records = format!(
-                "{{\"event\":\"finished\",\"id\":\"{id}\",\"status\":\"passed\",\"duration_ms\":42}}\n\
+      let final_records = format!(
+        "{{\"event\":\"finished\",\"id\":\"{id}\",\"status\":\"passed\",\"duration_ms\":42}}\n\
                  {{\"event\":\"collection_finished\"}}\n\
                  {{\"event\":\"complete\"}}\n"
-            );
-            socket.write_all(final_records.as_bytes()).await?;
-            Ok::<_, Box<dyn std::error::Error>>(())
-        };
-        let read = async {
-            events_read(listener, &context, token, &mut events).await?;
-            Ok::<_, Box<dyn std::error::Error>>(())
-        };
-        tokio::try_join!(read, report)?;
-        assert_eq!(events.progress().total, Some(1));
-        let report = events.finish(
-            Some(RunExit {
-                success: true,
-                code: Some(0),
-            }),
-            false,
-        );
-        assert_eq!(report.state(), forge_checks::CheckState::Passed);
-        assert_eq!(report.cases[0].duration_ms, Some(42));
-        Ok(())
-    }
+      );
+      socket.write_all(final_records.as_bytes()).await?;
+      Ok::<_, Box<dyn std::error::Error>>(())
+    };
+    let read = async {
+      events_read(listener, &context, token, &mut events).await?;
+      Ok::<_, Box<dyn std::error::Error>>(())
+    };
+    tokio::try_join!(read, report)?;
+    assert_eq!(events.progress().total, Some(1));
+    let report = events.finish(
+      Some(RunExit {
+        success: true,
+        code: Some(0),
+      }),
+      false,
+    );
+    assert_eq!(report.state(), forge_checks::CheckState::Passed);
+    assert_eq!(report.cases[0].duration_ms, Some(42));
+    Ok(())
+  }
 
-    /// Connect a fixture peer to the same endpoint passed to a real reporter.
-    async fn reporter_connect(endpoint: &str) -> std::io::Result<impl AsyncWrite + Unpin> {
-        #[cfg(unix)]
-        return tokio::net::UnixStream::connect(endpoint).await;
-        #[cfg(windows)]
-        return tokio::net::windows::named_pipe::ClientOptions::new().open(endpoint);
-    }
+  /// Connect a fixture peer to the same endpoint passed to a real reporter.
+  async fn reporter_connect(endpoint: &str) -> std::io::Result<impl AsyncWrite + Unpin> {
+    #[cfg(unix)]
+    return tokio::net::UnixStream::connect(endpoint).await;
+    #[cfg(windows)]
+    return tokio::net::windows::named_pipe::ClientOptions::new().open(endpoint);
+  }
 }

@@ -1,139 +1,142 @@
 use serde::{Deserialize, Serialize};
 
-/// Disposable-state contract shared by databases, journals, plans, and captured files.
+/// Disposable-state contract shared by databases, journals, plans, and captured
+/// files.
 pub const VERSION: u32 = 119;
 
 /// Host retry schedule for one admitted provider request.
 #[derive(Clone, Debug, serde::Deserialize, Eq, PartialEq, serde::Serialize)]
 pub struct ProviderRetry {
-    /// One-based retry number, excluding the initial attempt.
-    pub attempt: usize,
-    /// Maximum retries for this request.
-    pub max_attempts: usize,
-    /// Deadline for the delay, absent once the retry is running.
-    pub retry_at_ms: Option<i64>,
+  /// One-based retry number, excluding the initial attempt.
+  pub attempt: usize,
+  /// Maximum retries for this request.
+  pub max_attempts: usize,
+  /// Deadline for the delay, absent once the retry is running.
+  pub retry_at_ms: Option<i64>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExchangeOutcome {
-    Complete,
-    Failed,
-    Cancelled,
-    Interrupted,
-    Unknown,
+  Complete,
+  Failed,
+  Cancelled,
+  Interrupted,
+  Unknown,
 }
 
 impl ExchangeOutcome {
-    pub fn state(self) -> ExchangeState {
-        match self {
-            Self::Complete => ExchangeState::Complete,
-            Self::Failed => ExchangeState::Failed,
-            Self::Cancelled => ExchangeState::Cancelled,
-            Self::Interrupted => ExchangeState::Interrupted,
-            Self::Unknown => ExchangeState::Unknown,
-        }
+  pub fn state(self) -> ExchangeState {
+    match self {
+      Self::Complete => ExchangeState::Complete,
+      Self::Failed => ExchangeState::Failed,
+      Self::Cancelled => ExchangeState::Cancelled,
+      Self::Interrupted => ExchangeState::Interrupted,
+      Self::Unknown => ExchangeState::Unknown,
     }
+  }
 }
 
 impl TryFrom<ExchangeState> for ExchangeOutcome {
-    type Error = crate::ExchangeError;
+  type Error = crate::ExchangeError;
 
-    fn try_from(state: ExchangeState) -> Result<Self, Self::Error> {
-        match state {
-            ExchangeState::Complete => Ok(Self::Complete),
-            ExchangeState::Failed => Ok(Self::Failed),
-            ExchangeState::Cancelled => Ok(Self::Cancelled),
-            ExchangeState::Interrupted => Ok(Self::Interrupted),
-            ExchangeState::Unknown => Ok(Self::Unknown),
-            _ => crate::error::bail!("exchange state has no terminal outcome"),
-        }
+  fn try_from(state: ExchangeState) -> Result<Self, Self::Error> {
+    match state {
+      ExchangeState::Complete => Ok(Self::Complete),
+      ExchangeState::Failed => Ok(Self::Failed),
+      ExchangeState::Cancelled => Ok(Self::Cancelled),
+      ExchangeState::Interrupted => Ok(Self::Interrupted),
+      ExchangeState::Unknown => Ok(Self::Unknown),
+      _ => crate::error::bail!("exchange state has no terminal outcome"),
     }
+  }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 /// Resolves work and waits independently from the elapsed-time clock.
 pub enum ExchangeActivity {
-    /// The open exchange owns provider or Harness processing.
-    Active,
-    /// Permission admission waits for a user decision.
-    AwaitingApproval,
-    /// A question waits without an active clarification execution.
-    AwaitingInput,
-    /// An interrupted provider execution awaits explicit resumption.
-    Paused,
-    /// Provider context compaction owns the live status.
-    Compacting {
-        /// Provider receipt time that starts the current compaction interval.
-        started_at_ms: i64,
-    },
-    /// The exchange has no active execution ownership.
-    Settled,
+  /// The open exchange owns provider or Harness processing.
+  Active,
+  /// Permission admission waits for a user decision.
+  AwaitingApproval,
+  /// A question waits without an active clarification execution.
+  AwaitingInput,
+  /// An interrupted provider execution awaits explicit resumption.
+  Paused,
+  /// Provider context compaction owns the live status.
+  Compacting {
+    /// Provider receipt time that starts the current compaction interval.
+    started_at_ms: i64,
+  },
+  /// The exchange has no active execution ownership.
+  Settled,
 }
 
 /// Track Stop cleanup after the session has acknowledged cancellation.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExchangeCollection {
-    /// Native work and callbacks are still active.
-    Pending,
-    /// Native work ended. The session is saving the result.
-    Settling,
-    /// The response deadline expired while cleanup still owns its resources.
-    TimedOut,
+  /// Native work and callbacks are still active.
+  Pending,
+  /// Native work ended. The session is saving the result.
+  Settling,
+  /// The response deadline expired while cleanup still owns its resources.
+  TimedOut,
 }
 
 impl ExchangeCollection {
-    /// Name the one collection state a reader is told about, a cleanup past its deadline.
-    ///
-    /// A collection still in progress has no label of its own. Ending a turn takes the
-    /// provider some time, and the reader is not shown that interval: a cancelled exchange
-    /// reads as cancelled and a turn stopped to run again reads as running from the moment
-    /// the collection begins. A label such as `Stopping` once named the interval and renamed
-    /// the status row and the exchange heading under the reader on every interrupt.
-    pub fn overdue_label(self) -> Option<&'static str> {
-        match self {
-            Self::Pending | Self::Settling => None,
-            Self::TimedOut => Some("Cleanup timed out - provider state uncertain"),
-        }
+  /// Name the one collection state a reader is told about, a cleanup past its
+  /// deadline.
+  ///
+  /// A collection still in progress has no label of its own. Ending a turn
+  /// takes the provider some time, and the reader is not shown that interval: a
+  /// cancelled exchange reads as cancelled and a turn stopped to run again
+  /// reads as running from the moment the collection begins. A label such as
+  /// `Stopping` once named the interval and renamed the status row and the
+  /// exchange heading under the reader on every interrupt.
+  pub fn overdue_label(self) -> Option<&'static str> {
+    match self {
+      Self::Pending | Self::Settling => None,
+      Self::TimedOut => Some("Cleanup timed out - provider state uncertain"),
     }
+  }
 }
 
 /// Represents whether an interaction can still receive provider turns.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExchangeState {
-    Queued,
-    Running,
-    Finalizing,
-    Complete,
-    Failed,
-    Cancelled,
-    Interrupted,
-    Unknown,
+  Queued,
+  Running,
+  Finalizing,
+  Complete,
+  Failed,
+  Cancelled,
+  Interrupted,
+  Unknown,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 /// Records rollback disposition independently from the final exchange outcome.
 pub enum HistoryDisposition {
-    #[default]
-    /// The exchange still belongs to the current workspace history.
-    Current,
-    /// The workspace was restored to the beginning of this exchange.
-    RolledBack,
-    /// A preceding rollback replaced this exchange's workspace history.
-    Superseded,
+  #[default]
+  /// The exchange still belongs to the current workspace history.
+  Current,
+  /// The workspace was restored to the beginning of this exchange.
+  RolledBack,
+  /// A preceding rollback replaced this exchange's workspace history.
+  Superseded,
 }
 
 /// Represents one review comment anchored to an interaction diff.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct ExchangeComment {
-    pub(crate) id: String,
-    pub(crate) exchange_id: String,
-    pub(crate) file_path: String,
-    pub(crate) old_line: Option<u32>,
-    pub(crate) new_line: Option<u32>,
-    pub(crate) body: String,
-    pub(crate) created_at_ms: i64,
+  pub(crate) id: String,
+  pub(crate) exchange_id: String,
+  pub(crate) file_path: String,
+  pub(crate) old_line: Option<u32>,
+  pub(crate) new_line: Option<u32>,
+  pub(crate) body: String,
+  pub(crate) created_at_ms: i64,
 }

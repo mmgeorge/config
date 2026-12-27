@@ -1,4 +1,5 @@
-//! Requests an editor sends to the service, paired with the reply fields the tests read.
+//! Requests an editor sends to the service, paired with the reply fields the
+//! tests read.
 pub mod history;
 pub mod input;
 pub mod plan;

@@ -1164,12 +1164,12 @@ T["flow titles fold independently and b browses the flow under the cursor"] = fu
     opened[#opened + 1] = table.concat(vim.fn.readfile(path), "\n")
     vim.fn.delete(path)
   end
-  vim.system = function(command, options, callback)
-    MiniTest.expect.equality(command[2], "render-plan-flow")
-    rendered[#rendered + 1] = { source = options.stdin, inline = command[3] == "--cell-width" }
-    callback({ code = 0, stdout = "\137PNG\r\n\26\n\0\0\0\13IHDR" .. string.char(0, 0, 0, 64, 0, 0, 0, 32) })
-    return {}
-  end
+  fixture.client:handle("plan.diagram.render", function(request)
+    local params = request.spec.params
+    rendered[#rendered + 1] = { source = params.source, inline = params.grid ~= nil }
+    local png = "\137PNG\r\n\26\n\0\0\0\13IHDR" .. string.char(0, 0, 0, 64, 0, 0, 0, 32)
+    request:reply({ png_base64 = vim.base64.encode(png) })
+  end)
 
   expect_first_heading("▸")
   MiniTest.expect.equality(buffer.find_row(review.buf, "First description."), nil)
@@ -1239,6 +1239,37 @@ T["flow titles fold independently and b browses the flow under the cursor"] = fu
   on("sequenceDiagram", "b")
   MiniTest.expect.equality(#opened, 5)
   assert(opened[5]:find("<title>First &amp; &lt;flow&gt;</title>", 1, true))
+end
+
+T["closing a diagram view cancels its outstanding render and ignores the result"] = function()
+  local stub = dofile("nvim/plugins/forge/tests/support/stub.lua")
+  local host = mock_client.new()
+  host:defer("plan.diagram.render")
+  host:defer("plan.diagram.cancel")
+  stub(require("forge.client"), "cancel_before_send", function() return "sent" end)
+  local opened = false
+  stub(require("forge.views.plan_review.flow_browser"), "open", function() opened = true end)
+  local view = require("forge.views.plan_review.diagrams").attach(vim.api.nvim_get_current_buf())
+  MiniTest.finally(function() pcall(view.close) end)
+  local heading = "plan:metadata:flows:0"
+  view.update({
+    { block = heading, text = "## Sort parcels" },
+    { block = "plan:metadata:flows:1", text = "```mermaid" },
+    { block = "plan:metadata:flows:2", text = "flowchart TD\nParcel --> Shelf" },
+    { block = "plan:metadata:flows:3", text = "```" },
+  }, { source_record_list = {} })
+  view.open(heading)
+  local pending = host:take("plan.diagram.render")
+  view.close()
+  local cancellation = host:take("plan.diagram.cancel")
+  MiniTest.expect.equality(cancellation.spec.params, { id = pending.spec.params.id })
+  cancellation:reply({})
+  local png = "\137PNG\r\n\26\n\0\0\0\13IHDR" .. string.char(0, 0, 0, 8, 0, 0, 0, 16)
+  pending:reply({ png_base64 = vim.base64.encode(png) })
+  local settled = false
+  vim.schedule(function() settled = true end)
+  wait_until(function() return settled end, "Diagram reply did not settle")
+  MiniTest.expect.equality(opened, false)
 end
 
 T["acceptance questions wait for the Harness tab"] = function()

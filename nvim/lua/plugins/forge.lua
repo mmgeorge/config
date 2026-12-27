@@ -1,10 +1,5 @@
 local config_root = vim.fn.fnamemodify(debug.getinfo(1, "S").source:sub(2), ":p:h:h:h")
 
----Clear history and retire views if the current store was cleared.
-local function clear_history()
-  require("forge.client").history_clear(nil, require("forge.views.harness.session_navigation").history_clear)
-end
-
 return {
   {
     "forge-local",
@@ -20,7 +15,7 @@ return {
     cmd = {
       "ForgeBranchDiff", "ForgeBranchDiffFile", "ForgeFileRevision", "ForgeDiffBeforeAfter",
       "ForgeWorktreeOpen",
-      "ForgeHarness", "ForgeHarnessNew", "ForgeHarnessLog", "ForgeConfig", "ForgeHistoryClear", "ForgePrune", "ForgePermissions", "ForgeStartupLog",
+      "ForgeHarness", "ForgeHarnessNew", "ForgeHarnessLog", "ForgeConfig", "ForgePrune", "ForgePermissions", "ForgeStartupLog",
       "ForgeInline", "ForgeAsk",
       "ForgeGitConfigCacheReset",
       "ForgeCache",
@@ -188,10 +183,9 @@ return {
       vim.api.nvim_create_user_command("ForgeConfig", function()
         require("forge.views.harness.session_actions").open_config()
       end, { desc = "Open the Harness configuration picker" })
-      vim.api.nvim_create_user_command("ForgeHistoryClear", clear_history, { desc = "Stop Forge and delete local Harness and prompt history" })
       vim.api.nvim_create_user_command("ForgePrune", function()
-        require("forge.client").prune_history()
-      end, { desc = "Reclaim unreachable local Harness history while Forge is idle" })
+        require("forge.views.harness.history_maintenance").prune()
+      end, { desc = "Reclaim unused Harness history" })
       vim.api.nvim_create_user_command("ForgeHarnessLog", function(command)
         local active = require("forge.session").harness.session
         if not active then

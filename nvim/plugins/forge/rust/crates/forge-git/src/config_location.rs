@@ -1,99 +1,103 @@
-use std::fs::File;
-use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
-
-use crate::error::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
+use {
+  crate::error::{Context, Result, ensure},
+  serde::{Deserialize, Serialize},
+  std::{
+    fs::File,
+    io::{Read, Write},
+    path::{Path, PathBuf},
+  },
+};
 
 const DISCOVERY_OVERRIDE: &[&str] = &[
-    "EXEPATH",
-    "GIT_EXEC_PATH",
-    "GIT_CONFIG_SYSTEM",
-    "GIT_CONFIG_NOSYSTEM",
-    "GIT_ATTR_NOSYSTEM",
+  "EXEPATH",
+  "GIT_EXEC_PATH",
+  "GIT_CONFIG_SYSTEM",
+  "GIT_CONFIG_NOSYSTEM",
+  "GIT_ATTR_NOSYSTEM",
 ];
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct ConfigLocation {
-    version: u32,
-    system_prefix: PathBuf,
+  version: u32,
+  system_prefix: PathBuf,
 }
 
-/// Seeds gix's process cache from a persisted Windows system prefix before repository reads.
+/// Seeds gix's process cache from a persisted Windows system prefix before
+/// repository reads.
 ///
-/// Cache misses discover and atomically store the prefix. Configuration contents are never cached.
-/// Explicit discovery overrides and non-Windows hosts bypass persistence. I/O errors leave gix's
-/// normal discovery available and must be reported by the caller without rejecting host startup.
+/// Cache misses discover and atomically store the prefix. Configuration
+/// contents are never cached. Explicit discovery overrides and non-Windows
+/// hosts bypass persistence. I/O errors leave gix's normal discovery available
+/// and must be reported by the caller without rejecting host startup.
 pub fn configure(cache_path: &Path) -> Result<&'static str> {
-    if !cfg!(windows) || has_discovery_override(|name| std::env::var_os(name).is_some()) {
-        return Ok("bypassed");
-    }
+  if !cfg!(windows) || has_discovery_override(|name| std::env::var_os(name).is_some()) {
+    return Ok("bypassed");
+  }
+  ensure!(cache_path.is_absolute(), "Git configuration cache path must be absolute");
+  let (prefix, cached) =
+    resolve(cache_path, || gix::path::env::system_prefix().map(Path::to_path_buf))?;
+  let Some(prefix) = prefix
+  else {
+    return Ok("unavailable");
+  };
+  if cached && let Err(prefix) = gix::path::env::set_system_prefix(prefix) {
     ensure!(
-        cache_path.is_absolute(),
-        "Git configuration cache path must be absolute"
+      gix::path::env::system_prefix() == Some(prefix.as_path()),
+      "Git system prefix was initialized before its persisted location was loaded"
     );
-    let (prefix, cached) = resolve(cache_path, || {
-        gix::path::env::system_prefix().map(Path::to_path_buf)
-    })?;
-    let Some(prefix) = prefix else {
-        return Ok("unavailable");
-    };
-    if cached && let Err(prefix) = gix::path::env::set_system_prefix(prefix) {
-        ensure!(
-            gix::path::env::system_prefix() == Some(prefix.as_path()),
-            "Git system prefix was initialized before its persisted location was loaded"
-        );
-    }
-    Ok(if cached { "hit" } else { "miss" })
+  }
+  Ok(if cached { "hit" } else { "miss" })
 }
 
 fn has_discovery_override(mut present: impl FnMut(&str) -> bool) -> bool {
-    DISCOVERY_OVERRIDE.iter().any(|name| present(name))
+  DISCOVERY_OVERRIDE.iter().any(|name| present(name))
 }
 
 fn resolve(
-    cache_path: &Path,
-    discover: impl FnOnce() -> Option<PathBuf>,
+  cache_path: &Path,
+  discover: impl FnOnce() -> Option<PathBuf>,
 ) -> Result<(Option<PathBuf>, bool)> {
-    match File::open(cache_path) {
-        Ok(mut file) => {
-            let mut bytes = Vec::new();
-            file.read_to_end(&mut bytes)
-                .context("read Git configuration location cache")?;
-            if let Ok(location) = serde_json::from_slice::<ConfigLocation>(&bytes)
-                && location.version == 1
-                && location.system_prefix.is_absolute()
-                && location.system_prefix.is_dir()
-            {
-                return Ok((Some(location.system_prefix), true));
-            }
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error).context("open Git configuration location cache"),
-    }
-    let Some(prefix) = discover() else {
-        return Ok((None, false));
-    };
-    ensure!(
-        prefix.is_absolute() && prefix.is_dir(),
-        "discovered Git system prefix is not an existing absolute directory"
-    );
-    let parent = cache_path
-        .parent()
-        .context("Git configuration cache has no parent")?;
-    std::fs::create_dir_all(parent).context("create Git configuration cache directory")?;
-    let encoded = serde_json::to_vec(&ConfigLocation {
-        version: 1,
-        system_prefix: prefix.clone(),
-    })?;
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)
-        .context("create Git configuration cache temporary file")?;
-    temporary
-        .write_all(&encoded)
-        .context("write Git configuration location cache")?;
-    temporary
-        .persist(cache_path)
-        .context("publish Git configuration location cache")?;
-    Ok((Some(prefix), false))
+  match File::open(cache_path) {
+    Ok(mut file) => {
+      let mut bytes = Vec::new();
+      file
+        .read_to_end(&mut bytes)
+        .context("read Git configuration location cache")?;
+      if let Ok(location) = serde_json::from_slice::<ConfigLocation>(&bytes)
+        && location.version == 1
+        && location.system_prefix.is_absolute()
+        && location.system_prefix.is_dir()
+      {
+        return Ok((Some(location.system_prefix), true));
+      }
+    },
+    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+    Err(error) => return Err(error).context("open Git configuration location cache"),
+  }
+  let Some(prefix) = discover()
+  else {
+    return Ok((None, false));
+  };
+  ensure!(
+    prefix.is_absolute() && prefix.is_dir(),
+    "discovered Git system prefix is not an existing absolute directory"
+  );
+  let parent = cache_path
+    .parent()
+    .context("Git configuration cache has no parent")?;
+  std::fs::create_dir_all(parent).context("create Git configuration cache directory")?;
+  let encoded = serde_json::to_vec(&ConfigLocation {
+    version: 1,
+    system_prefix: prefix.clone(),
+  })?;
+  let mut temporary = tempfile::NamedTempFile::new_in(parent)
+    .context("create Git configuration cache temporary file")?;
+  temporary
+    .write_all(&encoded)
+    .context("write Git configuration location cache")?;
+  temporary
+    .persist(cache_path)
+    .context("publish Git configuration location cache")?;
+  Ok((Some(prefix), false))
 }

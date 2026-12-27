@@ -406,29 +406,6 @@ function M.session_deleted(session_id)
   require("forge.views.harness.tabline").refresh()
 end
 
----Forget deleted session identities while retaining unsent composer text.
-function M.history_clear()
-  session.deactivate_session()
-  for _, state in pairs(session.harness_by_id) do
-    if state.pending_presentation then abandon_presentation(state.pending_presentation) end
-    detach_session(state)
-    state.session, state.input = nil, nil
-    state.queue = {}
-    require("forge.views.harness.prompt_history").clear(state)
-    state.host_error = "History cleared. Open ForgeHarness to start a new session."
-    local buffer = state.transcript_buf
-    if buffer and vim.api.nvim_buf_is_valid(buffer) then
-      vim.bo[buffer].modifiable = true
-      vim.api.nvim_buf_set_lines(buffer, 0, -1, false, { state.host_error })
-      vim.bo[buffer].modifiable = false
-    end
-  end
-  session.harness_by_id = {}
-  session_visits.forget()
-  require("forge.views.harness.tabline").refresh()
-  session.select_harness(session.new_harness_state())
-end
-
 ---@class ForgeHarnessSessionActivation
 ---@field state? ForgeHarnessViewState
 ---@field open_mode? "current"|"tab"

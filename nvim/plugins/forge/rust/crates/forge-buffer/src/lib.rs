@@ -29,21 +29,21 @@ pub const MAX_COUNTER: u64 = (1 << 53) - 1;
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "state", content = "diagnostic", rename_all = "snake_case")]
 pub enum BodyState {
-    Deferred,
-    Loading,
-    Partial,
-    Ready,
-    Unavailable(String),
-    Failed(String),
+  Deferred,
+  Loading,
+  Partial,
+  Ready,
+  Unavailable(String),
+  Failed(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContractError(pub &'static str);
 
 impl fmt::Display for ContractError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.0)
-    }
+  fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+    formatter.write_str(self.0)
+  }
 }
 
 impl std::error::Error for ContractError {}

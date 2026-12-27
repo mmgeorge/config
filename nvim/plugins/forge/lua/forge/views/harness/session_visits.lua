@@ -61,12 +61,12 @@ function M.previous(record)
   return visits.current
 end
 
----@param id? string Omit to clear all visits after history cleanup.
+---Remove a deleted session from recent visits.
+---@param id string
 function M.forget(id)
   for _, visits in pairs(visits_by_workspace) do
-    if not id or visits.current == id or visits.previous == id then
-      if not id then visits.current = nil
-      elseif visits.current == id then visits.current = visits.previous end
+    if visits.current == id or visits.previous == id then
+      if visits.current == id then visits.current = visits.previous end
       visits.previous = nil
       save(visits)
     end

@@ -12,7 +12,7 @@ pub mod session;
 pub mod settings;
 pub mod thread;
 
-pub use crate::session::tasks::command::SessionCommand;
-pub use crate::session::tasks::command::TaskCommandStatus;
-pub use crate::session::tasks::command::TaskReceipt;
-pub use method::RuntimeMethod;
+pub use {
+  crate::session::tasks::command::{SessionCommand, TaskCommandStatus, TaskReceipt},
+  method::RuntimeMethod,
+};

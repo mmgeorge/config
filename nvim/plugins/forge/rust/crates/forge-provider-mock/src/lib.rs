@@ -1,9 +1,9 @@
 //! Scripted, in-process provider for Forge Harness tests.
 //!
 //! [`REGISTRATION`] exposes the same provider contract as the native adapters.
-//! Mock is excluded from the interactive provider picker. Its constructor returns
-//! the adapter and a separate test control so a test can arrange a response
-//! while Harness uses the ordinary provider API.
+//! Mock is excluded from the interactive provider picker. Its constructor
+//! returns the adapter and a separate test control so a test can arrange a
+//! response while Harness uses the ordinary provider API.
 //!
 //! # Session state
 //!
@@ -25,9 +25,10 @@
 //! `provider/prompt.rs` installs cancellation and settlement channels before
 //! handing the turn to the shared runtime runner. `provider/script.rs` consumes
 //! the thread's queued script. A script can delay acceptance until completion,
-//! emit messages and tool calls, or choose a terminal outcome. Without a script,
-//! the default response echoes the prompt and any steering received before the
-//! response began. Planning and check setup can also invoke host tools.
+//! emit messages and tool calls, or choose a terminal outcome. Without a
+//! script, the default response echoes the prompt and any steering received
+//! before the response began. Planning and check setup can also invoke host
+//! tools.
 //!
 //! Steering targets the active invocation. The response worker takes the
 //! accumulated steering and closes input in one transition. A hold before that

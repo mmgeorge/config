@@ -1,10 +1,11 @@
-//! Retain host-issued provider operation identity and explicit interruption authority.
-use crate::session::provider::ThreadScope;
-
+//! Retain host-issued provider operation identity and explicit interruption
+//! authority.
 pub(crate) use forge_provider_bindings::operation::OperationControl;
-use std::future::Future;
-
-use forge_provider_api::{OperationContext, ProviderError, ProviderOperation};
+use {
+  crate::session::provider::ThreadScope,
+  forge_provider_api::{OperationContext, ProviderError, ProviderOperation},
+  std::future::Future,
+};
 
 /// Trace one native operation under its host identities.
 #[tracing::instrument(
@@ -20,65 +21,59 @@ use forge_provider_api::{OperationContext, ProviderError, ProviderOperation};
     )
 )]
 pub(crate) async fn run<T>(
-    operation: ProviderOperation,
-    context: &OperationContext,
-    scope: forge_provider_api::EventScope,
-    binding: Option<forge_provider_api::BindingId>,
-    work: impl Future<Output = Result<T, ProviderError>>,
+  operation: ProviderOperation,
+  context: &OperationContext,
+  scope: forge_provider_api::EventScope,
+  binding: Option<forge_provider_api::BindingId>,
+  work: impl Future<Output = Result<T, ProviderError>>,
 ) -> Result<T, ProviderError> {
-    trace(operation, work).await
+  trace(operation, work).await
 }
 
 /// Shut down the instance with a fresh deadline.
 ///
-/// This joins a shutdown that is already running and tries again after one that failed.
+/// This joins a shutdown that is already running and tries again after one that
+/// failed.
 pub(super) async fn shutdown_instance(
-    instance: &forge_provider_api::registry::ProviderLease,
+  instance: &forge_provider_api::registry::ProviderLease,
 ) -> Result<(), ProviderError> {
-    let context = OperationControl::fresh(ProviderOperation::Shutdown)?.context();
-    trace(
-        ProviderOperation::Shutdown,
-        instance.shutdown_instance(context),
-    )
-    .await
+  let context = OperationControl::fresh(ProviderOperation::Shutdown)?.context();
+  trace(ProviderOperation::Shutdown, instance.shutdown_instance(context)).await
 }
 
-/// Record the operation outcome without requiring either protocol body to implement Debug.
+/// Record the operation outcome without requiring either protocol body to
+/// implement Debug.
 pub(super) async fn trace<T>(
-    operation: ProviderOperation,
-    work: impl Future<Output = Result<T, ProviderError>>,
+  operation: ProviderOperation,
+  work: impl Future<Output = Result<T, ProviderError>>,
 ) -> Result<T, ProviderError> {
-    tracing::trace!(
-        event_name = "adapter.request",
-        direction = "outgoing",
-        ?operation
-    );
-    let started = std::time::Instant::now();
-    let result = work.await;
-    let duration_ms = started.elapsed().as_millis() as u64;
-    let succeeded = result.is_ok();
-    let error = result.as_ref().err().map(tracing::field::display);
-    match operation {
-        ProviderOperation::ThreadOpen
-        | ProviderOperation::TurnStart
-        | ProviderOperation::TurnInterrupt
-        | ProviderOperation::Shutdown
-        | ProviderOperation::ThreadClose => tracing::info!(
-            event_name = "adapter.response",
-            ?operation,
-            direction = "incoming",
-            succeeded,
-            error,
-            duration_ms,
-        ),
-        _ => tracing::trace!(
-            event_name = "adapter.response",
-            ?operation,
-            direction = "incoming",
-            succeeded,
-            error,
-            duration_ms,
-        ),
-    }
-    result
+  tracing::trace!(event_name = "adapter.request", direction = "outgoing", ?operation);
+  let started = std::time::Instant::now();
+  let result = work.await;
+  let duration_ms = started.elapsed().as_millis() as u64;
+  let succeeded = result.is_ok();
+  let error = result.as_ref().err().map(tracing::field::display);
+  match operation {
+    ProviderOperation::ThreadOpen
+    | ProviderOperation::TurnStart
+    | ProviderOperation::TurnInterrupt
+    | ProviderOperation::Shutdown
+    | ProviderOperation::ThreadClose => tracing::info!(
+      event_name = "adapter.response",
+      ?operation,
+      direction = "incoming",
+      succeeded,
+      error,
+      duration_ms,
+    ),
+    _ => tracing::trace!(
+      event_name = "adapter.response",
+      ?operation,
+      direction = "incoming",
+      succeeded,
+      error,
+      duration_ms,
+    ),
+  }
+  result
 }

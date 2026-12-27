@@ -2,9 +2,8 @@ mod diff_view;
 mod ignored;
 mod mutation;
 mod navigation;
-pub use mutation::StatusActionAccepted;
 pub(crate) use mutation::StatusOperationTicket;
-pub use mutation::StatusUpdate;
+pub use mutation::{StatusActionAccepted, StatusUpdate};
 pub mod protocol;
 pub use protocol::{StatusDelta, StatusInput, StatusLocation, StatusSelection, StatusSnapshot};
 use serde::{Deserialize, Serialize};
@@ -21,10 +20,11 @@ pub mod stash;
 mod watcher;
 mod write_selection;
 
-pub use forge_buffer::BodyState;
-pub use service::{DiscussionPlacement, DiscussionSource, FileBodyUpdate, StatusService};
-
-pub use write_selection::StatusAction;
+pub use {
+  forge_buffer::BodyState,
+  service::{DiscussionPlacement, DiscussionSource, FileBodyUpdate, StatusService},
+  write_selection::StatusAction,
+};
 
 #[cfg(test)]
 mod tests;
@@ -32,11 +32,11 @@ mod tests;
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StatusSection {
-    Staged,
-    Unstaged,
-    Untracked,
-    Conflicted,
-    Ignored,
+  Staged,
+  Unstaged,
+  Untracked,
+  Conflicted,
+  Ignored,
 }
 
 pub mod error;

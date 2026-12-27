@@ -1,71 +1,80 @@
-use std::borrow::Cow;
-
-use super::{
+use {
+  super::{
     AlgorithmDiagnostic, AlgorithmReference, AlgorithmValidationError, SyntaxError,
     algorithm_reference, algorithm_references, validate_algorithm,
+  },
+  std::borrow::Cow,
 };
 
-/// Role of one authored Change row after removal of the behavior block's outer indentation.
+/// Role of one authored Change row after removal of the behavior block's outer
+/// indentation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AlgorithmDiffLineKind {
-    /// Statement present only before the change.
-    Removed,
-    /// Statement present only after the change.
-    Added,
-    /// Statement shared by both sides.
-    Context,
-    /// Top-level elision separating independent hunks.
-    Separator,
-    /// Unprefixed anchor comment shared by both sides.
-    Comment,
-    /// Whitespace-only row.
-    Blank,
-    /// Row outside the diff syntax, including legacy prose.
-    Invalid,
+  /// Statement present only before the change.
+  Removed,
+  /// Statement present only after the change.
+  Added,
+  /// Statement shared by both sides.
+  Context,
+  /// Top-level elision separating independent hunks.
+  Separator,
+  /// Unprefixed anchor comment shared by both sides.
+  Comment,
+  /// Whitespace-only row.
+  Blank,
+  /// Row outside the diff syntax, including legacy prose.
+  Invalid,
 }
 
 /// Authored Change row split at its diff prefix.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AlgorithmDiffLine<'source> {
-    /// Role of the row on each side of the diff.
-    pub kind: AlgorithmDiffLineKind,
-    /// Source after the diff prefix, including statement indentation.
-    pub payload: &'source str,
-    /// Byte width of the diff prefix.
-    pub prefix_width: usize,
-    /// Zero-based byte column of a separator or prefixed elision in the authored row.
-    pub elision_column: Option<usize>,
+  /// Role of the row on each side of the diff.
+  pub kind: AlgorithmDiffLineKind,
+  /// Source after the diff prefix, including statement indentation.
+  pub payload: &'source str,
+  /// Byte width of the diff prefix.
+  pub prefix_width: usize,
+  /// Zero-based byte column of a separator or prefixed elision in the authored
+  /// row.
+  pub elision_column: Option<usize>,
 }
 
 /// Classify a Change row using its authored prefix column.
 pub fn classify_algorithm_diff_line(line: &str) -> AlgorithmDiffLine<'_> {
-    use AlgorithmDiffLineKind::*;
+  use AlgorithmDiffLineKind::*;
 
-    let (kind, payload) = if line.trim().is_empty() {
-        (Blank, line)
-    } else if let Some(payload) = line.strip_prefix("- ") {
-        (Removed, payload)
-    } else if let Some(payload) = line.strip_prefix("+ ") {
-        (Added, payload)
-    } else if let Some(payload) = line.strip_prefix("  ") {
-        (Context, payload)
-    } else if line.starts_with('#') {
-        (Comment, line)
-    } else if is_elision(line) {
-        (Separator, line)
-    } else {
-        (Invalid, line)
-    };
-    let prefix_width = line.len() - payload.len();
-    let statement = payload.trim_start();
-    let elision_column = (kind == Separator || prefix_width > 0 && is_elision(statement))
-        .then_some(line.len() - statement.len());
-    AlgorithmDiffLine {
-        kind,
-        payload,
-        prefix_width,
-        elision_column,
-    }
+  let (kind, payload) = if line.trim().is_empty() {
+    (Blank, line)
+  }
+  else if let Some(payload) = line.strip_prefix("- ") {
+    (Removed, payload)
+  }
+  else if let Some(payload) = line.strip_prefix("+ ") {
+    (Added, payload)
+  }
+  else if let Some(payload) = line.strip_prefix("  ") {
+    (Context, payload)
+  }
+  else if line.starts_with('#') {
+    (Comment, line)
+  }
+  else if is_elision(line) {
+    (Separator, line)
+  }
+  else {
+    (Invalid, line)
+  };
+  let prefix_width = line.len() - payload.len();
+  let statement = payload.trim_start();
+  let elision_column = (kind == Separator || prefix_width > 0 && is_elision(statement))
+    .then_some(line.len() - statement.len());
+  AlgorithmDiffLine {
+    kind,
+    payload,
+    prefix_width,
+    elision_column,
+  }
 }
 
 /// Validate both sides of each Change hunk.
@@ -73,163 +82,162 @@ pub fn classify_algorithm_diff_line(line: &str) -> AlgorithmDiffLine<'_> {
 /// Diagnostics use one-based lines and UTF-8 byte columns in the Change.
 /// Parser failures propagate as syntax errors.
 pub fn validate_algorithm_diff(source: &str) -> Result<(), AlgorithmValidationError> {
-    use AlgorithmDiffLineKind::*;
+  use AlgorithmDiffLineKind::*;
 
-    let rows = source
-        .lines()
-        .map(classify_algorithm_diff_line)
-        .collect::<Vec<_>>();
-    let mut diagnostics = Vec::new();
-    let mut has_delta = false;
-    for (index, row) in rows.iter().enumerate() {
-        has_delta |= matches!(row.kind, Added | Removed);
-        let violation = if row.kind == Invalid {
-            Some((
-                1,
-                "start Change lines with `- `, `+ `, two spaces of context, `#`, or `...`",
-            ))
-        } else if row.prefix_width > 0 && row.payload.trim().is_empty() {
-            Some((
-                row.prefix_width + 1,
-                "write a statement or comment after the diff prefix",
-            ))
-        } else if row.prefix_width > 0 && row.elision_column == Some(row.prefix_width) {
-            Some((
-                row.prefix_width + 1,
-                "write top-level `...` without a diff prefix",
-            ))
-        } else {
-            None
-        };
-        if let Some((column, message)) = violation {
-            diagnostics.push(AlgorithmDiagnostic {
-                line: index + 1,
-                column,
-                message: message.into(),
-            });
-        }
+  let rows = source
+    .lines()
+    .map(classify_algorithm_diff_line)
+    .collect::<Vec<_>>();
+  let mut diagnostics = Vec::new();
+  let mut has_delta = false;
+  for (index, row) in rows.iter().enumerate() {
+    has_delta |= matches!(row.kind, Added | Removed);
+    let violation = if row.kind == Invalid {
+      Some((1, "start Change lines with `- `, `+ `, two spaces of context, `#`, or `...`"))
     }
-    if !has_delta && diagnostics.is_empty() {
-        diagnostics.push(AlgorithmDiagnostic {
-            line: 1,
-            column: 1,
-            message: "include at least one removed or added line in Change".into(),
-        });
+    else if row.prefix_width > 0 && row.payload.trim().is_empty() {
+      Some((row.prefix_width + 1, "write a statement or comment after the diff prefix"))
     }
-    let mut start = 0;
-    for hunk in rows.split(|row| row.kind == Separator) {
-        for omitted in [Added, Removed] {
-            if let Some(source) = build_hunk_source(hunk, omitted) {
-                match validate_algorithm(&source) {
-                    Ok(()) => {}
-                    Err(AlgorithmValidationError::Invalid(violations)) => {
-                        diagnostics.extend(violations.into_iter().map(|mut violation| {
-                            if let Some(row) = hunk.get(violation.line - 1) {
-                                violation.column += row.prefix_width;
-                            }
-                            violation.line += start;
-                            violation
-                        }));
-                    }
-                    Err(error) => return Err(error),
-                }
-            }
-        }
-        start += hunk.len() + 1;
+    else if row.prefix_width > 0 && row.elision_column == Some(row.prefix_width) {
+      Some((row.prefix_width + 1, "write top-level `...` without a diff prefix"))
     }
-    if diagnostics.is_empty() {
-        return Ok(());
+    else {
+      None
+    };
+    if let Some((column, message)) = violation {
+      diagnostics.push(AlgorithmDiagnostic {
+        line: index + 1,
+        column,
+        message: message.into(),
+      });
     }
-    diagnostics.sort_by(|left, right| {
-        (left.line, left.column, &left.message).cmp(&(right.line, right.column, &right.message))
+  }
+  if !has_delta && diagnostics.is_empty() {
+    diagnostics.push(AlgorithmDiagnostic {
+      line: 1,
+      column: 1,
+      message: "include at least one removed or added line in Change".into(),
     });
-    diagnostics.dedup();
-    Err(AlgorithmValidationError::Invalid(diagnostics))
+  }
+  let mut start = 0;
+  for hunk in rows.split(|row| row.kind == Separator) {
+    for omitted in [Added, Removed] {
+      if let Some(source) = build_hunk_source(hunk, omitted) {
+        match validate_algorithm(&source) {
+          Ok(()) => {},
+          Err(AlgorithmValidationError::Invalid(violations)) => {
+            diagnostics.extend(violations.into_iter().map(|mut violation| {
+              if let Some(row) = hunk.get(violation.line - 1) {
+                violation.column += row.prefix_width;
+              }
+              violation.line += start;
+              violation
+            }));
+          },
+          Err(error) => return Err(error),
+        }
+      }
+    }
+    start += hunk.len() + 1;
+  }
+  if diagnostics.is_empty() {
+    return Ok(());
+  }
+  diagnostics.sort_by(|left, right| {
+    (left.line, left.column, &left.message).cmp(&(right.line, right.column, &right.message))
+  });
+  diagnostics.dedup();
+  Err(AlgorithmValidationError::Invalid(diagnostics))
 }
 
 /// Mask a Change row for Algorithm syntax while preserving UTF-8 byte columns.
 ///
-/// The row starts at the authored diff column. Elisions and invalid rows have no syntax source.
+/// The row starts at the authored diff column. Elisions and invalid rows have
+/// no syntax source.
 pub fn algorithm_diff_source_for_highlighting(line: &str) -> Option<Cow<'_, str>> {
-    use AlgorithmDiffLineKind::*;
+  use AlgorithmDiffLineKind::*;
 
-    let row = classify_algorithm_diff_line(line);
-    if row.elision_column.is_some() {
-        return None;
-    }
-    match row.kind {
-        Added | Removed => Some(Cow::Owned(format!("  {}", row.payload))),
-        Context | Comment | Blank => Some(Cow::Borrowed(line)),
-        Separator | Invalid => None,
-    }
+  let row = classify_algorithm_diff_line(line);
+  if row.elision_column.is_some() {
+    return None;
+  }
+  match row.kind {
+    Added | Removed => Some(Cow::Owned(format!("  {}", row.payload))),
+    Context | Comment | Blank => Some(Cow::Borrowed(line)),
+    Separator | Invalid => None,
+  }
 }
 
 /// Enumerate Change references on both sides, positioned in the authored text.
 pub fn algorithm_diff_references(source: &str) -> Result<Vec<AlgorithmReference>, SyntaxError> {
-    algorithm_references(&reference_source(source))
+  algorithm_references(&reference_source(source))
 }
 
 /// Select a Change reference by one-based line and UTF-8 byte column.
 pub fn algorithm_diff_reference(
-    source: &str,
-    line: usize,
-    column: usize,
+  source: &str,
+  line: usize,
+  column: usize,
 ) -> Result<Option<AlgorithmReference>, SyntaxError> {
-    algorithm_reference(&reference_source(source), line, column)
+  algorithm_reference(&reference_source(source), line, column)
 }
 
 fn is_elision(statement: &str) -> bool {
-    statement.strip_prefix("...").is_some_and(|suffix| {
-        let suffix = suffix.trim_start();
-        suffix.is_empty() || suffix.starts_with('#')
-    })
+  statement.strip_prefix("...").is_some_and(|suffix| {
+    let suffix = suffix.trim_start();
+    suffix.is_empty() || suffix.starts_with('#')
+  })
 }
 
 fn build_hunk_source(
-    rows: &[AlgorithmDiffLine<'_>],
-    omitted: AlgorithmDiffLineKind,
+  rows: &[AlgorithmDiffLine<'_>],
+  omitted: AlgorithmDiffLineKind,
 ) -> Option<String> {
-    use AlgorithmDiffLineKind::*;
+  use AlgorithmDiffLineKind::*;
 
-    let mut source = String::new();
-    let mut has_statement = false;
-    let mut has_shared_elision = false;
-    let mut has_omitted_statement = false;
-    for row in rows {
-        let statement = row.payload.trim_start();
-        let authored_statement =
-            !statement.is_empty() && !statement.starts_with('#') && row.elision_column.is_none();
-        if row.kind == omitted {
-            has_omitted_statement |= authored_statement;
-        } else if !matches!(row.kind, Invalid | Separator | Blank) {
-            if let Some(column) = row.elision_column {
-                let indent = column - row.prefix_width;
-                if indent > 0 {
-                    // Match the elision's byte width so diagnostics retain authored columns.
-                    source.push_str(&row.payload[..indent]);
-                    source.push_str("f()");
-                    source.push_str(&statement[3..]);
-                    has_shared_elision |= row.kind == Context;
-                    has_statement |= row.kind != Context;
-                }
-            } else {
-                source.push_str(row.payload);
-                has_statement |= authored_statement;
-            }
-        }
-        source.push('\n');
+  let mut source = String::new();
+  let mut has_statement = false;
+  let mut has_shared_elision = false;
+  let mut has_omitted_statement = false;
+  for row in rows {
+    let statement = row.payload.trim_start();
+    let authored_statement =
+      !statement.is_empty() && !statement.starts_with('#') && row.elision_column.is_none();
+    if row.kind == omitted {
+      has_omitted_statement |= authored_statement;
     }
-    // A shared elision can stand for the whole opposite side when a wrapper is added or removed.
-    (has_statement || has_shared_elision && !has_omitted_statement).then_some(source)
+    else if !matches!(row.kind, Invalid | Separator | Blank) {
+      if let Some(column) = row.elision_column {
+        let indent = column - row.prefix_width;
+        if indent > 0 {
+          // Match the elision's byte width so diagnostics retain authored
+          // columns.
+          source.push_str(&row.payload[..indent]);
+          source.push_str("f()");
+          source.push_str(&statement[3..]);
+          has_shared_elision |= row.kind == Context;
+          has_statement |= row.kind != Context;
+        }
+      }
+      else {
+        source.push_str(row.payload);
+        has_statement |= authored_statement;
+      }
+    }
+    source.push('\n');
+  }
+  // A shared elision can stand for the whole opposite side when a wrapper is
+  // added or removed.
+  (has_statement || has_shared_elision && !has_omitted_statement).then_some(source)
 }
 
 fn reference_source(source: &str) -> String {
-    let mut masked = String::with_capacity(source.len());
-    for line in source.lines() {
-        if let Some(line) = algorithm_diff_source_for_highlighting(line) {
-            masked.push_str(&line);
-        }
-        masked.push('\n');
+  let mut masked = String::with_capacity(source.len());
+  for line in source.lines() {
+    if let Some(line) = algorithm_diff_source_for_highlighting(line) {
+      masked.push_str(&line);
     }
-    masked
+    masked.push('\n');
+  }
+  masked
 }

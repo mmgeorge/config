@@ -3,6 +3,6 @@ use forge_buffer::identity::FoldId;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NodeRef {
-    pub id: FoldId,
-    pub generation: u64,
+  pub id: FoldId,
+  pub generation: u64,
 }

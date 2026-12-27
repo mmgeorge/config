@@ -1,210 +1,220 @@
-use crate::error::Result;
-use rusqlite::Connection;
-use serde::{Deserialize, Serialize};
-
-use crate::session_info::{PlanExecutor, SessionInfo, SessionPurpose};
-use crate::settings::PortableSettings;
-use crate::task::Task;
-use forge_checks::CheckShell;
-use forge_protocol::timeout::InputTimeout;
-use forge_provider_api::{ServiceTier, access::AccessPolicy, approval::ApprovalMode};
-
 pub(in crate::history) use forge_history::session::resume;
+use {
+  crate::{
+    error::Result,
+    session_info::{PlanExecutor, SessionInfo, SessionPurpose},
+    settings::PortableSettings,
+    task::Task,
+  },
+  forge_checks::CheckShell,
+  forge_protocol::timeout::InputTimeout,
+  forge_provider_api::{ServiceTier, access::AccessPolicy, approval::ApprovalMode},
+  rusqlite::Connection,
+  serde::{Deserialize, Serialize},
+};
 pub(super) mod record;
 pub(crate) mod repository;
-pub(in crate::history) use forge_history::session::SessionParent;
 use forge_history::session::row;
-pub(crate) use repository::ForkCheckpoints;
-pub(crate) use repository::SessionMetadata;
-pub(in crate::history) use repository::{list_saved_sessions, load};
-pub(crate) use row::set_settings_overrides;
 pub(super) use row::{create, latest_session, mark_deleted, rename, set_settings};
+pub(in crate::history) use {
+  forge_history::session::SessionParent,
+  repository::{list_saved_sessions, load},
+};
+pub(crate) use {
+  repository::{ForkCheckpoints, SessionMetadata},
+  row::set_settings_overrides,
+};
 
 pub(super) type SessionRow = row::SessionRow<Task, SessionSettings>;
 
 pub(super) fn get(connection: &Connection, id: &str) -> Result<Option<SessionRow>> {
-    row::get(connection, id).map_err(crate::HarnessError::from)
+  row::get(connection, id).map_err(crate::HarnessError::from)
 }
 
 pub(super) fn list(connection: &Connection, workspace: Option<&str>) -> Result<Vec<SessionRow>> {
-    row::list(connection, workspace).map_err(crate::HarnessError::from)
+  row::list(connection, workspace).map_err(crate::HarnessError::from)
 }
 
 pub(super) fn set_task(
-    transaction: &Connection,
-    id: &str,
-    task: Option<&Task>,
-    now_ms: i64,
+  transaction: &Connection,
+  id: &str,
+  task: Option<&Task>,
+  now_ms: i64,
 ) -> Result<()> {
-    row::set_task(transaction, id, task, now_ms).map_err(crate::HarnessError::from)
+  row::set_task(transaction, id, task, now_ms).map_err(crate::HarnessError::from)
 }
 
 pub(crate) fn settings_overrides(
-    connection: &Connection,
-    id: &str,
+  connection: &Connection,
+  id: &str,
 ) -> Result<Option<PortableSettings>> {
-    row::settings_overrides(connection, id).map_err(crate::HarnessError::from)
+  row::settings_overrides(connection, id).map_err(crate::HarnessError::from)
 }
 
 impl row::SessionConfiguration for SessionSettings {
-    type Applied = AppliedSessionSettings;
-    type Overrides = PortableSettings;
-    fn applied(&self) -> &Self::Applied {
-        &self.applied
-    }
-    fn overrides(&self) -> Option<Self::Overrides> {
-        self.overrides.clone()
-    }
+  type Applied = AppliedSessionSettings;
+  type Overrides = PortableSettings;
 
-    fn inherit(&mut self, overrides: Option<Self::Overrides>) {
-        self.overrides = overrides;
-    }
+  fn applied(&self) -> &Self::Applied {
+    &self.applied
+  }
+
+  fn overrides(&self) -> Option<Self::Overrides> {
+    self.overrides.clone()
+  }
+
+  fn inherit(&mut self, overrides: Option<Self::Overrides>) {
+    self.overrides = overrides;
+  }
 }
 
 /// Persist the selected settings and last applied provider configuration.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct SessionSettings {
-    applied: AppliedSessionSettings,
-    overrides: Option<PortableSettings>,
+  applied: AppliedSessionSettings,
+  overrides: Option<PortableSettings>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct AppliedSessionSettings {
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    git_checkpoints_disabled: bool,
-    model: String,
-    model_label: Option<String>,
-    provider_label: String,
-    resolved_model: Option<String>,
-    effort: String,
-    plan_executor: PlanExecutor,
-    approval_timeout: InputTimeout,
-    tool_timeout: InputTimeout,
-    context_window: Option<String>,
-    service_tier: ServiceTier,
-    access: AccessPolicy,
-    shell: CheckShell,
-    approval_mode: ApprovalMode,
-    native_fork: bool,
-    native_compact: bool,
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  git_checkpoints_disabled: bool,
+  model: String,
+  model_label: Option<String>,
+  provider_label: String,
+  resolved_model: Option<String>,
+  effort: String,
+  plan_executor: PlanExecutor,
+  approval_timeout: InputTimeout,
+  tool_timeout: InputTimeout,
+  context_window: Option<String>,
+  service_tier: ServiceTier,
+  access: AccessPolicy,
+  shell: CheckShell,
+  approval_mode: ApprovalMode,
+  native_fork: bool,
+  native_compact: bool,
 }
 
 impl From<&SessionInfo> for SessionSettings {
-    fn from(session: &SessionInfo) -> Self {
-        Self {
-            applied: AppliedSessionSettings::from(session),
-            overrides: None,
-        }
+  fn from(session: &SessionInfo) -> Self {
+    Self {
+      applied: AppliedSessionSettings::from(session),
+      overrides: None,
     }
+  }
 }
 
 impl From<&SessionInfo> for AppliedSessionSettings {
-    fn from(session: &SessionInfo) -> Self {
-        Self {
-            git_checkpoints_disabled: session.git_checkpoints_disabled,
-            model: session.model.clone(),
-            model_label: session.model_label.clone(),
-            provider_label: session.provider_label.clone(),
-            resolved_model: session.resolved_model.clone(),
-            effort: session.effort.clone(),
-            plan_executor: session.plan_executor.clone(),
-            approval_timeout: session.approval_timeout,
-            tool_timeout: session.tool_timeout,
-            context_window: session.context_window.clone(),
-            service_tier: session.service_tier,
-            access: session.access.clone(),
-            shell: session.shell,
-            approval_mode: session.approval_mode,
-            native_fork: session.native_fork,
-            native_compact: session.native_compact,
-        }
+  fn from(session: &SessionInfo) -> Self {
+    Self {
+      git_checkpoints_disabled: session.git_checkpoints_disabled,
+      model: session.model.clone(),
+      model_label: session.model_label.clone(),
+      provider_label: session.provider_label.clone(),
+      resolved_model: session.resolved_model.clone(),
+      effort: session.effort.clone(),
+      plan_executor: session.plan_executor.clone(),
+      approval_timeout: session.approval_timeout,
+      tool_timeout: session.tool_timeout,
+      context_window: session.context_window.clone(),
+      service_tier: session.service_tier,
+      access: session.access.clone(),
+      shell: session.shell,
+      approval_mode: session.approval_mode,
+      native_fork: session.native_fork,
+      native_compact: session.native_compact,
     }
+  }
 }
 
-/// Capture durable metadata, with lineage selected independently from the session view.
+/// Capture durable metadata, with lineage selected independently from the
+/// session view.
 pub(super) fn to_row(session: &SessionInfo) -> SessionRow {
-    let parent = if session.purpose == SessionPurpose::InlineDiscussion {
-        SessionParent::InlineDiscussion(None)
-    } else {
-        SessionParent::Chat
-    };
-    SessionRow {
-        id: session.id.clone(),
-        workspace_path: session.workspace.clone(),
-        repository_id: None,
-        name: session.name.clone(),
-        parent,
-        source_turn_id: None,
-        provider_resume_json: None,
-        task: session.active_task.clone(),
-        provider: session.provider.clone(),
-        provider_thread_id: session.provider_session_id.clone(),
-        settings: SessionSettings::from(session),
-        deleted: false,
-        created_at_ms: session.created_at_ms,
-        updated_at_ms: session.updated_at_ms,
-    }
+  let parent = if session.purpose == SessionPurpose::InlineDiscussion {
+    SessionParent::InlineDiscussion(None)
+  }
+  else {
+    SessionParent::Chat
+  };
+  SessionRow {
+    id: session.id.clone(),
+    workspace_path: session.workspace.clone(),
+    repository_id: None,
+    name: session.name.clone(),
+    parent,
+    source_turn_id: None,
+    provider_resume_json: None,
+    task: session.active_task.clone(),
+    provider: session.provider.clone(),
+    provider_thread_id: session.provider_session_id.clone(),
+    settings: SessionSettings::from(session),
+    deleted: false,
+    created_at_ms: session.created_at_ms,
+    updated_at_ms: session.updated_at_ms,
+  }
 }
 
-/// Assemble the current Harness session view from stored metadata and its live lease.
+/// Assemble the current Harness session view from stored metadata and its live
+/// lease.
 pub(super) fn from_row(
-    row: SessionRow,
-    lease_owner: Option<String>,
-    provider_checkpoint_id: Option<String>,
-    aside: Option<crate::session_info::AsideOrigin>,
+  row: SessionRow,
+  lease_owner: Option<String>,
+  provider_checkpoint_id: Option<String>,
+  aside: Option<crate::session_info::AsideOrigin>,
 ) -> SessionInfo {
-    let purpose = match row.parent {
-        SessionParent::InlineDiscussion(_) => SessionPurpose::InlineDiscussion,
-        _ => SessionPurpose::Chat,
-    };
-    let AppliedSessionSettings {
-        git_checkpoints_disabled,
-        model,
-        model_label,
-        provider_label,
-        resolved_model,
-        effort,
-        plan_executor,
-        approval_timeout,
-        tool_timeout,
-        context_window,
-        service_tier,
-        access,
-        shell,
-        approval_mode,
-        native_fork,
-        native_compact,
-    } = row.settings.applied;
-    SessionInfo {
-        aside,
-        purpose,
-        git_checkpoints_disabled,
-        primary_agent_id: forge_thread_identity::primary_agent_id(&row.id),
-        id: row.id,
-        name: row.name,
-        workspace: row.workspace_path,
-        provider: row.provider,
-        provider_session_id: row.provider_thread_id,
-        provider_checkpoint_id,
-        model,
-        model_label,
-        provider_label,
-        resolved_model,
-        effort,
-        plan_executor,
-        approval_timeout,
-        tool_timeout,
-        context_window,
-        service_tier,
-        access,
-        shell,
-        approval_mode,
-        native_fork,
-        native_compact,
-        active_task: row.task,
-        created_at_ms: row.created_at_ms,
-        updated_at_ms: row.updated_at_ms,
-        lease_owner,
-        context_usage: None,
-    }
+  let purpose = match row.parent {
+    SessionParent::InlineDiscussion(_) => SessionPurpose::InlineDiscussion,
+    _ => SessionPurpose::Chat,
+  };
+  let AppliedSessionSettings {
+    git_checkpoints_disabled,
+    model,
+    model_label,
+    provider_label,
+    resolved_model,
+    effort,
+    plan_executor,
+    approval_timeout,
+    tool_timeout,
+    context_window,
+    service_tier,
+    access,
+    shell,
+    approval_mode,
+    native_fork,
+    native_compact,
+  } = row.settings.applied;
+  SessionInfo {
+    aside,
+    purpose,
+    git_checkpoints_disabled,
+    primary_agent_id: forge_thread_identity::primary_agent_id(&row.id),
+    id: row.id,
+    name: row.name,
+    workspace: row.workspace_path,
+    provider: row.provider,
+    provider_session_id: row.provider_thread_id,
+    provider_checkpoint_id,
+    model,
+    model_label,
+    provider_label,
+    resolved_model,
+    effort,
+    plan_executor,
+    approval_timeout,
+    tool_timeout,
+    context_window,
+    service_tier,
+    access,
+    shell,
+    approval_mode,
+    native_fork,
+    native_compact,
+    active_task: row.task,
+    created_at_ms: row.created_at_ms,
+    updated_at_ms: row.updated_at_ms,
+    lease_owner,
+    context_usage: None,
+  }
 }

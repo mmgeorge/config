@@ -5,14 +5,14 @@ use crate::error::{Result, ensure};
 pub struct PromptId(i64);
 
 impl PromptId {
-    /// Validate a stored or addressed prompt ID.
-    pub fn new(value: i64) -> Result<Self> {
-        ensure!(value > 0, "prompt ID must be positive");
-        Ok(Self(value))
-    }
+  /// Validate a stored or addressed prompt ID.
+  pub fn new(value: i64) -> Result<Self> {
+    ensure!(value > 0, "prompt ID must be positive");
+    Ok(Self(value))
+  }
 
-    /// Get the integer used by history references and the recall cursor.
-    pub fn get(self) -> i64 {
-        self.0
-    }
+  /// Get the integer used by history references and the recall cursor.
+  pub fn get(self) -> i64 {
+    self.0
+  }
 }

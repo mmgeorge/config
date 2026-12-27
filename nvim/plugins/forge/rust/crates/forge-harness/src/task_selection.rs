@@ -1,47 +1,49 @@
-//! Capture exact task, plan and question revisions for validation before and during a write.
+//! Capture exact task, plan and question revisions for validation before and
+//! during a write.
 
 mod plan;
 mod plan_approval;
 
-pub(crate) use plan::PlanSelection;
-pub(crate) use plan_approval::{PlanExecutionSelection, PlanQuestionSetSelection};
-
-pub(crate) use forge_exchange::input::TaskSelection;
-
-pub(crate) use crate::error::TaskCommandError;
 use crate::task::Task;
+pub(crate) use {
+  crate::error::TaskCommandError,
+  forge_exchange::input::TaskSelection,
+  plan::PlanSelection,
+  plan_approval::{PlanExecutionSelection, PlanQuestionSetSelection},
+};
 
 /// Require the revision the caller selected.
 pub(crate) fn validate(
-    selected: &TaskSelection,
-    current: Option<&Task>,
+  selected: &TaskSelection,
+  current: Option<&Task>,
 ) -> Result<(), TaskCommandError> {
-    let task = current.ok_or(TaskCommandError::MissingTask)?;
-    if task.id != selected.id || task.revision != selected.revision {
-        return Err(TaskCommandError::Changed);
-    }
-    Ok(())
+  let task = current.ok_or(TaskCommandError::MissingTask)?;
+  if task.id != selected.id || task.revision != selected.revision {
+    return Err(TaskCommandError::Changed);
+  }
+  Ok(())
 }
 
-/// Allow the task to advance while a pause, resume or settings change waits in the queue.
+/// Allow the task to advance while a pause, resume or settings change waits in
+/// the queue.
 pub(crate) fn validate_id(
-    selected: &TaskSelection,
-    current: Option<&Task>,
+  selected: &TaskSelection,
+  current: Option<&Task>,
 ) -> Result<(), TaskCommandError> {
-    if current.ok_or(TaskCommandError::MissingTask)?.id != selected.id {
-        return Err(TaskCommandError::Changed);
-    }
-    Ok(())
+  if current.ok_or(TaskCommandError::MissingTask)?.id != selected.id {
+    return Err(TaskCommandError::Changed);
+  }
+  Ok(())
 }
 
 /// Reject a new task if the caller selected a plan when no task was active.
 pub(crate) fn validate_prior(
-    prior: Option<&TaskSelection>,
-    current: Option<&Task>,
+  prior: Option<&TaskSelection>,
+  current: Option<&Task>,
 ) -> Result<(), TaskCommandError> {
-    match prior {
-        Some(selected) => validate(selected, current),
-        None if current.is_none() => Ok(()),
-        None => Err(TaskCommandError::Changed),
-    }
+  match prior {
+    Some(selected) => validate(selected, current),
+    None if current.is_none() => Ok(()),
+    None => Err(TaskCommandError::Changed),
+  }
 }

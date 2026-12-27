@@ -1,42 +1,46 @@
 //! Validate a saved exchange tree and compare the committed rollback boundary.
-use crate::ensure;
-use crate::{Context, Result};
-use crate::{
+use {
+  crate::{
+    Context, Result, ensure,
     identity::{read_id, row_id},
     state_code::StateCode,
+  },
+  forge_exchange::{ExchangeOutcome, ExchangeState, HistoryDisposition},
+  rusqlite::{Connection, OptionalExtension, params},
+  serde::Serialize,
 };
-use forge_exchange::{ExchangeOutcome, ExchangeState, HistoryDisposition};
-use rusqlite::{Connection, OptionalExtension, params};
-use serde::Serialize;
 
-/// Name the unresolved obligation that keeps a delegated exchange tree unsettled.
+/// Name the unresolved obligation that keeps a delegated exchange tree
+/// unsettled.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum DescendantObligation {
-    /// No stored exchange matches the delegation reference.
-    Missing,
-    /// The delegation names a different child agent than the stored exchange's owner.
-    OwnerMismatch,
-    /// The exchange has not reached a terminal outcome.
-    Unfinished,
-    /// The exchange is terminal but still records a running native turn.
-    RunningTurn,
+  /// No stored exchange matches the delegation reference.
+  Missing,
+  /// The delegation names a different child agent than the stored exchange's
+  /// owner.
+  OwnerMismatch,
+  /// The exchange has not reached a terminal outcome.
+  Unfinished,
+  /// The exchange is terminal but still records a running native turn.
+  RunningTurn,
 }
 
 impl std::fmt::Display for DescendantObligation {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(match self {
-            Self::Missing => "its stored state is missing",
-            Self::OwnerMismatch => "its delegation names a different child owner",
-            Self::Unfinished => "it has not reached a terminal outcome",
-            Self::RunningTurn => "it still records a running native turn",
-        })
-    }
+  fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    formatter.write_str(match self {
+      Self::Missing => "its stored state is missing",
+      Self::OwnerMismatch => "its delegation names a different child owner",
+      Self::Unfinished => "it has not reached a terminal outcome",
+      Self::RunningTurn => "it still records a running native turn",
+    })
+  }
 }
 
 /// Identify the first exchange in a delegation tree that has not settled.
 ///
-/// The caller adds its operation, such as checkpoint save or rollback, as context; the fields
-/// identify the work without carrying prompts or provider output.
+/// The caller adds its operation, such as checkpoint save or rollback, as
+/// context; the fields identify the work without carrying prompts or provider
+/// output.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 #[error(
     "exchange {exchange_id} owned by {agent_id} (delegated by {}) is unsettled: {obligation}; state {}",
@@ -44,46 +48,47 @@ impl std::fmt::Display for DescendantObligation {
     state.map_or_else(|| "unknown".to_owned(), |state| format!("{state:?}"))
 )]
 pub struct UnsettledChildError {
-    pub(crate) parent_exchange_id: Option<String>,
-    pub(crate) agent_id: String,
-    pub(crate) exchange_id: String,
-    pub(crate) state: Option<ExchangeState>,
-    pub(crate) obligation: DescendantObligation,
+  pub(crate) parent_exchange_id: Option<String>,
+  pub(crate) agent_id: String,
+  pub(crate) exchange_id: String,
+  pub(crate) state: Option<ExchangeState>,
+  pub(crate) obligation: DescendantObligation,
 }
 
-/// Freeze the owning exchange and row facts that can invalidate a prepared rollback.
+/// Freeze the owning exchange and row facts that can invalidate a prepared
+/// rollback.
 #[derive(Debug, Serialize)]
 pub struct RollbackExchange {
-    pub session_id: String,
-    pub id: String,
-    pub root: usize,
-    pub created_at_ms: i64,
-    pub disposition: HistoryDisposition,
-    frontier: String,
+  pub session_id: String,
+  pub id: String,
+  pub root: usize,
+  pub created_at_ms: i64,
+  pub disposition: HistoryDisposition,
+  frontier: String,
 }
 
 pub fn checkpoint_exchange_id(
-    connection: &Connection,
-    session: &str,
-    selected: &str,
+  connection: &Connection,
+  session: &str,
+  selected: &str,
 ) -> Result<String> {
-    connection
-        .query_row(
-            "SELECT id FROM exchange WHERE session_id = ?1 AND id = ?2",
-            params![session, row_id(selected)?],
-            |row| read_id(row, 0),
-        )
-        .optional()?
-        .context("selected exchange has no checkpoint owner in this session")
+  connection
+    .query_row(
+      "SELECT id FROM exchange WHERE session_id = ?1 AND id = ?2",
+      params![session, row_id(selected)?],
+      |row| read_id(row, 0),
+    )
+    .optional()?
+    .context("selected exchange has no checkpoint owner in this session")
 }
 
 /// Validate local roots and their observed activity before a native rewind.
 pub fn indexed_rollback_scope(
-    connection: &Connection,
-    session_id: &str,
-    roots: &[String],
+  connection: &Connection,
+  session_id: &str,
+  roots: &[String],
 ) -> Result<Vec<RollbackExchange>> {
-    let mut statement = connection.prepare_cached(
+  let mut statement = connection.prepare_cached(
             "WITH unique_scope AS (
                  SELECT value AS id, min(CAST(key AS INTEGER)) AS root FROM json_each(?1) GROUP BY value
              )
@@ -113,69 +118,71 @@ pub fn indexed_rollback_scope(
              FROM unique_scope AS scope LEFT JOIN exchange AS work ON work.id = scope.id
              ORDER BY scope.root, work.opened_at_ms, scope.id",
         )?;
-    let root_rows = roots
-        .iter()
-        .map(|id| row_id(id))
-        .collect::<Result<Vec<_>>>()?;
-    let mut rows = statement.query([serde_json::to_string(&root_rows)?])?;
-    let mut scope = Vec::new();
-    while let Some(row) = rows.next()? {
-        let id = read_id(row, 0)?;
-        let root = usize::try_from(row.get::<_, i64>(1)?)?;
-        let child_session: Option<String> = row.get(2)?;
-        let state = row
-            .get::<_, Option<StateCode<ExchangeState>>>(3)?
-            .map(|code| code.0);
-        let obligation = match (&child_session, state, row.get::<_, bool>(7)?) {
-            (None, _, _) => Some(DescendantObligation::Missing),
-            (Some(child_session), _, _) if roots[root] == id && child_session != session_id => {
-                Some(DescendantObligation::OwnerMismatch)
-            }
-            (_, Some(state), _) if ExchangeOutcome::try_from(state).is_err() => {
-                Some(DescendantObligation::Unfinished)
-            }
-            (_, _, true) => Some(DescendantObligation::RunningTurn),
-            _ => None,
-        };
-        if let Some(obligation) = obligation {
-            return Err(UnsettledChildError {
-                parent_exchange_id: (roots[root] != id).then(|| roots[root].clone()),
-                agent_id: forge_thread_identity::primary_agent_id(
-                    child_session.as_deref().unwrap_or(session_id),
-                ),
-                exchange_id: id,
-                state,
-                obligation,
-            }
-            .into());
+  let root_rows = roots
+    .iter()
+    .map(|id| row_id(id))
+    .collect::<Result<Vec<_>>>()?;
+  let mut rows = statement.query([serde_json::to_string(&root_rows)?])?;
+  let mut scope = Vec::new();
+  while let Some(row) = rows.next()? {
+    let id = read_id(row, 0)?;
+    let root = usize::try_from(row.get::<_, i64>(1)?)?;
+    let child_session: Option<String> = row.get(2)?;
+    let state = row
+      .get::<_, Option<StateCode<ExchangeState>>>(3)?
+      .map(|code| code.0);
+    let obligation = match (&child_session, state, row.get::<_, bool>(7)?) {
+      (None, ..) => Some(DescendantObligation::Missing),
+      (Some(child_session), ..) if roots[root] == id && child_session != session_id => {
+        Some(DescendantObligation::OwnerMismatch)
+      },
+      (_, Some(state), _) if ExchangeOutcome::try_from(state).is_err() => {
+        Some(DescendantObligation::Unfinished)
+      },
+      (_, _, true) => Some(DescendantObligation::RunningTurn),
+      _ => None,
+    };
+    if let Some(obligation) = obligation {
+      return Err(
+        UnsettledChildError {
+          parent_exchange_id: (roots[root] != id).then(|| roots[root].clone()),
+          agent_id: forge_thread_identity::primary_agent_id(
+            child_session.as_deref().unwrap_or(session_id),
+          ),
+          exchange_id: id,
+          state,
+          obligation,
         }
-        let child_session = child_session.context("rollback exchange has no owner")?;
-        scope.push(RollbackExchange {
-            session_id: child_session,
-            id,
-            root,
-            created_at_ms: row.get(4)?,
-            disposition: row.get::<_, StateCode<HistoryDisposition>>(5)?.0,
-            frontier: row.get(6)?,
-        });
+        .into(),
+      );
     }
-    for root in roots {
-        ensure!(
-            scope
-                .iter()
-                .any(|entry| &entry.id == root && entry.session_id == session_id),
-            "rollback root belongs to another session"
-        );
-    }
-    Ok(scope)
+    let child_session = child_session.context("rollback exchange has no owner")?;
+    scope.push(RollbackExchange {
+      session_id: child_session,
+      id,
+      root,
+      created_at_ms: row.get(4)?,
+      disposition: row.get::<_, StateCode<HistoryDisposition>>(5)?.0,
+      frontier: row.get(6)?,
+    });
+  }
+  for root in roots {
+    ensure!(
+      scope
+        .iter()
+        .any(|entry| &entry.id == root && entry.session_id == session_id),
+      "rollback root belongs to another session"
+    );
+  }
+  Ok(scope)
 }
 
 pub fn snapshot(
-    connection: &Connection,
-    session_id: &str,
-    scope: &[RollbackExchange],
+  connection: &Connection,
+  session_id: &str,
+  scope: &[RollbackExchange],
 ) -> Result<String> {
-    let session: Option<String> = connection.query_row(
+  let session: Option<String> = connection.query_row(
         "SELECT json_array(id, workspace_path, name, session_type, provider, provider_thread_id, parent_id,
                 source_turn_id,
                 task, settings, deleted, created_at_ms, updated_at_ms,
@@ -194,28 +201,25 @@ pub fn snapshot(
          FROM session WHERE id = ?1 AND deleted = 0",
         [session_id], |row| row.get(0),
     ).optional()?;
-    Ok(forge_protocol::codec::to_string(&(
-        session.context("rollback session is unavailable")?,
-        scope,
-    ))?)
+  Ok(forge_protocol::codec::to_string(&(
+    session.context("rollback session is unavailable")?,
+    scope,
+  ))?)
 }
 
 /// Keep the native owner fixed while advancing the committed rollback time.
 pub fn record_rewind(
-    connection: &Connection,
-    session_id: &str,
-    provider: &str,
-    provider_session_id: Option<&str>,
-    now: i64,
+  connection: &Connection,
+  session_id: &str,
+  provider: &str,
+  provider_session_id: Option<&str>,
+  now: i64,
 ) -> Result<()> {
-    let updated = connection.execute(
-        "UPDATE session SET updated_at_ms = max(updated_at_ms,?4)
+  let updated = connection.execute(
+    "UPDATE session SET updated_at_ms = max(updated_at_ms,?4)
              WHERE id = ?1 AND deleted = 0 AND provider = ?2 AND provider_thread_id IS ?3",
-        params![session_id, provider, provider_session_id, now],
-    )?;
-    ensure!(
-        updated == 1,
-        "rollback cannot replace the native conversation owner"
-    );
-    Ok(())
+    params![session_id, provider, provider_session_id, now],
+  )?;
+  ensure!(updated == 1, "rollback cannot replace the native conversation owner");
+  Ok(())
 }

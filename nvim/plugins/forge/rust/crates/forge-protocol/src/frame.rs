@@ -1,57 +1,56 @@
-use std::io;
-
-use tokio::io::{AsyncBufRead, AsyncBufReadExt};
+use {
+  std::io,
+  tokio::io::{AsyncBufRead, AsyncBufReadExt},
+};
 
 pub struct JsonLineReader<Input> {
-    input: Input,
-    frame: Vec<u8>,
-    failed: bool,
+  input: Input,
+  frame: Vec<u8>,
+  failed: bool,
 }
 
 impl<Input: AsyncBufRead + Unpin> JsonLineReader<Input> {
-    pub fn new(input: Input) -> Self {
-        Self {
-            input,
-            frame: Vec::new(),
-            failed: false,
-        }
+  pub fn new(input: Input) -> Self {
+    Self {
+      input,
+      frame: Vec::new(),
+      failed: false,
     }
+  }
 
-    /// Reads one frame without retaining bytes from subsequent frames.
-    ///
-    /// A final frame at EOF is
-    /// returned once even without a newline. Cancellation retains a partial
-    /// frame in this reader. An I/O error terminates its lifetime.
-    pub async fn next_frame(&mut self) -> io::Result<Option<Vec<u8>>> {
-        if self.failed {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Forge input is desynchronized",
-            ));
-        }
-        loop {
-            let available = match self.input.fill_buf().await {
-                Ok(available) => available,
-                Err(error) => {
-                    self.failed = true;
-                    self.frame.clear();
-                    return Err(error);
-                }
-            };
-            if available.is_empty() {
-                return if self.frame.is_empty() {
-                    Ok(None)
-                } else {
-                    Ok(Some(std::mem::take(&mut self.frame)))
-                };
-            }
-            let newline = available.iter().position(|byte| *byte == b'\n');
-            let count = newline.unwrap_or(available.len());
-            self.frame.extend_from_slice(&available[..count]);
-            self.input.consume(count + usize::from(newline.is_some()));
-            if newline.is_some() {
-                return Ok(Some(std::mem::take(&mut self.frame)));
-            }
-        }
+  /// Reads one frame without retaining bytes from subsequent frames.
+  ///
+  /// A final frame at EOF is
+  /// returned once even without a newline. Cancellation retains a partial
+  /// frame in this reader. An I/O error terminates its lifetime.
+  pub async fn next_frame(&mut self) -> io::Result<Option<Vec<u8>>> {
+    if self.failed {
+      return Err(io::Error::new(io::ErrorKind::InvalidData, "Forge input is desynchronized"));
     }
+    loop {
+      let available = match self.input.fill_buf().await {
+        Ok(available) => available,
+        Err(error) => {
+          self.failed = true;
+          self.frame.clear();
+          return Err(error);
+        },
+      };
+      if available.is_empty() {
+        return if self.frame.is_empty() {
+          Ok(None)
+        }
+        else {
+          Ok(Some(std::mem::take(&mut self.frame)))
+        };
+      }
+      let newline = available.iter().position(|byte| *byte == b'\n');
+      let count = newline.unwrap_or(available.len());
+      self.frame.extend_from_slice(&available[..count]);
+      self.input.consume(count + usize::from(newline.is_some()));
+      if newline.is_some() {
+        return Ok(Some(std::mem::take(&mut self.frame)));
+      }
+    }
+  }
 }

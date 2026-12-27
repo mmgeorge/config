@@ -1,19 +1,20 @@
-//! Store the original prompt and its accepted invocation without a preflight read.
-use crate::Result;
-use crate::ensure;
-use crate::{identity::row_id, turn::TurnKey};
-use forge_exchange::input::PromptId;
-use rusqlite::{Connection, params};
+//! Store the original prompt and its accepted invocation without a preflight
+//! read.
+use {
+  crate::{Result, ensure, identity::row_id, turn::TurnKey},
+  forge_exchange::input::PromptId,
+  rusqlite::{Connection, params},
+};
 pub fn retain_row(
-    connection: &Connection,
-    turn_key: TurnKey<'_>,
-    prompt: PromptId,
-    input_id: &str,
-    submission_id: Option<&str>,
-    consumed: bool,
-    display_at_ms: i64,
+  connection: &Connection,
+  turn_key: TurnKey<'_>,
+  prompt: PromptId,
+  input_id: &str,
+  submission_id: Option<&str>,
+  consumed: bool,
+  display_at_ms: i64,
 ) -> Result<()> {
-    let changed = connection.execute(
+  let changed = connection.execute(
         "INSERT INTO steer (session_id, exchange_id, turn_id, prompt_id, input_id, submission_id, display_at_ms)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
          ON CONFLICT (exchange_id, input_id) DO UPDATE
@@ -34,9 +35,6 @@ pub fn retain_row(
             consumed,
         ],
     )?;
-    ensure!(
-        changed == 1,
-        "steering acceptance conflicts with its original occurrence"
-    );
-    Ok(())
+  ensure!(changed == 1, "steering acceptance conflicts with its original occurrence");
+  Ok(())
 }

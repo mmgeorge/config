@@ -1,548 +1,549 @@
-use forge_diff::source::DocumentPair;
-use std::path::PathBuf;
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+use {
+  crate::{
+    error::{Context, Result, ensure},
+    session::tools::ToolOutput,
+  },
+  forge_diff::{engine::DiffEngine, source::DocumentPair},
+  forge_git::{
+    RepositoryPath,
+    content::{ContentRequest, ContentResult, ContentSource, WorktreeConversion},
+    repository::RepositoryState,
+    snapshot::{ChangeKind, HeadState, PathRecord, PathState},
+    store::RepositoryStore,
+  },
+  forge_syntax::{
+    source::{Representation, SourceVersion},
+    workers::WorkPriority,
+  },
+  std::{
+    path::PathBuf,
+    sync::{
+      Arc,
+      atomic::{AtomicBool, Ordering},
+    },
+  },
 };
-
-use crate::error::{Context, Result, ensure};
-use crate::session::tools::ToolOutput;
-use forge_diff::engine::DiffEngine;
-use forge_git::RepositoryPath;
-use forge_git::content::{ContentRequest, ContentResult, ContentSource, WorktreeConversion};
-use forge_git::repository::RepositoryState;
-use forge_git::snapshot::{ChangeKind, HeadState, PathRecord, PathState};
-use forge_git::store::RepositoryStore;
-use forge_syntax::source::{Representation, SourceVersion};
-use forge_syntax::workers::WorkPriority;
 
 #[derive(serde::Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum HeadInfo {
-    Unborn {
-        reference_hex: String,
-    },
-    Attached {
-        reference_hex: String,
-        object: String,
-    },
-    Detached {
-        object: String,
-    },
+  Unborn {
+    reference_hex: String,
+  },
+  Attached {
+    reference_hex: String,
+    object: String,
+  },
+  Detached {
+    object: String,
+  },
 }
 
 #[derive(serde::Serialize)]
 struct RepositoryPage<'a> {
-    session: &'a str,
-    interaction: &'a str,
-    head: &'a HeadInfo,
-    items: &'a [RepositoryRecord],
-    total: usize,
-    next_offset: Option<usize>,
-    #[serde(rename = "fresh_observation")]
-    fresh: bool,
+  session: &'a str,
+  interaction: &'a str,
+  head: &'a HeadInfo,
+  items: &'a [RepositoryRecord],
+  total: usize,
+  next_offset: Option<usize>,
+  #[serde(rename = "fresh_observation")]
+  fresh: bool,
 }
 
 #[derive(serde::Serialize)]
 struct PathInfo {
-    path_hex: String,
-    display: String,
+  path_hex: String,
+  display: String,
 }
 
 #[derive(serde::Serialize)]
 struct PathChanges {
-    path: PathInfo,
-    origin: Option<PathInfo>,
-    staged: &'static str,
-    unstaged: &'static str,
+  path: PathInfo,
+  origin: Option<PathInfo>,
+  staged: &'static str,
+  unstaged: &'static str,
 }
 
 #[derive(serde::Serialize)]
 struct FileState {
-    path: PathInfo,
-    state: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    reason: Option<&'static str>,
+  path: PathInfo,
+  state: &'static str,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  reason: Option<&'static str>,
 }
 
 #[derive(serde::Serialize)]
 struct FileHunk {
-    old_lines: [usize; 2],
-    new_lines: [usize; 2],
-    removed: String,
-    added: String,
+  old_lines: [usize; 2],
+  new_lines: [usize; 2],
+  removed: String,
+  added: String,
 }
 
 #[derive(serde::Serialize)]
 struct FileChanges {
-    path: PathInfo,
-    origin: Option<PathInfo>,
-    state: &'static str,
-    hunks: Vec<FileHunk>,
-    old_identity: String,
-    new_identity: String,
+  path: PathInfo,
+  origin: Option<PathInfo>,
+  state: &'static str,
+  hunks: Vec<FileHunk>,
+  old_identity: String,
+  new_identity: String,
 }
 
 #[derive(serde::Serialize)]
 #[serde(untagged)]
 enum RepositoryRecord {
-    Path(PathInfo),
-    Status(PathChanges),
-    State(FileState),
-    Diff(FileChanges),
+  Path(PathInfo),
+  Status(PathChanges),
+  State(FileState),
+  Diff(FileChanges),
 }
 
-use crate::session::approvals::document::PermissionDecision;
-use crate::session::approvals::matcher::{
-    CompiledPermissionDocument, PermissionRequest, PermissionTarget,
+use crate::session::approvals::{
+  document::PermissionDecision,
+  matcher::{CompiledPermissionDocument, PermissionRequest, PermissionTarget},
 };
 
 const MAX_REPLY_BYTES: usize = 256 * 1024;
 
-/// Restricts repository inspection to one live session state interaction and its captured read policy.
+/// Restricts repository inspection to one live session state interaction and
+/// its captured read policy.
 pub(crate) struct RepositoryToolScope {
-    session: String,
-    interaction: String,
-    workspace: PathBuf,
-    policy: Arc<CompiledPermissionDocument>,
-    repository: Arc<RepositoryStore>,
-    diff: Arc<DiffEngine>,
-    active: AtomicBool,
-    cancelled: Arc<AtomicBool>,
-    callback_permit: Option<crate::session::tasks::TaskCallbackPermit>,
+  session: String,
+  interaction: String,
+  workspace: PathBuf,
+  policy: Arc<CompiledPermissionDocument>,
+  repository: Arc<RepositoryStore>,
+  diff: Arc<DiffEngine>,
+  active: AtomicBool,
+  cancelled: Arc<AtomicBool>,
+  callback_permit: Option<crate::session::tasks::TaskCallbackPermit>,
 }
 
 pub(crate) struct RepositoryToolLease(Arc<RepositoryToolScope>);
 
 impl Drop for RepositoryToolLease {
-    fn drop(&mut self) {
-        self.0.active.store(false, Ordering::Release);
-    }
+  fn drop(&mut self) {
+    self.0.active.store(false, Ordering::Release);
+  }
 }
 
 use forge_tools::repository::{DiffSide, Inspection};
 
 impl RepositoryToolScope {
-    pub(crate) fn open(
-        session: String,
-        interaction: String,
-        workspace: PathBuf,
-        policy: Arc<CompiledPermissionDocument>,
-        cancelled: Arc<AtomicBool>,
-        repository: Arc<RepositoryStore>,
-        diff: Arc<DiffEngine>,
-        callback_permit: Option<crate::session::tasks::TaskCallbackPermit>,
-    ) -> Result<(Arc<Self>, RepositoryToolLease)> {
-        ensure!(
-            !session.is_empty() && !interaction.is_empty(),
-            "repository tools require an active session and interaction"
-        );
-        ensure!(
-            workspace.is_absolute() && policy.workspace() == workspace,
-            "repository tool workspace differs from the active policy"
-        );
-        let scope = Arc::new(Self {
-            session,
-            interaction,
-            workspace,
-            policy,
-            repository,
-            diff,
-            active: AtomicBool::new(true),
-            cancelled,
-            callback_permit,
-        });
-        Ok((Arc::clone(&scope), RepositoryToolLease(scope)))
-    }
+  pub(crate) fn open(
+    session: String,
+    interaction: String,
+    workspace: PathBuf,
+    policy: Arc<CompiledPermissionDocument>,
+    cancelled: Arc<AtomicBool>,
+    repository: Arc<RepositoryStore>,
+    diff: Arc<DiffEngine>,
+    callback_permit: Option<crate::session::tasks::TaskCallbackPermit>,
+  ) -> Result<(Arc<Self>, RepositoryToolLease)> {
+    ensure!(
+      !session.is_empty() && !interaction.is_empty(),
+      "repository tools require an active session and interaction"
+    );
+    ensure!(
+      workspace.is_absolute() && policy.workspace() == workspace,
+      "repository tool workspace differs from the active policy"
+    );
+    let scope = Arc::new(Self {
+      session,
+      interaction,
+      workspace,
+      policy,
+      repository,
+      diff,
+      active: AtomicBool::new(true),
+      cancelled,
+      callback_permit,
+    });
+    Ok((Arc::clone(&scope), RepositoryToolLease(scope)))
+  }
 
-    fn check(&self) -> Result<()> {
-        ensure!(
-            self.active.load(Ordering::Acquire) && !self.cancelled.load(Ordering::Acquire),
-            "repository inspection belongs to an inactive interaction"
-        );
-        if let Some(callback_permit) = &self.callback_permit {
-            callback_permit.validate_scope()?;
-        }
-        Ok(())
+  fn check(&self) -> Result<()> {
+    ensure!(
+      self.active.load(Ordering::Acquire) && !self.cancelled.load(Ordering::Acquire),
+      "repository inspection belongs to an inactive interaction"
+    );
+    if let Some(callback_permit) = &self.callback_permit {
+      callback_permit.validate_scope()?;
     }
+    Ok(())
+  }
 
-    async fn authorize(
-        &self,
-        repository: &Arc<RepositoryState>,
-        path: &RepositoryPath,
-    ) -> Result<()> {
-        let root = repository
-            .identity
-            .worktree_root
-            .clone()
-            .context("repository has no worktree")?;
-        let path = path.clone();
-        let absolute = self
-            .repository
-            .read(Arc::clone(repository), move |_, cancellation| {
-                cancellation.check()?;
-                let result = forge_git::validate_path(&root, &path)?;
-                cancellation.check()?;
-                Ok(result)
-            })
-            .await?
-            .value;
-        let path = absolute
-            .to_str()
-            .context("repository path cannot be represented by the active read policy")?;
-        let evaluation = self.policy.evaluate(&PermissionRequest {
-            id: self.interaction.clone(),
-            provider: forge_provider_api::ProviderId::new("harness-repository")
-                .expect("static provider identity is valid"),
-            subject: forge_provider_api::permissions::PermissionSubject::Unattached,
-            reason: None,
-            target_list: vec![PermissionTarget::Read { path: path.into() }],
-        })?;
-        ensure!(
-            evaluation.decision == PermissionDecision::Allow,
-            "active policy does not authorize repository path inspection"
-        );
-        Ok(())
-    }
-
-    /// Collect authorized changed files for fresh workspace diagnostic requests.
-    pub(crate) async fn diagnostic_paths(&self) -> Result<Vec<PathBuf>> {
-        self.check()?;
-        let Some(repository) = self.repository.open(self.workspace.clone()).await? else {
-            return Ok(Vec::new());
-        };
-        let snapshot = repository.snapshot(&self.repository).await?;
-        let root = repository
-            .identity
-            .worktree_root
-            .as_ref()
-            .context("repository has no worktree")?;
-        let mut paths = Vec::new();
-        for entry in &snapshot.path {
-            self.authorize(&repository, &entry.change.path).await?;
-            let path = forge_git::validate_path(root, &entry.change.path)?;
-            if path.is_file() {
-                paths.push(path);
-            }
-        }
-        self.check()?;
-        Ok(paths)
-    }
-
-    pub(crate) async fn invoke(
-        &self,
-        name: &str,
-        invocation: &crate::session::tools::ToolInvocation,
-    ) -> Result<ToolOutput> {
-        self.check()?;
-        ensure!(
-            matches!(
-                name,
-                "repository_status"
-                    | "repository_changed_paths"
-                    | "repository_diff"
-                    | "repository_file_diff"
-            ),
-            "unknown repository inspection tool"
-        );
-        ensure!(
-            self.policy
-                .evaluate(&PermissionRequest {
-                    id: self.interaction.clone(),
-                    provider: forge_provider_api::ProviderId::new("harness-repository")
-                        .expect("static provider identity is valid"),
-                    subject: forge_provider_api::permissions::PermissionSubject::Unattached,
-                    reason: None,
-                    target_list: vec![PermissionTarget::Read {
-                        path: self
-                            .workspace
-                            .to_str()
-                            .context("workspace cannot be represented by read policy")?
-                            .into()
-                    }]
-                })?
-                .decision
-                == PermissionDecision::Allow,
-            "active policy does not authorize repository inspection"
-        );
-        let input = invocation.request.decode()?;
-        self.read(name, input).await
-    }
-
-    async fn read(&self, name: &str, input: Inspection) -> Result<ToolOutput> {
-        let selected_path = input
-            .path_hex
-            .as_deref()
-            .map(|path| {
-                RepositoryPath::new(hex::decode(path).map_err(|error| {
-                    forge_git::GitError::External {
-                        operation: "path_hex must encode exact repository path bytes".into(),
-                        source: Box::new(error),
-                    }
-                })?)
-            })
-            .transpose()?;
-        if name == "repository_file_diff" {
-            ensure!(selected_path.is_some(), "file_diff requires path_hex");
-        }
-        let operation = async {
-            let repository = self
-                .repository
-                .open(self.workspace.clone())
-                .await?
-                .context("interaction workspace is not a Git repository")?;
-            let snapshot = repository.snapshot(&self.repository).await?;
-            let mut result = Vec::new();
-            let mut retained = 0usize;
-            let is_diff = matches!(name, "repository_diff" | "repository_file_diff");
-            let limit = if is_diff { 8 } else { 256 };
-            let selected: Vec<_> = snapshot
-                .path
-                .iter()
-                .filter(|path| {
-                    selected_path
-                        .as_ref()
-                        .is_none_or(|selected| path.change.path == *selected)
-                })
-                .collect();
-            let head = match &snapshot.head {
-                HeadState::Unborn { reference } => HeadInfo::Unborn {
-                    reference_hex: hex::encode(reference),
-                },
-                HeadState::Attached { reference, target } => HeadInfo::Attached {
-                    reference_hex: hex::encode(reference),
-                    object: target.to_string(),
-                },
-                HeadState::Detached { target } => HeadInfo::Detached {
-                    object: target.to_string(),
-                },
-            };
-            let page = |items, next_offset| RepositoryPage {
-                session: &self.session,
-                interaction: &self.interaction,
-                head: &head,
-                items,
-                total: selected.len(),
-                next_offset,
-                fresh: true,
-            };
-            let capacity = MAX_REPLY_BYTES
-                .saturating_sub(forge_tools::encoded_size(&page(&[], Some(selected.len())))? + 1);
-            for entry in selected.iter().skip(input.offset).take(limit) {
-                self.authorize(&repository, &entry.change.path).await?;
-                if let PathState::Tracked {
-                    relocation: Some(relocation),
-                    ..
-                } = &entry.change.state
-                {
-                    self.authorize(&repository, &relocation.origin).await?;
-                }
-                let record = if is_diff {
-                    self.file_diff(&repository, &entry.change, input.side)
-                        .await?
-                } else if name == "repository_changed_paths" {
-                    RepositoryRecord::Path(path_value(&entry.change.path))
-                } else {
-                    RepositoryRecord::Status(PathChanges {
-                        path: path_value(&entry.change.path),
-                        origin: relocation_value(&entry.change),
-                        staged: change_name(entry.change.staged),
-                        unstaged: change_name(entry.change.unstaged),
-                    })
-                };
-                if !append_record(&mut result, &mut retained, record, capacity)? {
-                    break;
-                }
-            }
-            let end = (input.offset + result.len()).min(selected.len());
-            let value = page(&result, (end < selected.len()).then_some(end));
-            Ok::<_, crate::error::HarnessError>(ToolOutput::structured(value)?)
-        };
-        let result = tokio::time::timeout(std::time::Duration::from_secs(30), operation)
-            .await
-            .context("repository inspection exceeded 30 seconds")??;
-        // The executor drops a cancelled read. The task can still change while one runs.
-        self.check()?;
+  async fn authorize(
+    &self,
+    repository: &Arc<RepositoryState>,
+    path: &RepositoryPath,
+  ) -> Result<()> {
+    let root = repository
+      .identity
+      .worktree_root
+      .clone()
+      .context("repository has no worktree")?;
+    let path = path.clone();
+    let absolute = self
+      .repository
+      .read(Arc::clone(repository), move |_, cancellation| {
+        cancellation.check()?;
+        let result = forge_git::validate_path(&root, &path)?;
+        cancellation.check()?;
         Ok(result)
-    }
+      })
+      .await?
+      .value;
+    let path = absolute
+      .to_str()
+      .context("repository path cannot be represented by the active read policy")?;
+    let evaluation = self.policy.evaluate(&PermissionRequest {
+      id: self.interaction.clone(),
+      provider: forge_provider_api::ProviderId::new("harness-repository")
+        .expect("static provider identity is valid"),
+      subject: forge_provider_api::permissions::PermissionSubject::Unattached,
+      reason: None,
+      target_list: vec![PermissionTarget::Read { path: path.into() }],
+    })?;
+    ensure!(
+      evaluation.decision == PermissionDecision::Allow,
+      "active policy does not authorize repository path inspection"
+    );
+    Ok(())
+  }
 
-    async fn file_diff(
-        &self,
-        repository: &Arc<RepositoryState>,
-        path: &PathRecord,
-        side: DiffSide,
-    ) -> Result<RepositoryRecord> {
-        let change = match (&path.state, side) {
-            (PathState::Untracked, DiffSide::Unstaged) => ChangeKind::Added,
-            (_, DiffSide::Staged) => path.staged,
-            (_, DiffSide::Unstaged) => path.unstaged,
-        };
-        if change == ChangeKind::Unchanged {
-            return Ok(RepositoryRecord::State(FileState {
-                path: path_value(&path.path),
-                state: "unchanged",
-                reason: None,
-            }));
-        }
-        let empty = || {
-            SourceVersion::new(Vec::new(), Representation::GitCanonical)
-                .map(ContentSource::Supplied)
-                .map_err(crate::error::HarnessError::from)
-        };
-        let (old, new) = match (&path.state, side) {
-            (PathState::Tracked { head, index, .. }, DiffSide::Staged) => (
-                if head.mode == 0 {
-                    empty()?
-                } else {
-                    ContentSource::Object(head.object)
-                },
-                if index.mode == 0 {
-                    empty()?
-                } else {
-                    ContentSource::Object(index.object)
-                },
-            ),
-            (PathState::Tracked { index, .. }, DiffSide::Unstaged) => (
-                if index.mode == 0 {
-                    empty()?
-                } else {
-                    ContentSource::Object(index.object)
-                },
-                ContentSource::Worktree {
-                    path: path.path.clone(),
-                    conversion: WorktreeConversion::GitCanonical,
-                },
-            ),
-            (PathState::Untracked, DiffSide::Unstaged) => (
-                empty()?,
-                ContentSource::Worktree {
-                    path: path.path.clone(),
-                    conversion: WorktreeConversion::GitCanonical,
-                },
-            ),
-            _ => {
-                return Ok(RepositoryRecord::State(FileState {
-                    path: path_value(&path.path),
-                    state: "unsupported",
-                    reason: Some("conflicted or ignored source requires explicit inspection"),
-                }));
-            }
-        };
-        let old = self.content(repository, old).await?;
-        let new = self.content(repository, new).await?;
-        let (old, new) = match (old, new) {
-            (Ok(old), Ok(new)) => (old, new),
-            (Err(reason), _) | (_, Err(reason)) => {
-                return Ok(RepositoryRecord::State(FileState {
-                    path: path_value(&path.path),
-                    state: reason,
-                    reason: None,
-                }));
-            }
-        };
-        let analysis = DocumentPair::Both(old, new)
-            .prepare(&self.diff, [None, None])
-            .analyze_one(WorkPriority::Foreground)
-            .await
-            .map_err(|error| {
-                crate::error::HarnessError::Rejected(format!(
-                    "repository diff unavailable: {error:?}"
-                ))
-            })?;
-        let mut hunks = Vec::new();
-        for hunk in analysis.hunks() {
-            let value = FileHunk {
-                old_lines: [hunk.old_lines.start, hunk.old_lines.end],
-                new_lines: [hunk.new_lines.start, hunk.new_lines.end],
-                removed: std::str::from_utf8(
-                    &analysis.source().old().bytes()[hunk.old_bytes.clone()],
-                )?
-                .to_owned(),
-                added: std::str::from_utf8(
-                    &analysis.source().new_side().bytes()[hunk.new_bytes.clone()],
-                )?
-                .to_owned(),
-            };
-            hunks.push(value);
-        }
-        let record = RepositoryRecord::Diff(FileChanges {
-            path: path_value(&path.path),
-            origin: relocation_value(path),
-            state: "ready",
-            hunks,
-            old_identity: hex::encode(analysis.source().old().identity().content_hash),
-            new_identity: hex::encode(analysis.source().new_side().identity().content_hash),
-        });
-        Ok(record)
+  /// Collect authorized changed files for fresh workspace diagnostic requests.
+  pub(crate) async fn diagnostic_paths(&self) -> Result<Vec<PathBuf>> {
+    self.check()?;
+    let Some(repository) = self.repository.open(self.workspace.clone()).await?
+    else {
+      return Ok(Vec::new());
+    };
+    let snapshot = repository.snapshot(&self.repository).await?;
+    let root = repository
+      .identity
+      .worktree_root
+      .as_ref()
+      .context("repository has no worktree")?;
+    let mut paths = Vec::new();
+    for entry in &snapshot.path {
+      self.authorize(&repository, &entry.change.path).await?;
+      let path = forge_git::validate_path(root, &entry.change.path)?;
+      if path.is_file() {
+        paths.push(path);
+      }
     }
+    self.check()?;
+    Ok(paths)
+  }
 
-    async fn content(
-        &self,
-        repository: &Arc<RepositoryState>,
-        source: ContentSource,
-    ) -> Result<std::result::Result<SourceVersion, &'static str>> {
-        let acquired = repository
-            .content(
-                &self.repository,
-                ContentRequest {
-                    source,
-                    expected: None,
-                },
-            )
-            .await?;
-        Ok(match acquired.value {
-            ContentResult::Ready(content) => Ok(content.source),
-            ContentResult::Missing => Ok(SourceVersion::new(
-                Vec::new(),
-                Representation::GitCanonical,
-            )?),
-            ContentResult::Binary(_) => Err("binary"),
-            ContentResult::Unavailable(_) => Err("unavailable"),
-            ContentResult::Failed(error) => return Err(error.into()),
+  pub(crate) async fn invoke(
+    &self,
+    name: &str,
+    invocation: &crate::session::tools::ToolInvocation,
+  ) -> Result<ToolOutput> {
+    self.check()?;
+    ensure!(
+      matches!(
+        name,
+        "repository_status"
+          | "repository_changed_paths"
+          | "repository_diff"
+          | "repository_file_diff"
+      ),
+      "unknown repository inspection tool"
+    );
+    ensure!(
+      self
+        .policy
+        .evaluate(&PermissionRequest {
+          id: self.interaction.clone(),
+          provider: forge_provider_api::ProviderId::new("harness-repository")
+            .expect("static provider identity is valid"),
+          subject: forge_provider_api::permissions::PermissionSubject::Unattached,
+          reason: None,
+          target_list: vec![PermissionTarget::Read {
+            path: self
+              .workspace
+              .to_str()
+              .context("workspace cannot be represented by read policy")?
+              .into()
+          }]
+        })?
+        .decision
+        == PermissionDecision::Allow,
+      "active policy does not authorize repository inspection"
+    );
+    let input = invocation.request.decode()?;
+    self.read(name, input).await
+  }
+
+  async fn read(&self, name: &str, input: Inspection) -> Result<ToolOutput> {
+    let selected_path = input
+      .path_hex
+      .as_deref()
+      .map(|path| {
+        RepositoryPath::new(hex::decode(path).map_err(|error| forge_git::GitError::External {
+          operation: "path_hex must encode exact repository path bytes".into(),
+          source: Box::new(error),
+        })?)
+      })
+      .transpose()?;
+    if name == "repository_file_diff" {
+      ensure!(selected_path.is_some(), "file_diff requires path_hex");
+    }
+    let operation = async {
+      let repository = self
+        .repository
+        .open(self.workspace.clone())
+        .await?
+        .context("interaction workspace is not a Git repository")?;
+      let snapshot = repository.snapshot(&self.repository).await?;
+      let mut result = Vec::new();
+      let mut retained = 0usize;
+      let is_diff = matches!(name, "repository_diff" | "repository_file_diff");
+      let limit = if is_diff { 8 } else { 256 };
+      let selected: Vec<_> = snapshot
+        .path
+        .iter()
+        .filter(|path| {
+          selected_path
+            .as_ref()
+            .is_none_or(|selected| path.change.path == *selected)
         })
+        .collect();
+      let head = match &snapshot.head {
+        HeadState::Unborn { reference } => HeadInfo::Unborn {
+          reference_hex: hex::encode(reference),
+        },
+        HeadState::Attached { reference, target } => HeadInfo::Attached {
+          reference_hex: hex::encode(reference),
+          object: target.to_string(),
+        },
+        HeadState::Detached { target } => HeadInfo::Detached {
+          object: target.to_string(),
+        },
+      };
+      let page = |items, next_offset| RepositoryPage {
+        session: &self.session,
+        interaction: &self.interaction,
+        head: &head,
+        items,
+        total: selected.len(),
+        next_offset,
+        fresh: true,
+      };
+      let capacity = MAX_REPLY_BYTES
+        .saturating_sub(forge_tools::encoded_size(&page(&[], Some(selected.len())))? + 1);
+      for entry in selected.iter().skip(input.offset).take(limit) {
+        self.authorize(&repository, &entry.change.path).await?;
+        if let PathState::Tracked {
+          relocation: Some(relocation),
+          ..
+        } = &entry.change.state
+        {
+          self.authorize(&repository, &relocation.origin).await?;
+        }
+        let record = if is_diff {
+          self
+            .file_diff(&repository, &entry.change, input.side)
+            .await?
+        }
+        else if name == "repository_changed_paths" {
+          RepositoryRecord::Path(path_value(&entry.change.path))
+        }
+        else {
+          RepositoryRecord::Status(PathChanges {
+            path: path_value(&entry.change.path),
+            origin: relocation_value(&entry.change),
+            staged: change_name(entry.change.staged),
+            unstaged: change_name(entry.change.unstaged),
+          })
+        };
+        if !append_record(&mut result, &mut retained, record, capacity)? {
+          break;
+        }
+      }
+      let end = (input.offset + result.len()).min(selected.len());
+      let value = page(&result, (end < selected.len()).then_some(end));
+      Ok::<_, crate::error::HarnessError>(ToolOutput::structured(value)?)
+    };
+    let result = tokio::time::timeout(std::time::Duration::from_secs(30), operation)
+      .await
+      .context("repository inspection exceeded 30 seconds")??;
+    // The executor drops a cancelled read. The task can still change while one
+    // runs.
+    self.check()?;
+    Ok(result)
+  }
+
+  async fn file_diff(
+    &self,
+    repository: &Arc<RepositoryState>,
+    path: &PathRecord,
+    side: DiffSide,
+  ) -> Result<RepositoryRecord> {
+    let change = match (&path.state, side) {
+      (PathState::Untracked, DiffSide::Unstaged) => ChangeKind::Added,
+      (_, DiffSide::Staged) => path.staged,
+      (_, DiffSide::Unstaged) => path.unstaged,
+    };
+    if change == ChangeKind::Unchanged {
+      return Ok(RepositoryRecord::State(FileState {
+        path: path_value(&path.path),
+        state: "unchanged",
+        reason: None,
+      }));
     }
+    let empty = || {
+      SourceVersion::new(Vec::new(), Representation::GitCanonical)
+        .map(ContentSource::Supplied)
+        .map_err(crate::error::HarnessError::from)
+    };
+    let (old, new) = match (&path.state, side) {
+      (PathState::Tracked { head, index, .. }, DiffSide::Staged) => (
+        if head.mode == 0 {
+          empty()?
+        }
+        else {
+          ContentSource::Object(head.object)
+        },
+        if index.mode == 0 {
+          empty()?
+        }
+        else {
+          ContentSource::Object(index.object)
+        },
+      ),
+      (PathState::Tracked { index, .. }, DiffSide::Unstaged) => (
+        if index.mode == 0 {
+          empty()?
+        }
+        else {
+          ContentSource::Object(index.object)
+        },
+        ContentSource::Worktree {
+          path: path.path.clone(),
+          conversion: WorktreeConversion::GitCanonical,
+        },
+      ),
+      (PathState::Untracked, DiffSide::Unstaged) => (empty()?, ContentSource::Worktree {
+        path: path.path.clone(),
+        conversion: WorktreeConversion::GitCanonical,
+      }),
+      _ => {
+        return Ok(RepositoryRecord::State(FileState {
+          path: path_value(&path.path),
+          state: "unsupported",
+          reason: Some("conflicted or ignored source requires explicit inspection"),
+        }));
+      },
+    };
+    let old = self.content(repository, old).await?;
+    let new = self.content(repository, new).await?;
+    let (old, new) = match (old, new) {
+      (Ok(old), Ok(new)) => (old, new),
+      (Err(reason), _) | (_, Err(reason)) => {
+        return Ok(RepositoryRecord::State(FileState {
+          path: path_value(&path.path),
+          state: reason,
+          reason: None,
+        }));
+      },
+    };
+    let analysis = DocumentPair::Both(old, new)
+      .prepare(&self.diff, [None, None])
+      .analyze_one(WorkPriority::Foreground)
+      .await
+      .map_err(|error| {
+        crate::error::HarnessError::Rejected(format!("repository diff unavailable: {error:?}"))
+      })?;
+    let mut hunks = Vec::new();
+    for hunk in analysis.hunks() {
+      let value = FileHunk {
+        old_lines: [hunk.old_lines.start, hunk.old_lines.end],
+        new_lines: [hunk.new_lines.start, hunk.new_lines.end],
+        removed: std::str::from_utf8(&analysis.source().old().bytes()[hunk.old_bytes.clone()])?
+          .to_owned(),
+        added: std::str::from_utf8(&analysis.source().new_side().bytes()[hunk.new_bytes.clone()])?
+          .to_owned(),
+      };
+      hunks.push(value);
+    }
+    let record = RepositoryRecord::Diff(FileChanges {
+      path: path_value(&path.path),
+      origin: relocation_value(path),
+      state: "ready",
+      hunks,
+      old_identity: hex::encode(analysis.source().old().identity().content_hash),
+      new_identity: hex::encode(analysis.source().new_side().identity().content_hash),
+    });
+    Ok(record)
+  }
+
+  async fn content(
+    &self,
+    repository: &Arc<RepositoryState>,
+    source: ContentSource,
+  ) -> Result<std::result::Result<SourceVersion, &'static str>> {
+    let acquired = repository
+      .content(&self.repository, ContentRequest {
+        source,
+        expected: None,
+      })
+      .await?;
+    Ok(match acquired.value {
+      ContentResult::Ready(content) => Ok(content.source),
+      ContentResult::Missing => Ok(SourceVersion::new(Vec::new(), Representation::GitCanonical)?),
+      ContentResult::Binary(_) => Err("binary"),
+      ContentResult::Unavailable(_) => Err("unavailable"),
+      ContentResult::Failed(error) => return Err(error.into()),
+    })
+  }
 }
 
 fn path_value(path: &RepositoryPath) -> PathInfo {
-    PathInfo {
-        path_hex: hex::encode(path.raw()),
-        display: path.display_label(),
-    }
+  PathInfo {
+    path_hex: hex::encode(path.raw()),
+    display: path.display_label(),
+  }
 }
 
 fn relocation_value(path: &PathRecord) -> Option<PathInfo> {
-    match &path.state {
-        PathState::Tracked {
-            relocation: Some(relocation),
-            ..
-        } => Some(path_value(&relocation.origin)),
-        _ => None,
-    }
+  match &path.state {
+    PathState::Tracked {
+      relocation: Some(relocation),
+      ..
+    } => Some(path_value(&relocation.origin)),
+    _ => None,
+  }
 }
 
 fn append_record(
-    records: &mut Vec<RepositoryRecord>,
-    retained: &mut usize,
-    record: RepositoryRecord,
-    capacity: usize,
+  records: &mut Vec<RepositoryRecord>,
+  retained: &mut usize,
+  record: RepositoryRecord,
+  capacity: usize,
 ) -> Result<bool> {
-    let bytes = forge_tools::encoded_size(&record)?;
-    if !records.is_empty() && bytes > capacity.saturating_sub(*retained + 1) {
-        return Ok(false);
-    }
-    *retained += bytes + 1;
-    records.push(record);
-    Ok(true)
+  let bytes = forge_tools::encoded_size(&record)?;
+  if !records.is_empty() && bytes > capacity.saturating_sub(*retained + 1) {
+    return Ok(false);
+  }
+  *retained += bytes + 1;
+  records.push(record);
+  Ok(true)
 }
 fn change_name(change: ChangeKind) -> &'static str {
-    match change {
-        ChangeKind::Unchanged => "unchanged",
-        ChangeKind::Modified => "modified",
-        ChangeKind::TypeChanged => "type_changed",
-        ChangeKind::Added => "added",
-        ChangeKind::Deleted => "deleted",
-        ChangeKind::Renamed => "renamed",
-        ChangeKind::Copied => "copied",
-        ChangeKind::Unmerged => "unmerged",
-    }
+  match change {
+    ChangeKind::Unchanged => "unchanged",
+    ChangeKind::Modified => "modified",
+    ChangeKind::TypeChanged => "type_changed",
+    ChangeKind::Added => "added",
+    ChangeKind::Deleted => "deleted",
+    ChangeKind::Renamed => "renamed",
+    ChangeKind::Copied => "copied",
+    ChangeKind::Unmerged => "unmerged",
+  }
 }

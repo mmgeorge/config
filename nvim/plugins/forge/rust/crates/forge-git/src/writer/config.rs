@@ -1,208 +1,187 @@
-use std::fs::File;
-use std::io::{Read, Write};
-use std::path::Path;
-use std::process::{ExitStatus, Output};
-
-use crate::error::{Context, Result, ensure};
-
-use crate::mutation::OperationId;
-use crate::repository::RepositoryState;
+use {
+  crate::{
+    error::{Context, Result, ensure},
+    mutation::OperationId,
+    repository::RepositoryState,
+  },
+  std::{
+    fs::File,
+    io::{Read, Write},
+    path::Path,
+    process::{ExitStatus, Output},
+  },
+};
 
 pub(super) fn validate(
-    repository: &RepositoryState,
-    expected: &Option<Vec<u8>>,
-    check: &mut dyn FnMut() -> Result<()>,
+  repository: &RepositoryState,
+  expected: &Option<Vec<u8>>,
+  check: &mut dyn FnMut() -> Result<()>,
 ) -> Result<()> {
-    check()?;
-    let root = repository
-        .identity
-        .worktree_root
-        .as_ref()
-        .context("repository config requires a worktree")?;
-    ensure!(
-        &read(&root.join(".forge/config.toml"))? == expected,
-        ".forge/config.toml changed since the edit began"
-    );
-    check()
+  check()?;
+  let root = repository
+    .identity
+    .worktree_root
+    .as_ref()
+    .context("repository config requires a worktree")?;
+  ensure!(
+    &read(&root.join(".forge/config.toml"))? == expected,
+    ".forge/config.toml changed since the edit began"
+  );
+  check()
 }
 
 pub(super) fn replace(
-    repository: &RepositoryState,
-    expected: &Option<Vec<u8>>,
-    replacement: &[u8],
-    operation: OperationId,
-    check: &mut dyn FnMut() -> Result<()>,
+  repository: &RepositoryState,
+  expected: &Option<Vec<u8>>,
+  replacement: &[u8],
+  operation: OperationId,
+  check: &mut dyn FnMut() -> Result<()>,
 ) -> Result<Output> {
-    validate(repository, expected, check)?;
-    let root = repository
-        .identity
-        .worktree_root
-        .as_ref()
-        .context("repository config requires a worktree")?;
-    let directory = root.join(".forge");
-    std::fs::create_dir_all(&directory)?;
-    let destination = directory.join("config.toml");
-    let lock = File::options()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(destination.with_added_extension("lock"))?;
-    lock.try_lock()
-        .map_err(std::io::Error::from)
-        .context("acquire configuration lock")?;
-    let prefix = format!(".config.toml.{}-{}.", std::process::id(), operation.value());
-    let mut temporary = tempfile::Builder::new()
-        .prefix(&prefix)
-        .suffix(".tmp")
-        .tempfile_in(&directory)
-        .context("create repository config temporary")?;
-    let prepared = (|| -> Result<()> {
-        let output = temporary.as_file_mut();
-        for chunk in replacement.chunks(65536) {
-            check()?;
-            output.write_all(chunk)?;
-        }
-        #[cfg(unix)]
-        if let Ok(metadata) = std::fs::metadata(&destination) {
-            output
-                .set_permissions(metadata.permissions())
-                .context("preserve repository config permissions")?;
-        }
-        output.flush()?;
-        output
-            .sync_all()
-            .context("persist repository config temporary")?;
-        validate(repository, expected, check)
-    })();
-    if let Err(error) = prepared {
-        return Err(cleanup_failure(temporary, error));
+  validate(repository, expected, check)?;
+  let root = repository
+    .identity
+    .worktree_root
+    .as_ref()
+    .context("repository config requires a worktree")?;
+  let directory = root.join(".forge");
+  std::fs::create_dir_all(&directory)?;
+  let destination = directory.join("config.toml");
+  let lock = File::options()
+    .create(true)
+    .truncate(false)
+    .read(true)
+    .write(true)
+    .open(destination.with_added_extension("lock"))?;
+  lock
+    .try_lock()
+    .map_err(std::io::Error::from)
+    .context("acquire configuration lock")?;
+  let prefix = format!(".config.toml.{}-{}.", std::process::id(), operation.value());
+  let mut temporary = tempfile::Builder::new()
+    .prefix(&prefix)
+    .suffix(".tmp")
+    .tempfile_in(&directory)
+    .context("create repository config temporary")?;
+  let prepared = (|| -> Result<()> {
+    let output = temporary.as_file_mut();
+    for chunk in replacement.chunks(65536) {
+      check()?;
+      output.write_all(chunk)?;
     }
-    let published = temporary.persist(&destination).map_err(|failure| {
-        cleanup_failure(
-            failure.file,
-            crate::GitError::from(failure.error).context("publish repository config replacement"),
-        )
-    })?;
-    drop(published);
     #[cfg(unix)]
-    File::open(&directory)?
-        .sync_all()
-        .context("persist repository config directory")?;
-    #[cfg(unix)]
-    let status = {
-        use std::os::unix::process::ExitStatusExt;
-        ExitStatus::from_raw(0)
-    };
-    #[cfg(windows)]
-    let status = {
-        use std::os::windows::process::ExitStatusExt;
-        ExitStatus::from_raw(0)
-    };
-    Ok(Output {
-        status,
-        stdout: Vec::new(),
-        stderr: Vec::new(),
-    })
+    if let Ok(metadata) = std::fs::metadata(&destination) {
+      output
+        .set_permissions(metadata.permissions())
+        .context("preserve repository config permissions")?;
+    }
+    output.flush()?;
+    output
+      .sync_all()
+      .context("persist repository config temporary")?;
+    validate(repository, expected, check)
+  })();
+  if let Err(error) = prepared {
+    return Err(cleanup_failure(temporary, error));
+  }
+  let published = temporary.persist(&destination).map_err(|failure| {
+    cleanup_failure(
+      failure.file,
+      crate::GitError::from(failure.error).context("publish repository config replacement"),
+    )
+  })?;
+  drop(published);
+  #[cfg(unix)]
+  File::open(&directory)?
+    .sync_all()
+    .context("persist repository config directory")?;
+  #[cfg(unix)]
+  let status = {
+    use std::os::unix::process::ExitStatusExt;
+    ExitStatus::from_raw(0)
+  };
+  #[cfg(windows)]
+  let status = {
+    use std::os::windows::process::ExitStatusExt;
+    ExitStatus::from_raw(0)
+  };
+  Ok(Output {
+    status,
+    stdout: Vec::new(),
+    stderr: Vec::new(),
+  })
 }
 
 fn cleanup_failure(temporary: tempfile::NamedTempFile, error: crate::GitError) -> crate::GitError {
-    match temporary.close() {
-        Ok(()) => error,
-        Err(cleanup) => error.context(format!(
-            "repository config temporary cleanup failed: {cleanup}"
-        )),
-    }
+  match temporary.close() {
+    Ok(()) => error,
+    Err(cleanup) => error.context(format!("repository config temporary cleanup failed: {cleanup}")),
+  }
 }
 
 fn read(path: &Path) -> Result<Option<Vec<u8>>> {
-    let metadata = match std::fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error).context("inspect repository config"),
-    };
-    ensure!(
-        metadata.is_file() && !metadata.file_type().is_symlink(),
-        "repository config must be a regular file"
-    );
-    let mut file = File::open(path).context("open repository config")?;
-    let opened = file.metadata()?;
-    ensure!(
-        opened.is_file()
-            && opened.len() == metadata.len()
-            && opened.modified()? == metadata.modified()?,
-        "repository config changed while opening"
-    );
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    let after = std::fs::symlink_metadata(path)?;
-    ensure!(
-        after.is_file()
-            && !after.file_type().is_symlink()
-            && after.len() == metadata.len()
-            && after.modified()? == metadata.modified()?,
-        "repository config changed while reading"
-    );
-    Ok(Some(bytes))
+  let metadata = match std::fs::symlink_metadata(path) {
+    Ok(metadata) => metadata,
+    Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+    Err(error) => return Err(error).context("inspect repository config"),
+  };
+  ensure!(
+    metadata.is_file() && !metadata.file_type().is_symlink(),
+    "repository config must be a regular file"
+  );
+  let mut file = File::open(path).context("open repository config")?;
+  let opened = file.metadata()?;
+  ensure!(
+    opened.is_file()
+      && opened.len() == metadata.len()
+      && opened.modified()? == metadata.modified()?,
+    "repository config changed while opening"
+  );
+  let mut bytes = Vec::new();
+  file.read_to_end(&mut bytes)?;
+  let after = std::fs::symlink_metadata(path)?;
+  ensure!(
+    after.is_file()
+      && !after.file_type().is_symlink()
+      && after.len() == metadata.len()
+      && after.modified()? == metadata.modified()?,
+    "repository config changed while reading"
+  );
+  Ok(Some(bytes))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::store::RepositoryStore;
+  use {super::*, crate::store::RepositoryStore};
 
-    #[tokio::test]
-    async fn replacement_preserves_original_on_conflict_and_cancel() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        crate::test_support::init_repository(directory.path());
-        let store = RepositoryStore::default();
-        let repository = store.open(directory.path().to_owned()).await?.unwrap();
-        let config = directory.path().join(".forge");
-        let destination = config.join("config.toml");
-        let expected = Some(b"original".to_vec());
-        replace(&repository, &None, b"original", OperationId(0), &mut || {
-            Ok(())
-        })?;
-        assert!(
-            replace(
-                &repository,
-                &None,
-                b"replacement",
-                OperationId(1),
-                &mut || Ok(())
-            )
-            .is_err()
-        );
-        assert_eq!(std::fs::read(&destination)?, b"original");
-        let mut calls = 0;
-        let cancelled = replace(
-            &repository,
-            &expected,
-            b"replacement",
-            OperationId(2),
-            &mut || {
-                calls += 1;
-                ensure!(calls < 4, "cancelled fixture");
-                Ok(())
-            },
-        );
-        assert!(cancelled.is_err());
-        assert_eq!(std::fs::read(&destination)?, b"original");
-        for entry in std::fs::read_dir(&config)? {
-            assert!(!entry?.file_name().to_string_lossy().ends_with(".tmp"));
-        }
-        let output = replace(
-            &repository,
-            &expected,
-            b"replacement",
-            OperationId(3),
-            &mut || Ok(()),
-        )?;
-        assert!(output.status.success());
-        assert_eq!(std::fs::read(&destination)?, b"replacement");
-        for entry in std::fs::read_dir(&config)? {
-            assert!(!entry?.file_name().to_string_lossy().ends_with(".tmp"));
-        }
-        Ok(())
+  #[tokio::test]
+  async fn replacement_preserves_original_on_conflict_and_cancel() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    crate::test_support::init_repository(directory.path());
+    let store = RepositoryStore::default();
+    let repository = store.open(directory.path().to_owned()).await?.unwrap();
+    let config = directory.path().join(".forge");
+    let destination = config.join("config.toml");
+    let expected = Some(b"original".to_vec());
+    replace(&repository, &None, b"original", OperationId(0), &mut || Ok(()))?;
+    assert!(replace(&repository, &None, b"replacement", OperationId(1), &mut || Ok(())).is_err());
+    assert_eq!(std::fs::read(&destination)?, b"original");
+    let mut calls = 0;
+    let cancelled = replace(&repository, &expected, b"replacement", OperationId(2), &mut || {
+      calls += 1;
+      ensure!(calls < 4, "cancelled fixture");
+      Ok(())
+    });
+    assert!(cancelled.is_err());
+    assert_eq!(std::fs::read(&destination)?, b"original");
+    for entry in std::fs::read_dir(&config)? {
+      assert!(!entry?.file_name().to_string_lossy().ends_with(".tmp"));
     }
+    let output = replace(&repository, &expected, b"replacement", OperationId(3), &mut || Ok(()))?;
+    assert!(output.status.success());
+    assert_eq!(std::fs::read(&destination)?, b"replacement");
+    for entry in std::fs::read_dir(&config)? {
+      assert!(!entry?.file_name().to_string_lossy().ends_with(".tmp"));
+    }
+    Ok(())
+  }
 }

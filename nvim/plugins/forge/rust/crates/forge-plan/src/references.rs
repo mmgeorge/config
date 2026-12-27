@@ -1,1076 +1,1085 @@
-use std::collections::{BTreeMap, BTreeSet};
-
-use crate::error::{Context, Result, ensure};
-use forge_syntax::syntax::{DeclarationIndex, DeclarationRole, LanguageSpec, SyntaxLanguage};
-use serde::Serialize;
-
-use super::{PlanDocument, PlanNavigationAnchor, PlanReviewTarget};
-use crate::declaration::{DeclarationResolution, DeclarationResolver};
+use {
+  super::{PlanDocument, PlanNavigationAnchor, PlanReviewTarget},
+  crate::{
+    declaration::{DeclarationResolution, DeclarationResolver},
+    error::{Context, Result, ensure},
+  },
+  forge_syntax::syntax::{DeclarationIndex, DeclarationRole, LanguageSpec, SyntaxLanguage},
+  serde::Serialize,
+  std::collections::{BTreeMap, BTreeSet},
+};
 
 /// A snapshot-bound structured usage in a declaration plan.
 #[derive(Clone, Serialize)]
 pub struct PlanReference {
-    pub id: String,
-    pub path: String,
-    pub side: String,
-    pub owner: String,
-    pub(crate) owner_capture: Vec<Option<&'static str>>,
-    pub name: String,
-    pub kind: String,
-    pub line: u32,
-    pub column: u32,
-    #[serde(skip)]
-    pub symbol: String,
+  pub id: String,
+  pub path: String,
+  pub side: String,
+  pub owner: String,
+  pub(crate) owner_capture: Vec<Option<&'static str>>,
+  pub name: String,
+  pub kind: String,
+  pub line: u32,
+  pub column: u32,
+  #[serde(skip)]
+  pub symbol: String,
 }
 
 #[derive(Eq, Ord, PartialEq, PartialOrd)]
 struct AlgorithmLocation {
-    path: String,
-    owner: String,
-    line: u32,
-    column: u32,
+  path: String,
+  owner: String,
+  line: u32,
+  column: u32,
 }
 
 struct ResolvedAlgorithmReference {
-    symbol: String,
-    length: usize,
-    statement_column: usize,
+  symbol: String,
+  length: usize,
+  statement_column: usize,
 }
 
 pub(crate) struct ReferenceSite<'site> {
-    pub(crate) path: &'site str,
-    pub(crate) side: &'site str,
-    pub(crate) owner: &'site str,
-    pub(crate) line: u32,
-    pub(crate) column: u32,
+  pub(crate) path: &'site str,
+  pub(crate) side: &'site str,
+  pub(crate) owner: &'site str,
+  pub(crate) line: u32,
+  pub(crate) column: u32,
 }
 
-/// Indexes reverse usages independently of sorting, folding, and visible diff context.
+/// Indexes reverse usages independently of sorting, folding, and visible diff
+/// context.
 #[derive(Default)]
 pub struct PlanReferenceIndex {
-    pub(crate) declaration: BTreeMap<String, std::sync::Arc<DeclarationIndex>>,
-    pub(crate) introduced: BTreeSet<(String, u32, u32)>,
-    pub occurrence: Vec<PlanReference>,
-    pub definition: BTreeMap<(String, u32, u32), (String, usize)>,
-    algorithm: BTreeMap<AlgorithmLocation, ResolvedAlgorithmReference>,
+  pub(crate) declaration: BTreeMap<String, std::sync::Arc<DeclarationIndex>>,
+  pub(crate) introduced: BTreeSet<(String, u32, u32)>,
+  pub occurrence: Vec<PlanReference>,
+  pub definition: BTreeMap<(String, u32, u32), (String, usize)>,
+  algorithm: BTreeMap<AlgorithmLocation, ResolvedAlgorithmReference>,
 }
 
 impl PlanReferenceIndex {
-    /// Index one saved side of a design without consulting uncaptured callers.
-    pub fn from_design(
-        design: &super::DeclarationDesign,
-        workspace: &std::path::Path,
-        baseline: bool,
-    ) -> Result<Self> {
-        let mut resolver = DeclarationResolver::planned(workspace, design, baseline)?;
-        let no_calls = BTreeMap::new();
-        let (files, calls): (BTreeMap<&String, &str>, _) = if baseline {
-            (
-                design
-                    .baseline
-                    .iter()
-                    .map(|(path, file)| (path, file.text.as_str()))
-                    .collect(),
-                &no_calls,
-            )
-        } else {
-            let parsed = design.parsed()?;
-            (
-                parsed
-                    .proposed
-                    .iter()
-                    .map(|(path, text)| (path, text.as_str()))
-                    .collect(),
-                &parsed.proposed_calls,
-            )
-        };
-        let side = if baseline { "baseline" } else { "proposed" };
-        let mut output = Self::default();
-        let mut lua_function = BTreeMap::<(String, String), (u32, u32)>::new();
-        let mut lua_index = BTreeMap::new();
-        let mut removed_symbol = BTreeSet::new();
-        if !baseline {
-            for (path, file) in &design.baseline {
-                if !design.proposed_source.contains_key(path)
-                    && forge_syntax::syntax::ConfigurationFormat::for_path(path).is_none()
-                {
-                    let previous = super::analysis::index(path, &file.text)?;
-                    removed_symbol.extend(previous.symbol.iter().map(symbol_key));
-                }
-            }
-        }
-        for (&path, &text) in files.iter().filter(|(path, _)| path.ends_with(".lua")) {
-            let index = super::analysis::index(path, text)?;
-            for symbol in &index.symbol {
-                lua_function.insert(
-                    (
-                        path.clone(),
-                        symbol
-                            .scope
-                            .iter()
-                            .chain(std::iter::once(&symbol.name))
-                            .cloned()
-                            .collect::<Vec<_>>()
-                            .join("."),
-                    ),
-                    (symbol.position.line, symbol.position.column),
-                );
-            }
-            lua_index.insert(path.clone(), index);
-        }
-        for (&path, &text) in &files {
-            crate::resolution_deadline::ResolutionDeadline::check()?;
-            if forge_syntax::syntax::ConfigurationFormat::for_path(path).is_some() {
-                continue;
-            }
-            let index = match resolver.index(path) {
-                Some(index) => index,
-                None => match lua_index.get(path) {
-                    Some(index) => index.clone(),
-                    None => super::analysis::index(path, text)?,
-                },
-            };
-            if !baseline {
-                let previous = design
-                    .baseline
-                    .get(path)
-                    .map(|file| super::analysis::index(path, &file.text))
-                    .transpose()?;
-                let mut existing = previous
-                    .iter()
-                    .flat_map(|index| &index.symbol)
-                    .map(symbol_key)
-                    .collect::<BTreeSet<_>>();
-                if !design.baseline.contains_key(path) {
-                    existing.extend(removed_symbol.iter().cloned());
-                }
-                for symbol in &index.symbol {
-                    if !symbol.parameter && !existing.contains(&symbol_key(symbol)) {
-                        output.introduced.insert((
-                            path.clone(),
-                            symbol.position.line,
-                            symbol.position.column,
-                        ));
-                    }
-                }
-            }
-            let mut self_parameters = BTreeSet::new();
-            for symbol in &index.symbol {
-                if symbol.parameter && symbol.name == "Self" {
-                    self_parameters.insert((symbol.position.line, symbol.position.column));
-                    continue;
-                }
-                if let Some(identity) = if path.ends_with(".lua") {
-                    Some(lua_identity(
-                        path,
-                        &symbol
-                            .scope
-                            .iter()
-                            .chain(std::iter::once(&symbol.name))
-                            .cloned()
-                            .collect::<Vec<_>>()
-                            .join("."),
-                    ))
-                } else {
-                    identity(resolver.at(path, symbol.position.line, symbol.position.column))
-                } {
-                    output.definition.insert(
-                        (path.clone(), symbol.position.line, symbol.position.column),
-                        (identity, symbol.name.len()),
-                    );
-                }
-            }
-            for reference in &index.reference {
-                crate::resolution_deadline::ResolutionDeadline::check()?;
-                if let Some(symbol) = if path.ends_with(".lua") {
-                    lua_target(path, &reference.path.join("."), &index, &lua_function)
-                } else {
-                    identity(resolver.at(path, reference.position.line, reference.position.column))
-                } {
-                    output.push(
-                        ReferenceSite {
-                            path,
-                            side,
-                            owner: &reference.scope.join("::"),
-                            line: reference.position.line,
-                            column: reference.position.column,
-                        },
-                        &reference.path.join("::"),
-                        if self_parameters
-                            .contains(&(reference.position.line, reference.position.column))
-                        {
-                            "owner"
-                        } else {
-                            "type"
-                        },
-                        symbol,
-                    );
-                }
-            }
-            let lines = text.lines().collect::<Vec<_>>();
-            for reference in &index.reference {
-                crate::resolution_deadline::ResolutionDeadline::check()?;
-                if reference.conditional {
-                    continue;
-                }
-                let row = lines
-                    .get(reference.position.line as usize - 1)
-                    .copied()
-                    .unwrap_or_default();
-                let mut offset = reference.position.column as usize;
-                for (position, part) in reference
-                    .path
-                    .iter()
-                    .enumerate()
-                    .take(reference.path.len().saturating_sub(1))
-                {
-                    let Some(found) = row.get(offset..).and_then(|tail| tail.find(part)) else {
-                        break;
-                    };
-                    offset += found;
-                    if let Some(symbol) = identity(resolver.type_target(
-                        path,
-                        &reference.scope,
-                        &reference.path[..=position],
-                    )) {
-                        output.push(
-                            ReferenceSite {
-                                path,
-                                side,
-                                owner: &reference.scope.join("::"),
-                                line: reference.position.line,
-                                column: offset as u32,
-                            },
-                            part,
-                            "qualifier",
-                            symbol,
-                        );
-                    }
-                    offset += part.len();
-                }
-            }
-            for import in &index.import {
-                crate::resolution_deadline::ResolutionDeadline::check()?;
-                if let Some(symbol) =
-                    identity(resolver.at(path, import.position.line, import.position.column))
-                {
-                    output.push(
-                        ReferenceSite {
-                            path,
-                            side,
-                            owner: &import.scope.join("::"),
-                            line: import.position.line,
-                            column: import.position.column,
-                        },
-                        &import.path.join("::"),
-                        if path.ends_with(".rs") && import.export {
-                            "export"
-                        } else {
-                            "import"
-                        },
-                        symbol,
-                    );
-                }
-            }
-            let callable = super::analysis::callables(path, text)?;
-            for body in calls.get(path).into_iter().flatten() {
-                let behavior = &body.behavior;
-                let Some(function) = callable.get(body.owner.as_str()) else {
-                    continue;
-                };
-                let lines = behavior.text().lines().collect::<Vec<_>>();
-                for reference in behavior.references()? {
-                    let key = AlgorithmLocation {
-                        path: path.clone(),
-                        owner: body.owner.clone(),
-                        line: reference.line as u32,
-                        column: reference.column as u32 - 1,
-                    };
-                    let length = reference.segment.len();
-                    let row = lines[reference.line - 1];
-                    let Some(super::calls::AlgorithmTarget::Reference { name, kind }) =
-                        super::calls::resolve_algorithm_reference(path, function, reference)
-                    else {
-                        continue;
-                    };
-                    if let Some(symbol) =
-                        identity(resolver.behavior_reference(path, &body.owner, &name, kind))
-                    {
-                        output.algorithm.insert(
-                            key,
-                            ResolvedAlgorithmReference {
-                                symbol,
-                                length,
-                                statement_column: behavior.statement_column(row),
-                            },
-                        );
-                    }
-                }
-            }
-            output.declaration.insert(path.clone(), index);
-        }
-        let mut capture_by_path = BTreeMap::new();
-        let mut capture_by_identity = BTreeMap::new();
-        for (path, index) in &output.declaration {
-            let mut capture_by_owner = BTreeMap::new();
-            for symbol in &index.symbol {
-                if symbol.parameter {
-                    continue;
-                }
-                let capture = match symbol.role {
-                    DeclarationRole::Callable => "@function",
-                    DeclarationRole::Type => "@type",
-                    DeclarationRole::Property => "@variable.member",
-                    DeclarationRole::Module => "@module",
-                    DeclarationRole::Value | DeclarationRole::Variant => "@constant",
-                    DeclarationRole::Binding => "@variable",
-                };
-                capture_by_owner.insert(
-                    symbol
-                        .scope
-                        .iter()
-                        .chain(std::iter::once(&symbol.name))
-                        .cloned()
-                        .collect::<Vec<_>>()
-                        .join("::"),
-                    capture,
-                );
-                if let Some((identity, _)) = output.definition.get(&(
-                    path.clone(),
-                    symbol.position.line,
-                    symbol.position.column,
-                )) {
-                    capture_by_identity.insert(identity.as_str(), capture);
-                }
-            }
-            capture_by_path.insert(path.as_str(), capture_by_owner);
-        }
-        for reference in &mut output.occurrence {
-            let owner = if reference.owner.is_empty() {
-                &reference.name
-            } else {
-                &reference.owner
-            };
-            let mut prefix = String::new();
-            let parts = owner.split("::").collect::<Vec<_>>();
-            for (position, part) in parts.iter().enumerate() {
-                if !prefix.is_empty() {
-                    prefix.push_str("::");
-                }
-                prefix.push_str(part);
-                let capture = if reference.owner.is_empty() && position + 1 == parts.len() {
-                    capture_by_identity.get(reference.symbol.as_str()).copied()
-                } else {
-                    capture_by_path
-                        .get(reference.path.as_str())
-                        .and_then(|capture| capture.get(&prefix))
-                        .copied()
-                };
-                reference.owner_capture.push(capture);
-            }
-        }
-        Ok(output)
+  /// Index one saved side of a design without consulting uncaptured callers.
+  pub fn from_design(
+    design: &super::DeclarationDesign,
+    workspace: &std::path::Path,
+    baseline: bool,
+  ) -> Result<Self> {
+    let mut resolver = DeclarationResolver::planned(workspace, design, baseline)?;
+    let no_calls = BTreeMap::new();
+    let (files, calls): (BTreeMap<&String, &str>, _) = if baseline {
+      (
+        design
+          .baseline
+          .iter()
+          .map(|(path, file)| (path, file.text.as_str()))
+          .collect(),
+        &no_calls,
+      )
     }
-
-    pub(crate) fn push(&mut self, site: ReferenceSite<'_>, name: &str, kind: &str, symbol: String) {
-        let ReferenceSite {
-            path,
-            side,
-            owner,
-            line,
-            column,
-        } = site;
-        let id = super::digest(
-            format!("{side}:{path}:{owner}:{name}:{kind}:{line}:{column}").as_bytes(),
-        );
-        self.occurrence.push(PlanReference {
-            id,
-            path: path.into(),
-            side: side.into(),
-            owner: owner.into(),
-            owner_capture: Vec::new(),
-            name: name.into(),
-            kind: kind.into(),
-            line,
-            column,
-            symbol,
-        });
-    }
-
-    /// Require a unique proposed definition that has no corresponding source declaration.
-    pub fn rename_definition(
-        &self,
-        document: &PlanDocument,
-        identity: &str,
-    ) -> Result<(String, forge_syntax::syntax::DeclarationSymbol)> {
-        let parsed = document.design.parsed()?;
-        let candidates = self
-            .definition
-            .iter()
-            .filter(|(_, (symbol, _))| symbol == identity)
-            .collect::<Vec<_>>();
-        let [((path, line, column), _)] = candidates.as_slice() else {
-            crate::error::bail!("select a unique symbol defined in the plan");
-        };
-        let index = self
-            .declaration
-            .get(path)
-            .ok_or_else(|| crate::error::rejected!("selected declaration index is unavailable"))?;
-        let symbol = index
-            .symbol
-            .iter()
-            .find(|symbol| symbol.position.line == *line && symbol.position.column == *column)
-            .cloned()
-            .or_else(|| {
-                path.ends_with(".lua")
-                    .then(|| lua_symbol(path, &parsed.proposed[path], *line, *column))
-                    .flatten()
-            })
-            .ok_or_else(|| {
-                crate::error::rejected!("selected definition is not a renameable declaration")
-            })?;
-        ensure!(
-            !symbol.parameter && !symbol.conditional,
-            "parameter and conditional definitions cannot be renamed"
-        );
-        ensure!(
-            index
-                .symbol
-                .iter()
-                .filter(|candidate| candidate.name == symbol.name
-                    && candidate.property == symbol.property
-                    && same_scope(&candidate.scope, &symbol.scope))
-                .count()
-                <= 1,
-            "merged or overloaded definitions require a unique symbol identity before rename"
-        );
-        ensure!(
-            self.introduced.contains(&((*path).clone(), *line, *column)),
-            "only symbols introduced by the plan can be renamed"
-        );
-        Ok(((*path).clone(), symbol))
-    }
-
-    /// Rename resolved usages atomically while preserving extraction order and immutable baselines.
-    pub fn renamed(
-        &self,
-        document: &PlanDocument,
-        identity: &str,
-        name: &str,
-    ) -> Result<PlanDocument> {
-        let original_design = &document.design;
-        let (definition_path, symbol) = self.rename_definition(document, identity)?;
-        let identifier = if symbol.name.starts_with('#') {
-            name.strip_prefix('#').ok_or_else(|| {
-                crate::error::rejected!("private property names must retain their # prefix")
-            })?
-        } else {
-            name
-        };
-        ensure!(
-            !identifier.is_empty()
-                && identifier
-                    .chars()
-                    .enumerate()
-                    .all(|(position, character)| character == '_'
-                        || if position == 0 {
-                            character.is_alphabetic()
-                        } else {
-                            character.is_alphanumeric()
-                        }),
-            "enter one valid identifier"
-        );
-        ensure!(name != symbol.name, "new name matches the current name");
-        let keyword = SyntaxLanguage::for_path(&definition_path)
-            .and_then(LanguageSpec::of)
-            .map_or("", |spec| spec.keyword.as_str());
-        ensure!(
-            !keyword.split_whitespace().any(|keyword| keyword == name),
-            "reserved language keywords cannot be symbol names"
-        );
-
-        let mut output = document.clone();
-        let mut design = original_design.clone();
-        let original_parsed = original_design.parsed()?;
-        let mut parsed = original_parsed.clone();
-        let mut algorithm_edits = BTreeMap::<(String, String), BTreeSet<(u32, u32)>>::new();
-        for (location, reference) in &self.algorithm {
-            if reference.symbol == identity {
-                algorithm_edits
-                    .entry((location.path.clone(), location.owner.clone()))
-                    .or_default()
-                    .insert((location.line, location.column));
-            }
-        }
-        for ((path, owner), positions) in algorithm_edits {
-            let body = parsed
-                .proposed_calls
-                .get_mut(&path)
-                .into_iter()
-                .flatten()
-                .find(|body| body.owner == owner)
-                .ok_or_else(|| crate::error::rejected!("Behavior owner is unavailable"))?;
-            let source = body.behavior.text_mut();
-            *source = super::source_edit::replace_tokens(source, positions, &symbol.name, name)
-                .map_err(|error| error.context("Behavior rename token changed"))?;
-        }
-        ensure!(
-            !names_in_scope(
-                &definition_path,
-                &original_parsed.proposed[&definition_path],
-                &symbol
-            )?
-            .contains(name),
-            "`{name}` already exists in this scope"
-        );
-        let mut edits = BTreeMap::<String, BTreeSet<(u32, u32)>>::new();
-        edits
-            .entry(definition_path.clone())
-            .or_default()
-            .insert((symbol.position.line, symbol.position.column));
-        for reference in self
-            .occurrence
-            .iter()
-            .filter(|reference| reference.symbol == identity)
-        {
-            let text = &parsed.proposed[&reference.path];
-            let row = text
-                .lines()
-                .nth(reference.line as usize - 1)
-                .unwrap_or_default();
-            let start = reference.column as usize;
-            let tail = row.get(start..).unwrap_or_default();
-            let extent = if !matches!(reference.kind.as_str(), "import" | "export") {
-                reference.name.len()
-            } else {
-                tail.find(|character: char| {
-                    character == ';' || character == ',' || character.is_whitespace()
-                })
-                .unwrap_or(tail.len())
-            };
-            let token = tail.get(..extent).unwrap_or(tail);
-            if let Some(offset) = token.rfind(&symbol.name) {
-                let before = &token[..offset];
-                let after = &token[offset + symbol.name.len()..];
-                if before
-                    .chars()
-                    .last()
-                    .is_none_or(|character| !character.is_alphanumeric() && character != '_')
-                    && after
-                        .chars()
-                        .next()
-                        .is_none_or(|character| !character.is_alphanumeric() && character != '_')
-                {
-                    edits
-                        .entry(reference.path.clone())
-                        .or_default()
-                        .insert((reference.line, reference.column + offset as u32));
-                }
-            }
-        }
-        for (path, text) in &mut parsed.proposed {
-            let Some(positions) = edits.remove(path) else {
-                continue;
-            };
-            *text = super::source_edit::replace_tokens(text, positions, &symbol.name, name)?;
-        }
-        ensure!(
-            edits.is_empty(),
-            "rename source changed outside the proposal"
-        );
-        for (path, functions) in &mut parsed.proposed_calls {
-            if parsed.proposed.get(path) == original_parsed.proposed.get(path) {
-                continue;
-            }
-            let before = super::analysis::callables(path, &original_parsed.proposed[path])?;
-            let after = super::analysis::callables(path, &parsed.proposed[path])?;
-            ensure!(
-                before.ordered().len() == after.ordered().len(),
-                "rename changed declaration structure"
-            );
-            for function in functions {
-                let position = before
-                    .iter()
-                    .position(|callable| callable.owner == function.owner)
-                    .ok_or_else(|| crate::error::rejected!("call owner is unavailable"))?;
-                function.owner.clone_from(&after.ordered()[position].owner);
-            }
-        }
-        let mut renamed_paths = Vec::new();
-        for (path, text) in &parsed.proposed {
-            if original_parsed.proposed.get(path) == Some(text)
-                && original_parsed.proposed_calls.get(path) == parsed.proposed_calls.get(path)
-            {
-                continue;
-            }
-            super::analysis::validated(path, text)?;
-            let functions = parsed
-                .proposed_calls
-                .get(path)
-                .map(Vec::as_slice)
-                .unwrap_or_default();
-            let combined = super::calls::combined(path, text, functions)?;
-            let (_, reparsed) = super::calls::parse(path, &combined)?;
-            ensure!(
-                reparsed.len() == functions.len(),
-                "rename changed callable ownership"
-            );
-            sync_walkthrough_symbols(
-                path,
-                &original_parsed.proposed[path],
-                text,
-                &mut design.document.walkthrough,
-            )?;
-            renamed_paths.push(path.clone());
-        }
-        // Rename positions are in parsed coordinates, so each renamed file's proposed source is
-        // regenerated from its renamed structure rather than edited in place.
-        parsed.validation = None;
-        design.parsed = Some(parsed);
-        for path in renamed_paths {
-            let parsed = design.parsed()?;
-            let declarations = parsed.proposed[&path].clone();
-            let calls = parsed
-                .proposed_calls
-                .get(&path)
-                .cloned()
-                .unwrap_or_default();
-            design.parsed_insert(&path, declarations, calls)?;
-        }
-        let symbols =
-            super::symbols::NarrativeSymbols::new(original_design, std::path::Path::new(""))?;
-        let rewrite = |text: &mut String, kind: NarrativeText| {
-            for offset in
-                narrative_mentions(text, &symbols, &definition_path, &symbol, kind, &mut false)
-                    .into_iter()
-                    .rev()
-            {
-                text.replace_range(offset..offset + symbol.name.len(), name);
-            }
-        };
-        let rename = |text: &mut String| rewrite(text, NarrativeText::Prose);
-        if let Some(markdown) = design
-            .artifact_text
-            .get_mut(super::design_artifact::PlanArtifact::Overview.path())
-        {
-            rename(markdown);
-        }
-        let narrative = &mut design.document;
-        rename(&mut narrative.overview);
-        rename(&mut narrative.flows);
-        narrative
-            .tests
-            .iter_mut()
-            .flat_map(|file| &mut file.cases)
-            .for_each(|case| rewrite(&mut case.description, NarrativeText::TestDescription));
-        // Authored artifact text would otherwise keep presenting the old name.
-        for artifact in super::design_artifact::changed_artifacts(original_design, &design) {
-            if matches!(
-                artifact,
-                super::design_artifact::PlanArtifact::Flows
-                    | super::design_artifact::PlanArtifact::Tests
-                    | super::design_artifact::PlanArtifact::Walkthrough
-            ) {
-                super::design_artifact::revert_authored(artifact, &mut design);
-            }
-        }
-        output.design = design;
-        output.version = output
-            .version
-            .checked_add(1)
-            .ok_or_else(|| crate::error::rejected!("plan version overflow"))?;
-        Ok(output)
-    }
-
-    /// Identify a symbol at a saved declaration position.
-    pub fn selected(&self, anchor: &PlanNavigationAnchor, column: u32) -> Option<&str> {
-        let PlanReviewTarget::Declaration { path, line, .. } = &anchor.target else {
-            return None;
-        };
-        self.occurrence
-            .iter()
-            .filter(|reference| {
-                reference.path == *path
-                    && reference.line == *line
-                    && reference.column <= column
-                    && column < reference.column + reference.name.len() as u32
-            })
-            .min_by_key(|reference| reference.name.len())
-            .map(|reference| reference.symbol.as_str())
-            .or_else(|| {
-                self.definition
-                    .range((path.clone(), *line, 0)..=(path.clone(), *line, column))
-                    .next_back()
-                    .filter(|((_, _, start), (_, length))| column < *start + *length as u32)
-                    .map(|(_, (symbol, _))| symbol.as_str())
-            })
-    }
-
-    /// Select a behavior token using the authored indentation and displayed byte column.
-    pub fn selected_algorithm(
-        &self,
-        anchor: &PlanNavigationAnchor,
-        row: &str,
-        column: usize,
-    ) -> Option<&str> {
-        let PlanReviewTarget::Behavior {
-            path,
-            owner,
-            offset,
-            side,
-        } = &anchor.target
-        else {
-            return None;
-        };
-        if side != "proposed" {
-            return None;
-        }
-        let column = column.checked_sub(row.len() - row.trim_start().len())?;
-        self.algorithm
-            .range(
-                AlgorithmLocation {
-                    path: path.clone(),
-                    owner: owner.clone(),
-                    line: *offset,
-                    column: 0,
-                }..=AlgorithmLocation {
-                    path: path.clone(),
-                    owner: owner.clone(),
-                    line: *offset,
-                    column: u32::MAX,
-                },
-            )
-            .find_map(|(location, reference)| {
-                let selected = column + reference.statement_column;
-                (location.column as usize <= selected
-                    && selected < location.column as usize + reference.length)
-                    .then_some(reference.symbol.as_str())
-            })
-    }
-}
-
-/// Carry walkthrough anchors through the same source-order rename as callable ownership.
-fn sync_walkthrough_symbols(
-    path: &str,
-    before: &str,
-    after: &str,
-    walkthrough: &mut [super::DesignWalkthroughComment],
-) -> Result<()> {
-    let mut names = walkthrough
-        .iter_mut()
-        .filter(|entry| entry.path == path)
-        .map(|entry| &mut entry.symbol)
-        .peekable();
-    if names.peek().is_none() {
-        return Ok(());
-    }
-    let symbols = |text| {
-        forge_syntax::syntax::DeclarationOverview::review_symbols(path, text)
-            .context("walkthrough declarations are unavailable for rename")
+    else {
+      let parsed = design.parsed()?;
+      (
+        parsed
+          .proposed
+          .iter()
+          .map(|(path, text)| (path, text.as_str()))
+          .collect(),
+        &parsed.proposed_calls,
+      )
     };
-    let (before, after) = (symbols(before)?, symbols(after)?);
-    ensure!(
-        before.len() == after.len(),
-        "rename changed walkthrough declaration structure"
-    );
-    for name in names {
-        let index = before
-            .iter()
-            .position(|symbol| symbol.name == *name)
-            .context("walkthrough anchor is missing before rename")?;
-        let updated = &after[index].name;
-        ensure!(
-            forge_syntax::syntax::resolve_symbol(&after, updated, |symbol| &symbol.name).is_some(),
-            "rename made walkthrough anchor `{updated}` ambiguous"
-        );
-        name.clone_from(updated);
+    let side = if baseline { "baseline" } else { "proposed" };
+    let mut output = Self::default();
+    let mut lua_function = BTreeMap::<(String, String), (u32, u32)>::new();
+    let mut lua_index = BTreeMap::new();
+    let mut removed_symbol = BTreeSet::new();
+    if !baseline {
+      for (path, file) in &design.baseline {
+        if !design.proposed_source.contains_key(path)
+          && forge_syntax::syntax::ConfigurationFormat::for_path(path).is_none()
+        {
+          let previous = super::analysis::index(path, &file.text)?;
+          removed_symbol.extend(previous.symbol.iter().map(symbol_key));
+        }
+      }
     }
-    Ok(())
-}
+    for (&path, &text) in files.iter().filter(|(path, _)| path.ends_with(".lua")) {
+      let index = super::analysis::index(path, text)?;
+      for symbol in &index.symbol {
+        lua_function.insert(
+          (
+            path.clone(),
+            symbol
+              .scope
+              .iter()
+              .chain(std::iter::once(&symbol.name))
+              .cloned()
+              .collect::<Vec<_>>()
+              .join("."),
+          ),
+          (symbol.position.line, symbol.position.column),
+        );
+      }
+      lua_index.insert(path.clone(), index);
+    }
+    for (&path, &text) in &files {
+      crate::resolution_deadline::ResolutionDeadline::check()?;
+      if forge_syntax::syntax::ConfigurationFormat::for_path(path).is_some() {
+        continue;
+      }
+      let index = match resolver.index(path) {
+        Some(index) => index,
+        None => match lua_index.get(path) {
+          Some(index) => index.clone(),
+          None => super::analysis::index(path, text)?,
+        },
+      };
+      if !baseline {
+        let previous = design
+          .baseline
+          .get(path)
+          .map(|file| super::analysis::index(path, &file.text))
+          .transpose()?;
+        let mut existing = previous
+          .iter()
+          .flat_map(|index| &index.symbol)
+          .map(symbol_key)
+          .collect::<BTreeSet<_>>();
+        if !design.baseline.contains_key(path) {
+          existing.extend(removed_symbol.iter().cloned());
+        }
+        for symbol in &index.symbol {
+          if !symbol.parameter && !existing.contains(&symbol_key(symbol)) {
+            output
+              .introduced
+              .insert((path.clone(), symbol.position.line, symbol.position.column));
+          }
+        }
+      }
+      let mut self_parameters = BTreeSet::new();
+      for symbol in &index.symbol {
+        if symbol.parameter && symbol.name == "Self" {
+          self_parameters.insert((symbol.position.line, symbol.position.column));
+          continue;
+        }
+        if let Some(identity) = if path.ends_with(".lua") {
+          Some(lua_identity(
+            path,
+            &symbol
+              .scope
+              .iter()
+              .chain(std::iter::once(&symbol.name))
+              .cloned()
+              .collect::<Vec<_>>()
+              .join("."),
+          ))
+        }
+        else {
+          identity(resolver.at(path, symbol.position.line, symbol.position.column))
+        } {
+          output.definition.insert(
+            (path.clone(), symbol.position.line, symbol.position.column),
+            (identity, symbol.name.len()),
+          );
+        }
+      }
+      for reference in &index.reference {
+        crate::resolution_deadline::ResolutionDeadline::check()?;
+        if let Some(symbol) = if path.ends_with(".lua") {
+          lua_target(path, &reference.path.join("."), &index, &lua_function)
+        }
+        else {
+          identity(resolver.at(path, reference.position.line, reference.position.column))
+        } {
+          output.push(
+            ReferenceSite {
+              path,
+              side,
+              owner: &reference.scope.join("::"),
+              line: reference.position.line,
+              column: reference.position.column,
+            },
+            &reference.path.join("::"),
+            if self_parameters.contains(&(reference.position.line, reference.position.column)) {
+              "owner"
+            }
+            else {
+              "type"
+            },
+            symbol,
+          );
+        }
+      }
+      let lines = text.lines().collect::<Vec<_>>();
+      for reference in &index.reference {
+        crate::resolution_deadline::ResolutionDeadline::check()?;
+        if reference.conditional {
+          continue;
+        }
+        let row = lines
+          .get(reference.position.line as usize - 1)
+          .copied()
+          .unwrap_or_default();
+        let mut offset = reference.position.column as usize;
+        for (position, part) in reference
+          .path
+          .iter()
+          .enumerate()
+          .take(reference.path.len().saturating_sub(1))
+        {
+          let Some(found) = row.get(offset..).and_then(|tail| tail.find(part))
+          else {
+            break;
+          };
+          offset += found;
+          if let Some(symbol) =
+            identity(resolver.type_target(path, &reference.scope, &reference.path[..=position]))
+          {
+            output.push(
+              ReferenceSite {
+                path,
+                side,
+                owner: &reference.scope.join("::"),
+                line: reference.position.line,
+                column: offset as u32,
+              },
+              part,
+              "qualifier",
+              symbol,
+            );
+          }
+          offset += part.len();
+        }
+      }
+      for import in &index.import {
+        crate::resolution_deadline::ResolutionDeadline::check()?;
+        if let Some(symbol) =
+          identity(resolver.at(path, import.position.line, import.position.column))
+        {
+          output.push(
+            ReferenceSite {
+              path,
+              side,
+              owner: &import.scope.join("::"),
+              line: import.position.line,
+              column: import.position.column,
+            },
+            &import.path.join("::"),
+            if path.ends_with(".rs") && import.export {
+              "export"
+            }
+            else {
+              "import"
+            },
+            symbol,
+          );
+        }
+      }
+      let callable = super::analysis::callables(path, text)?;
+      for body in calls.get(path).into_iter().flatten() {
+        let behavior = &body.behavior;
+        let Some(function) = callable.get(body.owner.as_str())
+        else {
+          continue;
+        };
+        let lines = behavior.text().lines().collect::<Vec<_>>();
+        for reference in behavior.references()? {
+          let key = AlgorithmLocation {
+            path: path.clone(),
+            owner: body.owner.clone(),
+            line: reference.line as u32,
+            column: reference.column as u32 - 1,
+          };
+          let length = reference.segment.len();
+          let row = lines[reference.line - 1];
+          let Some(super::calls::AlgorithmTarget::Reference { name, kind }) =
+            super::calls::resolve_algorithm_reference(path, function, reference)
+          else {
+            continue;
+          };
+          if let Some(symbol) =
+            identity(resolver.behavior_reference(path, &body.owner, &name, kind))
+          {
+            output.algorithm.insert(key, ResolvedAlgorithmReference {
+              symbol,
+              length,
+              statement_column: behavior.statement_column(row),
+            });
+          }
+        }
+      }
+      output.declaration.insert(path.clone(), index);
+    }
+    let mut capture_by_path = BTreeMap::new();
+    let mut capture_by_identity = BTreeMap::new();
+    for (path, index) in &output.declaration {
+      let mut capture_by_owner = BTreeMap::new();
+      for symbol in &index.symbol {
+        if symbol.parameter {
+          continue;
+        }
+        let capture = match symbol.role {
+          DeclarationRole::Callable => "@function",
+          DeclarationRole::Type => "@type",
+          DeclarationRole::Property => "@variable.member",
+          DeclarationRole::Module => "@module",
+          DeclarationRole::Value | DeclarationRole::Variant => "@constant",
+          DeclarationRole::Binding => "@variable",
+        };
+        capture_by_owner.insert(
+          symbol
+            .scope
+            .iter()
+            .chain(std::iter::once(&symbol.name))
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("::"),
+          capture,
+        );
+        if let Some((identity, _)) =
+          output
+            .definition
+            .get(&(path.clone(), symbol.position.line, symbol.position.column))
+        {
+          capture_by_identity.insert(identity.as_str(), capture);
+        }
+      }
+      capture_by_path.insert(path.as_str(), capture_by_owner);
+    }
+    for reference in &mut output.occurrence {
+      let owner = if reference.owner.is_empty() {
+        &reference.name
+      }
+      else {
+        &reference.owner
+      };
+      let mut prefix = String::new();
+      let parts = owner.split("::").collect::<Vec<_>>();
+      for (position, part) in parts.iter().enumerate() {
+        if !prefix.is_empty() {
+          prefix.push_str("::");
+        }
+        prefix.push_str(part);
+        let capture = if reference.owner.is_empty() && position + 1 == parts.len() {
+          capture_by_identity.get(reference.symbol.as_str()).copied()
+        }
+        else {
+          capture_by_path
+            .get(reference.path.as_str())
+            .and_then(|capture| capture.get(&prefix))
+            .copied()
+        };
+        reference.owner_capture.push(capture);
+      }
+    }
+    Ok(output)
+  }
 
-/// Collect the names a rename of `symbol` collides with in its scope of the proposed file at
-/// `definition_path`: declarations (in Rust, only those of the same item or property kind), local
-/// import aliases, and Lua function owners. The proposed file holds every declaration of the
-/// module, so the set covers names the workspace file already declares as well as names the plan
-/// adds. It includes the symbol's own name.
-pub fn names_in_scope(
-    definition_path: &str,
-    proposed: &str,
-    symbol: &forge_syntax::syntax::DeclarationSymbol,
-) -> Result<BTreeSet<String>> {
-    let index = super::analysis::index(definition_path, proposed)?;
-    let mut names = index
+  pub(crate) fn push(&mut self, site: ReferenceSite<'_>, name: &str, kind: &str, symbol: String) {
+    let ReferenceSite {
+      path,
+      side,
+      owner,
+      line,
+      column,
+    } = site;
+    let id =
+      super::digest(format!("{side}:{path}:{owner}:{name}:{kind}:{line}:{column}").as_bytes());
+    self.occurrence.push(PlanReference {
+      id,
+      path: path.into(),
+      side: side.into(),
+      owner: owner.into(),
+      owner_capture: Vec::new(),
+      name: name.into(),
+      kind: kind.into(),
+      line,
+      column,
+      symbol,
+    });
+  }
+
+  /// Require a unique proposed definition that has no corresponding source
+  /// declaration.
+  pub fn rename_definition(
+    &self,
+    document: &PlanDocument,
+    identity: &str,
+  ) -> Result<(String, forge_syntax::syntax::DeclarationSymbol)> {
+    let parsed = document.design.parsed()?;
+    let candidates = self
+      .definition
+      .iter()
+      .filter(|(_, (symbol, _))| symbol == identity)
+      .collect::<Vec<_>>();
+    let [((path, line, column), _)] = candidates.as_slice()
+    else {
+      crate::error::bail!("select a unique symbol defined in the plan");
+    };
+    let index = self
+      .declaration
+      .get(path)
+      .ok_or_else(|| crate::error::rejected!("selected declaration index is unavailable"))?;
+    let symbol = index
+      .symbol
+      .iter()
+      .find(|symbol| symbol.position.line == *line && symbol.position.column == *column)
+      .cloned()
+      .or_else(|| {
+        path
+          .ends_with(".lua")
+          .then(|| lua_symbol(path, &parsed.proposed[path], *line, *column))
+          .flatten()
+      })
+      .ok_or_else(|| {
+        crate::error::rejected!("selected definition is not a renameable declaration")
+      })?;
+    ensure!(
+      !symbol.parameter && !symbol.conditional,
+      "parameter and conditional definitions cannot be renamed"
+    );
+    ensure!(
+      index
         .symbol
         .iter()
-        .filter(|candidate| {
-            (!definition_path.ends_with(".rs") || candidate.property == symbol.property)
-                && same_scope(&candidate.scope, &symbol.scope)
-        })
-        .map(|candidate| candidate.name.clone())
-        .chain(
-            index
-                .import
-                .iter()
-                .filter(|import| !import.export && same_scope(&import.scope, &symbol.scope))
-                .filter_map(|import| import.alias.clone()),
-        )
-        .collect::<BTreeSet<_>>();
-    if definition_path.ends_with(".lua") {
-        let scope = symbol.scope.join(".");
-        for function in super::analysis::callables(definition_path, proposed)?.iter() {
-            let owner = function.owner.replace(':', ".");
-            let name = match owner.rsplit_once('.') {
-                Some((owner_scope, name)) if owner_scope == scope => name,
-                None if scope.is_empty() => owner.as_str(),
-                _ => continue,
-            };
-            names.insert(name.to_owned());
-        }
+        .filter(|candidate| candidate.name == symbol.name
+          && candidate.property == symbol.property
+          && same_scope(&candidate.scope, &symbol.scope))
+        .count()
+        <= 1,
+      "merged or overloaded definitions require a unique symbol identity before rename"
+    );
+    ensure!(
+      self.introduced.contains(&((*path).clone(), *line, *column)),
+      "only symbols introduced by the plan can be renamed"
+    );
+    Ok(((*path).clone(), symbol))
+  }
+
+  /// Rename resolved usages atomically while preserving extraction order and
+  /// immutable baselines.
+  pub fn renamed(
+    &self,
+    document: &PlanDocument,
+    identity: &str,
+    name: &str,
+  ) -> Result<PlanDocument> {
+    let original_design = &document.design;
+    let (definition_path, symbol) = self.rename_definition(document, identity)?;
+    let identifier = if symbol.name.starts_with('#') {
+      name.strip_prefix('#').ok_or_else(|| {
+        crate::error::rejected!("private property names must retain their # prefix")
+      })?
     }
-    Ok(names)
+    else {
+      name
+    };
+    ensure!(
+      !identifier.is_empty()
+        && identifier
+          .chars()
+          .enumerate()
+          .all(|(position, character)| character == '_'
+            || if position == 0 {
+              character.is_alphabetic()
+            }
+            else {
+              character.is_alphanumeric()
+            }),
+      "enter one valid identifier"
+    );
+    ensure!(name != symbol.name, "new name matches the current name");
+    let keyword = SyntaxLanguage::for_path(&definition_path)
+      .and_then(LanguageSpec::of)
+      .map_or("", |spec| spec.keyword.as_str());
+    ensure!(
+      !keyword.split_whitespace().any(|keyword| keyword == name),
+      "reserved language keywords cannot be symbol names"
+    );
+
+    let mut output = document.clone();
+    let mut design = original_design.clone();
+    let original_parsed = original_design.parsed()?;
+    let mut parsed = original_parsed.clone();
+    let mut algorithm_edits = BTreeMap::<(String, String), BTreeSet<(u32, u32)>>::new();
+    for (location, reference) in &self.algorithm {
+      if reference.symbol == identity {
+        algorithm_edits
+          .entry((location.path.clone(), location.owner.clone()))
+          .or_default()
+          .insert((location.line, location.column));
+      }
+    }
+    for ((path, owner), positions) in algorithm_edits {
+      let body = parsed
+        .proposed_calls
+        .get_mut(&path)
+        .into_iter()
+        .flatten()
+        .find(|body| body.owner == owner)
+        .ok_or_else(|| crate::error::rejected!("Behavior owner is unavailable"))?;
+      let source = body.behavior.text_mut();
+      *source = super::source_edit::replace_tokens(source, positions, &symbol.name, name)
+        .map_err(|error| error.context("Behavior rename token changed"))?;
+    }
+    ensure!(
+      !names_in_scope(&definition_path, &original_parsed.proposed[&definition_path], &symbol)?
+        .contains(name),
+      "`{name}` already exists in this scope"
+    );
+    let mut edits = BTreeMap::<String, BTreeSet<(u32, u32)>>::new();
+    edits
+      .entry(definition_path.clone())
+      .or_default()
+      .insert((symbol.position.line, symbol.position.column));
+    for reference in self
+      .occurrence
+      .iter()
+      .filter(|reference| reference.symbol == identity)
+    {
+      let text = &parsed.proposed[&reference.path];
+      let row = text
+        .lines()
+        .nth(reference.line as usize - 1)
+        .unwrap_or_default();
+      let start = reference.column as usize;
+      let tail = row.get(start..).unwrap_or_default();
+      let extent = if !matches!(reference.kind.as_str(), "import" | "export") {
+        reference.name.len()
+      }
+      else {
+        tail
+          .find(|character: char| character == ';' || character == ',' || character.is_whitespace())
+          .unwrap_or(tail.len())
+      };
+      let token = tail.get(..extent).unwrap_or(tail);
+      if let Some(offset) = token.rfind(&symbol.name) {
+        let before = &token[..offset];
+        let after = &token[offset + symbol.name.len()..];
+        if before
+          .chars()
+          .last()
+          .is_none_or(|character| !character.is_alphanumeric() && character != '_')
+          && after
+            .chars()
+            .next()
+            .is_none_or(|character| !character.is_alphanumeric() && character != '_')
+        {
+          edits
+            .entry(reference.path.clone())
+            .or_default()
+            .insert((reference.line, reference.column + offset as u32));
+        }
+      }
+    }
+    for (path, text) in &mut parsed.proposed {
+      let Some(positions) = edits.remove(path)
+      else {
+        continue;
+      };
+      *text = super::source_edit::replace_tokens(text, positions, &symbol.name, name)?;
+    }
+    ensure!(edits.is_empty(), "rename source changed outside the proposal");
+    for (path, functions) in &mut parsed.proposed_calls {
+      if parsed.proposed.get(path) == original_parsed.proposed.get(path) {
+        continue;
+      }
+      let before = super::analysis::callables(path, &original_parsed.proposed[path])?;
+      let after = super::analysis::callables(path, &parsed.proposed[path])?;
+      ensure!(
+        before.ordered().len() == after.ordered().len(),
+        "rename changed declaration structure"
+      );
+      for function in functions {
+        let position = before
+          .iter()
+          .position(|callable| callable.owner == function.owner)
+          .ok_or_else(|| crate::error::rejected!("call owner is unavailable"))?;
+        function.owner.clone_from(&after.ordered()[position].owner);
+      }
+    }
+    let mut renamed_paths = Vec::new();
+    for (path, text) in &parsed.proposed {
+      if original_parsed.proposed.get(path) == Some(text)
+        && original_parsed.proposed_calls.get(path) == parsed.proposed_calls.get(path)
+      {
+        continue;
+      }
+      super::analysis::validated(path, text)?;
+      let functions = parsed
+        .proposed_calls
+        .get(path)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+      let combined = super::calls::combined(path, text, functions)?;
+      let (_, reparsed) = super::calls::parse(path, &combined)?;
+      ensure!(reparsed.len() == functions.len(), "rename changed callable ownership");
+      sync_walkthrough_symbols(
+        path,
+        &original_parsed.proposed[path],
+        text,
+        &mut design.document.walkthrough,
+      )?;
+      renamed_paths.push(path.clone());
+    }
+    // Rename positions are in parsed coordinates, so each renamed file's
+    // proposed source is regenerated from its renamed structure rather than
+    // edited in place.
+    parsed.validation = None;
+    design.parsed = Some(parsed);
+    for path in renamed_paths {
+      let parsed = design.parsed()?;
+      let declarations = parsed.proposed[&path].clone();
+      let calls = parsed
+        .proposed_calls
+        .get(&path)
+        .cloned()
+        .unwrap_or_default();
+      design.parsed_insert(&path, declarations, calls)?;
+    }
+    let symbols = super::symbols::NarrativeSymbols::new(original_design, std::path::Path::new(""))?;
+    let rewrite = |text: &mut String, kind: NarrativeText| {
+      for offset in narrative_mentions(text, &symbols, &definition_path, &symbol, kind, &mut false)
+        .into_iter()
+        .rev()
+      {
+        text.replace_range(offset..offset + symbol.name.len(), name);
+      }
+    };
+    let rename = |text: &mut String| rewrite(text, NarrativeText::Prose);
+    if let Some(markdown) = design
+      .artifact_text
+      .get_mut(super::design_artifact::PlanArtifact::Overview.path())
+    {
+      rename(markdown);
+    }
+    let narrative = &mut design.document;
+    rename(&mut narrative.overview);
+    rename(&mut narrative.flows);
+    narrative
+      .tests
+      .iter_mut()
+      .flat_map(|file| &mut file.cases)
+      .for_each(|case| rewrite(&mut case.description, NarrativeText::TestDescription));
+    // Authored artifact text would otherwise keep presenting the old name.
+    for artifact in super::design_artifact::changed_artifacts(original_design, &design) {
+      if matches!(
+        artifact,
+        super::design_artifact::PlanArtifact::Flows
+          | super::design_artifact::PlanArtifact::Tests
+          | super::design_artifact::PlanArtifact::Walkthrough
+      ) {
+        super::design_artifact::revert_authored(artifact, &mut design);
+      }
+    }
+    output.design = design;
+    output.version = output
+      .version
+      .checked_add(1)
+      .ok_or_else(|| crate::error::rejected!("plan version overflow"))?;
+    Ok(output)
+  }
+
+  /// Identify a symbol at a saved declaration position.
+  pub fn selected(&self, anchor: &PlanNavigationAnchor, column: u32) -> Option<&str> {
+    let PlanReviewTarget::Declaration { path, line, .. } = &anchor.target
+    else {
+      return None;
+    };
+    self
+      .occurrence
+      .iter()
+      .filter(|reference| {
+        reference.path == *path
+          && reference.line == *line
+          && reference.column <= column
+          && column < reference.column + reference.name.len() as u32
+      })
+      .min_by_key(|reference| reference.name.len())
+      .map(|reference| reference.symbol.as_str())
+      .or_else(|| {
+        self
+          .definition
+          .range((path.clone(), *line, 0)..=(path.clone(), *line, column))
+          .next_back()
+          .filter(|((_, _, start), (_, length))| column < *start + *length as u32)
+          .map(|(_, (symbol, _))| symbol.as_str())
+      })
+  }
+
+  /// Select a behavior token using the authored indentation and displayed byte
+  /// column.
+  pub fn selected_algorithm(
+    &self,
+    anchor: &PlanNavigationAnchor,
+    row: &str,
+    column: usize,
+  ) -> Option<&str> {
+    let PlanReviewTarget::Behavior {
+      path,
+      owner,
+      offset,
+      side,
+    } = &anchor.target
+    else {
+      return None;
+    };
+    if side != "proposed" {
+      return None;
+    }
+    let column = column.checked_sub(row.len() - row.trim_start().len())?;
+    self
+      .algorithm
+      .range(
+        AlgorithmLocation {
+          path: path.clone(),
+          owner: owner.clone(),
+          line: *offset,
+          column: 0,
+        }..=AlgorithmLocation {
+          path: path.clone(),
+          owner: owner.clone(),
+          line: *offset,
+          column: u32::MAX,
+        },
+      )
+      .find_map(|(location, reference)| {
+        let selected = column + reference.statement_column;
+        (location.column as usize <= selected
+          && selected < location.column as usize + reference.length)
+          .then_some(reference.symbol.as_str())
+      })
+  }
+}
+
+/// Carry walkthrough anchors through the same source-order rename as callable
+/// ownership.
+fn sync_walkthrough_symbols(
+  path: &str,
+  before: &str,
+  after: &str,
+  walkthrough: &mut [super::DesignWalkthroughComment],
+) -> Result<()> {
+  let mut names = walkthrough
+    .iter_mut()
+    .filter(|entry| entry.path == path)
+    .map(|entry| &mut entry.symbol)
+    .peekable();
+  if names.peek().is_none() {
+    return Ok(());
+  }
+  let symbols = |text| {
+    forge_syntax::syntax::DeclarationOverview::review_symbols(path, text)
+      .context("walkthrough declarations are unavailable for rename")
+  };
+  let (before, after) = (symbols(before)?, symbols(after)?);
+  ensure!(before.len() == after.len(), "rename changed walkthrough declaration structure");
+  for name in names {
+    let index = before
+      .iter()
+      .position(|symbol| symbol.name == *name)
+      .context("walkthrough anchor is missing before rename")?;
+    let updated = &after[index].name;
+    ensure!(
+      forge_syntax::syntax::resolve_symbol(&after, updated, |symbol| &symbol.name).is_some(),
+      "rename made walkthrough anchor `{updated}` ambiguous"
+    );
+    name.clone_from(updated);
+  }
+  Ok(())
+}
+
+/// Collect the names a rename of `symbol` collides with in its scope of the
+/// proposed file at `definition_path`: declarations (in Rust, only those of the
+/// same item or property kind), local import aliases, and Lua function owners.
+/// The proposed file holds every declaration of the module, so the set covers
+/// names the workspace file already declares as well as names the plan adds. It
+/// includes the symbol's own name.
+pub fn names_in_scope(
+  definition_path: &str,
+  proposed: &str,
+  symbol: &forge_syntax::syntax::DeclarationSymbol,
+) -> Result<BTreeSet<String>> {
+  let index = super::analysis::index(definition_path, proposed)?;
+  let mut names = index
+    .symbol
+    .iter()
+    .filter(|candidate| {
+      (!definition_path.ends_with(".rs") || candidate.property == symbol.property)
+        && same_scope(&candidate.scope, &symbol.scope)
+    })
+    .map(|candidate| candidate.name.clone())
+    .chain(
+      index
+        .import
+        .iter()
+        .filter(|import| !import.export && same_scope(&import.scope, &symbol.scope))
+        .filter_map(|import| import.alias.clone()),
+    )
+    .collect::<BTreeSet<_>>();
+  if definition_path.ends_with(".lua") {
+    let scope = symbol.scope.join(".");
+    for function in super::analysis::callables(definition_path, proposed)?.iter() {
+      let owner = function.owner.replace(':', ".");
+      let name = match owner.rsplit_once('.') {
+        Some((owner_scope, name)) if owner_scope == scope => name,
+        None if scope.is_empty() => owner.as_str(),
+        _ => continue,
+      };
+      names.insert(name.to_owned());
+    }
+  }
+  Ok(names)
 }
 
 fn same_scope(previous: &[String], proposed: &[String]) -> bool {
-    previous
-        .iter()
-        .filter(|scope| !scope.starts_with("@impl:"))
-        .eq(proposed.iter().filter(|scope| !scope.starts_with("@impl:")))
+  previous
+    .iter()
+    .filter(|scope| !scope.starts_with("@impl:"))
+    .eq(proposed.iter().filter(|scope| !scope.starts_with("@impl:")))
 }
 
 fn symbol_key(
-    symbol: &forge_syntax::syntax::DeclarationSymbol,
+  symbol: &forge_syntax::syntax::DeclarationSymbol,
 ) -> (String, forge_syntax::syntax::DeclarationRole, Vec<String>) {
-    (
-        symbol.name.clone(),
-        symbol.role,
-        symbol
-            .scope
-            .iter()
-            .filter(|scope| !scope.starts_with("@impl:"))
-            .cloned()
-            .collect(),
-    )
+  (
+    symbol.name.clone(),
+    symbol.role,
+    symbol
+      .scope
+      .iter()
+      .filter(|scope| !scope.starts_with("@impl:"))
+      .cloned()
+      .collect(),
+  )
 }
 
 fn lua_symbol(
-    path: &str,
-    text: &str,
-    line: u32,
-    column: u32,
+  path: &str,
+  text: &str,
+  line: u32,
+  column: u32,
 ) -> Option<forge_syntax::syntax::DeclarationSymbol> {
-    let functions = super::analysis::callables(path, text).ok()?;
-    let function = functions
-        .iter()
-        .find(|function| function.line == line && function.column == column)?;
-    let normalized = function.owner.replace(':', ".");
-    let mut scope = normalized.split('.').map(str::to_owned).collect::<Vec<_>>();
-    let name = scope.pop()?;
-    Some(forge_syntax::syntax::DeclarationSymbol {
-        role: forge_syntax::syntax::DeclarationRole::Callable,
-        external_entry: false,
-        property: false,
-        position: forge_syntax::syntax::DeclarationPosition {
-            line,
-            column: column + function.owner.len() as u32 - name.len() as u32,
-        },
-        name,
-        scope,
-        visibility: forge_syntax::syntax::SymbolVisibility::Public,
-        type_namespace: false,
-        value_namespace: true,
-        macro_namespace: false,
-        conditional: false,
-        global: false,
-        parameter: false,
-    })
+  let functions = super::analysis::callables(path, text).ok()?;
+  let function = functions
+    .iter()
+    .find(|function| function.line == line && function.column == column)?;
+  let normalized = function.owner.replace(':', ".");
+  let mut scope = normalized.split('.').map(str::to_owned).collect::<Vec<_>>();
+  let name = scope.pop()?;
+  Some(forge_syntax::syntax::DeclarationSymbol {
+    role: forge_syntax::syntax::DeclarationRole::Callable,
+    external_entry: false,
+    property: false,
+    position: forge_syntax::syntax::DeclarationPosition {
+      line,
+      column: column + function.owner.len() as u32 - name.len() as u32,
+    },
+    name,
+    scope,
+    visibility: forge_syntax::syntax::SymbolVisibility::Public,
+    type_namespace: false,
+    value_namespace: true,
+    macro_namespace: false,
+    conditional: false,
+    global: false,
+    parameter: false,
+  })
 }
 
 fn identity(resolution: DeclarationResolution) -> Option<String> {
-    match resolution {
-        DeclarationResolution::Resolved { destination } => Some(format!(
-            "{}:{}:{}",
-            destination.path.replace('\\', "/"),
-            destination.line,
-            destination.column
-        )),
-        _ => None,
-    }
+  match resolution {
+    DeclarationResolution::Resolved { destination } => Some(format!(
+      "{}:{}:{}",
+      destination.path.replace('\\', "/"),
+      destination.line,
+      destination.column
+    )),
+    _ => None,
+  }
 }
 
 fn lua_identity(path: &str, owner: &str) -> String {
-    format!("lua:{path}:{owner}")
+  format!("lua:{path}:{owner}")
 }
 
 fn lua_target(
-    path: &str,
-    name: &str,
-    index: &DeclarationIndex,
-    functions: &BTreeMap<(String, String), (u32, u32)>,
+  path: &str,
+  name: &str,
+  index: &DeclarationIndex,
+  functions: &BTreeMap<(String, String), (u32, u32)>,
 ) -> Option<String> {
-    let name = name.replace(':', ".");
-    if functions.contains_key(&(path.into(), name.clone())) {
-        return Some(lua_identity(path, &name));
-    }
-    let (prefix, member) = name.split_once('.')?;
-    let import = index
-        .import
-        .iter()
-        .find(|import| import.alias.as_deref() == Some(prefix))?;
-    let module = import.source.as_deref()?.replace('.', "/");
-    let candidates = functions
-        .keys()
-        .filter(|(file, owner)| {
-            (file.ends_with(&format!("{module}.lua"))
-                || file.ends_with(&format!("{module}/init.lua")))
-                && owner.rsplit('.').next() == Some(member)
-        })
-        .collect::<Vec<_>>();
-    if let [(file, owner)] = candidates.as_slice() {
-        Some(lua_identity(file, owner))
-    } else {
-        None
-    }
+  let name = name.replace(':', ".");
+  if functions.contains_key(&(path.into(), name.clone())) {
+    return Some(lua_identity(path, &name));
+  }
+  let (prefix, member) = name.split_once('.')?;
+  let import = index
+    .import
+    .iter()
+    .find(|import| import.alias.as_deref() == Some(prefix))?;
+  let module = import.source.as_deref()?.replace('.', "/");
+  let candidates = functions
+    .keys()
+    .filter(|(file, owner)| {
+      (file.ends_with(&format!("{module}.lua")) || file.ends_with(&format!("{module}/init.lua")))
+        && owner.rsplit('.').next() == Some(member)
+    })
+    .collect::<Vec<_>>();
+  if let [(file, owner)] = candidates.as_slice() {
+    Some(lua_identity(file, owner))
+  }
+  else {
+    None
+  }
 }
 
 /// How a rename reads one narrative text.
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub enum NarrativeText {
-    /// Prose, where only code names declarations: inline code and fenced code blocks.
-    Prose,
-    /// A planned test's description, which names the code under test in plain words too.
-    TestDescription,
+  /// Prose, where only code names declarations: inline code and fenced code
+  /// blocks.
+  Prose,
+  /// A planned test's description, which names the code under test in plain
+  /// words too.
+  TestDescription,
 }
 
-/// Find where narrative text names one planned declaration, as byte offsets of its name.
+/// Find where narrative text names one planned declaration, as byte offsets of
+/// its name.
 ///
-/// When no other proposed declaration shares the name, every whole-identifier occurrence is a
-/// mention: inside any inline-code span, such as a signature, on every row of a fenced code
-/// block, and anywhere in a test description. A name several declarations share is renamed only
-/// in an inline-code span whose whole content resolves to this declaration alone, since the
-/// reviewer's intent is otherwise unknown. Fence delimiter rows are never rewritten; `fence`
-/// carries whether the text so far left a fenced block open, so a caller reading the rows of one
-/// text one at a time passes the same flag to each.
+/// When no other proposed declaration shares the name, every whole-identifier
+/// occurrence is a mention: inside any inline-code span, such as a signature,
+/// on every row of a fenced code block, and anywhere in a test description. A
+/// name several declarations share is renamed only in an inline-code span whose
+/// whole content resolves to this declaration alone, since the reviewer's
+/// intent is otherwise unknown. Fence delimiter rows are never rewritten;
+/// `fence` carries whether the text so far left a fenced block open, so a
+/// caller reading the rows of one text one at a time passes the same flag to
+/// each.
 pub fn narrative_mentions(
-    text: &str,
-    symbols: &super::symbols::NarrativeSymbols,
-    path: &str,
-    symbol: &forge_syntax::syntax::DeclarationSymbol,
-    kind: NarrativeText,
-    fence: &mut bool,
+  text: &str,
+  symbols: &super::symbols::NarrativeSymbols,
+  path: &str,
+  symbol: &forge_syntax::syntax::DeclarationSymbol,
+  kind: NarrativeText,
+  fence: &mut bool,
 ) -> Vec<usize> {
-    let names_symbol = |candidates: &[&super::symbols::Symbol]| {
-        matches!(
-            candidates,
-            [only] if only.destination.path.replace('\\', "/") == path.replace('\\', "/")
-                && only.destination.line == symbol.position.line
-                && only.destination.column == symbol.position.column
-        )
-    };
-    let unique = names_symbol(&symbols.matching(&symbol.name));
-    let identifier_character =
-        |character: char| character == '_' || character == '$' || character.is_alphanumeric();
-    let whole = |row: &str, start: usize, end: usize| {
-        let mut offsets = Vec::new();
-        for (offset, _) in row[start..end].match_indices(symbol.name.as_str()) {
-            let offset = start + offset;
-            let after = offset + symbol.name.len();
-            if row[..offset]
-                .chars()
-                .next_back()
-                .is_none_or(|character| !identifier_character(character))
-                && row[after..]
-                    .chars()
-                    .next()
-                    .is_none_or(|character| !identifier_character(character))
-            {
-                offsets.push(offset);
-            }
-        }
-        offsets
-    };
-    let identifier = |part: &str| {
-        let mut characters = part.chars();
-        characters
-            .next()
-            .is_some_and(|character| character == '_' || character.is_alphabetic())
-            && characters.all(|character| character == '_' || character.is_alphanumeric())
-    };
-    let mut mentions = Vec::new();
-    let mut row_start = 0;
-    for row in text.split('\n') {
-        let trimmed = row.trim_start();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            *fence = !*fence;
-        } else if unique && (*fence || kind == NarrativeText::TestDescription) {
-            mentions.extend(
-                whole(row, 0, row.len())
-                    .into_iter()
-                    .map(|offset| row_start + offset),
-            );
-        } else {
-            let mut delimiters = row.match_indices('`').map(|(offset, _)| offset);
-            while let (Some(open), Some(close)) = (delimiters.next(), delimiters.next()) {
-                if unique {
-                    mentions.extend(
-                        whole(row, open + 1, close)
-                            .into_iter()
-                            .map(|offset| row_start + offset),
-                    );
-                    continue;
-                }
-                let content = &row[open + 1..close];
-                let normalized = content.replace("::", ".");
-                if normalized.split('.').all(identifier)
-                    && normalized.rsplit('.').next() == Some(symbol.name.as_str())
-                    && names_symbol(&symbols.matching(content))
-                {
-                    mentions.push(row_start + close - symbol.name.len());
-                }
-            }
-        }
-        row_start += row.len() + 1;
+  let names_symbol = |candidates: &[&super::symbols::Symbol]| {
+    matches!(
+        candidates,
+        [only] if only.destination.path.replace('\\', "/") == path.replace('\\', "/")
+            && only.destination.line == symbol.position.line
+            && only.destination.column == symbol.position.column
+    )
+  };
+  let unique = names_symbol(&symbols.matching(&symbol.name));
+  let identifier_character =
+    |character: char| character == '_' || character == '$' || character.is_alphanumeric();
+  let whole = |row: &str, start: usize, end: usize| {
+    let mut offsets = Vec::new();
+    for (offset, _) in row[start..end].match_indices(symbol.name.as_str()) {
+      let offset = start + offset;
+      let after = offset + symbol.name.len();
+      if row[..offset]
+        .chars()
+        .next_back()
+        .is_none_or(|character| !identifier_character(character))
+        && row[after..]
+          .chars()
+          .next()
+          .is_none_or(|character| !identifier_character(character))
+      {
+        offsets.push(offset);
+      }
     }
-    mentions
+    offsets
+  };
+  let identifier = |part: &str| {
+    let mut characters = part.chars();
+    characters
+      .next()
+      .is_some_and(|character| character == '_' || character.is_alphabetic())
+      && characters.all(|character| character == '_' || character.is_alphanumeric())
+  };
+  let mut mentions = Vec::new();
+  let mut row_start = 0;
+  for row in text.split('\n') {
+    let trimmed = row.trim_start();
+    if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+      *fence = !*fence;
+    }
+    else if unique && (*fence || kind == NarrativeText::TestDescription) {
+      mentions.extend(
+        whole(row, 0, row.len())
+          .into_iter()
+          .map(|offset| row_start + offset),
+      );
+    }
+    else {
+      let mut delimiters = row.match_indices('`').map(|(offset, _)| offset);
+      while let (Some(open), Some(close)) = (delimiters.next(), delimiters.next()) {
+        if unique {
+          mentions.extend(
+            whole(row, open + 1, close)
+              .into_iter()
+              .map(|offset| row_start + offset),
+          );
+          continue;
+        }
+        let content = &row[open + 1..close];
+        let normalized = content.replace("::", ".");
+        if normalized.split('.').all(identifier)
+          && normalized.rsplit('.').next() == Some(symbol.name.as_str())
+          && names_symbol(&symbols.matching(content))
+        {
+          mentions.push(row_start + close - symbol.name.len());
+        }
+      }
+    }
+    row_start += row.len() + 1;
+  }
+  mentions
 }
 
 #[cfg(any(test, feature = "test-fixtures"))]
 pub mod fixtures {
-    /// A plan whose narrative mentions `score` in every place a reviewer reads it, beside a
-    /// mention of another declaration and a longer name that merely starts with it.
-    pub fn scoring_plan() -> crate::PlanDocument {
-        let mut design = crate::DeclarationDesign::default();
-        design.document.overview = "# Rounds\n\nCall `score` once per round; `play` drives it.\n\n\
+  /// A plan whose narrative mentions `score` in every place a reviewer reads
+  /// it, beside a mention of another declaration and a longer name that merely
+  /// starts with it.
+  pub fn scoring_plan() -> crate::PlanDocument {
+    let mut design = crate::DeclarationDesign::default();
+    design.document.overview = "# Rounds\n\nCall `score` once per round; `play` drives it.\n\n\
             Keep `score` pure and leave `scored` alone.\n\n`Rounds::score` returns the round."
-            .into();
-        design.document.flows =
-            "## Play\nEach round calls `score`.\n\n```mermaid\nflowchart TD\n  \
+      .into();
+    design.document.flows = "## Play\nEach round calls `score`.\n\n```mermaid\nflowchart TD\n  \
             A[\"`play`\"] --> B[\"`score`\"]\n```"
-                .into();
-        design.document.tests = vec![crate::test_selection::PlanTestFile {
-            file: "tests.rs".into(),
-            cases: vec![crate::test_selection::PlanTestCase {
-                name: "scores_a_round".into(),
-                target: None,
-                change: crate::test_selection::PlanTestChange::New,
-                description: "`score` returns its round.".into(),
-            }],
-        }];
-        design.proposed_source.insert(
+      .into();
+    design.document.tests = vec![crate::test_selection::PlanTestFile {
+      file: "tests.rs".into(),
+      cases: vec![crate::test_selection::PlanTestCase {
+        name: "scores_a_round".into(),
+        target: None,
+        change: crate::test_selection::PlanTestChange::New,
+        description: "`score` returns its round.".into(),
+      }],
+    }];
+    design.proposed_source.insert(
             "Rounds.rs".into(),
             "/// Score one round.\npub fn score(round: u32) -> u32;\n\n/// Play every round.\npub fn play(rounds: u32);\n"
                 .into(),
         );
-        design.parsed = crate::DeclarationDesign::scratch(design.proposed_source.clone())
-            .unwrap()
-            .parsed;
-        let mut document = crate::test_fixture("plan", "Rounds");
-        document.design = design;
-        document
-    }
+    design.parsed = crate::DeclarationDesign::scratch(design.proposed_source.clone())
+      .unwrap()
+      .parsed;
+    let mut document = crate::test_fixture("plan", "Rounds");
+    document.design = design;
+    document
+  }
 
-    pub(super) fn allocation_plan() -> crate::PlanDocument {
-        let mut design = crate::DeclarationDesign::default();
-        design.document.overview = "# Allocation
+  pub(super) fn allocation_plan() -> crate::PlanDocument {
+    let mut design = crate::DeclarationDesign::default();
+    design.document.overview = "# Allocation
 
 Add `moneyAllocate(amount: Money, parts: number): Money[]` beside `moneySplit`.
 
@@ -1079,72 +1088,73 @@ const shares = moneyAllocate(total, 3);
 ```
 
 - `moneyAllocate` returns `parts` shares; `moneyAllocated` is unrelated."
-            .into();
-        design.document.tests = vec![crate::test_selection::PlanTestFile {
-            file: "tests/money.test.ts".into(),
-            cases: vec![crate::test_selection::PlanTestCase {
-                name: "splits evenly".into(),
-                target: None,
-                change: crate::test_selection::PlanTestChange::New,
-                description: "moneyAllocate splits 9 into three shares of 3.".into(),
-            }],
-        }];
-        design.proposed_source.insert(
-            "src/money.ts".into(),
-            "/** Allocate an amount into parts. */
+      .into();
+    design.document.tests = vec![crate::test_selection::PlanTestFile {
+      file: "tests/money.test.ts".into(),
+      cases: vec![crate::test_selection::PlanTestCase {
+        name: "splits evenly".into(),
+        target: None,
+        change: crate::test_selection::PlanTestChange::New,
+        description: "moneyAllocate splits 9 into three shares of 3.".into(),
+      }],
+    }];
+    design.proposed_source.insert(
+      "src/money.ts".into(),
+      "/** Allocate an amount into parts. */
 export function moneyAllocate(amount: Money, parts: number): Money[];
 
 /** Split an amount. */
 export function moneySplit(amount: Money): Money[];
 "
-            .into(),
-        );
-        design.proposed_source.insert(
-            "src/index.ts".into(),
-            "export {
+      .into(),
+    );
+    design.proposed_source.insert(
+      "src/index.ts".into(),
+      "export {
   moneyAllocate,
   moneySplit,
 } from \"./money\";
 "
-            .into(),
-        );
-        design.parsed = crate::DeclarationDesign::scratch(design.proposed_source.clone())
-            .unwrap()
-            .parsed;
-        let mut document = crate::test_fixture("plan", "Allocation");
-        document.design = design;
-        document
-    }
+      .into(),
+    );
+    design.parsed = crate::DeclarationDesign::scratch(design.proposed_source.clone())
+      .unwrap()
+      .parsed;
+    let mut document = crate::test_fixture("plan", "Allocation");
+    document.design = design;
+    document
+  }
 
-    /// The allocation plan as a change to an existing `src/money.ts` that already declares
-    /// `moneyShare`: the plan adds `moneyAllocate` and `moneySplit` beside it.
-    pub fn existing_module_allocation_plan() -> crate::PlanDocument {
-        let mut document = allocation_plan();
-        let design = &mut document.design;
-        let existing = "/** Take a share of an amount in basis points. */
+  /// The allocation plan as a change to an existing `src/money.ts` that already
+  /// declares `moneyShare`: the plan adds `moneyAllocate` and `moneySplit`
+  /// beside it.
+  pub fn existing_module_allocation_plan() -> crate::PlanDocument {
+    let mut document = allocation_plan();
+    let design = &mut document.design;
+    let existing = "/** Take a share of an amount in basis points. */
 export function moneyShare(amount: Money, basisPoints: number): Money;
 ";
-        design.baseline.insert(
-            "src/money.ts".into(),
-            crate::DeclarationFile {
-                text: existing.into(),
-                source_digest: crate::digest(existing.as_bytes()),
-            },
-        );
-        design
-            .proposed_source
-            .get_mut("src/money.ts")
-            .unwrap()
-            .push_str(&format!(
-                "
+    design
+      .baseline
+      .insert("src/money.ts".into(), crate::DeclarationFile {
+        text: existing.into(),
+        source_digest: crate::digest(existing.as_bytes()),
+      });
+    design
+      .proposed_source
+      .get_mut("src/money.ts")
+      .unwrap()
+      .push_str(&format!(
+        "
 {existing}"
-            ));
-        // The fingerprint covers the baseline too, so the parsed structure is derived after it.
-        design.parsed = Some(crate::design::ParsedDeclarations {
-            source_fingerprint: design.source_fingerprint().unwrap(),
-            proposed: design.proposed_source.clone(),
-            ..crate::design::ParsedDeclarations::default()
-        });
-        document
-    }
+      ));
+    // The fingerprint covers the baseline too, so the parsed structure is
+    // derived after it.
+    design.parsed = Some(crate::design::ParsedDeclarations {
+      source_fingerprint: design.source_fingerprint().unwrap(),
+      proposed: design.proposed_source.clone(),
+      ..crate::design::ParsedDeclarations::default()
+    });
+    document
+  }
 }

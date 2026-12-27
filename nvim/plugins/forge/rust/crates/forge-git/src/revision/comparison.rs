@@ -1,23 +1,23 @@
-use std::{
+use {
+  crate::{
+    RepositoryPath,
+    command::{CommandLimits, read_command},
+    error::{Context, Result, ensure},
+    repository::{RepositoryRead, RepositoryState},
+    resolve_argument,
+    snapshot::{
+      ChangeKind, LineStats, ObjectState, PathRecord, PathSnapshot, PathState, Relocation,
+      WorktreeStamp, read_index_stamp,
+    },
+    stash::{StashSide, StashSource, StashTarget},
+    store::RepositoryStore,
+  },
+  std::{
     collections::HashSet,
     process::Command,
     sync::Arc,
     time::{Duration, Instant},
-};
-
-use crate::error::{Context, Result, ensure};
-
-use crate::{
-    RepositoryPath,
-    command::{CommandLimits, read_command},
-    repository::{RepositoryRead, RepositoryState},
-    resolve_argument,
-    snapshot::{
-        ChangeKind, LineStats, ObjectState, PathRecord, PathSnapshot, PathState, Relocation,
-        WorktreeStamp, read_index_stamp,
-    },
-    stash::{StashSide, StashSource, StashTarget},
-    store::RepositoryStore,
+  },
 };
 
 /// Reject selected pull request commits that cannot merge cleanly.
@@ -25,152 +25,158 @@ use crate::{
 pub struct MergeConflictError;
 
 impl std::fmt::Display for MergeConflictError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("Merge conflicts. Resolve them before creating the PR.")
-    }
+  fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    formatter.write_str("Merge conflicts. Resolve them before creating the PR.")
+  }
 }
 
 impl std::error::Error for MergeConflictError {}
 
 #[derive(Clone, Debug)]
 pub struct ComparisonRequest {
-    pub reference: String,
-    /// Pinned head for a merge-base comparison, or absent for existing comparison modes.
-    pub head: Option<String>,
-    /// Compare the merge base of the reference and HEAD with saved tracked files.
-    pub worktree: bool,
-    pub path: Option<RepositoryPath>,
+  pub reference: String,
+  /// Pinned head for a merge-base comparison, or absent for existing comparison
+  /// modes.
+  pub head: Option<String>,
+  /// Compare the merge base of the reference and HEAD with saved tracked files.
+  pub worktree: bool,
+  pub path: Option<RepositoryPath>,
 }
 
 #[derive(Debug)]
 pub struct ComparisonSnapshot {
-    pub commit: gix::ObjectId,
-    /// Full symbolic ref, or commit ID for a detached worktree.
-    pub checkout: Option<String>,
-    pub worktree: bool,
-    pub path: Vec<PathSnapshot>,
+  pub commit: gix::ObjectId,
+  /// Full symbolic ref, or commit ID for a detached worktree.
+  pub checkout: Option<String>,
+  pub worktree: bool,
+  pub path: Vec<PathSnapshot>,
 }
 
 /// Identify the branch being reviewed independently of its moving tip.
 pub fn checkout_identity(repository: &gix::Repository) -> Result<String> {
-    use crate::snapshot::HeadState;
-    Ok(match crate::snapshot::read_head(repository)? {
-        HeadState::Detached { target } => target.to_string(),
-        HeadState::Attached { reference, .. } | HeadState::Unborn { reference } => {
-            String::from_utf8(reference).unwrap_or_else(|error| {
-                // Ref names can contain non-UTF-8 bytes. Never collapse them with lossy decoding.
-                format!("bytes:{:02x?}", error.as_bytes())
-            })
-        }
-    })
+  use crate::snapshot::HeadState;
+  Ok(match crate::snapshot::read_head(repository)? {
+    HeadState::Detached { target } => target.to_string(),
+    HeadState::Attached { reference, .. } | HeadState::Unborn { reference } => {
+      String::from_utf8(reference).unwrap_or_else(|error| {
+        // Ref names can contain non-UTF-8 bytes. Never collapse them with lossy
+        // decoding.
+        format!("bytes:{:02x?}", error.as_bytes())
+      })
+    },
+  })
 }
 
-/// Compare the immutable snapshots of one stash layer without reading the live checkout.
+/// Compare the immutable snapshots of one stash layer without reading the live
+/// checkout.
 pub async fn compare_stash(
-    store: &RepositoryStore,
-    repository: Arc<RepositoryState>,
-    target: StashTarget,
-    side: StashSide,
+  store: &RepositoryStore,
+  repository: Arc<RepositoryState>,
+  target: StashTarget,
+  side: StashSide,
 ) -> Result<ComparisonSnapshot> {
-    let worker = Arc::clone(&repository);
-    Ok(store
-        .read(repository, move |local, cancellation| {
-            let mut check = || cancellation.check();
-            let source = StashSource::select(&local, &target)?;
-            let (before, after) = match side {
-                StashSide::Staged => (Some(source.base), source.index),
-                StashSide::Unstaged => (Some(source.index), source.worktree),
-                StashSide::Untracked => {
-                    let Some(untracked) = source.untracked else {
-                        return Ok(ComparisonSnapshot {
-                            checkout: None,
-                            commit: source.worktree,
-                            worktree: false,
-                            path: Vec::new(),
-                        });
-                    };
-                    (None, untracked)
-                }
-            };
-            let mut command = crate::writer::git_command(&worker)?;
-            command.args([
-                "diff-tree",
-                "--root",
-                "--no-commit-id",
-                "-r",
-                "--raw",
-                "--no-abbrev",
-                "-z",
-                "--find-renames=50%",
-                "--no-ext-diff",
-                "--no-textconv",
-            ]);
-            if let Some(before) = before {
-                command.arg(before.to_string());
-            }
-            command.arg(after.to_string()).arg("--");
-            let output = read_command(
-                &mut command,
-                CommandLimits {
-                    stderr_bytes: 4096,
-                    timeout: Duration::from_secs(30),
-                },
-                &mut check,
-            )?;
-            ensure!(
-                output.status.success(),
-                "stash comparison failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            let mut path = parse(&output.stdout)?
-                .into_iter()
-                .map(|change| PathSnapshot {
-                    change,
-                    worktree: WorktreeStamp::Unchecked,
-                    origin: None,
-                    worktree_count: None,
-                })
-                .collect::<Vec<_>>();
-            crate::snapshot::collect_line_stats(
-                &local,
-                &worker.identity,
-                &mut path,
-                Some(&worker.line_stats),
-                false,
-                &mut check,
-            )?;
-            Ok(ComparisonSnapshot {
+  let worker = Arc::clone(&repository);
+  Ok(
+    store
+      .read(repository, move |local, cancellation| {
+        let mut check = || cancellation.check();
+        let source = StashSource::select(&local, &target)?;
+        let (before, after) = match side {
+          StashSide::Staged => (Some(source.base), source.index),
+          StashSide::Unstaged => (Some(source.index), source.worktree),
+          StashSide::Untracked => {
+            let Some(untracked) = source.untracked
+            else {
+              return Ok(ComparisonSnapshot {
                 checkout: None,
-                commit: after,
+                commit: source.worktree,
                 worktree: false,
-                path,
-            })
+                path: Vec::new(),
+              });
+            };
+            (None, untracked)
+          },
+        };
+        let mut command = crate::writer::git_command(&worker)?;
+        command.args([
+          "diff-tree",
+          "--root",
+          "--no-commit-id",
+          "-r",
+          "--raw",
+          "--no-abbrev",
+          "-z",
+          "--find-renames=50%",
+          "--no-ext-diff",
+          "--no-textconv",
+        ]);
+        if let Some(before) = before {
+          command.arg(before.to_string());
+        }
+        command.arg(after.to_string()).arg("--");
+        let output = read_command(
+          &mut command,
+          CommandLimits {
+            stderr_bytes: 4096,
+            timeout: Duration::from_secs(30),
+          },
+          &mut check,
+        )?;
+        ensure!(
+          output.status.success(),
+          "stash comparison failed: {}",
+          String::from_utf8_lossy(&output.stderr)
+        );
+        let mut path = parse(&output.stdout)?
+          .into_iter()
+          .map(|change| PathSnapshot {
+            change,
+            worktree: WorktreeStamp::Unchecked,
+            origin: None,
+            worktree_count: None,
+          })
+          .collect::<Vec<_>>();
+        crate::snapshot::collect_line_stats(
+          &local,
+          &worker.identity,
+          &mut path,
+          Some(&worker.line_stats),
+          false,
+          &mut check,
+        )?;
+        Ok(ComparisonSnapshot {
+          checkout: None,
+          commit: after,
+          worktree: false,
+          path,
         })
-        .await?
-        .value)
+      })
+      .await?
+      .value,
+  )
 }
 
 pub async fn compare(
-    store: &RepositoryStore,
-    repository: Arc<RepositoryState>,
-    request: ComparisonRequest,
+  store: &RepositoryStore,
+  repository: Arc<RepositoryState>,
+  request: ComparisonRequest,
 ) -> Result<RepositoryRead<ComparisonSnapshot>> {
-    ensure!(
-        !request.reference.is_empty() && !request.reference.chars().any(char::is_control),
-        "invalid comparison reference"
-    );
-    ensure!(
-        request.head.as_ref().is_none_or(|head| !request.worktree
-            && !head.is_empty()
-            && !head.chars().any(char::is_control)),
-        "invalid comparison head"
-    );
-    let path = request.path.as_ref().map(resolve_argument).transpose()?;
-    let worker = Arc::clone(&repository);
-    let skip_line_stats = store
-        .diagnostic_skip_line_stats
-        .load(std::sync::atomic::Ordering::Relaxed);
-    store
+  ensure!(
+    !request.reference.is_empty() && !request.reference.chars().any(char::is_control),
+    "invalid comparison reference"
+  );
+  ensure!(
+    request.head.as_ref().is_none_or(|head| !request.worktree
+      && !head.is_empty()
+      && !head.chars().any(char::is_control)),
+    "invalid comparison head"
+  );
+  let path = request.path.as_ref().map(resolve_argument).transpose()?;
+  let worker = Arc::clone(&repository);
+  let skip_line_stats = store
+    .diagnostic_skip_line_stats
+    .load(std::sync::atomic::Ordering::Relaxed);
+  store
         .read(repository, move |mut local, cancellation| {
             let started = Instant::now();
             let mut check = || {
@@ -352,191 +358,192 @@ pub async fn compare(
 
 /// Read the title for a proposed PR after checking the immutable comparison.
 pub async fn pull_request_title(
-    store: &RepositoryStore,
-    repository: Arc<RepositoryState>,
-    base: String,
-    head: String,
+  store: &RepositoryStore,
+  repository: Arc<RepositoryState>,
+  base: String,
+  head: String,
 ) -> Result<String> {
-    let read = store
-        .read(repository, move |local, cancellation| {
-            let base = super::pinned::find_commit(&local, &base)?;
-            let head = super::pinned::find_commit(&local, &head)?;
-            let ancestor = local
-                .merge_base(base.id, head.id)
-                .context("PR branches have no merge base")?
-                .detach();
-            let root = local
-                .workdir()
-                .context("validating a pull request comparison requires a worktree")?;
-            let mut check = || cancellation.check();
-            ensure_mergeable(root, base.id, head.id, &mut check)?;
-            ensure!(
-                local.find_commit(ancestor)?.tree_id()? != head.tree_id()?,
-                "No changes between the selected base and head"
-            );
+  let read = store
+    .read(repository, move |local, cancellation| {
+      let base = super::pinned::find_commit(&local, &base)?;
+      let head = super::pinned::find_commit(&local, &head)?;
+      let ancestor = local
+        .merge_base(base.id, head.id)
+        .context("PR branches have no merge base")?
+        .detach();
+      let root = local
+        .workdir()
+        .context("validating a pull request comparison requires a worktree")?;
+      let mut check = || cancellation.check();
+      ensure_mergeable(root, base.id, head.id, &mut check)?;
+      ensure!(
+        local.find_commit(ancestor)?.tree_id()? != head.tree_id()?,
+        "No changes between the selected base and head"
+      );
 
-            let mut read_history = |arguments: &[&str]| -> Result<String> {
-                let output = read_command(
-                    Command::new("git").current_dir(root).args(arguments),
-                    CommandLimits {
-                        stderr_bytes: 4096,
-                        timeout: Duration::from_secs(30),
-                    },
-                    &mut check,
-                )?;
-                ensure!(
-                    output.status.success(),
-                    "Could not read PR commits: {}",
-                    String::from_utf8_lossy(&output.stderr)
-                );
-                String::from_utf8(output.stdout).context("Decode PR commit output as UTF-8")
-            };
-            let range = format!("{}..{}", base.id, head.id);
-            let ids = read_history(&["rev-list", "--reverse", &range])?;
-            let first = ids
-                .lines()
-                .next()
-                .context("No commits found on the PR branch")?;
-            let message = read_history(&[
-                "show",
-                "-s",
-                "--no-show-signature",
-                "--no-notes",
-                "--encoding=UTF-8",
-                "--format=%B",
-                first,
-            ])?;
-            Ok(message.lines().next().unwrap_or_default().to_owned())
-        })
-        .await?;
-    Ok(read.value)
+      let mut read_history = |arguments: &[&str]| -> Result<String> {
+        let output = read_command(
+          Command::new("git").current_dir(root).args(arguments),
+          CommandLimits {
+            stderr_bytes: 4096,
+            timeout: Duration::from_secs(30),
+          },
+          &mut check,
+        )?;
+        ensure!(
+          output.status.success(),
+          "Could not read PR commits: {}",
+          String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).context("Decode PR commit output as UTF-8")
+      };
+      let range = format!("{}..{}", base.id, head.id);
+      let ids = read_history(&["rev-list", "--reverse", &range])?;
+      let first = ids
+        .lines()
+        .next()
+        .context("No commits found on the PR branch")?;
+      let message = read_history(&[
+        "show",
+        "-s",
+        "--no-show-signature",
+        "--no-notes",
+        "--encoding=UTF-8",
+        "--format=%B",
+        first,
+      ])?;
+      Ok(message.lines().next().unwrap_or_default().to_owned())
+    })
+    .await?;
+  Ok(read.value)
 }
 
-/// Resolve the same baseline when opening a branch review and validating a restore.
+/// Resolve the same baseline when opening a branch review and validating a
+/// restore.
 pub(crate) fn worktree_base(local: &gix::Repository, reference: &str) -> Result<gix::ObjectId> {
-    let tip = comparison_commit(local, reference)?;
-    let head = local
-        .head_id()
-        .context("branch comparison requires a commit at HEAD")?
-        .detach();
-    Ok(local
-        .merge_base(tip, head)
-        .with_context(|| format!("could not find a merge base between {reference} and HEAD"))?
-        .detach())
+  let tip = comparison_commit(local, reference)?;
+  let head = local
+    .head_id()
+    .context("branch comparison requires a commit at HEAD")?
+    .detach();
+  Ok(
+    local
+      .merge_base(tip, head)
+      .with_context(|| format!("could not find a merge base between {reference} and HEAD"))?
+      .detach(),
+  )
 }
 
 /// Resolve a comparison reference to a commit, peeling annotated tags.
 fn comparison_commit(local: &gix::Repository, reference: &str) -> Result<gix::ObjectId> {
-    Ok(local
-        .rev_parse_single(format!("{reference}^{{commit}}").as_str())
-        .context("comparison reference unavailable")?
-        .detach())
+  Ok(
+    local
+      .rev_parse_single(format!("{reference}^{{commit}}").as_str())
+      .context("comparison reference unavailable")?
+      .detach(),
+  )
 }
 
 fn ensure_mergeable(
-    root: &std::path::Path,
-    base: gix::ObjectId,
-    head: gix::ObjectId,
-    check: &mut dyn FnMut() -> Result<()>,
+  root: &std::path::Path,
+  base: gix::ObjectId,
+  head: gix::ObjectId,
+  check: &mut dyn FnMut() -> Result<()>,
 ) -> Result<()> {
-    let output = read_command(
-        Command::new("git")
-            .args(["-c", "core.fsmonitor=false"])
-            .args(["--no-pager", "--no-optional-locks", "-C"])
-            .arg(root)
-            .args(["merge-tree", "--write-tree", "--quiet"])
-            .arg(base.to_string())
-            .arg(head.to_string()),
-        CommandLimits {
-            stderr_bytes: 4096,
-            timeout: Duration::from_secs(30),
-        },
-        check,
-    )?;
-    match output.status.code() {
-        Some(0) => Ok(()),
-        Some(1) => Err(MergeConflictError.into()),
-        _ => crate::error::bail!(
-            "merge conflict check failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        ),
-    }
+  let output = read_command(
+    Command::new("git")
+      .args(["-c", "core.fsmonitor=false"])
+      .args(["--no-pager", "--no-optional-locks", "-C"])
+      .arg(root)
+      .args(["merge-tree", "--write-tree", "--quiet"])
+      .arg(base.to_string())
+      .arg(head.to_string()),
+    CommandLimits {
+      stderr_bytes: 4096,
+      timeout: Duration::from_secs(30),
+    },
+    check,
+  )?;
+  match output.status.code() {
+    Some(0) => Ok(()),
+    Some(1) => Err(MergeConflictError.into()),
+    _ => crate::error::bail!(
+      "merge conflict check failed: {}",
+      String::from_utf8_lossy(&output.stderr)
+    ),
+  }
 }
 
 /// Decode raw tree or cached-index comparison records with captured endpoints.
 pub(super) fn parse(bytes: &[u8]) -> Result<Vec<PathRecord>> {
-    if bytes.is_empty() {
-        return Ok(Vec::new());
-    }
+  if bytes.is_empty() {
+    return Ok(Vec::new());
+  }
+  ensure!(bytes.last() == Some(&0), "comparison metadata is not NUL terminated");
+  let mut segment = bytes[..bytes.len() - 1].split(|byte| *byte == 0);
+  let mut records = Vec::new();
+  let mut seen = HashSet::new();
+  while let Some(header) = segment.next() {
+    let field: Vec<_> = header.split(|byte| *byte == b' ').collect();
     ensure!(
-        bytes.last() == Some(&0),
-        "comparison metadata is not NUL terminated"
+      field.len() == 5 && field[0].first() == Some(&b':'),
+      "invalid raw comparison header"
     );
-    let mut segment = bytes[..bytes.len() - 1].split(|byte| *byte == 0);
-    let mut records = Vec::new();
-    let mut seen = HashSet::new();
-    while let Some(header) = segment.next() {
-        let field: Vec<_> = header.split(|byte| *byte == b' ').collect();
-        ensure!(
-            field.len() == 5 && field[0].first() == Some(&b':'),
-            "invalid raw comparison header"
-        );
-        let mode = |bytes: &[u8]| -> Result<u32> {
-            Ok(u32::from_str_radix(std::str::from_utf8(bytes)?, 8)?)
-        };
-        let old = ObjectState {
-            mode: mode(&field[0][1..])?,
-            object: gix::ObjectId::from_hex(field[2])?,
-        };
-        let new = ObjectState {
-            mode: mode(field[1])?,
-            object: gix::ObjectId::from_hex(field[3])?,
-        };
-        let kind = match field[4].first() {
-            Some(b'A') => ChangeKind::Added,
-            Some(b'D') => ChangeKind::Deleted,
-            Some(b'M') => ChangeKind::Modified,
-            Some(b'T') => ChangeKind::TypeChanged,
-            Some(b'R') => ChangeKind::Renamed,
-            Some(b'C') => ChangeKind::Copied,
-            Some(b'U') => ChangeKind::Unmerged,
-            _ => crate::error::bail!("unsupported raw comparison status"),
-        };
-        let first =
-            RepositoryPath::new(segment.next().context("comparison path missing")?.to_vec())?;
-        let (path, relocation) = if matches!(kind, ChangeKind::Renamed | ChangeKind::Copied) {
-            let similarity = std::str::from_utf8(&field[4][1..])?.parse::<u8>()?;
-            ensure!(similarity <= 100, "invalid relocation similarity");
-            (
-                RepositoryPath::new(
-                    segment
-                        .next()
-                        .context("comparison destination missing")?
-                        .to_vec(),
-                )?,
-                Some(Relocation {
-                    kind,
-                    origin: first,
-                }),
-            )
-        } else {
-            (first, None)
-        };
-        ensure!(seen.insert(path.clone()), "duplicate comparison path");
-        records.push(PathRecord {
-            path,
-            staged: kind,
-            unstaged: ChangeKind::Unchanged,
-            worktree_mode: None,
-            submodule: None,
-            state: PathState::Tracked {
-                head: old,
-                index: new,
-                relocation,
-            },
-            staged_stats: LineStats::Unknown,
-            unstaged_stats: LineStats::Unknown,
-        });
+    let mode =
+      |bytes: &[u8]| -> Result<u32> { Ok(u32::from_str_radix(std::str::from_utf8(bytes)?, 8)?) };
+    let old = ObjectState {
+      mode: mode(&field[0][1..])?,
+      object: gix::ObjectId::from_hex(field[2])?,
+    };
+    let new = ObjectState {
+      mode: mode(field[1])?,
+      object: gix::ObjectId::from_hex(field[3])?,
+    };
+    let kind = match field[4].first() {
+      Some(b'A') => ChangeKind::Added,
+      Some(b'D') => ChangeKind::Deleted,
+      Some(b'M') => ChangeKind::Modified,
+      Some(b'T') => ChangeKind::TypeChanged,
+      Some(b'R') => ChangeKind::Renamed,
+      Some(b'C') => ChangeKind::Copied,
+      Some(b'U') => ChangeKind::Unmerged,
+      _ => crate::error::bail!("unsupported raw comparison status"),
+    };
+    let first = RepositoryPath::new(segment.next().context("comparison path missing")?.to_vec())?;
+    let (path, relocation) = if matches!(kind, ChangeKind::Renamed | ChangeKind::Copied) {
+      let similarity = std::str::from_utf8(&field[4][1..])?.parse::<u8>()?;
+      ensure!(similarity <= 100, "invalid relocation similarity");
+      (
+        RepositoryPath::new(
+          segment
+            .next()
+            .context("comparison destination missing")?
+            .to_vec(),
+        )?,
+        Some(Relocation {
+          kind,
+          origin: first,
+        }),
+      )
     }
-    Ok(records)
+    else {
+      (first, None)
+    };
+    ensure!(seen.insert(path.clone()), "duplicate comparison path");
+    records.push(PathRecord {
+      path,
+      staged: kind,
+      unstaged: ChangeKind::Unchanged,
+      worktree_mode: None,
+      submodule: None,
+      state: PathState::Tracked {
+        head: old,
+        index: new,
+        relocation,
+      },
+      staged_stats: LineStats::Unknown,
+      unstaged_stats: LineStats::Unknown,
+    });
+  }
+  Ok(records)
 }

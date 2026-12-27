@@ -1,260 +1,239 @@
 use super::*;
 
-/// Install cancellation and collection ownership before confirming transport handoff.
+/// Install cancellation and collection ownership before confirming transport
+/// handoff.
 pub(super) async fn submit(
-    adapter: &MockProvider,
-    binding: &BindingId,
-    request: PromptRequest,
-    pending: &PendingInput,
+  adapter: &MockProvider,
+  binding: &BindingId,
+  request: PromptRequest,
+  pending: &PendingInput,
 ) -> Result<(), ProviderError> {
-    let session = adapter.binding(binding, ProviderOperation::TurnStart).await?;
-    ensure_open(&session, ProviderOperation::TurnStart)?;
-    pending.check_admission(ProviderOperation::TurnStart)?;
-    let _admission = tokio::select! {
-        admission = session.admission.lock() => admission,
-        () = pending.cancelled() => return Err(pending.check_admission(ProviderOperation::TurnStart)
-            .expect_err("pending cancellation is sticky before admission")),
-    };
-    pending.check_admission(ProviderOperation::TurnStart)?;
-    running_operation::check()
-        .map_err(|cause| ProviderError::InputNotConsumed(Some(Box::new(cause))))?;
-    ensure_open(&session, ProviderOperation::TurnStart)?;
-    if request.scope.thread_id != session.thread_id
-        || request.receipt.id() != &request.submission_id
-        || request.receipt.attempt_id()? != request.attempt_id
-        || !request.send.matches(
-            binding,
-            &request.scope,
-            &request.submission_id,
-            &request.attempt_id,
-        )
-    {
-        return Err(failure(
-            ProviderOperation::TurnStart,
-            ProviderErrorKind::WrongInvocation,
-        ));
-    }
-    if session
-        .accepted_inputs
-        .lock()
-        .await
-        .contains_key(&(request.submission_id.clone(), request.attempt_id.clone()))
-    {
-        return Err(failure(
-            ProviderOperation::TurnStart,
-            ProviderErrorKind::HistoryConflict,
-        ));
-    }
-    if session
-        .settlements
-        .lock()
-        .await
-        .contains_key(&request.scope)
-    {
-        return Err(failure(
-            ProviderOperation::TurnStart,
-            ProviderErrorKind::WrongInvocation,
-        ));
-    }
-    if session.isolated && (!request.tools.is_empty() || request.tool_endpoint.is_some()) {
-        return Err(failure(
-            ProviderOperation::TurnStart,
-            ProviderErrorKind::Policy,
-        ));
-    }
-    if let Err(error) = validate_invocation(&request) {
+  let session = adapter
+    .binding(binding, ProviderOperation::TurnStart)
+    .await?;
+  ensure_open(&session, ProviderOperation::TurnStart)?;
+  pending.check_admission(ProviderOperation::TurnStart)?;
+  let _admission = tokio::select! {
+      admission = session.admission.lock() => admission,
+      () = pending.cancelled() => return Err(pending.check_admission(ProviderOperation::TurnStart)
+          .expect_err("pending cancellation is sticky before admission")),
+  };
+  pending.check_admission(ProviderOperation::TurnStart)?;
+  running_operation::check()
+    .map_err(|cause| ProviderError::InputNotConsumed(Some(Box::new(cause))))?;
+  ensure_open(&session, ProviderOperation::TurnStart)?;
+  if request.scope.thread_id != session.thread_id
+    || request.receipt.id() != &request.submission_id
+    || request.receipt.attempt_id()? != request.attempt_id
+    || !request
+      .send
+      .matches(binding, &request.scope, &request.submission_id, &request.attempt_id)
+  {
+    return Err(failure(ProviderOperation::TurnStart, ProviderErrorKind::WrongInvocation));
+  }
+  if session
+    .accepted_inputs
+    .lock()
+    .await
+    .contains_key(&(request.submission_id.clone(), request.attempt_id.clone()))
+  {
+    return Err(failure(ProviderOperation::TurnStart, ProviderErrorKind::HistoryConflict));
+  }
+  if session
+    .settlements
+    .lock()
+    .await
+    .contains_key(&request.scope)
+  {
+    return Err(failure(ProviderOperation::TurnStart, ProviderErrorKind::WrongInvocation));
+  }
+  if session.isolated && (!request.tools.is_empty() || request.tool_endpoint.is_some()) {
+    return Err(failure(ProviderOperation::TurnStart, ProviderErrorKind::Policy));
+  }
+  if let Err(error) = validate_invocation(&request) {
+    return Err(reject_before_send(&request.receipt, error).await);
+  }
+  let before_send = tokio::select! {
+      result = request.turn_guard.before_send(&request.scope) => result,
+      () = pending.cancelled() => return Err(pending.check_admission(ProviderOperation::TurnStart)
+          .expect_err("pending cancellation is sticky before send")),
+  };
+  if let Err(error) = before_send {
+    return Err(reject_before_send(&request.receipt, error).await);
+  }
+  pending.check_admission(ProviderOperation::TurnStart)?;
+  ensure_open(&session, ProviderOperation::TurnStart)?;
+  // Admission serializes replacement, so reject occupied sessions before
+  // consuming the scenario reserved for the next admissible prompt.
+  if session.active.lock().await.is_some() {
+    return Err(failure(ProviderOperation::TurnStart, ProviderErrorKind::ExecutionActive));
+  }
+  let script = adapter.control.take_script(&session.thread_id);
+  if let Some(script) = &script {
+    match &script.terminal {
+      TestPromptTerminal::RejectedBeforeDispatch(kind) => {
+        let error = failure(ProviderOperation::TurnStart, *kind);
         return Err(reject_before_send(&request.receipt, error).await);
-    }
-    let before_send = tokio::select! {
-        result = request.turn_guard.before_send(&request.scope) => result,
-        () = pending.cancelled() => return Err(pending.check_admission(ProviderOperation::TurnStart)
-            .expect_err("pending cancellation is sticky before send")),
-    };
-    if let Err(error) = before_send {
-        return Err(reject_before_send(&request.receipt, error).await);
-    }
-    pending.check_admission(ProviderOperation::TurnStart)?;
-    ensure_open(&session, ProviderOperation::TurnStart)?;
-    // Admission serializes replacement, so reject occupied sessions before
-    // consuming the scenario reserved for the next admissible prompt.
-    if session.active.lock().await.is_some() {
-        return Err(failure(
-            ProviderOperation::TurnStart,
-            ProviderErrorKind::ExecutionActive,
-        ));
-    }
-    let script = adapter.control.take_script(&session.thread_id);
-    if let Some(script) = &script {
-        match &script.terminal {
-            TestPromptTerminal::RejectedBeforeDispatch(kind) => {
-                let error = failure(ProviderOperation::TurnStart, *kind);
-                return Err(reject_before_send(&request.receipt, error).await);
-            }
-            TestPromptTerminal::AcknowledgementDisconnected => {
-                request.receipt.clone().record_sending().await?;
-                if let Err(error) = running_operation::start_mutation() {
-                    return Err(reject_before_send(&request.receipt, error).await);
-                }
-                request.send.confirm();
-                let error = ProviderError::Execution(
-                    forge_provider_api::ExecutionError::EventStreamClosed,
-                );
-                request
-                    .receipt
-                    .clone()
-                    .record_failure(error.clone())
-                    .await?;
-                return Err(error);
-            }
-            TestPromptTerminal::Completed
-            | TestPromptTerminal::Cancelled
-            | TestPromptTerminal::Failed(_)
-            | TestPromptTerminal::FailedWithMessage { .. }
-            | TestPromptTerminal::ExecutionFailed(_) => {}
+      },
+      TestPromptTerminal::AcknowledgementDisconnected => {
+        request.receipt.clone().record_sending().await?;
+        if let Err(error) = running_operation::start_mutation() {
+          return Err(reject_before_send(&request.receipt, error).await);
         }
+        request.send.confirm();
+        let error = ProviderError::Execution(forge_provider_api::ExecutionError::EventStreamClosed);
+        request
+          .receipt
+          .clone()
+          .record_failure(error.clone())
+          .await?;
+        return Err(error);
+      },
+      TestPromptTerminal::Completed
+      | TestPromptTerminal::Cancelled
+      | TestPromptTerminal::Failed(_)
+      | TestPromptTerminal::FailedWithMessage { .. }
+      | TestPromptTerminal::ExecutionFailed(_) => {},
     }
-    pending.check_admission(ProviderOperation::TurnStart)?;
-    running_operation::start_mutation()
-        .map_err(|cause| ProviderError::InputNotConsumed(Some(Box::new(cause))))?;
-    let (cancelled, cancel_receiver) = watch::channel(false);
-    let (settled, _) = watch::channel(None);
-    let (accepted, acceptance) = tokio::sync::oneshot::channel();
-    let scope = request.scope.clone();
-    *session.invocation_model.lock().await = request.configuration.model.model.clone();
-    *session.terminal.lock().await = None;
-    *session.active.lock().await = Some(MockInvocation {
-        scope: scope.clone(),
-        cancelled,
-        settled: settled.clone(),
-        phase: MockInputPhase::Receiving(Vec::new()),
-    });
-    if pending.is_cancelled() {
-        session
-            .active
-            .lock()
-            .await
-            .as_ref()
-            .expect("the invocation was installed under admission")
-            .cancelled
-            .send_replace(true);
+  }
+  pending.check_admission(ProviderOperation::TurnStart)?;
+  running_operation::start_mutation()
+    .map_err(|cause| ProviderError::InputNotConsumed(Some(Box::new(cause))))?;
+  let (cancelled, cancel_receiver) = watch::channel(false);
+  let (settled, _) = watch::channel(None);
+  let (accepted, acceptance) = tokio::sync::oneshot::channel();
+  let scope = request.scope.clone();
+  *session.invocation_model.lock().await = request.configuration.model.model.clone();
+  *session.terminal.lock().await = None;
+  *session.active.lock().await = Some(MockInvocation {
+    scope: scope.clone(),
+    cancelled,
+    settled: settled.clone(),
+    phase: MockInputPhase::Receiving(Vec::new()),
+  });
+  if pending.is_cancelled() {
+    session
+      .active
+      .lock()
+      .await
+      .as_ref()
+      .expect("the invocation was installed under admission")
+      .cancelled
+      .send_replace(true);
+  }
+  let address = TurnAddress {
+    scope: scope.clone(),
+    thread_id: request.thread_id.clone(),
+    turn_id: request.turn_id.clone(),
+  };
+  let driver = Arc::new(MockTurnDriver {
+    session: session.clone(),
+    input: Mutex::new(Some(MockRun {
+      control: adapter.control.clone(),
+      request,
+      script,
+      cancelled: cancel_receiver,
+      accepted,
+    })),
+  });
+  let runner = Arc::new(forge_provider_runtime::turn_runner::RetainedTurn::spawn(
+    driver,
+    session.sink.clone(),
+    address,
+  )?);
+  let for_collection = session.clone();
+  let for_start = runner.clone();
+  tokio::spawn(async move {
+    let result = runner.join().await;
+    let _admission = for_collection.admission.lock().await;
+    if result.is_err() {
+      *for_collection.state.lock_unpoisoned() = MockBindingState::Invalidated;
     }
-    let address = TurnAddress {
-        scope: scope.clone(),
-        thread_id: request.thread_id.clone(),
-        turn_id: request.turn_id.clone(),
-    };
-    let driver = Arc::new(MockTurnDriver {
-        session: session.clone(),
-        input: Mutex::new(Some(MockRun {
-            control: adapter.control.clone(),
-            request,
-            script,
-            cancelled: cancel_receiver,
-            accepted,
-        })),
-    });
-    let runner = Arc::new(forge_provider_runtime::turn_runner::RetainedTurn::spawn(
-        driver,
-        session.sink.clone(),
-        address,
-    )?);
-    let for_collection = session.clone();
-    let for_start = runner.clone();
-    tokio::spawn(async move {
-        let result = runner.join().await;
-        let _admission = for_collection.admission.lock().await;
-        if result.is_err() {
-            *for_collection.state.lock_unpoisoned() = MockBindingState::Invalidated;
-        }
-        for_collection
-            .settlements
-            .lock()
-            .await
-            .insert(scope, result.clone());
-        if result.is_ok() {
-            for_collection.active.lock().await.take();
-        }
-        settled.send_replace(Some(result));
-    });
-    pending.registered();
-    drop(_admission);
-    let accepted = acceptance.await.unwrap_or_else(|_| {
-        Err(ProviderError::Execution(
-            forge_provider_api::ExecutionError::EventStreamClosed,
-        ))
-    });
-    for_start.started().await?;
-    accepted
+    for_collection
+      .settlements
+      .lock()
+      .await
+      .insert(scope, result.clone());
+    if result.is_ok() {
+      for_collection.active.lock().await.take();
+    }
+    settled.send_replace(Some(result));
+  });
+  pending.registered();
+  drop(_admission);
+  let accepted = acceptance.await.unwrap_or_else(|_| {
+    Err(ProviderError::Execution(forge_provider_api::ExecutionError::EventStreamClosed))
+  });
+  for_start.started().await?;
+  accepted
 }
 
-/// Reject unsupported mock input configuration before the receipt records dispatch.
+/// Reject unsupported mock input configuration before the receipt records
+/// dispatch.
 fn validate_invocation(request: &PromptRequest) -> Result<(), ProviderError> {
-    request.validate_turn_identity()?;
-    validate_model_selection(&request.configuration.model)
+  request.validate_turn_identity()?;
+  validate_model_selection(&request.configuration.model)
 }
 
-/// Retain the native scripted operation without coupling its worker to a result waiter.
+/// Retain the native scripted operation without coupling its worker to a result
+/// waiter.
 struct MockTurnDriver {
-    session: Arc<MockSession>,
-    input: Mutex<Option<MockRun>>,
+  session: Arc<MockSession>,
+  input: Mutex<Option<MockRun>>,
 }
 
 struct MockRun {
-    control: Arc<MockControl>,
-    request: PromptRequest,
-    script: Option<TestPromptScript>,
-    cancelled: watch::Receiver<bool>,
-    accepted: tokio::sync::oneshot::Sender<Result<(), ProviderError>>,
+  control: Arc<MockControl>,
+  request: PromptRequest,
+  script: Option<TestPromptScript>,
+  cancelled: watch::Receiver<bool>,
+  accepted: tokio::sync::oneshot::Sender<Result<(), ProviderError>>,
 }
 
 #[async_trait]
 impl forge_provider_runtime::turn_runner::NativeTurnDriver for MockTurnDriver {
-    /// Run the one admitted native script and retain exact terminal evidence.
-    async fn run(&self, start: NativeTurnStart) -> Result<TurnResult, ProviderError> {
-        let input = self
-            .input
-            .lock()
-            .await
-            .take()
-            .expect("the retained runner starts its native driver once");
-        let MockRun {
-            control,
-            request,
-            script,
-            cancelled,
-            accepted,
-        } = input;
-        script::run_prompt(
-            self.session.clone(),
-            control,
-            request,
-            script,
-            cancelled,
-            accepted,
-            start,
+  /// Run the one admitted native script and retain exact terminal evidence.
+  async fn run(&self, start: NativeTurnStart) -> Result<TurnResult, ProviderError> {
+    let input = self
+      .input
+      .lock()
+      .await
+      .take()
+      .expect("the retained runner starts its native driver once");
+    let MockRun {
+      control,
+      request,
+      script,
+      cancelled,
+      accepted,
+    } = input;
+    script::run_prompt(self.session.clone(), control, request, script, cancelled, accepted, start)
+      .await?;
+    self
+      .session
+      .terminal
+      .lock()
+      .await
+      .clone()
+      .ok_or_else(|| failure(ProviderOperation::TurnStart, ProviderErrorKind::Protocol))
+  }
+
+  /// Collect the original script's resources independently of its terminal
+  /// event.
+  async fn collect(&self) -> Result<(), ProviderError> {
+    if let Some(id) = self.session.collection_barrier.lock().await.take() {
+      let hold = self.session.control.find(&self.session.thread_id, &id)?;
+      self
+        .session
+        .control
+        .arrive_hold(
+          hold,
+          &self.session.thread_id,
+          ExecutionMode::Default,
+          "Native collection".into(),
         )
         .await?;
-        self.session
-            .terminal
-            .lock()
-            .await
-            .clone()
-            .ok_or_else(|| failure(ProviderOperation::TurnStart, ProviderErrorKind::Protocol))
     }
-    /// Collect the original script's resources independently of its terminal event.
-    async fn collect(&self) -> Result<(), ProviderError> {
-        if let Some(id) = self.session.collection_barrier.lock().await.take() {
-            let hold = self.session.control.find(&self.session.thread_id, &id)?;
-            self.session
-                .control
-                .arrive_hold(
-                    hold,
-                    &self.session.thread_id,
-                    ExecutionMode::Default,
-                    "Native collection".into(),
-                )
-                .await?;
-        }
-        Ok(())
-    }
+    Ok(())
+  }
 }

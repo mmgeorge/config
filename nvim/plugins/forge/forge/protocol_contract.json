@@ -481,6 +481,21 @@
       "readiness": "host",
       "admission": "ordinary"
     },
+    "history.prune": {
+      "session_context": "none",
+      "readiness": "host",
+      "admission": "ordinary"
+    },
+    "plan.diagram.render": {
+      "session_context": "none",
+      "readiness": "host",
+      "admission": "ordinary"
+    },
+    "plan.diagram.cancel": {
+      "session_context": "none",
+      "readiness": "host",
+      "admission": "control"
+    },
     "cache.usage": {
       "session_context": "none",
       "readiness": "host",

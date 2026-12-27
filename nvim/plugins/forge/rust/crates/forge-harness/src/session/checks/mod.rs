@@ -1,16 +1,21 @@
 mod activity;
 mod cancellation;
 mod command_result;
-pub(crate) use crate::settings::checks::load_effective;
-pub use forge_check_adapters as adapter;
-pub use forge_check_adapters::LiveCheckOutput;
-pub(crate) use forge_checks::CheckCategory;
-pub use forge_checks::CheckState;
-pub(crate) use forge_checks::ConfigSnapshot;
-pub use forge_checks::explicit::Builtin;
-pub use forge_checks::explicit::Definition;
-use forge_checks::{config, invocation};
-use forge_exchange::checks::model;
+pub(crate) use {
+  crate::settings::checks::load_effective,
+  forge_checks::{CheckCategory, ConfigSnapshot},
+};
+pub use {
+  forge_check_adapters::{self as adapter, LiveCheckOutput},
+  forge_checks::{
+    CheckState,
+    explicit::{Builtin, Definition},
+  },
+};
+use {
+  forge_checks::{config, invocation},
+  forge_exchange::checks::model,
+};
 mod check_progress;
 pub(crate) mod explicit;
 mod output;
@@ -26,24 +31,19 @@ pub mod tools;
 
 #[cfg(test)]
 pub(crate) use crate::settings::checks::configure_fixture;
-pub use activity::CheckActivity;
-pub use activity::CheckCommandActivity;
-pub(crate) use activity::CheckStatus;
-pub(crate) use config::CHECK_CONFIG_PATH;
-pub use explicit::execute::CheckCommandExecutor;
-pub use explicit::execute::LocalCheckCommands;
-pub(crate) use forge_checks::request::ConfigureChecks;
-pub use forge_checks::request::DetailRequest;
-pub use model::CheckEventKind;
-pub use model::CheckRun;
-pub use model::CommandCheck;
-pub use model::LiveCheckRuns;
-pub(crate) use reservation::CheckReservation;
-pub(crate) use reservation::MutationReservation;
-pub use supervisor::CheckSupervisor;
-pub use supervisor::CheckSupervisorContext;
 #[cfg(test)]
 pub(crate) use supervisor::test_support::hold_tool_check;
-pub(crate) use tools::CheckToolContext;
-pub(crate) use tools::CheckToolLease;
-pub(crate) use tools::CheckToolScope;
+pub(crate) use {
+  activity::CheckStatus,
+  config::CHECK_CONFIG_PATH,
+  forge_checks::request::ConfigureChecks,
+  reservation::{CheckReservation, MutationReservation},
+  tools::{CheckToolContext, CheckToolLease, CheckToolScope},
+};
+pub use {
+  activity::{CheckActivity, CheckCommandActivity},
+  explicit::execute::{CheckCommandExecutor, LocalCheckCommands},
+  forge_checks::request::DetailRequest,
+  model::{CheckEventKind, CheckRun, CommandCheck, LiveCheckRuns},
+  supervisor::{CheckSupervisor, CheckSupervisorContext},
+};

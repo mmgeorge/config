@@ -1,99 +1,108 @@
 //! Keep decoding Copilot events after the turn's result is collected.
 
-use std::collections::{HashMap, VecDeque};
-use std::sync::Arc;
-
-use copilot_sdk::SessionEvent;
-use forge_provider_api::lifecycle::ExecutionError;
-use forge_provider_api::{
+use {
+  crate::{
+    client_generation::ClientGeneration,
+    compaction::Compactions,
+    events::{
+      decoder::{CopilotEventDecoder, ReplayDigest, child_event},
+      stream::{ReceivedEvent, SessionEventStream},
+    },
+  },
+  copilot_sdk::SessionEvent,
+  forge_provider_api::{
     AdapterActivity, AdapterActivityWriter, ProviderError, ProviderErrorKind, ProviderOperation,
+    lifecycle::ExecutionError,
+  },
+  forge_provider_runtime::error::LockUnpoisoned,
+  std::{
+    collections::{HashMap, VecDeque},
+    sync::Arc,
+  },
+  tokio::{
+    sync::{Mutex, mpsc, oneshot, watch},
+    task::JoinHandle,
+  },
 };
-use forge_provider_runtime::error::LockUnpoisoned;
-use tokio::sync::{Mutex, mpsc, oneshot, watch};
-use tokio::task::JoinHandle;
-
-use crate::client_generation::ClientGeneration;
-use crate::compaction::Compactions;
-use crate::events::decoder::{CopilotEventDecoder, ReplayDigest, child_event};
-use crate::events::stream::{ReceivedEvent, SessionEventStream};
 
 /// Keep decoding and sending events after the turn returns.
 pub(crate) struct TurnEventDecoder {
-    pub(crate) decoder: CopilotEventDecoder,
-    pub(crate) sink: AdapterActivityWriter,
+  pub(crate) decoder: CopilotEventDecoder,
+  pub(crate) sink: AdapterActivityWriter,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 struct IntakeGeneration(uuid::Uuid);
 
 enum Command {
-    Bind {
-        writer: Box<AdapterActivityWriter>,
-        reply: oneshot::Sender<Result<(), ProviderError>>,
-    },
-    Attach {
-        generation: IntakeGeneration,
-        context: Arc<Mutex<TurnEventDecoder>>,
-        reply: oneshot::Sender<Result<mpsc::UnboundedReceiver<ReceivedEvent>, ProviderError>>,
-    },
-    Release {
-        generation: IntakeGeneration,
-    },
-    Close {
-        reply: oneshot::Sender<()>,
-    },
+  Bind {
+    writer: Box<AdapterActivityWriter>,
+    reply: oneshot::Sender<Result<(), ProviderError>>,
+  },
+  Attach {
+    generation: IntakeGeneration,
+    context: Arc<Mutex<TurnEventDecoder>>,
+    reply: oneshot::Sender<Result<mpsc::UnboundedReceiver<ReceivedEvent>, ProviderError>>,
+  },
+  Release {
+    generation: IntakeGeneration,
+  },
+  Close {
+    reply: oneshot::Sender<()>,
+  },
 }
 
 enum IntakeState {
-    Unbound(VecDeque<ReceivedEvent>),
-    Active {
-        generation: IntakeGeneration,
-        context: Arc<Mutex<TurnEventDecoder>>,
-        sender: mpsc::UnboundedSender<ReceivedEvent>,
-    },
-    Retained(Arc<Mutex<TurnEventDecoder>>),
+  Unbound(VecDeque<ReceivedEvent>),
+  Active {
+    generation: IntakeGeneration,
+    context: Arc<Mutex<TurnEventDecoder>>,
+    sender: mpsc::UnboundedSender<ReceivedEvent>,
+  },
+  Retained(Arc<Mutex<TurnEventDecoder>>),
 }
 
 enum TurnReceiveState {
-    Live,
-    Failed(ExecutionError),
+  Live,
+  Failed(ExecutionError),
 }
 
 /// Own the session reader independently of each turn subscriber.
 pub(crate) struct SessionIntake {
-    pub(crate) mcp: Arc<std::sync::Mutex<crate::mcp::StatusMap>>,
-    pub(crate) compactions: Arc<std::sync::Mutex<Compactions>>,
-    terminal_changes: watch::Receiver<()>,
-    commands: mpsc::UnboundedSender<Command>,
-    failure: watch::Receiver<Option<ExecutionError>>,
-    task: Mutex<Option<JoinHandle<Result<(), ProviderError>>>>,
+  pub(crate) mcp: Arc<std::sync::Mutex<crate::mcp::StatusMap>>,
+  pub(crate) compactions: Arc<std::sync::Mutex<Compactions>>,
+  terminal_changes: watch::Receiver<()>,
+  commands: mpsc::UnboundedSender<Command>,
+  failure: watch::Receiver<Option<ExecutionError>>,
+  task: Mutex<Option<JoinHandle<Result<(), ProviderError>>>>,
 }
 
-/// Release a turn subscriber while retaining its decoder for late native events.
+/// Release a turn subscriber while retaining its decoder for late native
+/// events.
 pub(crate) struct TurnReceiver {
-    receiver: mpsc::UnboundedReceiver<ReceivedEvent>,
-    commands: mpsc::UnboundedSender<Command>,
-    generation: IntakeGeneration,
-    failure: watch::Receiver<Option<ExecutionError>>,
-    state: TurnReceiveState,
+  receiver: mpsc::UnboundedReceiver<ReceivedEvent>,
+  commands: mpsc::UnboundedSender<Command>,
+  generation: IntakeGeneration,
+  failure: watch::Receiver<Option<ExecutionError>>,
+  state: TurnReceiveState,
 }
 
 impl SessionIntake {
-    pub(crate) fn new(mut stream: SessionEventStream, native: ClientGeneration) -> Self {
-        let (commands, mut receive) = mpsc::unbounded_channel();
-        let (failed, failure) = watch::channel(None);
-        let mcp = Arc::new(std::sync::Mutex::new(crate::mcp::StatusMap::default()));
-        let statuses = mcp.clone();
-        let compactions = Arc::new(std::sync::Mutex::new(Compactions::default()));
-        let root_compactions = compactions.clone();
-        let (terminals_changed, terminal_changes) = watch::channel(());
-        let task = tokio::spawn(async move {
-            let mut state = IntakeState::Unbound(VecDeque::new());
-            let mut retired: Vec<Arc<Mutex<TurnEventDecoder>>> = Vec::new();
-            let mut closing = None;
-            let mut binding_writer: Option<AdapterActivityWriter> = None;
-            let mut session_diagnostics = HashMap::new();
-            let result: Result<(), ProviderError> = async {
+  pub(crate) fn new(mut stream: SessionEventStream, native: ClientGeneration) -> Self {
+    let (commands, mut receive) = mpsc::unbounded_channel();
+    let (failed, failure) = watch::channel(None);
+    let mcp = Arc::new(std::sync::Mutex::new(crate::mcp::StatusMap::default()));
+    let statuses = mcp.clone();
+    let compactions = Arc::new(std::sync::Mutex::new(Compactions::default()));
+    let root_compactions = compactions.clone();
+    let (terminals_changed, terminal_changes) = watch::channel(());
+    let task = tokio::spawn(async move {
+      let mut state = IntakeState::Unbound(VecDeque::new());
+      let mut retired: Vec<Arc<Mutex<TurnEventDecoder>>> = Vec::new();
+      let mut closing = None;
+      let mut binding_writer: Option<AdapterActivityWriter> = None;
+      let mut session_diagnostics = HashMap::new();
+      let result: Result<(), ProviderError> = async {
                 loop {
                     tokio::select! {
                         command = receive.recv() => match command {
@@ -211,615 +220,591 @@ impl SessionIntake {
                     }
                 }
             }.await;
-            let cleanup = stream
-                .close()
-                .await
-                .map_err(crate::error::subscription_cleanup_failure);
-            if let Some(error) = result.as_ref().err().or_else(|| cleanup.as_ref().err()) {
-                let reason = match error {
-                    ProviderError::Execution(failure) => failure.clone(),
-                    _ => ExecutionError::InvalidRequiredEvent
-                        .at_provider_stage("Copilot SDK event intake", error),
-                };
-                failed.send_replace(Some(reason.clone()));
-                if let Some(writer) = &binding_writer {
-                    // Every binding of a lost client reports the same plain closure.
-                    let reason = if native.disconnected() {
-                        ExecutionError::EventStreamClosed
-                    } else {
-                        reason
-                    };
-                    writer.fail(forge_provider_api::events::EventSendError::Execution(
-                        reason,
-                    ));
-                }
-            }
-            if let Some(reply) = closing {
-                let _ = reply.send(());
-            }
-            match (result, cleanup) {
-                (Err(primary), Err(cleanup)) => Err(primary.with_secondary(cleanup)),
-                (_, cleanup) => cleanup,
-            }
-        });
-        Self {
-            mcp,
-            compactions,
-            terminal_changes,
-            commands,
-            failure,
-            task: Mutex::new(Some(task)),
-        }
-    }
-
-    /// Publish thread errors immediately even before the first prompt creates a decoder.
-    pub(crate) async fn bind(&self, writer: AdapterActivityWriter) -> Result<(), ProviderError> {
-        let (reply, response) = oneshot::channel();
-        self.commands
-            .send(Command::Bind {
-                writer: Box::new(writer),
-                reply,
-            })
-            .map_err(|_| self.closed())?;
-        response.await.map_err(|_| self.closed())?
-    }
-
-    pub(crate) async fn attach(
-        &self,
-        context: Arc<Mutex<TurnEventDecoder>>,
-    ) -> Result<TurnReceiver, ProviderError> {
-        if let Some(failure) = self.failure.borrow().clone() {
-            return Err(ProviderError::Execution(failure));
-        }
-        let generation = IntakeGeneration(uuid::Uuid::new_v4());
-        context.lock().await.sink.invocation_scope()?;
-        let (reply, response) = oneshot::channel();
-        self.commands
-            .send(Command::Attach {
-                generation,
-                context,
-                reply,
-            })
-            .map_err(|_| self.closed())?;
-        let receiver = response.await.map_err(|_| self.closed())??;
-        Ok(TurnReceiver {
-            receiver,
-            commands: self.commands.clone(),
-            generation,
-            failure: self.failure.clone(),
-            state: TurnReceiveState::Live,
-        })
-    }
-
-    pub(crate) async fn close(&self) -> Result<(), ProviderError> {
-        let mut task = self.task.lock().await;
-        let Some(pending) = task.as_mut() else {
-            return Ok(());
+      let cleanup = stream
+        .close()
+        .await
+        .map_err(crate::error::subscription_cleanup_failure);
+      if let Some(error) = result.as_ref().err().or_else(|| cleanup.as_ref().err()) {
+        let reason = match error {
+          ProviderError::Execution(failure) => failure.clone(),
+          _ => ExecutionError::InvalidRequiredEvent
+            .at_provider_stage("Copilot SDK event intake", error),
         };
-        let (reply, response) = oneshot::channel();
-        if self.commands.send(Command::Close { reply }).is_ok() {
-            let _ = response.await;
+        failed.send_replace(Some(reason.clone()));
+        if let Some(writer) = &binding_writer {
+          // Every binding of a lost client reports the same plain closure.
+          let reason = if native.disconnected() {
+            ExecutionError::EventStreamClosed
+          }
+          else {
+            reason
+          };
+          writer.fail(forge_provider_api::events::EventSendError::Execution(reason));
         }
-        let result = pending.await.map_err(|error| {
-            crate::error::native_failure(
-                forge_provider_api::ProviderOperation::TurnStart,
-                forge_provider_api::ProviderErrorKind::Protocol,
-            )
-            .with_source(error)
-        })?;
-        task.take();
-        result
+      }
+      if let Some(reply) = closing {
+        let _ = reply.send(());
+      }
+      match (result, cleanup) {
+        (Err(primary), Err(cleanup)) => Err(primary.with_secondary(cleanup)),
+        (_, cleanup) => cleanup,
+      }
+    });
+    Self {
+      mcp,
+      compactions,
+      terminal_changes,
+      commands,
+      failure,
+      task: Mutex::new(Some(task)),
     }
+  }
 
-    /// Follow terminal changes from now on. The receiver closes when the reader ends.
-    pub(crate) fn terminal_changes(&self) -> watch::Receiver<()> {
-        let mut changes = self.terminal_changes.clone();
-        changes.mark_unchanged();
-        changes
-    }
+  /// Publish thread errors immediately even before the first prompt creates a
+  /// decoder.
+  pub(crate) async fn bind(&self, writer: AdapterActivityWriter) -> Result<(), ProviderError> {
+    let (reply, response) = oneshot::channel();
+    self
+      .commands
+      .send(Command::Bind {
+        writer: Box::new(writer),
+        reply,
+      })
+      .map_err(|_| self.closed())?;
+    response.await.map_err(|_| self.closed())?
+  }
 
-    fn closed(&self) -> ProviderError {
-        ProviderError::Execution(
-            self.failure
-                .borrow()
-                .clone()
-                .unwrap_or(ExecutionError::EventStreamClosed),
-        )
+  pub(crate) async fn attach(
+    &self,
+    context: Arc<Mutex<TurnEventDecoder>>,
+  ) -> Result<TurnReceiver, ProviderError> {
+    if let Some(failure) = self.failure.borrow().clone() {
+      return Err(ProviderError::Execution(failure));
     }
+    let generation = IntakeGeneration(uuid::Uuid::new_v4());
+    context.lock().await.sink.invocation_scope()?;
+    let (reply, response) = oneshot::channel();
+    self
+      .commands
+      .send(Command::Attach {
+        generation,
+        context,
+        reply,
+      })
+      .map_err(|_| self.closed())?;
+    let receiver = response.await.map_err(|_| self.closed())??;
+    Ok(TurnReceiver {
+      receiver,
+      commands: self.commands.clone(),
+      generation,
+      failure: self.failure.clone(),
+      state: TurnReceiveState::Live,
+    })
+  }
+
+  pub(crate) async fn close(&self) -> Result<(), ProviderError> {
+    let mut task = self.task.lock().await;
+    let Some(pending) = task.as_mut()
+    else {
+      return Ok(());
+    };
+    let (reply, response) = oneshot::channel();
+    if self.commands.send(Command::Close { reply }).is_ok() {
+      let _ = response.await;
+    }
+    let result = pending.await.map_err(|error| {
+      crate::error::native_failure(
+        forge_provider_api::ProviderOperation::TurnStart,
+        forge_provider_api::ProviderErrorKind::Protocol,
+      )
+      .with_source(error)
+    })?;
+    task.take();
+    result
+  }
+
+  /// Follow terminal changes from now on. The receiver closes when the reader
+  /// ends.
+  pub(crate) fn terminal_changes(&self) -> watch::Receiver<()> {
+    let mut changes = self.terminal_changes.clone();
+    changes.mark_unchanged();
+    changes
+  }
+
+  fn closed(&self) -> ProviderError {
+    ProviderError::Execution(
+      self
+        .failure
+        .borrow()
+        .clone()
+        .unwrap_or(ExecutionError::EventStreamClosed),
+    )
+  }
 }
 
 impl Drop for SessionIntake {
-    fn drop(&mut self) {
-        if let Some(task) = self.task.get_mut().take() {
-            task.abort();
-        }
+  fn drop(&mut self) {
+    if let Some(task) = self.task.get_mut().take() {
+      task.abort();
     }
+  }
 }
 
 impl TurnReceiver {
-    /// Preserve the event stream's terminal error during an auxiliary history read.
-    pub(crate) fn ensure_healthy(&self) -> Result<(), ProviderError> {
-        match self.failure.borrow().clone() {
-            Some(failure) => Err(ProviderError::Execution(failure)),
-            None => Ok(()),
-        }
+  /// Preserve the event stream's terminal error during an auxiliary history
+  /// read.
+  pub(crate) fn ensure_healthy(&self) -> Result<(), ProviderError> {
+    match self.failure.borrow().clone() {
+      Some(failure) => Err(ProviderError::Execution(failure)),
+      None => Ok(()),
     }
+  }
 
-    /// Fence new writes on loss, drain the accepted prefix, then preserve its first typed failure.
-    pub(crate) async fn recv(&mut self) -> Result<ReceivedEvent, ProviderError> {
-        let mut failure = self.failure.clone();
-        loop {
-            if let TurnReceiveState::Failed(reason) = &self.state {
-                return self
-                    .receiver
-                    .try_recv()
-                    .map_err(|_| ProviderError::Execution(reason.clone()));
-            }
-            let reported = failure.borrow().clone();
-            if let Some(reason) = reported {
-                self.receiver.close();
-                self.state = TurnReceiveState::Failed(reason);
-                continue;
-            }
-            tokio::select! {
-                biased;
-                changed = failure.changed() => {
-                    if changed.is_err() {
-                        self.receiver.close();
-                        self.state = TurnReceiveState::Failed(ExecutionError::EventStreamClosed);
-                    }
-                }
-                event = self.receiver.recv() => match event {
-                    Some(event) => return Ok(event),
-                    None => {
-                        let reason = failure.borrow().clone().unwrap_or(ExecutionError::EventStreamClosed);
-                        self.state = TurnReceiveState::Failed(reason);
-                    }
-                }
-            }
-        }
+  /// Fence new writes on loss, drain the accepted prefix, then preserve its
+  /// first typed failure.
+  pub(crate) async fn recv(&mut self) -> Result<ReceivedEvent, ProviderError> {
+    let mut failure = self.failure.clone();
+    loop {
+      if let TurnReceiveState::Failed(reason) = &self.state {
+        return self
+          .receiver
+          .try_recv()
+          .map_err(|_| ProviderError::Execution(reason.clone()));
+      }
+      let reported = failure.borrow().clone();
+      if let Some(reason) = reported {
+        self.receiver.close();
+        self.state = TurnReceiveState::Failed(reason);
+        continue;
+      }
+      tokio::select! {
+          biased;
+          changed = failure.changed() => {
+              if changed.is_err() {
+                  self.receiver.close();
+                  self.state = TurnReceiveState::Failed(ExecutionError::EventStreamClosed);
+              }
+          }
+          event = self.receiver.recv() => match event {
+              Some(event) => return Ok(event),
+              None => {
+                  let reason = failure.borrow().clone().unwrap_or(ExecutionError::EventStreamClosed);
+                  self.state = TurnReceiveState::Failed(reason);
+              }
+          }
+      }
     }
+  }
 }
 
 impl Drop for TurnReceiver {
-    fn drop(&mut self) {
-        let _ = self.commands.send(Command::Release {
-            generation: self.generation,
-        });
-    }
+  fn drop(&mut self) {
+    let _ = self.commands.send(Command::Release {
+      generation: self.generation,
+    });
+  }
 }
 
 async fn decode_retained(
-    context: &Arc<Mutex<TurnEventDecoder>>,
-    received: ReceivedEvent,
+  context: &Arc<Mutex<TurnEventDecoder>>,
+  received: ReceivedEvent,
 ) -> Result<(), ProviderError> {
-    let ReceivedEvent { event, at_ms, .. } = received;
-    let mut context = context.lock().await;
-    let TurnEventDecoder { decoder, sink } = &mut *context;
-    if !crate::events::decoder::child_event(&event)
-        && event.event_type == "assistant.turn_start"
-        && !decoder.owns_event(&event)
-        && decoder
-            .root_address()
-            .is_none_or(|address| address.turn_id.as_str() != event.id)
-    {
-        return Err(ProviderError::Execution(
-            ExecutionError::UnexpectedExecution,
-        ));
-    }
-    decoder.decode_at(&event, at_ms, sink).await
+  let ReceivedEvent { event, at_ms, .. } = received;
+  let mut context = context.lock().await;
+  let TurnEventDecoder { decoder, sink } = &mut *context;
+  if !crate::events::decoder::child_event(&event)
+    && event.event_type == "assistant.turn_start"
+    && !decoder.owns_event(&event)
+    && decoder
+      .root_address()
+      .is_none_or(|address| address.turn_id.as_str() != event.id)
+  {
+    return Err(ProviderError::Execution(ExecutionError::UnexpectedExecution));
+  }
+  decoder.decode_at(&event, at_ms, sink).await
 }
 
-/// Deduplicate session errors without assigning them to whichever turn is currently visible.
+/// Deduplicate session errors without assigning them to whichever turn is
+/// currently visible.
 async fn publish_session_error(
-    writer: &AdapterActivityWriter,
-    diagnostic_digests: &mut HashMap<String, ReplayDigest>,
-    event: &SessionEvent,
+  writer: &AdapterActivityWriter,
+  diagnostic_digests: &mut HashMap<String, ReplayDigest>,
+  event: &SessionEvent,
 ) -> Result<(), ProviderError> {
-    let activity = crate::error::session_error(
-        writer.scope().thread_id().clone(),
-        crate::transport::wire::fields(&event.data),
-    );
-    publish_session_diagnostic(writer, diagnostic_digests, event, activity).await
+  let activity = crate::error::session_error(
+    writer.scope().thread_id().clone(),
+    crate::transport::wire::fields(&event.data),
+  );
+  publish_session_diagnostic(writer, diagnostic_digests, event, activity).await
 }
 
 fn mcp_event(event: &SessionEvent) -> bool {
-    matches!(
-        event.event_type.as_str(),
-        "session.mcp_servers_loaded"
-            | "session.mcp_server_status_changed"
-            | "session.mcp_server_removed"
-            | "session.mcp_server_needs_reconnect"
-            | "mcp.oauth_required"
-            | "mcp.headers_refresh_required"
-    )
+  matches!(
+    event.event_type.as_str(),
+    "session.mcp_servers_loaded"
+      | "session.mcp_server_status_changed"
+      | "session.mcp_server_removed"
+      | "session.mcp_server_needs_reconnect"
+      | "mcp.oauth_required"
+      | "mcp.headers_refresh_required"
+  )
 }
 
 async fn publish_mcp_notice(
-    writer: &AdapterActivityWriter,
-    diagnostic_digests: &mut HashMap<String, ReplayDigest>,
-    event: &SessionEvent,
+  writer: &AdapterActivityWriter,
+  diagnostic_digests: &mut HashMap<String, ReplayDigest>,
+  event: &SessionEvent,
 ) -> Result<(), ProviderError> {
-    if let Some(activity) = super::notice::mcp(event, writer.scope().thread_id()) {
-        publish_session_diagnostic(writer, diagnostic_digests, event, activity).await?;
-    }
-    Ok(())
+  if let Some(activity) = super::notice::mcp(event, writer.scope().thread_id()) {
+    publish_session_diagnostic(writer, diagnostic_digests, event, activity).await?;
+  }
+  Ok(())
 }
 
 async fn publish_session_diagnostic(
-    writer: &AdapterActivityWriter,
-    diagnostic_digests: &mut HashMap<String, ReplayDigest>,
-    event: &SessionEvent,
-    activity: AdapterActivity,
+  writer: &AdapterActivityWriter,
+  diagnostic_digests: &mut HashMap<String, ReplayDigest>,
+  event: &SessionEvent,
+  activity: AdapterActivity,
 ) -> Result<(), ProviderError> {
-    if event.id.trim().is_empty() {
-        tracing::warn!("Copilot session diagnostic omitted its event ID");
-        return Ok(());
+  if event.id.trim().is_empty() {
+    tracing::warn!("Copilot session diagnostic omitted its event ID");
+    return Ok(());
+  }
+  let digest = ReplayDigest::payload(event);
+  if let Some(previous) = diagnostic_digests.get(&event.id) {
+    if previous != &digest {
+      tracing::warn!("Copilot reused a session diagnostic ID with different contents");
     }
-    let digest = ReplayDigest::payload(event);
-    if let Some(previous) = diagnostic_digests.get(&event.id) {
-        if previous != &digest {
-            tracing::warn!("Copilot reused a session diagnostic ID with different contents");
-        }
-        return Ok(());
-    }
-    writer.send_wait(activity).await?;
-    diagnostic_digests.insert(event.id.clone(), digest);
-    Ok(())
+    return Ok(());
+  }
+  writer.send_wait(activity).await?;
+  diagnostic_digests.insert(event.id.clone(), digest);
+  Ok(())
 }
 
 fn native_failure(
-    operation: forge_provider_api::ProviderOperation,
-    kind: forge_provider_api::ProviderErrorKind,
+  operation: forge_provider_api::ProviderOperation,
+  kind: forge_provider_api::ProviderErrorKind,
 ) -> ProviderError {
-    ProviderError::from(forge_provider_api::ProviderOperationError::new(
-        operation, kind,
-    ))
+  ProviderError::from(forge_provider_api::ProviderOperationError::new(operation, kind))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use copilot_sdk::Client;
-    use forge_provider_api::{BindingId, InvocationScope};
+  use {
+    super::*,
+    copilot_sdk::Client,
+    forge_provider_api::{BindingId, InvocationScope},
+  };
 
-    /// Construct native envelopes without contacting a billable provider.
-    fn event(id: &str, kind: &str, contents: impl serde::Serialize) -> SessionEvent {
-        crate::test_peer::event(id, None, None, kind, "2026-11-05T00:00:00Z", contents)
+  /// Construct native envelopes without contacting a billable provider.
+  fn event(id: &str, kind: &str, contents: impl serde::Serialize) -> SessionEvent {
+    crate::test_peer::event(id, None, None, kind, "2026-11-05T00:00:00Z", contents)
+  }
+
+  /// Create an independent retained decoder on the same host binding.
+  async fn context(label: &str) -> (TurnEventDecoder, forge_provider_api::ProviderEventStream) {
+    let scope = InvocationScope::new(forge_provider_api::testing::root_thread("session"), label);
+    let (sink, stream) =
+      forge_provider_api::events::channel(BindingId::new("intake").unwrap(), scope.clone());
+    let sink = sink.activity_writer();
+    let mut decoder = CopilotEventDecoder::new(scope, "native".try_into().unwrap(), ".".into());
+    decoder
+      .decode(
+        &event(&format!("start-{label}"), "assistant.turn_start", crate::test_peer::turn("0")),
+        &sink,
+      )
+      .await
+      .unwrap();
+    (TurnEventDecoder { decoder, sink }, stream)
+  }
+
+  async fn decode(
+    context: &mut TurnEventDecoder,
+    event: SessionEvent,
+  ) -> crate::failure::Result<()> {
+    context.decoder.decode(&event, &context.sink).await?;
+    Ok(())
+  }
+
+  /// Report each idle diagnostic once, without assigning it to a turn.
+  #[tokio::test]
+  async fn provider_error_message_idle_session_keeps_binding_scope() -> crate::failure::Result<()> {
+    let thread_id = forge_provider_api::testing::root_thread("session");
+    let (sink, mut stream) = forge_provider_api::events::channel(
+      BindingId::new("intake").unwrap(),
+      forge_provider_api::EventScope::Binding {
+        thread_id: thread_id.clone(),
+      },
+    );
+    let writer = sink.activity_writer();
+    let mut diagnostic_digests = HashMap::new();
+    let diagnostic = event("native-id", "session.error", {
+      #[derive(serde::Serialize)]
+      #[serde(rename_all = "camelCase")]
+      struct SessionError<'a> {
+        error_type: &'a str,
+        message: &'a str,
+        data: &'a str,
+      }
+      SessionError {
+        error_type: "unfamiliar",
+        message: "  δ\nnext  ",
+        data: "private",
+      }
+    });
+    for _ in 0..2 {
+      publish_session_error(&writer, &mut diagnostic_digests, &diagnostic).await?;
     }
+    let forge_provider_api::ProviderEvent::Thread {
+      thread_id: owner,
+      event: forge_provider_api::ThreadEvent::Error { error, message },
+    } = stream.try_recv().unwrap().event
+    else {
+      panic!("expected a nonterminal thread diagnostic");
+    };
+    assert_eq!(owner, thread_id);
+    assert_eq!(error.kind(), forge_provider_api::ProviderErrorKind::Unknown);
+    assert_eq!(message.as_deref(), Some("  δ\nnext  "));
+    assert!(stream.try_recv().is_err());
+    Ok(())
+  }
 
-    /// Create an independent retained decoder on the same host binding.
-    async fn context(label: &str) -> (TurnEventDecoder, forge_provider_api::ProviderEventStream) {
-        let scope =
-            InvocationScope::new(forge_provider_api::testing::root_thread("session"), label);
-        let (sink, stream) =
-            forge_provider_api::events::channel(BindingId::new("intake").unwrap(), scope.clone());
-        let sink = sink.activity_writer();
-        let mut decoder = CopilotEventDecoder::new(scope, "native".try_into().unwrap(), ".".into());
-        decoder
-            .decode(
-                &event(
-                    &format!("start-{label}"),
-                    "assistant.turn_start",
-                    crate::test_peer::turn("0"),
-                ),
-                &sink,
-            )
-            .await
-            .unwrap();
-        (TurnEventDecoder { decoder, sink }, stream)
+  /// Publish root occupancy on the Harness thread, not Copilot's native session
+  /// ID.
+  #[tokio::test]
+  async fn root_context_usage_reaches_harness() -> crate::failure::Result<()> {
+    let (mut context, mut stream) = context("occupancy").await;
+    decode(
+      &mut context,
+      event("usage", "session.usage_info", {
+        #[derive(serde::Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Usage {
+          current_tokens: u64,
+          token_limit: u64,
+        }
+        Usage {
+          current_tokens: 68000,
+          token_limit: 272000,
+        }
+      }),
+    )
+    .await?;
+    while let Ok(envelope) = stream.try_recv() {
+      if let forge_provider_api::ProviderEvent::Thread {
+        thread_id,
+        event: forge_provider_api::ThreadEvent::ContextUsage(reported),
+      } = envelope.event
+      {
+        assert_eq!(&thread_id, context.sink.scope().thread_id());
+        assert_eq!((reported.used, reported.size), (68_000, 272_000));
+        return Ok(());
+      }
     }
+    crate::failure::bail!("missing root context usage event")
+  }
 
-    async fn decode(
-        context: &mut TurnEventDecoder,
-        event: SessionEvent,
-    ) -> crate::failure::Result<()> {
-        context.decoder.decode(&event, &context.sink).await?;
-        Ok(())
+  /// Runtime discovery requires a successful original tool and deduplicates
+  /// repeated load reports.
+  #[tokio::test]
+  async fn instruction_discovery_requires_native_provenance_and_success()
+  -> crate::failure::Result<()> {
+    let (mut context, mut stream) = context("instructions").await;
+    let instruction = "\n<system_reminder>\nCustom instructions from nested/AGENTS.md. Apply these to any code you write here:\n\nRules\n</system_reminder>";
+    decode(
+      &mut context,
+      event(
+        "tool-start",
+        "tool.execution_start",
+        crate::fixture::started("read", "view", Some(crate::fixture::path("nested/sample.txt"))),
+      ),
+    )
+    .await?;
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Execution<'a> {
+      tool_call_id: &'a str,
+      tool_result: ToolResult<'a>,
     }
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ToolResult<'a> {
+      result_type: &'a str,
+      new_messages: [Message<'a>; 1],
+    }
+    #[derive(serde::Serialize)]
+    struct Message<'a> {
+      source: &'a str,
+      content: &'a str,
+    }
+    for (id, result, source) in [
+      ("denied", "denied", "instruction-discovery"),
+      ("untrusted", "success", "other"),
+      ("loaded", "success", "instruction-discovery"),
+      ("duplicate", "success", "instruction-discovery"),
+    ] {
+      decode(
+        &mut context,
+        event(id, "model.tool_execution", Execution {
+          tool_call_id: "read",
+          tool_result: ToolResult {
+            result_type: result,
+            new_messages: [Message {
+              source,
+              content: instruction,
+            }],
+          },
+        }),
+      )
+      .await?;
+    }
+    let mut reads = Vec::new();
+    while let Ok(envelope) = stream.try_recv() {
+      if let forge_provider_api::ProviderEvent::Turn {
+        event: forge_provider_api::TurnEvent::InstructionRead(read),
+        ..
+      } = envelope.event
+      {
+        reads.push(read);
+      }
+    }
+    assert_eq!(reads.len(), 1);
+    assert_eq!(reads[0].file_name, "AGENTS.md");
+    Ok(())
+  }
 
-    /// Report each idle diagnostic once, without assigning it to a turn.
-    #[tokio::test]
-    async fn provider_error_message_idle_session_keeps_binding_scope() -> crate::failure::Result<()>
-    {
-        let thread_id = forge_provider_api::testing::root_thread("session");
-        let (sink, mut stream) = forge_provider_api::events::channel(
-            BindingId::new("intake").unwrap(),
-            forge_provider_api::EventScope::Binding {
-                thread_id: thread_id.clone(),
-            },
-        );
-        let writer = sink.activity_writer();
-        let mut diagnostic_digests = HashMap::new();
-        let diagnostic = event("native-id", "session.error", {
+  /// Create a session reader whose producer remains owned until explicit close.
+  async fn fixture() -> (SessionIntake, mpsc::Sender<SessionEvent>) {
+    let (read, _read_peer) = tokio::io::duplex(4096);
+    let (write, _write_peer) = tokio::io::duplex(4096);
+    let client =
+      Client::from_streams(copilot_sdk::ClientMode::CodingAgent, read, write, std::env::temp_dir())
+        .unwrap();
+    let (sender, receiver) = mpsc::channel(32);
+    let producer = tokio::spawn(std::future::pending::<crate::failure::Result<()>>());
+    (
+      SessionIntake::new(
+        SessionEventStream::fixture(receiver, producer),
+        ClientGeneration::new(client, None),
+      ),
+      sender,
+    )
+  }
+
+  /// Preserve event order across an attachment without filling the SDK channel.
+  #[tokio::test]
+  async fn queued_events_precede_live_events_after_attachment() -> crate::failure::Result<()> {
+    let (intake, sender) = fixture().await;
+    let (context, _events) = context("burst").await;
+    for id in ["first", "second"] {
+      sender
+        .send(event(id, "assistant.streaming_delta", crate::test_peer::Empty {}))
+        .await
+        .expect("the intake fixture retains its event receiver");
+    }
+    let mut receiver = intake.attach(Arc::new(Mutex::new(context))).await?;
+    sender
+      .send(event("third", "assistant.streaming_delta", crate::test_peer::Empty {}))
+      .await
+      .expect("the intake fixture retains its event receiver");
+    for id in ["first", "second", "third"] {
+      assert_eq!(receiver.recv().await?.event.id, id);
+    }
+    intake.close().await?;
+    Ok(())
+  }
+
+  /// Preserve the subscription reader failure when the session closes.
+  #[tokio::test]
+  async fn close_retains_subscription_collection_failure() {
+    let (read, _read_peer) = tokio::io::duplex(4096);
+    let (write, _write_peer) = tokio::io::duplex(4096);
+    let client =
+      Client::from_streams(copilot_sdk::ClientMode::CodingAgent, read, write, std::env::temp_dir())
+        .unwrap();
+    let generation = ClientGeneration::new(client, None);
+    let (events, receiver) = mpsc::channel(1);
+    let (finished, completed) = oneshot::channel();
+    let producer = tokio::spawn(async move {
+      finished.send(()).unwrap();
+      panic!("subscription worker panic detail");
+    });
+    completed.await.unwrap();
+    let intake = SessionIntake::new(SessionEventStream::fixture(receiver, producer), generation);
+
+    let error = intake.close().await.unwrap_err();
+    drop(events);
+    assert_eq!(
+      error.message(),
+      Some("the Copilot subscription reader panicked during collection"),
+    );
+  }
+
+  /// Preserve concise reasoning as status-eligible summaries for streaming and
+  /// snapshot delivery.
+  #[tokio::test]
+  async fn concise_reasoning_reaches_status_as_summary() -> crate::failure::Result<()> {
+    use forge_provider_api::{FinishedItem, ItemEvent, ItemStart, ProviderEvent, ReasoningKind};
+
+    for streamed in [false, true] {
+      let (mut context, mut events) = context("reasoning").await;
+      if streamed {
+        decode(
+          &mut context,
+          event("reasoning-delta", "assistant.reasoning_delta", {
             #[derive(serde::Serialize)]
             #[serde(rename_all = "camelCase")]
-            struct SessionError<'a> {
-                error_type: &'a str,
-                message: &'a str,
-                data: &'a str,
+            struct Delta<'a> {
+              reasoning_id: &'a str,
+              delta_content: &'a str,
             }
-            SessionError {
-                error_type: "unfamiliar",
-                message: "  δ\nnext  ",
-                data: "private",
+            Delta {
+              reasoning_id: "summary",
+              delta_content: "Inspecting",
             }
-        });
-        for _ in 0..2 {
-            publish_session_error(&writer, &mut diagnostic_digests, &diagnostic).await?;
-        }
-        let forge_provider_api::ProviderEvent::Thread {
-            thread_id: owner,
-            event: forge_provider_api::ThreadEvent::Error { error, message },
-        } = stream.try_recv().unwrap().event
-        else {
-            panic!("expected a nonterminal thread diagnostic");
-        };
-        assert_eq!(owner, thread_id);
-        assert_eq!(error.kind(), forge_provider_api::ProviderErrorKind::Unknown);
-        assert_eq!(message.as_deref(), Some("  δ\nnext  "));
-        assert!(stream.try_recv().is_err());
-        Ok(())
-    }
-
-    /// Publish root occupancy on the Harness thread, not Copilot's native session ID.
-    #[tokio::test]
-    async fn root_context_usage_reaches_harness() -> crate::failure::Result<()> {
-        let (mut context, mut stream) = context("occupancy").await;
-        decode(
-            &mut context,
-            event("usage", "session.usage_info", {
-                #[derive(serde::Serialize)]
-                #[serde(rename_all = "camelCase")]
-                struct Usage {
-                    current_tokens: u64,
-                    token_limit: u64,
-                }
-                Usage {
-                    current_tokens: 68000,
-                    token_limit: 272000,
-                }
-            }),
+          }),
         )
         .await?;
-        while let Ok(envelope) = stream.try_recv() {
-            if let forge_provider_api::ProviderEvent::Thread {
-                thread_id,
-                event: forge_provider_api::ThreadEvent::ContextUsage(reported),
-            } = envelope.event
-            {
-                assert_eq!(&thread_id, context.sink.scope().thread_id());
-                assert_eq!((reported.used, reported.size), (68_000, 272_000));
-                return Ok(());
-            }
-        }
-        crate::failure::bail!("missing root context usage event")
-    }
-
-    /// Runtime discovery requires a successful original tool and deduplicates repeated load reports.
-    #[tokio::test]
-    async fn instruction_discovery_requires_native_provenance_and_success()
-    -> crate::failure::Result<()> {
-        let (mut context, mut stream) = context("instructions").await;
-        let instruction = "\n<system_reminder>\nCustom instructions from nested/AGENTS.md. Apply these to any code you write here:\n\nRules\n</system_reminder>";
-        decode(
-            &mut context,
-            event(
-                "tool-start",
-                "tool.execution_start",
-                crate::fixture::started(
-                    "read",
-                    "view",
-                    Some(crate::fixture::path("nested/sample.txt")),
-                ),
-            ),
-        )
-        .await?;
-        #[derive(serde::Serialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Execution<'a> {
-            tool_call_id: &'a str,
-            tool_result: ToolResult<'a>,
-        }
-        #[derive(serde::Serialize)]
-        #[serde(rename_all = "camelCase")]
-        struct ToolResult<'a> {
-            result_type: &'a str,
-            new_messages: [Message<'a>; 1],
-        }
-        #[derive(serde::Serialize)]
-        struct Message<'a> {
-            source: &'a str,
+      }
+      decode(
+        &mut context,
+        event("reasoning-complete", "assistant.reasoning", {
+          #[derive(serde::Serialize)]
+          #[serde(rename_all = "camelCase")]
+          struct Reasoning<'a> {
+            reasoning_id: &'a str,
             content: &'a str,
+          }
+          Reasoning {
+            reasoning_id: "summary",
+            content: "Inspecting the status adapter.",
+          }
+        }),
+      )
+      .await?;
+      let mut reasoning = Vec::new();
+      while let Some(event) = events.try_next()? {
+        if let ProviderEvent::Item { item_id, event, .. } = event.event {
+          reasoning.push((item_id, event));
         }
-        for (id, result, source) in [
-            ("denied", "denied", "instruction-discovery"),
-            ("untrusted", "success", "other"),
-            ("loaded", "success", "instruction-discovery"),
-            ("duplicate", "success", "instruction-discovery"),
-        ] {
-            decode(
-                &mut context,
-                event(
-                    id,
-                    "model.tool_execution",
-                    Execution {
-                        tool_call_id: "read",
-                        tool_result: ToolResult {
-                            result_type: result,
-                            new_messages: [Message {
-                                source,
-                                content: instruction,
-                            }],
-                        },
-                    },
-                ),
-            )
-            .await?;
-        }
-        let mut reads = Vec::new();
-        while let Ok(envelope) = stream.try_recv() {
-            if let forge_provider_api::ProviderEvent::Turn {
-                event: forge_provider_api::TurnEvent::InstructionRead(read),
-                ..
-            } = envelope.event
-            {
-                reads.push(read);
-            }
-        }
-        assert_eq!(reads.len(), 1);
-        assert_eq!(reads[0].file_name, "AGENTS.md");
-        Ok(())
+      }
+      assert_eq!(reasoning.len(), 2);
+      assert_eq!(reasoning[0].0, reasoning[1].0);
+      assert!(
+        matches!(&reasoning[0].1,
+            ItemEvent::Started(ItemStart::Reasoning(start))
+                if start.kind == ReasoningKind::Summary
+                    && start.text.as_str() == if streamed { "Inspecting" } else { "Inspecting the status adapter." }
+        ),
+        "concise reasoning cannot reach the summary-only status renderer: {reasoning:?}"
+      );
+      assert!(matches!(&reasoning[1].1,
+          ItemEvent::Completed(FinishedItem::Reasoning(snapshot))
+              if snapshot.text.as_str() == "Inspecting the status adapter."
+      ));
     }
-
-    /// Create a session reader whose producer remains owned until explicit close.
-    async fn fixture() -> (SessionIntake, mpsc::Sender<SessionEvent>) {
-        let (read, _read_peer) = tokio::io::duplex(4096);
-        let (write, _write_peer) = tokio::io::duplex(4096);
-        let client = Client::from_streams(
-            copilot_sdk::ClientMode::CodingAgent,
-            read,
-            write,
-            std::env::temp_dir(),
-        )
-        .unwrap();
-        let (sender, receiver) = mpsc::channel(32);
-        let producer = tokio::spawn(std::future::pending::<crate::failure::Result<()>>());
-        (
-            SessionIntake::new(
-                SessionEventStream::fixture(receiver, producer),
-                ClientGeneration::new(client, None),
-            ),
-            sender,
-        )
-    }
-
-    /// Preserve event order across an attachment without filling the SDK channel.
-    #[tokio::test]
-    async fn queued_events_precede_live_events_after_attachment() -> crate::failure::Result<()> {
-        let (intake, sender) = fixture().await;
-        let (context, _events) = context("burst").await;
-        for id in ["first", "second"] {
-            sender
-                .send(event(
-                    id,
-                    "assistant.streaming_delta",
-                    crate::test_peer::Empty {},
-                ))
-                .await
-                .expect("the intake fixture retains its event receiver");
-        }
-        let mut receiver = intake.attach(Arc::new(Mutex::new(context))).await?;
-        sender
-            .send(event(
-                "third",
-                "assistant.streaming_delta",
-                crate::test_peer::Empty {},
-            ))
-            .await
-            .expect("the intake fixture retains its event receiver");
-        for id in ["first", "second", "third"] {
-            assert_eq!(receiver.recv().await?.event.id, id);
-        }
-        intake.close().await?;
-        Ok(())
-    }
-
-    /// Preserve the subscription reader failure when the session closes.
-    #[tokio::test]
-    async fn close_retains_subscription_collection_failure() {
-        let (read, _read_peer) = tokio::io::duplex(4096);
-        let (write, _write_peer) = tokio::io::duplex(4096);
-        let client = Client::from_streams(
-            copilot_sdk::ClientMode::CodingAgent,
-            read,
-            write,
-            std::env::temp_dir(),
-        )
-        .unwrap();
-        let generation = ClientGeneration::new(client, None);
-        let (events, receiver) = mpsc::channel(1);
-        let (finished, completed) = oneshot::channel();
-        let producer = tokio::spawn(async move {
-            finished.send(()).unwrap();
-            panic!("subscription worker panic detail");
-        });
-        completed.await.unwrap();
-        let intake =
-            SessionIntake::new(SessionEventStream::fixture(receiver, producer), generation);
-
-        let error = intake.close().await.unwrap_err();
-        drop(events);
-        assert_eq!(
-            error.message(),
-            Some("the Copilot subscription reader panicked during collection"),
-        );
-    }
-
-    /// Preserve concise reasoning as status-eligible summaries for streaming and snapshot delivery.
-    #[tokio::test]
-    async fn concise_reasoning_reaches_status_as_summary() -> crate::failure::Result<()> {
-        use forge_provider_api::{
-            FinishedItem, ItemEvent, ItemStart, ProviderEvent, ReasoningKind,
-        };
-
-        for streamed in [false, true] {
-            let (mut context, mut events) = context("reasoning").await;
-            if streamed {
-                decode(
-                    &mut context,
-                    event("reasoning-delta", "assistant.reasoning_delta", {
-                        #[derive(serde::Serialize)]
-                        #[serde(rename_all = "camelCase")]
-                        struct Delta<'a> {
-                            reasoning_id: &'a str,
-                            delta_content: &'a str,
-                        }
-                        Delta {
-                            reasoning_id: "summary",
-                            delta_content: "Inspecting",
-                        }
-                    }),
-                )
-                .await?;
-            }
-            decode(
-                &mut context,
-                event("reasoning-complete", "assistant.reasoning", {
-                    #[derive(serde::Serialize)]
-                    #[serde(rename_all = "camelCase")]
-                    struct Reasoning<'a> {
-                        reasoning_id: &'a str,
-                        content: &'a str,
-                    }
-                    Reasoning {
-                        reasoning_id: "summary",
-                        content: "Inspecting the status adapter.",
-                    }
-                }),
-            )
-            .await?;
-            let mut reasoning = Vec::new();
-            while let Some(event) = events.try_next()? {
-                if let ProviderEvent::Item { item_id, event, .. } = event.event {
-                    reasoning.push((item_id, event));
-                }
-            }
-            assert_eq!(reasoning.len(), 2);
-            assert_eq!(reasoning[0].0, reasoning[1].0);
-            assert!(
-                matches!(&reasoning[0].1,
-                    ItemEvent::Started(ItemStart::Reasoning(start))
-                        if start.kind == ReasoningKind::Summary
-                            && start.text.as_str() == if streamed { "Inspecting" } else { "Inspecting the status adapter." }
-                ),
-                "concise reasoning cannot reach the summary-only status renderer: {reasoning:?}"
-            );
-            assert!(matches!(&reasoning[1].1,
-                ItemEvent::Completed(FinishedItem::Reasoning(snapshot))
-                    if snapshot.text.as_str() == "Inspecting the status adapter."
-            ));
-        }
-        Ok(())
-    }
+    Ok(())
+  }
 }

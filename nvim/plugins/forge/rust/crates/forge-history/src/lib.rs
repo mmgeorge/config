@@ -51,78 +51,80 @@ pub mod writer;
 
 pub use error::{Context, Result, StorageError};
 
-/// Recognize database and writer failures even when a higher-level error wraps the cause.
+/// Recognize database and writer failures even when a higher-level error wraps
+/// the cause.
 pub fn is_storage_error(cause: &(dyn std::error::Error + 'static)) -> bool {
-    cause.is::<rusqlite::Error>()
-        || cause.is::<StorageError>()
-        || cause.is::<database::DatabaseError>()
-        || cause.is::<writer::HistoryWriteError>()
+  cause.is::<rusqlite::Error>()
+    || cause.is::<StorageError>()
+    || cause.is::<database::DatabaseError>()
+    || cause.is::<writer::HistoryWriteError>()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{backend::HistoryBackend, database::HistoryConnection, writer::WriterRegistry};
-    use crate::Result;
-    use rusqlite::Connection;
-    use std::{path::Path, sync::LazyLock};
+  use {
+    super::{backend::HistoryBackend, database::HistoryConnection, writer::WriterRegistry},
+    crate::Result,
+    rusqlite::Connection,
+    std::{path::Path, sync::LazyLock},
+  };
 
-    pub(super) struct FixtureBackend;
+  pub(super) struct FixtureBackend;
 
-    impl HistoryBackend for FixtureBackend {
-        type Store = HistoryConnection;
+  impl HistoryBackend for FixtureBackend {
+    type Store = HistoryConnection;
 
-        fn registry() -> &'static WriterRegistry<Self> {
-            static WRITERS: LazyLock<WriterRegistry<FixtureBackend>> =
-                LazyLock::new(Default::default);
-            &WRITERS
-        }
-
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "the test writer and reader pool own this disposable history"
-        )]
-        fn open(root: &Path) -> Result<Self::Store> {
-            Ok(HistoryConnection::open(root)?)
-        }
-
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "the test writer and reader pool own this disposable history"
-        )]
-        fn read_only(root: &Path) -> Result<Self::Store> {
-            Ok(HistoryConnection::read_only(root)?)
-        }
-
-        fn connection(store: &Self::Store) -> &Connection {
-            store
-        }
+    fn registry() -> &'static WriterRegistry<Self> {
+      static WRITERS: LazyLock<WriterRegistry<FixtureBackend>> = LazyLock::new(Default::default);
+      &WRITERS
     }
 
-    /// Isolate SQLite codec checks and schema fixtures from the history writer.
-    pub(super) fn empty_database() -> Result<Connection> {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "the fixture owns an in-memory database with no shared history or writer"
-        )]
-        let connection = Connection::open_in_memory()?;
-        Ok(connection)
+    #[expect(
+      clippy::disallowed_methods,
+      reason = "the test writer and reader pool own this disposable history"
+    )]
+    fn open(root: &Path) -> Result<Self::Store> {
+      Ok(HistoryConnection::open(root)?)
     }
 
-    /// Create independent history with the production schema and foreign keys.
-    pub(super) fn history_database() -> Result<Connection> {
-        let mut connection = empty_database()?;
-        connection.pragma_update(None, "foreign_keys", "ON")?;
-        crate::schema::initialize(&mut connection)?;
-        Ok(connection)
+    #[expect(
+      clippy::disallowed_methods,
+      reason = "the test writer and reader pool own this disposable history"
+    )]
+    fn read_only(root: &Path) -> Result<Self::Store> {
+      Ok(HistoryConnection::read_only(root)?)
     }
 
-    pub(super) fn seed_session(connection: &Connection, id: &str) -> Result<()> {
-        connection.execute(
-            "INSERT INTO session (id, workspace_path, name, session_type, provider, settings,
+    fn connection(store: &Self::Store) -> &Connection {
+      store
+    }
+  }
+
+  /// Isolate SQLite codec checks and schema fixtures from the history writer.
+  pub(super) fn empty_database() -> Result<Connection> {
+    #[expect(
+      clippy::disallowed_methods,
+      reason = "the fixture owns an in-memory database with no shared history or writer"
+    )]
+    let connection = Connection::open_in_memory()?;
+    Ok(connection)
+  }
+
+  /// Create independent history with the production schema and foreign keys.
+  pub(super) fn history_database() -> Result<Connection> {
+    let mut connection = empty_database()?;
+    connection.pragma_update(None, "foreign_keys", "ON")?;
+    crate::schema::initialize(&mut connection)?;
+    Ok(connection)
+  }
+
+  pub(super) fn seed_session(connection: &Connection, id: &str) -> Result<()> {
+    connection.execute(
+      "INSERT INTO session (id, workspace_path, name, session_type, provider, settings,
                                   deleted, created_at_ms, updated_at_ms)
              VALUES (?1, 'D:/work', ?1, 0, 'codex', '{}', 0, 0, 0)",
-            [id],
-        )?;
-        Ok(())
-    }
+      [id],
+    )?;
+    Ok(())
+  }
 }

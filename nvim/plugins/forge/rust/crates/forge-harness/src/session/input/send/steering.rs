@@ -1,121 +1,120 @@
 //! Send steering to the captured turn while its provider is still attached.
 
-use std::sync::Arc;
-
-use tokio::{sync::watch, task::JoinHandle};
-
-use crate::session::{
-    provider::ProviderReadGuard,
+use {
+  super::progress::InputSendEvent,
+  crate::session::{
     provider::{
-        ProviderError, SessionId, SteeringTarget, submission::Submission, threads::ProviderRuntime,
+      ProviderError, ProviderReadGuard, SessionId, SteeringTarget, submission::Submission,
+      threads::ProviderRuntime,
     },
     turn_stop::StoppedWork,
+  },
+  std::sync::Arc,
+  tokio::{sync::watch, task::JoinHandle},
 };
 
-use super::progress::InputSendEvent;
-
-/// Keep steering addressed to the same turn while settings and attachments load.
+/// Keep steering addressed to the same turn while settings and attachments
+/// load.
 #[derive(Clone)]
 pub(in crate::session) struct SteeringRoute {
-    turn: SteeringTarget,
-    runtime: Arc<ProviderRuntime>,
-    session_id: SessionId,
+  turn: SteeringTarget,
+  runtime: Arc<ProviderRuntime>,
+  session_id: SessionId,
 }
 
 impl SteeringRoute {
-    /// Capture the active turn and the provider runtime that owns its thread.
-    pub(in crate::session) fn parent(
-        turn: SteeringTarget,
-        runtime: Arc<ProviderRuntime>,
-        session_id: SessionId,
-    ) -> Self {
-        Self {
-            turn,
-            runtime,
-            session_id,
-        }
+  /// Capture the active turn and the provider runtime that owns its thread.
+  pub(in crate::session) fn parent(
+    turn: SteeringTarget,
+    runtime: Arc<ProviderRuntime>,
+    session_id: SessionId,
+  ) -> Self {
+    Self {
+      turn,
+      runtime,
+      session_id,
     }
+  }
 
-    /// Check whether this turn still accepts steering.
-    pub(super) fn is_open(&self) -> bool {
-        self.turn.is_open()
-    }
+  /// Check whether this turn still accepts steering.
+  pub(super) fn is_open(&self) -> bool {
+    self.turn.is_open()
+  }
 
-    /// Send to the captured turn while retaining its thread.
-    async fn steer(
-        &self,
-        provider_guard: &ProviderReadGuard,
-        submission: Arc<Submission>,
-        text: String,
-    ) -> Result<(), ProviderError> {
-        if !Arc::ptr_eq(&self.runtime.provider, &provider_guard.provider) {
-            return Err(ProviderError::from(
-                forge_provider_api::ProviderOperationError::new(
-                    forge_provider_api::ProviderOperation::TurnStart,
-                    forge_provider_api::ProviderErrorKind::Protocol,
-                ),
-            ));
-        }
-        let _thread = self.runtime.open_thread(&self.session_id).await?;
-        self.turn.steer(submission, text).await
+  /// Send to the captured turn while retaining its thread.
+  async fn steer(
+    &self,
+    provider_guard: &ProviderReadGuard,
+    submission: Arc<Submission>,
+    text: String,
+  ) -> Result<(), ProviderError> {
+    if !Arc::ptr_eq(&self.runtime.provider, &provider_guard.provider) {
+      return Err(ProviderError::from(forge_provider_api::ProviderOperationError::new(
+        forge_provider_api::ProviderOperation::TurnStart,
+        forge_provider_api::ProviderErrorKind::Protocol,
+      )));
     }
+    let _thread = self.runtime.open_thread(&self.session_id).await?;
+    self.turn.steer(submission, text).await
+  }
 }
 
-/// Keep the worker until the provider answers, even after the input reaches the queue.
+/// Keep the worker until the provider answers, even after the input reaches the
+/// queue.
 pub(super) struct SteeringSend {
-    pub(super) submission: Arc<Submission>,
-    task: JoinHandle<Result<(), ProviderError>>,
-    queued: Option<watch::Receiver<bool>>,
-    target: SteeringRoute,
+  pub(super) submission: Arc<Submission>,
+  task: JoinHandle<Result<(), ProviderError>>,
+  queued: Option<watch::Receiver<bool>>,
+  target: SteeringRoute,
 }
 
 impl SteeringSend {
-    /// Keep the provider read lock until the steering request settles.
-    pub(super) fn start(
-        target: &SteeringRoute,
-        provider_guard: &ProviderReadGuard,
-        submission: Arc<Submission>,
-        text: String,
-    ) -> Self {
-        let request = submission.clone();
-        let queued = Some(submission.steering_queued());
-        let route = target.clone();
-        let provider_guard = provider_guard.clone();
-        let task = tokio::spawn(async move { route.steer(&provider_guard, request, text).await });
-        Self {
-            submission,
-            task,
-            queued,
-            target: target.clone(),
-        }
+  /// Keep the provider read lock until the steering request settles.
+  pub(super) fn start(
+    target: &SteeringRoute,
+    provider_guard: &ProviderReadGuard,
+    submission: Arc<Submission>,
+    text: String,
+  ) -> Self {
+    let request = submission.clone();
+    let queued = Some(submission.steering_queued());
+    let route = target.clone();
+    let provider_guard = provider_guard.clone();
+    let task = tokio::spawn(async move { route.steer(&provider_guard, request, text).await });
+    Self {
+      submission,
+      task,
+      queued,
+      target: target.clone(),
     }
+  }
 
-    /// Wait for either queue handoff or the later native reply.
-    pub(super) async fn next(&mut self) -> InputSendEvent {
-        tokio::select! {
-            result = &mut self.task => InputSendEvent::Steered(result),
-            handoff = async {
-                match &mut self.queued {
-                    Some(queued) => queued.wait_for(|queued| *queued).await.map(drop),
-                    None => std::future::pending().await,
-                }
-            } => {
-                self.queued = None;
-                InputSendEvent::SteeringQueued(handoff)
-            },
-        }
+  /// Wait for either queue handoff or the later native reply.
+  pub(super) async fn next(&mut self) -> InputSendEvent {
+    tokio::select! {
+        result = &mut self.task => InputSendEvent::Steered(result),
+        handoff = async {
+            match &mut self.queued {
+                Some(queued) => queued.wait_for(|queued| *queued).await.map(drop),
+                None => std::future::pending().await,
+            }
+        } => {
+            self.queued = None;
+            InputSendEvent::SteeringQueued(handoff)
+        },
     }
+  }
 
-    /// Check whether the captured turn still accepts steering.
-    pub(super) fn target_is_open(&self) -> bool {
-        self.target.is_open()
-    }
+  /// Check whether the captured turn still accepts steering.
+  pub(super) fn target_is_open(&self) -> bool {
+    self.target.is_open()
+  }
 
-    /// Keep the in-flight steering worker available during failure collection.
-    pub(super) fn retain(self, retained: &mut StoppedWork) {
-        let task = self.task;
-        retained.retain_job(tokio::spawn(async move {
-            task.await.map_err(|_| ProviderError::MutationUnconfirmed)?
-        }));
-    }
+  /// Keep the in-flight steering worker available during failure collection.
+  pub(super) fn retain(self, retained: &mut StoppedWork) {
+    let task = self.task;
+    retained.retain_job(tokio::spawn(async move {
+      task.await.map_err(|_| ProviderError::MutationUnconfirmed)?
+    }));
+  }
 }

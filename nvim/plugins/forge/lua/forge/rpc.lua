@@ -63,6 +63,16 @@ M.host_trace_status = bind("host.trace.status")
 ---@type fun(params:{}, callback:fun(result:{syntax:table<string, integer>, git:{repositories:integer, line_counts:integer}, diff:{analyses:integer}, plan:table<string, integer>}?, failure:string?, detail:ForgeRpcError?), progress?:function):integer?
 M.cache_usage = bind("cache.usage")
 
+---@class ForgePruneReport
+---@field removed_versions integer[]
+---@field skipped_versions integer[]
+---@field version_failures {version: integer, message: string}[]
+---@field removed_objects? integer Omitted when current-version pruning is deferred or fails.
+---@field current_failure? string Reason current-version pruning failed.
+
+---@type fun(params:{}, callback:fun(result:ForgePruneReport?, failure:string?, detail:ForgeRpcError?)):integer?
+M.history_prune = bind("history.prune")
+
 ---@type fun(session_id:string?, params:{}, callback:fun(result:{path:string, source:string}?, failure:string?, detail:ForgeRpcError?), progress?:function):integer?
 M.permissions_document_open = bind("permissions.document.open")
 

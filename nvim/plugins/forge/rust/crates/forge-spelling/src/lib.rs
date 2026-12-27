@@ -1,4 +1,5 @@
-//! Local target-only contextual correction, independent of editor and provider sessions.
+//! Local target-only contextual correction, independent of editor and provider
+//! sessions.
 
 mod cache;
 pub mod contract;
@@ -7,5 +8,4 @@ mod model;
 mod service;
 mod token;
 
-pub use error::TextError;
-pub use service::TextCorrectionService;
+pub use {error::TextError, service::TextCorrectionService};

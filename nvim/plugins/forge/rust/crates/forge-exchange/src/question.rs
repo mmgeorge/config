@@ -1,190 +1,198 @@
 //! Record user decisions and the task and exchange that requested them.
-use crate::error::{Context, Result, ensure};
-pub use crate::input::QuestionId;
-pub use crate::input::QuestionMessageKind;
-use serde::{Deserialize, Serialize};
+pub use crate::input::{QuestionId, QuestionMessageKind};
+use {
+  crate::error::{Context, Result, ensure},
+  serde::{Deserialize, Serialize},
+};
 
 /// Explain why a question lost its task authority.
 pub const TASK_QUESTION_RETIRED_REASON: &str =
-    "The owning task was cancelled, cleared, or replaced";
+  "The owning task was cancelled, cleared, or replaced";
 
-/// Specify whether a tool waits for the answer. An optional answer joins the input queue instead.
+/// Specify whether a tool waits for the answer. An optional answer joins the
+/// input queue instead.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum QuestionRequirement {
-    #[default]
-    Optional,
-    Required,
+  #[default]
+  Optional,
+  Required,
 }
 
 /// Describe a choice independently of its user-visible label.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct QuestionOption {
-    pub id: String,
-    pub label: String,
-    pub description: String,
-    #[serde(default)]
-    pub recommended: bool,
+  pub id: String,
+  pub label: String,
+  pub description: String,
+  #[serde(default)]
+  pub recommended: bool,
 }
 
 /// Preserve one immutable version of a question's wording and choices.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct QuestionContent {
-    pub revision: u64,
-    pub header: String,
-    pub question: String,
-    pub options: Vec<QuestionOption>,
+  pub revision: u64,
+  pub header: String,
+  pub question: String,
+  pub options: Vec<QuestionOption>,
 }
 
-/// Preserve an explicit user answer without treating a recommendation as consent.
+/// Preserve an explicit user answer without treating a recommendation as
+/// consent.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum QuestionAnswer {
-    Selected {
-        option_id: String,
-        feedback: Option<String>,
-    },
-    Other {
-        text: String,
-    },
+  Selected {
+    option_id: String,
+    feedback: Option<String>,
+  },
+  Other {
+    text: String,
+  },
 }
 
 /// Record why a question no longer needs an answer.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum QuestionResolution {
-    Pending,
-    Answered {
-        answer: QuestionAnswer,
-        message_id: String,
-    },
-    Dismissed,
-    Withdrawn {
-        reason: String,
-    },
-    Retired {
-        reason: String,
-    },
+  Pending,
+  Answered {
+    answer: QuestionAnswer,
+    message_id: String,
+  },
+  Dismissed,
+  Withdrawn {
+    reason: String,
+  },
+  Retired {
+    reason: String,
+  },
 }
 
 /// Preserve a discussion item and its reply link.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct QuestionMessage {
-    pub id: String,
-    pub kind: QuestionMessageKind,
-    pub text: String,
-    pub reply_to: Option<String>,
+  pub id: String,
+  pub kind: QuestionMessageKind,
+  pub text: String,
+  pub reply_to: Option<String>,
 }
 
-/// Retain a question across exchanges while keeping its original task attribution.
+/// Retain a question across exchanges while keeping its original task
+/// attribution.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct QuestionRecord {
-    pub id: QuestionId,
-    pub exchange_id: String,
-    pub task_id: Option<String>,
-    pub phase: Option<crate::task::TaskPhase>,
-    pub requirement: QuestionRequirement,
-    pub content: QuestionContent,
-    pub previous: Vec<QuestionContent>,
-    pub resolution: QuestionResolution,
-    pub discussion: Vec<QuestionMessage>,
+  pub id: QuestionId,
+  pub exchange_id: String,
+  pub task_id: Option<String>,
+  pub phase: Option<crate::task::TaskPhase>,
+  pub requirement: QuestionRequirement,
+  pub content: QuestionContent,
+  pub previous: Vec<QuestionContent>,
+  pub resolution: QuestionResolution,
+  pub discussion: Vec<QuestionMessage>,
 }
 
 impl QuestionRecord {
-    /// Check whether this question still needs a decision.
-    pub fn pending(&self) -> bool {
-        matches!(self.resolution, QuestionResolution::Pending)
-    }
+  /// Check whether this question still needs a decision.
+  pub fn pending(&self) -> bool {
+    matches!(self.resolution, QuestionResolution::Pending)
+  }
 }
 
-/// Publish the authoritative question list independently of transient execution state.
+/// Publish the authoritative question list independently of transient execution
+/// state.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct QuestionSnapshot {
-    pub revision: u64,
-    pub questions: Vec<QuestionRecord>,
+  pub revision: u64,
+  pub questions: Vec<QuestionRecord>,
 }
 
 /// Exclusive counts for the questions introduced by one exchange.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct QuestionCounts {
-    /// Questions that still require a decision.
-    pub pending: u64,
-    /// Answers displayed in their original exchange.
-    pub answered: u64,
-    /// Questions withdrawn, retired, dismissed or skipped.
-    pub withdrawn: u64,
-    /// Answers displayed in a later exchange's opening.
-    pub moved: u64,
+  /// Questions that still require a decision.
+  pub pending: u64,
+  /// Answers displayed in their original exchange.
+  pub answered: u64,
+  /// Questions withdrawn, retired, dismissed or skipped.
+  pub withdrawn: u64,
+  /// Answers displayed in a later exchange's opening.
+  pub moved: u64,
 }
 
 impl QuestionSnapshot {
-    /// Capture open question identities and current wording for the next provider message.
-    pub fn prompt_questions(&self) -> forge_provider_api::forge::PendingQuestions {
-        use forge_provider_api::forge::{PendingQuestion, PendingQuestions, QuestionOption};
-        PendingQuestions {
-            questions: self
-                .questions
-                .iter()
-                .filter(|question| question.pending())
-                .map(|question| PendingQuestion {
-                    id: question.id.as_str().to_owned(),
-                    revision: Some(question.content.revision),
-                    header: question.content.header.clone(),
-                    question: question.content.question.clone(),
-                    options: question
-                        .content
-                        .options
-                        .iter()
-                        .map(|option| QuestionOption {
-                            label: option.label.clone(),
-                            description: option.description.clone(),
-                            recommended: option.recommended,
-                        })
-                        .collect(),
-                    allow_freeform: true,
-                    answer: None,
-                })
-                .collect(),
-        }
-    }
-
-    /// Check the required-input gate without interpreting optional questions as waits.
-    pub fn required_pending(&self) -> bool {
-        self.required_question().is_some()
-    }
-
-    /// Find the first unanswered question that blocks progress.
-    pub fn required_question(&self) -> Option<&QuestionRecord> {
-        self.questions.iter().find(|question| {
-            question.pending() && question.requirement == QuestionRequirement::Required
+  /// Capture open question identities and current wording for the next provider
+  /// message.
+  pub fn prompt_questions(&self) -> forge_provider_api::forge::PendingQuestions {
+    use forge_provider_api::forge::{PendingQuestion, PendingQuestions, QuestionOption};
+    PendingQuestions {
+      questions: self
+        .questions
+        .iter()
+        .filter(|question| question.pending())
+        .map(|question| PendingQuestion {
+          id: question.id.as_str().to_owned(),
+          revision: Some(question.content.revision),
+          header: question.content.header.clone(),
+          question: question.content.question.clone(),
+          options: question
+            .content
+            .options
+            .iter()
+            .map(|option| QuestionOption {
+              label: option.label.clone(),
+              description: option.description.clone(),
+              recommended: option.recommended,
+            })
+            .collect(),
+          allow_freeform: true,
+          answer: None,
         })
+        .collect(),
     }
+  }
+
+  /// Check the required-input gate without interpreting optional questions as
+  /// waits.
+  pub fn required_pending(&self) -> bool {
+    self.required_question().is_some()
+  }
+
+  /// Find the first unanswered question that blocks progress.
+  pub fn required_question(&self) -> Option<&QuestionRecord> {
+    self
+      .questions
+      .iter()
+      .find(|question| question.pending() && question.requirement == QuestionRequirement::Required)
+  }
 }
 
 /// Format the exact authored answer for provider input and saved history.
 pub fn answer_text(content: &QuestionContent, answer: &QuestionAnswer) -> Result<String> {
-    match answer {
-        QuestionAnswer::Selected {
-            option_id,
-            feedback,
-        } => {
-            let option = content
-                .options
-                .iter()
-                .find(|option| &option.id == option_id)
-                .context("selected choice does not belong to this question revision")?;
-            Ok(format!(
-                "{}{}",
-                option.label,
-                feedback
-                    .as_ref()
-                    .map(|text| format!("\n{text}"))
-                    .unwrap_or_default()
-            ))
-        }
-        QuestionAnswer::Other { text } => {
-            ensure!(!text.trim().is_empty(), "answer is empty");
-            Ok(text.clone())
-        }
-    }
+  match answer {
+    QuestionAnswer::Selected {
+      option_id,
+      feedback,
+    } => {
+      let option = content
+        .options
+        .iter()
+        .find(|option| &option.id == option_id)
+        .context("selected choice does not belong to this question revision")?;
+      Ok(format!(
+        "{}{}",
+        option.label,
+        feedback
+          .as_ref()
+          .map(|text| format!("\n{text}"))
+          .unwrap_or_default()
+      ))
+    },
+    QuestionAnswer::Other { text } => {
+      ensure!(!text.trim().is_empty(), "answer is empty");
+      Ok(text.clone())
+    },
+  }
 }

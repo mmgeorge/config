@@ -1,27 +1,35 @@
 //! Send a root prompt and follow its native turn to the end.
 
-use super::ClaudeBinding;
-use super::configure::configure_model;
-use super::history::history_tip;
-use super::input::{InputSendContext, send_input};
-use super::interrupt::{await_turn_end, repair_stopped_input, withdraw_unanswered_request};
-use super::session::record_ledger_turn;
-use crate::transport::wire::stdin::UserInput;
-use forge_provider_api::session::PromptRequest;
-use forge_provider_api::{FailureDisposition, ProviderError, ProviderErrorKind, ProviderOperation};
-use forge_provider_runtime::error::{failure, reject_before_send};
-use forge_provider_runtime::prompt::{PromptAcceptance, user_text};
-use tokio_util::sync::CancellationToken;
+use {
+  super::{
+    ClaudeBinding,
+    configure::configure_model,
+    history::history_tip,
+    input::{InputSendContext, send_input},
+    interrupt::{await_turn_end, repair_stopped_input, withdraw_unanswered_request},
+    session::record_ledger_turn,
+  },
+  crate::transport::wire::stdin::UserInput,
+  forge_provider_api::{
+    FailureDisposition, ProviderError, ProviderErrorKind, ProviderOperation, session::PromptRequest,
+  },
+  forge_provider_runtime::{
+    error::{failure, reject_before_send},
+    prompt::{PromptAcceptance, user_text},
+  },
+  tokio_util::sync::CancellationToken,
+};
 
-/// Send the prompt, report its acceptance, and record the turn it ran in the binding's history.
+/// Send the prompt, report its acceptance, and record the turn it ran in the
+/// binding's history.
 pub(super) async fn run_prompt(
-    bound: &ClaudeBinding,
-    cancellation: &CancellationToken,
-    request: PromptRequest,
-    acceptance: &mut PromptAcceptance,
-    start: forge_provider_api::NativeTurnStart,
+  bound: &ClaudeBinding,
+  cancellation: &CancellationToken,
+  request: PromptRequest,
+  acceptance: &mut PromptAcceptance,
+  start: forge_provider_api::NativeTurnStart,
 ) -> Result<forge_provider_api::TurnResult, ProviderError> {
-    let result = async {
+  let result = async {
         bound.admit_prompt(&request, cancellation).await?;
         let admission = bound.operation.lock().await;
         bound.sink.check()?;
@@ -197,53 +205,54 @@ pub(super) async fn run_prompt(
         .map_err(|error| failure(ProviderOperation::TurnStart, ProviderErrorKind::Protocol).with_source(error))
     }
     .await;
-    match result {
-        Ok(result) => Ok(result),
-        Err(error) => {
-            let mut error = error;
-            if bound.gate().has_active_turn().await {
-                bound.gate().revoke_callbacks().await;
-                if let Err(cleanup) = bound
-                    .native
-                    .events
-                    .finish(forge_provider_api::turn::TurnOutcome::Interrupted)
-                    .await
-                {
-                    error = error.with_secondary(cleanup);
-                }
-            }
-            Err(error)
+  match result {
+    Ok(result) => Ok(result),
+    Err(error) => {
+      let mut error = error;
+      if bound.gate().has_active_turn().await {
+        bound.gate().revoke_callbacks().await;
+        if let Err(cleanup) = bound
+          .native
+          .events
+          .finish(forge_provider_api::turn::TurnOutcome::Interrupted)
+          .await
+        {
+          error = error.with_secondary(cleanup);
         }
-    }
+      }
+      Err(error)
+    },
+  }
 }
 
 /// Report whether the input is exactly the native `/compact` command.
 fn is_compact_command(request: &PromptRequest) -> bool {
-    request.recovered_inputs.is_empty()
-        && request.attachments.is_empty()
-        && matches!(
-            request.input.kind(),
-            forge_provider_api::forge::TurnKind::UserMessage {
-                input: forge_provider_api::PromptInput::Text(text)
-            } if text == "/compact"
-        )
+  request.recovered_inputs.is_empty()
+    && request.attachments.is_empty()
+    && matches!(
+        request.input.kind(),
+        forge_provider_api::forge::TurnKind::UserMessage {
+            input: forge_provider_api::PromptInput::Text(text)
+        } if text == "/compact"
+    )
 }
 
-/// Order the prompt's text parts: the turn's `<forge>` block, each earlier input after its own
-/// marker block, then the user's own words.
+/// Order the prompt's text parts: the turn's `<forge>` block, each earlier
+/// input after its own marker block, then the user's own words.
 ///
-/// Claude has no developer channel during a thread, so the block starts the user message, as
-/// the open-time system prompt explains. Empty parts are left out.
+/// Claude has no developer channel during a thread, so the block starts the
+/// user message, as the open-time system prompt explains. Empty parts are left
+/// out.
 fn prompt_texts(request: &PromptRequest) -> Vec<String> {
-    let mut texts = vec![request.user_message_block()];
-    for (index, recovered) in request.recovered_inputs.iter().enumerate() {
-        texts.push(recovered.block(index + 1));
-        for attachment in recovered.attachments.iter() {
-            texts.push(attachment.context.clone());
-        }
-        texts.push(user_text(&recovered.input));
+  let mut texts = vec![request.user_message_block()];
+  for (index, recovered) in request.recovered_inputs.iter().enumerate() {
+    texts.push(recovered.block(index + 1));
+    for attachment in recovered.attachments.iter() {
+      texts.push(attachment.context.clone());
     }
-    texts.push(user_text(&request.input));
-    texts.retain(|text| !text.is_empty());
-    texts
+    texts.push(user_text(&recovered.input));
+  }
+  texts.push(user_text(&request.input));
+  texts.retain(|text| !text.is_empty());
+  texts
 }

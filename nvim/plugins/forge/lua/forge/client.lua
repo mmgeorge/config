@@ -17,7 +17,6 @@ local launcher_for_test = nil
 local shutdown_autocmd = false
 local exiting = false
 local lsp_event, close_lsp
-local history_clearing = false
 local host_drain_timeout_ms = 3000
 local host_unix_collection_timeout_ms = 1000
 local host_windows_collection_timeout_ms = 2000
@@ -69,7 +68,6 @@ local max_startup_waiters = 64
 ---@field stderr string
 ---@field draining boolean
 ---@field stop_reason string?
----@field stop_callback (fun())[]
 ---@field start_started? integer
 ---@field host ForgeStartupLane
 ---@field runtime ForgeStartupLane
@@ -108,7 +106,6 @@ local function host_state()
     taskkill_process = nil,
     stderr = "",
     draining = false,
-    stop_callback = {},
     event_cursor_by_session = {},
     live_notice_cursor_by_session = {},
     host = new_startup_lane(),
@@ -154,7 +151,6 @@ end
 ---@return integer?
 local function host_admit_request(method, callback)
   local client = host_state()
-  if history_clearing then callback(nil, "Forge history is being cleared", { code = "not_admitted" }) return nil end
   if exiting then callback(nil, "Forge host is exiting", { code = "not_admitted" }) return nil end
   if client.draining then callback(nil, "Forge host is draining", { code = "not_admitted" }) return nil end
   if client.next_id >= 9007199254740991 then
@@ -377,9 +373,6 @@ local function host_finish_stop(client, failure)
   end
   client.draining = false
   client.stop_reason = nil
-  local stopped = client.stop_callback
-  client.stop_callback = {}
-  for _, finished in ipairs(stopped) do finished() end
 end
 
 --- Receive requests from this host for editor-owned language server work.
@@ -804,6 +797,11 @@ local function host_consume_stdout(chunk, generation)
   receive.push(client.receiver, chunk)
 end
 
+---@return string
+local function history_data_root()
+  return vim.fs.joinpath(vim.fn.stdpath("data"), "forge", "harness")
+end
+
 ---@param mode "runtime"|"harness"
 ---@param initialize_options? table
 local function session_send_initialize(mode, initialize_options)
@@ -832,7 +830,7 @@ local function session_send_initialize(mode, initialize_options)
   end
   local root = vim.fs.dirname(vim.fs.dirname(vim.fs.dirname(client_path)))
   local params = {
-    data_root = vim.fs.joinpath(vim.fn.stdpath("data"), "forge", "harness"),
+    data_root = history_data_root(),
     source_locations = {
       forge_rust = vim.fs.joinpath(root, "rust"),
       editor_source = vim.fs.joinpath(root, "lua", "forge"),
@@ -857,7 +855,8 @@ local function session_send_initialize(mode, initialize_options)
   send_request(nil, "session.initialize", params, initialized)
 end
 
-local function host_send_initialize()
+---@param skip_line_stats boolean
+local function host_send_initialize(skip_line_stats)
   local client = host_state()
   client.next_id = client.next_id + 1
   local id = client.next_id
@@ -894,6 +893,8 @@ local function host_send_initialize()
     status_ignored_directory = vim.fs.joinpath(vim.fn.stdpath("data"), "forge", "status-ignored"),
     git_config_cache_path = require("forge.git_config_cache").path(),
     status_delivery_timing = perf.enabled("diff") or nil,
+    diagnostic_skip_line_stats = skip_line_stats or nil,
+    history_data_root = history_data_root(),
     status_exit_log = require("forge.startup_log").path(),
   }))
   if not ok then
@@ -914,7 +915,6 @@ local function host_spawn(lease, launch_token)
   local process_launcher = launcher_for_test or vim.system
   local command = { binary }
   local skip_line_stats = vim.g.forge_skip_line_stats == true
-  if skip_line_stats then command[#command + 1] = "--diagnostic-skip-line-stats" end
   require("forge.startup_log").write("host.spawn", { binary = binary, generation = generation,
     line_stats_skipped = skip_line_stats })
   local process
@@ -1017,7 +1017,7 @@ local function host_spawn(lease, launch_token)
   client.process = process
   require("forge.startup_log").write("host.spawned", { pid = process_or_error.pid, generation = generation,
     elapsed_ms = math.floor((vim.uv.hrtime() - spawn_started) / 1e6) })
-  host_send_initialize()
+  host_send_initialize(skip_line_stats)
 end
 
 ---@param callback? fun(result?: any, error?: string, error_detail?: table)
@@ -1026,7 +1026,6 @@ end
 function M.host_start(callback, control_admission)
   callback = protect_consumer(callback or function() end, "startup")
   local client = host_state()
-  if history_clearing then callback(nil, "Forge history is being cleared", { code = "not_admitted" }) return end
   if exiting then callback(nil, "Forge host is exiting", { code = "not_admitted" }) return end
   host_ensure_shutdown_autocmd()
   if client.draining then callback(nil, "Forge host is draining") return end
@@ -1282,15 +1281,11 @@ function M.document_events_subscribe(document, callback)
   return function() client.document_subscriber[subscriber_id] = nil end
 end
 
----Drain admitted requests and notify the caller after the host exits.
+---Drain admitted requests and stop the host.
 ---@param reason string?
----@param on_stopped fun()?
-function M.host_stop(reason, on_stopped)
+function M.host_stop(reason)
   reason = reason or "Forge host stopped"
   local client = host_state()
-  if on_stopped then
-    client.stop_callback[#client.stop_callback + 1] = protect_consumer(on_stopped, "shutdown")
-  end
   local process = client.process
   if client.draining then return end
   client.draining = true
@@ -1331,105 +1326,6 @@ function M.host_stop(reason, on_stopped)
   client.generation = client.generation + 1
   if client.receiver then receive.close(client.receiver) end
   host_finish_stop(client, reason)
-end
-
----Stop the host before clearing state versions, fencing requests until native cleanup settles.
----@param callback? fun(error?: string)
----@param clear_views? fun()
-function M.history_clear(callback, clear_views)
-  if history_clearing then
-    local failure = "Forge history is already being cleared"
-    notifications.error(failure, "ForgeHistoryClear")
-    if callback then callback(failure) end
-    return
-  end
-  local executable = builder.binary_path()
-  if vim.fn.executable(executable) ~= 1 then
-    local failure = "Forge executable is missing. Run :ForgeBuild before clearing history."
-    notifications.error(failure, "ForgeHistoryClear")
-    if callback then callback(failure) end
-    return
-  end
-  history_clearing = true
-  local function finish(failure, current_cleared)
-    history_clearing = false
-    if current_cleared then
-      local client = host_state()
-      client.initial_session_id, client.initial_session_stopped = nil, nil
-      client.event_cursor_by_session = {}
-      client.live_notice_cursor_by_session = {}
-      if clear_views then
-        local cleaned, cleanup_error = pcall(clear_views)
-        if not cleaned then
-          failure = (failure and (failure .. "\n") or "") .. "State cleared, but view cleanup failed: " .. tostring(cleanup_error)
-        end
-      end
-    end
-    if failure then notifications.error("History clear failed: " .. failure, "ForgeHistoryClear") end
-    if callback then callback(failure) end
-  end
-  M.host_stop("Forge history is being cleared", function()
-    local started, failure = pcall(vim.system, {
-      executable, "history-clear", "--data-root", vim.fs.joinpath(vim.fn.stdpath("data"), "forge", "harness"),
-    }, { text = true, stdout = true, stderr = true }, function(result)
-      vim.schedule(function()
-        if vim.trim(result.stdout or "") == "" then
-          finish(vim.trim(result.stderr or "") ~= "" and vim.trim(result.stderr)
-            or ("Forge history-clear returned no report (exit " .. tostring(result.code) .. ")"))
-          return
-        end
-        local report = require("forge.json").decode_table(result.stdout)
-        if not report or type(report.current_cleared) ~= "boolean"
-          or type(report.retained) ~= "table" then
-          finish("Forge history-clear returned an invalid report: " .. tostring(report))
-          return
-        end
-        local retained = {}
-        for _, entry in ipairs(report.retained) do
-          if type(entry) ~= "table" or type(entry.path) ~= "string" or type(entry.message) ~= "string" then
-            finish("Forge history-clear returned an invalid retained-version entry", report.current_cleared)
-            return
-          end
-          retained[#retained + 1] = entry.path .. ": " .. entry.message
-        end
-        local failure = #retained > 0 and table.concat(retained, "\n") or nil
-        if result.code ~= 0 and not failure then
-          failure = vim.trim(result.stderr or "") ~= "" and vim.trim(result.stderr)
-            or ("Forge history-clear exited " .. tostring(result.code))
-        end
-        finish(failure, report.current_cleared)
-      end)
-    end)
-    if not started then finish(tostring(failure)) end
-  end)
-end
-
----Reclaim unreachable history through a separate Forge process.
-function M.prune_history()
-  local executable = builder.binary_path()
-  if vim.fn.executable(executable) ~= 1 then
-    notifications.error("Forge executable is missing. Run :ForgeBuild before pruning history.", "ForgePrune")
-    return
-  end
-  local started, failure = pcall(vim.system, {
-    executable, "prune", "--data-root", vim.fs.joinpath(vim.fn.stdpath("data"), "forge", "harness"),
-  }, { text = true }, function(result)
-    vim.schedule(function()
-      if result.code ~= 0 then
-        local detail = vim.trim(result.stderr or "")
-        notifications.error(detail ~= "" and detail or ("Forge prune exited " .. tostring(result.code)), "ForgePrune")
-        return
-      end
-      local report = require("forge.json").decode_table(result.stdout or "")
-      if not report or type(report.removed_objects) ~= "number" then
-        notifications.error("Forge prune returned an invalid report", "ForgePrune")
-        return
-      end
-      local count = report.removed_objects
-      notifications.info(("History pruned. Removed %d %s."):format(count, count == 1 and "object" or "objects"), "ForgePrune")
-    end)
-  end)
-  if not started then notifications.error(tostring(failure), "ForgePrune") end
 end
 
 function M.host_get_generation()

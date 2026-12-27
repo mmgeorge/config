@@ -1,268 +1,317 @@
 use std::process::{ExitStatus, Stdio};
 
 mod support;
-use forge::rpc::{
-    HostInitialize, Initialized, PreviewRequest, SourceStyleRequest, VersionMismatch,
-};
-use forge_buffer::{
+use {
+  forge_buffer::{
     block::BufferBlock,
     identity::{BlockId, TargetId},
     width::WidthProfile,
-};
-use forge_harness::session::provider::mock_response::{MockReply, MockResponseCommand};
-use forge_protocol::message::{Message, Response};
-use forge_test::protocol::input::GetState;
-use support::{
+  },
+  forge_harness::session::provider::mock_response::{MockReply, MockResponseCommand},
+  forge_host::rpc::{
+    HostInitialize, Initialized, PreviewRequest, SourceStyleRequest, VersionMismatch,
+  },
+  forge_protocol::message::{Message, Response},
+  forge_test::protocol::input::GetState,
+  support::{
     HostRequest, SessionOpening, Shutdown, credit, host_initialize, initialize, result, routed,
+  },
+  tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
 };
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 struct HostProcess {
-    process: tokio::process::Child,
-    input: Option<tokio::process::ChildStdin>,
-    output: BufReader<tokio::process::ChildStdout>,
-    bytes: usize,
-    frames: usize,
+  process: tokio::process::Child,
+  input: Option<tokio::process::ChildStdin>,
+  output: BufReader<tokio::process::ChildStdout>,
+  bytes: usize,
+  frames: usize,
 }
 
 impl HostProcess {
-    fn launch() -> Self {
-        let mut process = tokio::process::Command::new(support::executable())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
-        let input = process.stdin.take();
-        let output = BufReader::new(process.stdout.take().unwrap());
-        Self {
-            process,
-            input,
-            output,
-            bytes: 0,
-            frames: 0,
-        }
+  fn launch() -> Self {
+    let mut process = tokio::process::Command::new(support::executable())
+      .stdin(Stdio::piped())
+      .stdout(Stdio::piped())
+      .stderr(Stdio::inherit())
+      .kill_on_drop(true)
+      .spawn()
+      .unwrap();
+    let input = process.stdin.take();
+    let output = BufReader::new(process.stdout.take().unwrap());
+    Self {
+      process,
+      input,
+      output,
+      bytes: 0,
+      frames: 0,
     }
+  }
 
-    async fn start() -> Self {
-        let mut host = Self::launch();
-        host.send(routed(1, None, host_initialize())).await;
-        let initialized: Initialized = result(&host.response(1).await);
-        assert_eq!(initialized.protocol_version, forge::WIRE_VERSION);
-        host
-    }
+  async fn start() -> Self {
+    let mut host = Self::launch();
+    host.send(routed(1, None, host_initialize())).await;
+    let initialized: Initialized = result(&host.response(1).await);
+    assert_eq!(initialized.protocol_version, forge_host::WIRE_VERSION);
+    host
+  }
 
-    async fn send(&mut self, request: impl serde::Serialize) {
-        let mut frame = forge_protocol::codec::to_vec(&request).unwrap();
-        frame.push(b'\n');
-        self.input
-            .as_mut()
-            .unwrap()
-            .write_all(&frame)
-            .await
-            .unwrap();
-    }
+  async fn send(&mut self, request: impl serde::Serialize) {
+    let mut frame = forge_protocol::codec::to_vec(&request).unwrap();
+    frame.push(b'\n');
+    self
+      .input
+      .as_mut()
+      .unwrap()
+      .write_all(&frame)
+      .await
+      .unwrap();
+  }
 
-    async fn read(&mut self, return_credit: bool) -> Message {
-        let mut frame = Vec::new();
-        self.output.read_until(b'\n', &mut frame).await.unwrap();
-        assert!(!frame.is_empty());
-        assert!(frame.len() <= forge_protocol::MAX_FRAME_BYTES);
-        self.bytes += frame.len();
-        self.frames += 1;
-        let message: Message = forge_protocol::codec::from_slice(&frame).unwrap();
-        if return_credit && self.input.is_some() {
-            self.send(credit(self.bytes, self.frames)).await;
-        }
-        message
+  async fn read(&mut self, return_credit: bool) -> Message {
+    let mut frame = Vec::new();
+    self.output.read_until(b'\n', &mut frame).await.unwrap();
+    assert!(!frame.is_empty());
+    assert!(frame.len() <= forge_protocol::MAX_FRAME_BYTES);
+    self.bytes += frame.len();
+    self.frames += 1;
+    let message: Message = forge_protocol::codec::from_slice(&frame).unwrap();
+    if return_credit && self.input.is_some() {
+      self.send(credit(self.bytes, self.frames)).await;
     }
+    message
+  }
 
-    async fn response(&mut self, id: u64) -> Response {
-        loop {
-            if let Message::Response(response) = self.read(true).await {
-                assert_eq!(response.id, id, "unexpected response: {response:?}");
-                return response;
-            }
-        }
+  async fn response(&mut self, id: u64) -> Response {
+    loop {
+      if let Message::Response(response) = self.read(true).await {
+        assert_eq!(response.id, id, "unexpected response: {response:?}");
+        return response;
+      }
     }
+  }
 
-    /// Leave request 3 in flight on a hold that no prompt ever reaches. Prompt submission now
-    /// answers at owner acceptance, so a mock hold wait is the request that stays active until
-    /// the connection cancels it.
-    async fn start_blocked_request(&mut self, workspace: &std::path::Path, data: &std::path::Path) {
-        self.send(routed(2, None, initialize(workspace, data, "eof-test")))
-            .await;
-        let opened: SessionOpening = result(&self.response(2).await);
-        let session = opened.session.unwrap();
-        let owner = Some(session.id.as_str());
-        self.send(routed(
-            4,
-            owner,
-            MockResponseCommand::Hold {
-                mode: None,
-                any_session: false,
-            },
-        ))
-        .await;
-        let MockReply::Held { id } = result(&self.response(4).await) else {
-            panic!("mock hold was not armed")
-        };
-        self.send(routed(3, owner, MockResponseCommand::Wait { id }))
-            .await;
-        self.send(routed(5, owner, GetState {})).await;
-        self.response(5).await;
-    }
+  /// Leave request 3 in flight on a hold that no prompt ever reaches. Prompt
+  /// submission now answers at owner acceptance, so a mock hold wait is the
+  /// request that stays active until the connection cancels it.
+  async fn start_blocked_request(&mut self, workspace: &std::path::Path, data: &std::path::Path) {
+    self
+      .send(routed(2, None, initialize(workspace, data, "eof-test")))
+      .await;
+    let opened: SessionOpening = result(&self.response(2).await);
+    let session = opened.session.unwrap();
+    let owner = Some(session.id.as_str());
+    self
+      .send(routed(4, owner, MockResponseCommand::Hold {
+        mode: None,
+        any_session: false,
+      }))
+      .await;
+    let MockReply::Held { id } = result(&self.response(4).await)
+    else {
+      panic!("mock hold was not armed")
+    };
+    self
+      .send(routed(3, owner, MockResponseCommand::Wait { id }))
+      .await;
+    self.send(routed(5, owner, GetState {})).await;
+    self.response(5).await;
+  }
 
-    async fn finish(mut self) -> (Vec<Message>, ExitStatus) {
-        self.input.take();
-        let mut messages = Vec::new();
-        loop {
-            let mut frame = Vec::new();
-            if self.output.read_until(b'\n', &mut frame).await.unwrap() == 0 {
-                break;
-            }
-            assert!(frame.len() <= forge_protocol::MAX_FRAME_BYTES);
-            assert!(messages.len() < forge_protocol::MAX_PENDING_FRAMES * 2);
-            messages.push(forge_protocol::codec::from_slice(&frame).unwrap());
-        }
-        let status = self.process.wait().await.unwrap();
-        (messages, status)
+  async fn finish(mut self) -> (Vec<Message>, ExitStatus) {
+    self.input.take();
+    let mut messages = Vec::new();
+    loop {
+      let mut frame = Vec::new();
+      if self.output.read_until(b'\n', &mut frame).await.unwrap() == 0 {
+        break;
+      }
+      assert!(frame.len() <= forge_protocol::MAX_FRAME_BYTES);
+      assert!(messages.len() < forge_protocol::MAX_PENDING_FRAMES * 2);
+      messages.push(forge_protocol::codec::from_slice(&frame).unwrap());
     }
+    let status = self.process.wait().await.unwrap();
+    (messages, status)
+  }
+}
+
+#[tokio::test]
+async fn prune_preserves_a_live_session_and_works_before_harness_opens() {
+  use {forge_harness::history::PruneReport, forge_host::rpc::PruneHistory};
+
+  let data = tempfile::tempdir().unwrap();
+  let workspace = tempfile::tempdir().unwrap();
+  let mut host = HostProcess::launch();
+  let handshake = HostInitialize {
+    history_data_root: Some(data.path().to_owned()),
+    ..host_initialize()
+  };
+  host.send(routed(1, None, handshake)).await;
+  let _: Initialized = result(&host.response(1).await);
+  host.send(routed(2, None, PruneHistory {})).await;
+  let cold: PruneReport = result(&host.response(2).await);
+  assert_eq!(cold.removed_objects, Some(0));
+  host
+    .send(routed(3, None, initialize(workspace.path(), data.path(), "orchard")))
+    .await;
+  let opened: SessionOpening = result(&host.response(3).await);
+  let session = opened.session.unwrap();
+  host.send(routed(4, None, PruneHistory {})).await;
+  let live: PruneReport = result(&host.response(4).await);
+  assert!(live.current_failure.is_none());
+  assert_eq!(live.removed_objects, None);
+  host.send(routed(5, Some(&session.id), GetState {})).await;
+  assert!(host.response(5).await.error().is_none());
+  assert!(host.finish().await.1.success());
+}
+
+#[tokio::test]
+async fn diagram_render_uses_only_the_host_handshake() {
+  use {
+    base64::{Engine, engine::general_purpose::STANDARD},
+    forge_host::rpc::{RenderRequest, RenderResult},
+  };
+
+  let mut host = HostProcess::start().await;
+  let request = RenderRequest {
+    id: 1,
+    source: "flowchart LR\nSeed --> Sprout".into(),
+    grid: None,
+  };
+  host.send(routed(2, None, request)).await;
+  let image: RenderResult = result(&host.response(2).await);
+  let png = STANDARD.decode(image.png_base64).unwrap();
+  assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+  assert!(host.finish().await.1.success());
 }
 
 #[tokio::test]
 async fn mismatched_editors_receive_the_embedded_version_before_host_exit() {
-    let version = forge::WIRE_VERSION;
-    for editor_version in [version.checked_sub(1), Some(version + 1)]
-        .into_iter()
-        .flatten()
-    {
-        let mut host = HostProcess::launch();
-        tokio::time::timeout(std::time::Duration::from_secs(3), async {
-            host.send(routed(
-                1,
-                None,
-                HostInitialize {
-                    protocol_version: editor_version,
-                    ..HostInitialize::default()
-                },
-            ))
-            .await;
-            // Rejection ends the connection before transport credit starts.
-            let Message::Response(response) = host.read(false).await else {
-                panic!("missing mismatch reply")
-            };
-            assert_eq!(response.id, 1);
-            let error = response.error().unwrap();
-            assert_eq!(error.code, "protocol_mismatch");
-            assert_eq!(
-                error.message,
-                "Forge client and host wire versions differ. Rebuild Forge and restart the client."
-            );
-            let mismatch: VersionMismatch = error.details().unwrap().unwrap();
-            assert_eq!(mismatch.expected_version, forge::WIRE_VERSION);
-            assert!(host.process.wait().await.unwrap().success());
-        })
-        .await
-        .expect("host did not reject the mismatched editor and exit");
-    }
+  let version = forge_host::WIRE_VERSION;
+  for editor_version in [version.checked_sub(1), Some(version + 1)]
+    .into_iter()
+    .flatten()
+  {
+    let mut host = HostProcess::launch();
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+      host
+        .send(routed(1, None, HostInitialize {
+          protocol_version: editor_version,
+          ..HostInitialize::default()
+        }))
+        .await;
+      // Rejection ends the connection before transport credit starts.
+      let Message::Response(response) = host.read(false).await
+      else {
+        panic!("missing mismatch reply")
+      };
+      assert_eq!(response.id, 1);
+      let error = response.error().unwrap();
+      assert_eq!(error.code, "protocol_mismatch");
+      assert_eq!(
+        error.message,
+        "Forge client and host wire versions differ. Rebuild Forge and restart the client."
+      );
+      let mismatch: VersionMismatch = error.details().unwrap().unwrap();
+      assert_eq!(mismatch.expected_version, forge_host::WIRE_VERSION);
+      assert!(host.process.wait().await.unwrap().success());
+    })
+    .await
+    .expect("host did not reject the mismatched editor and exit");
+  }
 }
 
 #[tokio::test]
 async fn eof_cancels_active_producers_before_waiting_for_output_drainage() {
-    let workspace = tempfile::tempdir().unwrap();
-    let data = tempfile::tempdir().unwrap();
-    let deadline = std::time::Duration::from_secs(3);
-    let mut host = tokio::time::timeout(deadline, HostProcess::start())
-        .await
-        .expect("host did not acknowledge initialization");
-    tokio::time::timeout(
-        deadline,
-        host.start_blocked_request(workspace.path(), data.path()),
-    )
+  let workspace = tempfile::tempdir().unwrap();
+  let data = tempfile::tempdir().unwrap();
+  let deadline = std::time::Duration::from_secs(3);
+  let mut host = tokio::time::timeout(deadline, HostProcess::start())
+    .await
+    .expect("host did not acknowledge initialization");
+  tokio::time::timeout(deadline, host.start_blocked_request(workspace.path(), data.path()))
     .await
     .expect("host did not acknowledge the request behind the blocked producer");
-    let (messages, status) = tokio::time::timeout(deadline, host.finish())
-        .await
-        .expect("host did not drain output after EOF");
-    assert!(status.success(), "{status}");
-    let cancelled = messages
-        .into_iter()
-        .find_map(|message| match message {
-            Message::Response(response) if response.id == 3 => Some(response),
-            _ => None,
-        })
-        .unwrap();
-    assert_eq!(cancelled.error().unwrap().code, "request_failed");
+  let (messages, status) = tokio::time::timeout(deadline, host.finish())
+    .await
+    .expect("host did not drain output after EOF");
+  assert!(status.success(), "{status}");
+  let cancelled = messages
+    .into_iter()
+    .find_map(|message| match message {
+      Message::Response(response) if response.id == 3 => Some(response),
+      _ => None,
+    })
+    .unwrap();
+  assert_eq!(cancelled.error().unwrap().code, "request_failed");
 }
 
 /// Rendered block and link destinations from either Markdown operation.
 #[derive(serde::Deserialize)]
 struct RenderedMarkdown {
-    generation: u64,
-    block: BufferBlock,
-    #[serde(default)]
-    link: Vec<RenderedLink>,
+  generation: u64,
+  block: BufferBlock,
+  #[serde(default)]
+  link: Vec<RenderedLink>,
 }
 
 #[derive(serde::Deserialize)]
 struct RenderedLink {
-    target: TargetId,
-    destination: String,
+  target: TargetId,
+  destination: String,
 }
 
 async fn markdown_after_handshake(request: impl HostRequest) -> RenderedMarkdown {
-    let mut host = HostProcess::start().await;
-    host.send(routed(2, None, request)).await;
-    let response = host.response(2).await;
-    host.send(routed(3, None, Shutdown {})).await;
-    let Message::Response(shutdown) = host.read(false).await else {
-        panic!("missing shutdown")
-    };
-    assert_eq!(shutdown.id, 3);
-    assert!(host.process.wait().await.unwrap().success());
-    result(&response)
+  let mut host = HostProcess::start().await;
+  host.send(routed(2, None, request)).await;
+  let response = host.response(2).await;
+  host.send(routed(3, None, Shutdown {})).await;
+  let Message::Response(shutdown) = host.read(false).await
+  else {
+    panic!("missing shutdown")
+  };
+  assert_eq!(shutdown.id, 3);
+  assert!(host.process.wait().await.unwrap().success());
+  result(&response)
 }
 
 #[tokio::test]
 async fn markdown_preview_uses_only_the_host_handshake() {
-    let preview = markdown_after_handshake(PreviewRequest {
-        id: BlockId("preview:test".into()),
-        generation: 9,
-        source: "**See** [label](https://example.test) for $x^2$".into(),
-        width: WidthProfile {
-            columns: 40,
-            tabstop: 8,
-            ..WidthProfile::default()
-        },
-        suggestion: None,
-    })
-    .await;
-    assert_eq!(preview.generation, 9);
-    assert_eq!(preview.block.id.0, "preview:test");
-    assert_eq!(preview.block.text.wire_rows(), ["See label for x^2"]);
-    assert_eq!(preview.link[0].destination, "https://example.test");
-    assert_eq!(preview.block.metadata.target[0].id, preview.link[0].target);
+  let preview = markdown_after_handshake(PreviewRequest {
+    id: BlockId("preview:test".into()),
+    generation: 9,
+    source: "**See** [label](https://example.test) for $x^2$".into(),
+    width: WidthProfile {
+      columns: 40,
+      tabstop: 8,
+      ..WidthProfile::default()
+    },
+    suggestion: None,
+  })
+  .await;
+  assert_eq!(preview.generation, 9);
+  assert_eq!(preview.block.id.0, "preview:test");
+  assert_eq!(preview.block.text.wire_rows(), ["See label for x^2"]);
+  assert_eq!(preview.link[0].destination, "https://example.test");
+  assert_eq!(preview.block.metadata.target[0].id, preview.link[0].target);
 }
 
 #[tokio::test]
 async fn markdown_source_style_uses_only_the_host_handshake() {
-    let style = markdown_after_handshake(SourceStyleRequest {
-        id: BlockId("description:test".into()),
-        generation: 7,
-        source: "# Title\nbody".into(),
-    })
-    .await;
-    assert_eq!(style.generation, 7);
-    assert_eq!(style.block.id.0, "description:test");
-    assert_eq!(style.block.text.wire_rows(), ["# Title", "body"]);
-    assert!(
-        style
-            .block
-            .metadata
-            .conceal
-            .iter()
-            .any(|mark| mark.range.start.row == 0)
-    );
+  let style = markdown_after_handshake(SourceStyleRequest {
+    id: BlockId("description:test".into()),
+    generation: 7,
+    source: "# Title\nbody".into(),
+  })
+  .await;
+  assert_eq!(style.generation, 7);
+  assert_eq!(style.block.id.0, "description:test");
+  assert_eq!(style.block.text.wire_rows(), ["# Title", "body"]);
+  assert!(
+    style
+      .block
+      .metadata
+      .conceal
+      .iter()
+      .any(|mark| mark.range.start.row == 0)
+  );
 }

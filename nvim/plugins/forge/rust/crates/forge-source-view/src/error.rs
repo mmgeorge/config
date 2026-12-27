@@ -3,71 +3,71 @@
 /// Preserve the failure type while adding operation details for diagnostics.
 #[derive(Debug, thiserror::Error)]
 pub enum SourceViewError {
-    #[error("{0}")]
-    SavedDiff(#[from] forge_diff_view::saved_diff::SavedDiffViewError),
-    /// The operation rejected its input or current state.
-    #[error("{0}")]
-    Rejected(String),
-    /// The operation failed with a more specific cause.
-    #[error("{message}")]
-    Context { message: String, source: Box<Self> },
-    #[error("{0}")]
-    Io(#[from] std::io::Error),
-    #[error("{0}")]
-    Contract(#[from] forge_buffer::ContractError),
-    /// A source preparation worker ended without a result.
-    #[error("{0}")]
-    Receive(#[from] tokio::sync::oneshot::error::RecvError),
-    /// The requested text could not be represented as source.
-    #[error("{0}")]
-    InvalidSource(#[from] forge_syntax::source::SourceError),
-    #[error("{0}")]
-    Git(#[source] Box<forge_git::GitError>),
+  #[error("{0}")]
+  SavedDiff(#[from] forge_diff_view::saved_diff::SavedDiffViewError),
+  /// The operation rejected its input or current state.
+  #[error("{0}")]
+  Rejected(String),
+  /// The operation failed with a more specific cause.
+  #[error("{message}")]
+  Context { message: String, source: Box<Self> },
+  #[error("{0}")]
+  Io(#[from] std::io::Error),
+  #[error("{0}")]
+  Contract(#[from] forge_buffer::ContractError),
+  /// A source preparation worker ended without a result.
+  #[error("{0}")]
+  Receive(#[from] tokio::sync::oneshot::error::RecvError),
+  /// The requested text could not be represented as source.
+  #[error("{0}")]
+  InvalidSource(#[from] forge_syntax::source::SourceError),
+  #[error("{0}")]
+  Git(#[source] Box<forge_git::GitError>),
 }
 
 /// Use the boundary error unless the operation has a narrower failure contract.
 pub type Result<T, E = SourceViewError> = std::result::Result<T, E>;
 
 impl SourceViewError {
-    /// Attach diagnostic context without changing the recovery decision.
-    pub fn context(self, message: impl Into<String>) -> Self {
-        Self::Context {
-            message: message.into(),
-            source: Box::new(self),
-        }
+  /// Attach diagnostic context without changing the recovery decision.
+  pub fn context(self, message: impl Into<String>) -> Self {
+    Self::Context {
+      message: message.into(),
+      source: Box::new(self),
     }
+  }
 }
 
 impl From<forge_git::GitError> for SourceViewError {
-    fn from(source: forge_git::GitError) -> Self {
-        Self::Git(Box::new(source))
-    }
+  fn from(source: forge_git::GitError) -> Self {
+    Self::Git(Box::new(source))
+  }
 }
 
 /// Record the operation that failed or the required value that was absent.
 pub trait Context<T> {
-    /// Describe the failed operation.
-    fn context(self, message: impl Into<String>) -> Result<T>
-    where
-        Self: Sized,
-    {
-        self.with_context(|| message)
-    }
+  /// Describe the failed operation.
+  fn context(self, message: impl Into<String>) -> Result<T>
+  where
+    Self: Sized,
+  {
+    self.with_context(|| message)
+  }
 
-    /// Build the description only on failure.
-    fn with_context<M: Into<String>>(self, message: impl FnOnce() -> M) -> Result<T>;
+  /// Build the description only on failure.
+  fn with_context<M: Into<String>>(self, message: impl FnOnce() -> M) -> Result<T>;
 }
 
 impl<T, E: Into<SourceViewError>> Context<T> for Result<T, E> {
-    fn with_context<M: Into<String>>(self, message: impl FnOnce() -> M) -> Result<T> {
-        self.map_err(|error| error.into().context(message()))
-    }
+  fn with_context<M: Into<String>>(self, message: impl FnOnce() -> M) -> Result<T> {
+    self.map_err(|error| error.into().context(message()))
+  }
 }
 
 impl<T> Context<T> for Option<T> {
-    fn with_context<M: Into<String>>(self, message: impl FnOnce() -> M) -> Result<T> {
-        self.ok_or_else(|| SourceViewError::Rejected(message().into()))
-    }
+  fn with_context<M: Into<String>>(self, message: impl FnOnce() -> M) -> Result<T> {
+    self.ok_or_else(|| SourceViewError::Rejected(message().into()))
+  }
 }
 
 macro_rules! rejected {
@@ -91,6 +91,4 @@ macro_rules! ensure {
     };
 }
 
-pub(crate) use bail;
-pub(crate) use ensure;
-pub(crate) use rejected;
+pub(crate) use {bail, ensure, rejected};

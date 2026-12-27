@@ -1,5 +1,6 @@
 local M = {}
 local terminal = require("forge.render.terminal_image")
+local renderer = require("forge.rpc.diagram")
 ---@alias ForgePlanDiagramRedraw fun(window: integer)
 ---@type table<integer, fun(window: integer): ForgePlanDiagramRedraw?>
 local before_redraw = {}
@@ -19,11 +20,6 @@ vim.api.nvim_set_decoration_provider(vim.api.nvim_create_namespace("forge.plan_r
     end
   end,
 })
-
----@class ForgePlanDiagramGrid
----@field cell_width integer Cell width in pixels
----@field cell_height integer Cell height in pixels
----@field max_columns integer Available text columns
 
 ---@class ForgePlanDiagram
 ---@field id string Flow heading's source block id
@@ -253,18 +249,7 @@ function M.attach(buffer, notice)
       end
       queue_refresh()
     end
-    local executable = require("forge.builder").binary_path()
-    local command = { executable, "render-plan-flow" }
-    if target then
-      vim.list_extend(command, { "--cell-width", tostring(target.cell_width), "--cell-height", tostring(target.cell_height),
-        "--max-columns", tostring(target.max_columns) })
-    end
-    local ok, process = pcall(vim.system, command, {
-      stdin = diagram.source, stdout = true, stderr = true,
-    }, function(result)
-      vim.schedule(function() complete(result.code == 0 and result.stdout or nil, vim.trim(result.stderr or "")) end)
-    end)
-    if ok then active = process else complete(nil, tostring(process)) end
+    active = renderer.render(diagram.source, target, vim.schedule_wrap(complete))
   end
 
   local function measure()
@@ -389,7 +374,7 @@ function M.attach(buffer, notice)
     if closed then return end
     closed = true
     before_redraw[buffer] = nil
-    if active then pcall(active.kill, active, 15) end
+    if active then active() active = nil end
     for _, diagram in pairs(diagrams) do clear(diagram) end
     vim.api.nvim_del_augroup_by_id(group)
     if vim.api.nvim_buf_is_valid(buffer) then

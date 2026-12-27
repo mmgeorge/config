@@ -7,7 +7,7 @@ argument parsing and completion. Contributor documentation starts at
 
 ## Editor host
 
-Run `forge editor` to serve one editor over standard input and output. Running `forge` without a command does the same thing. Existing launchers can still use `forge nvim`.
+Neovim runs `forge` without arguments. The process serves one editor over standard input and output.
 
 When inspecting the installation with `harness_config`, read `locations.editor_source` in place of `locations.forge_lua`. This field is null when the client supplies no editor source path. Reporting a path does not grant access to it.
 
@@ -75,7 +75,7 @@ In those same buffers, `Space f` opens the `/fork-at` exchange picker,
 `Space m` opens the `/model` picker. Submit the aside question when it is ready.
 
 Run `/deactivate` from any Harness composer to clear it. Deleting the selected
-session, clearing Harness history, or exiting Neovim also clears the selection.
+session or exiting Neovim also clears the selection.
 The bottom bar leaves the indicator blank until a session is active.
 
 Run `/info` to open the shared picker with information about the current Harness
@@ -134,29 +134,31 @@ shows the tool outcome and structured file changes.
 exchange `history: rolled_back`. A task's opening, such as `Goal started: …`, has
 the role `harness` rather than `user`, because Harness wrote it.
 
-`:ForgePrune` removes unreachable history rows, plan files, and captured objects
-from the current history version. Deleting a session hides it immediately.
-Its files remain on disk until a prune can reclaim them. Prune requires an idle
-history version and reports when a running Forge host still holds it.
+`:ForgePrune` runs through the Forge host while the editor stays open. It removes
+older state versions only when it can acquire exclusive access to each version.
+This removes all sessions, plans, and checkpoints in the obsolete directories
+it reclaims. The command reports which versions it removed or skipped.
 
-`:ForgeHistoryClear` stops its Forge host and attempts to delete every version
-under `stdpath("data")/forge/harness/state/`. It removes unlocked versions completely:
-sessions, transcripts, plans, captured files, journals, and private provider runtimes. A live owner or locked database preserves that whole
-version; the command reports its path and reason while clearing unlocked siblings.
-It removes `state/` when empty. Settings, model preferences and pins, permissions,
-repository files, and unsent composer text survive. Reopen `:ForgeHarness` afterward
-to start a new session. Breaking state versions select a new directory automatically,
-so old editors do not prevent new hosts from starting. The one-time old-layout
-cleanup described below also belongs to this command.
+Deleting a session hides it immediately. A separate sweep reclaims unreachable
+history rows, plan files, and captured objects within the current version. This
+sweep requires exclusive access, so the command reports deferred work when an
+initialized Harness runtime or another process still holds the version. To
+reclaim that data, release those owners, then run `:ForgePrune` from an editor
+before opening Harness.
 
 Forge opens `state/v119/` with history schema 124. Earlier builds use their
 own state directories.
 
-Sessions, transcripts, plans and checkpoints from earlier state directories
-remain in those directories. This host cannot
-list, preview, resume or fork them. Older hosts can finish their work there.
-`:ForgeHistoryClear` skips versions with active owners. Preferences and
-permissions remain outside the versioned history directory.
+Sessions, transcripts, plans and checkpoints stay in their original state
+directories until pruning removes those directories. Each version of Forge
+opens its own history, so older hosts can finish their work there. Preferences
+and permissions live outside the versioned history directory.
+
+If Forge reports an incompatible database, use a build that supports that
+history when available. To start fresh, close every editor or Forge process
+that uses the affected version. Move the affected `vN` directory out of
+`stdpath("data")/forge/harness/state/` and keep it as a backup. On restart,
+Forge creates a fresh directory for its version.
 
 You can type while a session opens. Once the composer connects to the host,
 you can submit a prompt while the provider is still starting. If startup
@@ -177,8 +179,6 @@ If Antigravity ends a prompt immediately after a denied tool call, Forge sends t
 If Antigravity uses a tool after its turn has ended, Forge does not approve or record the call. A notice names the tool, and you can send the next prompt as usual.
 
 Antigravity reports configured MCP servers through its CLI. It does not report live readiness or a skill list.
-
-The first startup of a recognized retired layout asks you to run `:ForgeHistoryClear`. The command clears retired history after its owners release it. It also clears remembered model and provider choices with the versioned state directory. TOML configuration and permission rules survive a history clear. Forge leaves the retired `settings.db` on disk and starts with TOML settings and built-in defaults. Reapply old preferences in `:ForgeConfig`.
 
 Use `harness_session_exchange_list` to follow the conversation or
 `harness_session_search` to find an exchange by prompt text. Then open its messages

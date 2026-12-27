@@ -5,10 +5,11 @@ pub use load::{input_exchange, list, load};
 pub mod read;
 pub mod report;
 pub mod resource_reads;
-use crate::ensure;
-use crate::{Context, Result};
-use rusqlite::{Connection, OptionalExtension, params};
-use serde::{Deserialize, Serialize};
+use {
+  crate::{Context, Result, ensure},
+  rusqlite::{Connection, OptionalExtension, params},
+  serde::{Deserialize, Serialize},
+};
 
 pub mod file_changes;
 pub mod lifecycle;
@@ -17,245 +18,236 @@ pub mod start;
 pub mod stop;
 pub(crate) mod wait;
 
-use super::{
+use {
+  super::{
     identity::row_id,
     state_code::{OpeningKind, StateCode},
+  },
+  forge_exchange::{ExchangeState, HistoryDisposition},
+  forge_provider_api::approval::ApprovalMode,
 };
-use forge_exchange::{ExchangeState, HistoryDisposition};
-use forge_provider_api::approval::ApprovalMode;
 
 /// Address an exchange owned by this exact session.
 ///
 /// Lifecycle writes require an active transaction or savepoint. Roll back the
-/// enclosing operation on error so an incomplete lifecycle change cannot commit.
+/// enclosing operation on error so an incomplete lifecycle change cannot
+/// commit.
 #[derive(Clone, Copy, Debug)]
 pub struct ExchangeKey<'exchange> {
-    pub session_id: &'exchange str,
-    pub exchange_id: &'exchange str,
+  pub session_id: &'exchange str,
+  pub exchange_id: &'exchange str,
 }
 
 /// Facts fixed at exchange admission, independent of later execution state.
 #[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Opening {
-    pub ordinal: u64,
-    pub state: ExchangeState,
-    pub prompt_id: Option<String>,
-    pub approval_mode: Option<ApprovalMode>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub access_label: Option<String>,
-    pub input: OpeningInput,
+  pub ordinal: u64,
+  pub state: ExchangeState,
+  pub prompt_id: Option<String>,
+  pub approval_mode: Option<ApprovalMode>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub access_label: Option<String>,
+  pub input: OpeningInput,
 }
 
 /// Retain the cause of admission while the opening stream holds authored text.
 #[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum OpeningInput {
-    UserText,
-    Generated {
-        content: forge_exchange::input::UserInputContent,
-    },
-    TaskStarted {
-        start: forge_exchange::TaskStart,
-    },
-    #[serde(rename = "task_continuation")]
-    TaskFollowUp {
-        reason: String,
-    },
+  UserText,
+  Generated {
+    content: forge_exchange::input::UserInputContent,
+  },
+  TaskStarted {
+    start: forge_exchange::TaskStart,
+  },
+  #[serde(rename = "task_continuation")]
+  TaskFollowUp {
+    reason: String,
+  },
 }
 
 /// Read the immutable opening facts owned by an addressed exchange.
 pub struct RetainedOpening {
-    /// Session that owns the saved exchange.
-    pub session_id: String,
-    /// Current persisted execution state of the owning row.
-    pub(crate) state: ExchangeState,
-    /// Time at which the opening was admitted.
-    pub(crate) created_at_ms: i64,
-    /// Logical input used for admission, when it has an identity.
-    pub(crate) input_id: Option<String>,
-    /// Approval policy captured for the opening.
-    pub(crate) approval_mode: Option<ApprovalMode>,
-    /// Access label shown with the opening.
-    pub(crate) access_label: Option<String>,
-    /// Text within the saved opening range.
-    pub prompt: String,
-    /// User or workflow meaning of the opening.
-    pub(crate) input: OpeningInput,
+  /// Session that owns the saved exchange.
+  pub session_id: String,
+  /// Current persisted execution state of the owning row.
+  pub(crate) state: ExchangeState,
+  /// Time at which the opening was admitted.
+  pub(crate) created_at_ms: i64,
+  /// Logical input used for admission, when it has an identity.
+  pub(crate) input_id: Option<String>,
+  /// Approval policy captured for the opening.
+  pub(crate) approval_mode: Option<ApprovalMode>,
+  /// Access label shown with the opening.
+  pub(crate) access_label: Option<String>,
+  /// Text within the saved opening range.
+  pub prompt: String,
+  /// User or workflow meaning of the opening.
+  pub(crate) input: OpeningInput,
 }
 
-/// Load the opening and its bounded saved text without reading lifecycle history.
+/// Load the opening and its bounded saved text without reading lifecycle
+/// history.
 pub fn read_opening(connection: &Connection, id: &str) -> Result<Option<RetainedOpening>> {
-    let row = connection
-        .query_row(
-            "SELECT session_id, state, opened_at_ms, opening_input_id, opening_approval_mode,
+  let row = connection
+    .query_row(
+      "SELECT session_id, state, opened_at_ms, opening_input_id, opening_approval_mode,
                 opening_access_label, opening_stream_id, opening_text_end_byte, opening_kind,
                 opening_generated_input_json, opening_task_json, opening_task_title
          FROM exchange WHERE id = ?1",
-            [row_id(id)?],
-            |row| {
-                Ok((
-                    row.get(0)?,
-                    read_state(row, 1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get::<_, Option<String>>(4)?,
-                    row.get(5)?,
-                    row.get::<_, Option<String>>(6)?,
-                    row.get::<_, Option<usize>>(7)?,
-                    row.get::<_, StateCode<OpeningKind>>(8)?.0,
-                    row.get::<_, Option<String>>(9)?,
-                    row.get::<_, Option<String>>(10)?,
-                    row.get::<_, Option<String>>(11)?,
-                ))
-            },
-        )
-        .optional()?;
-    let Some((
-        session_id,
-        state,
-        created_at_ms,
-        input_id,
-        approval,
-        access_label,
-        stream,
-        end,
-        kind,
-        generated,
-        task,
-        title,
-    )) = row
-    else {
-        return Ok(None);
-    };
-    let prompt = match (stream, end) {
-        (Some(stream), Some(end)) if end > 0 => {
-            let bytes = super::content::read_bytes(connection, &stream, 0, end)?.content;
-            ensure!(bytes.len() == end, "exchange opening text is incomplete");
-            String::from_utf8(bytes)?
-        }
-        (None, None) | (Some(_), Some(0)) => String::new(),
-        _ => crate::bail!("exchange opening has incomplete text bounds"),
-    };
-    let input = match kind {
-        OpeningKind::User => match generated {
-            Some(generated) => OpeningInput::Generated {
-                content: serde_json::from_str(&generated)?,
-            },
-            None => OpeningInput::UserText,
-        },
-        OpeningKind::TaskStarted => OpeningInput::TaskStarted {
-            start: serde_json::from_str(task.as_deref().context("exchange opening has no task")?)?,
-        },
-        OpeningKind::TaskFollowUp => OpeningInput::TaskFollowUp {
-            reason: title.context("exchange opening has no continuation reason")?,
-        },
-    };
-    Ok(Some(RetainedOpening {
-        session_id,
-        state,
-        created_at_ms,
-        input_id,
-        access_label,
-        prompt,
-        input,
-        approval_mode: approval.as_deref().map(serde_json::from_str).transpose()?,
-    }))
+      [row_id(id)?],
+      |row| {
+        Ok((
+          row.get(0)?,
+          read_state(row, 1)?,
+          row.get(2)?,
+          row.get(3)?,
+          row.get::<_, Option<String>>(4)?,
+          row.get(5)?,
+          row.get::<_, Option<String>>(6)?,
+          row.get::<_, Option<usize>>(7)?,
+          row.get::<_, StateCode<OpeningKind>>(8)?.0,
+          row.get::<_, Option<String>>(9)?,
+          row.get::<_, Option<String>>(10)?,
+          row.get::<_, Option<String>>(11)?,
+        ))
+      },
+    )
+    .optional()?;
+  let Some((
+    session_id,
+    state,
+    created_at_ms,
+    input_id,
+    approval,
+    access_label,
+    stream,
+    end,
+    kind,
+    generated,
+    task,
+    title,
+  )) = row
+  else {
+    return Ok(None);
+  };
+  let prompt = match (stream, end) {
+    (Some(stream), Some(end)) if end > 0 => {
+      let bytes = super::content::read_bytes(connection, &stream, 0, end)?.content;
+      ensure!(bytes.len() == end, "exchange opening text is incomplete");
+      String::from_utf8(bytes)?
+    },
+    (None, None) | (Some(_), Some(0)) => String::new(),
+    _ => crate::bail!("exchange opening has incomplete text bounds"),
+  };
+  let input = match kind {
+    OpeningKind::User => match generated {
+      Some(generated) => OpeningInput::Generated {
+        content: serde_json::from_str(&generated)?,
+      },
+      None => OpeningInput::UserText,
+    },
+    OpeningKind::TaskStarted => OpeningInput::TaskStarted {
+      start: serde_json::from_str(task.as_deref().context("exchange opening has no task")?)?,
+    },
+    OpeningKind::TaskFollowUp => OpeningInput::TaskFollowUp {
+      reason: title.context("exchange opening has no continuation reason")?,
+    },
+  };
+  Ok(Some(RetainedOpening {
+    session_id,
+    state,
+    created_at_ms,
+    input_id,
+    access_label,
+    prompt,
+    input,
+    approval_mode: approval.as_deref().map(serde_json::from_str).transpose()?,
+  }))
 }
 
 impl ExchangeKey<'_> {
-    /// Read the state of the exact local exchange in the supplied snapshot.
-    pub fn state(self, connection: &Connection) -> Result<ExchangeState> {
-        connection
-            .query_row(
-                "SELECT state FROM exchange WHERE session_id = ?1 AND id = ?2",
-                params![self.session_id, self.exchange_id],
-                |row| read_state(row, 0),
-            )
-            .with_context(|| {
-                format!(
-                    "read exchange {} owned by {}",
-                    self.exchange_id, self.session_id
-                )
-            })
-    }
+  /// Read the state of the exact local exchange in the supplied snapshot.
+  pub fn state(self, connection: &Connection) -> Result<ExchangeState> {
+    connection
+      .query_row(
+        "SELECT state FROM exchange WHERE session_id = ?1 AND id = ?2",
+        params![self.session_id, self.exchange_id],
+        |row| read_state(row, 0),
+      )
+      .with_context(|| format!("read exchange {} owned by {}", self.exchange_id, self.session_id))
+  }
 
-    /// Retire a terminal exchange without changing its outcome.
-    pub fn record_rollback(
-        self,
-        connection: &Connection,
-        disposition: HistoryDisposition,
-        rolled_back_at_ms: i64,
-    ) -> Result<()> {
-        require_transaction(connection)?;
-        ensure!(
-            disposition != HistoryDisposition::Current,
-            "rollback must retire history"
-        );
-        let changed = connection.execute(
-            "UPDATE exchange
+  /// Retire a terminal exchange without changing its outcome.
+  pub fn record_rollback(
+    self,
+    connection: &Connection,
+    disposition: HistoryDisposition,
+    rolled_back_at_ms: i64,
+  ) -> Result<()> {
+    require_transaction(connection)?;
+    ensure!(disposition != HistoryDisposition::Current, "rollback must retire history");
+    let changed = connection.execute(
+      "UPDATE exchange
              SET history_disposition = ?3,
                  rolled_back_at_ms = COALESCE(rolled_back_at_ms, ?4)
              WHERE session_id = ?1 AND id = ?2 AND closed_at_ms IS NOT NULL
                AND state IN (3, 4, 5, 6, 7) AND history_disposition IN (0, ?3)",
-            params![
-                self.session_id,
-                row_id(self.exchange_id)?,
-                StateCode(disposition),
-                rolled_back_at_ms
-            ],
-        )?;
-        ensure!(
-            changed == 1,
-            "rollback requires a terminal exchange with matching disposition"
-        );
-        Ok(())
-    }
+      params![
+        self.session_id,
+        row_id(self.exchange_id)?,
+        StateCode(disposition),
+        rolled_back_at_ms
+      ],
+    )?;
+    ensure!(changed == 1, "rollback requires a terminal exchange with matching disposition");
+    Ok(())
+  }
 }
 
 pub fn require_transaction(connection: &Connection) -> Result<()> {
-    ensure!(
-        !connection.is_autocommit(),
-        "exchange write requires a transaction"
-    );
-    Ok(())
+  ensure!(!connection.is_autocommit(), "exchange write requires a transaction");
+  Ok(())
 }
 
 /// Decode the stable integer exchange state.
 pub(crate) fn read_state(
-    row: &rusqlite::Row<'_>,
-    column: usize,
+  row: &rusqlite::Row<'_>,
+  column: usize,
 ) -> rusqlite::Result<ExchangeState> {
-    Ok(row.get::<_, StateCode<ExchangeState>>(column)?.0)
+  Ok(row.get::<_, StateCode<ExchangeState>>(column)?.0)
 }
 
 /// Confirm that a root approval points at an exchange in its current timeline.
 pub fn is_root_exchange(
-    connection: &Connection,
-    session_id: &str,
-    exchange_id: &str,
+  connection: &Connection,
+  session_id: &str,
+  exchange_id: &str,
 ) -> Result<bool> {
-    Ok(connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM exchange WHERE id = ?1 AND session_id = ?2
+  Ok(connection.query_row(
+    "SELECT EXISTS(SELECT 1 FROM exchange WHERE id = ?1 AND session_id = ?2
                     AND retracted_at_ms IS NULL)",
-        params![exchange_id, session_id],
-        |row| row.get(0),
-    )?)
+    params![exchange_id, session_id],
+    |row| row.get(0),
+  )?)
 }
 
-/// Check the committed lifecycle without reading or hydrating the full exchange.
+/// Check the committed lifecycle without reading or hydrating the full
+/// exchange.
 pub fn active(connection: &Connection, session_id: &str, id: &str) -> Result<bool> {
-    let active: bool = connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM exchange WHERE session_id = ?1 AND id = ?2
+  let active: bool = connection.query_row(
+    "SELECT EXISTS(SELECT 1 FROM exchange WHERE session_id = ?1 AND id = ?2
                     AND state IN (?3, ?4, ?5) AND history_disposition = 0
                     AND retracted_at_ms IS NULL)",
-        rusqlite::params![
-            session_id,
-            row_id(id)?,
-            StateCode(ExchangeState::Queued),
-            StateCode(ExchangeState::Running),
-            StateCode(ExchangeState::Finalizing)
-        ],
-        |row| row.get(0),
-    )?;
-    Ok(active)
+    rusqlite::params![
+      session_id,
+      row_id(id)?,
+      StateCode(ExchangeState::Queued),
+      StateCode(ExchangeState::Running),
+      StateCode(ExchangeState::Finalizing)
+    ],
+    |row| row.get(0),
+  )?;
+  Ok(active)
 }

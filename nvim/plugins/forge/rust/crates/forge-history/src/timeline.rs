@@ -1,8 +1,8 @@
 //! Read display rows and pinned text ranges in the caller's history snapshot.
-use crate::Result;
-use crate::ensure;
-use crate::{activity::DisplayOrder, content, fork_lineage};
-use rusqlite::{Connection, OptionalExtension, params};
+use {
+  crate::{Result, activity::DisplayOrder, content, ensure, fork_lineage},
+  rusqlite::{Connection, OptionalExtension, params},
+};
 
 pub mod body;
 pub mod children;
@@ -12,55 +12,53 @@ mod plan_edits;
 
 /// Pin a body to the byte extent visible to the requesting transcript.
 pub struct Body<'entry> {
-    pub stream_id: &'entry str,
-    pub byte_end: Option<usize>,
+  pub stream_id: &'entry str,
+  pub byte_end: Option<usize>,
 }
 
 impl Body<'_> {
-    /// Read up to `limit` bytes inside the event's visible body extent.
-    ///
-    /// The caller owns the read snapshot. Invalid offsets and zero limits fail.
-    /// Byte boundaries can split UTF-8 sequences.
-    pub fn read(
-        &self,
-        connection: &Connection,
-        offset: usize,
-        limit: usize,
-    ) -> Result<content::ContentPage<Vec<u8>>> {
-        ensure!(limit > 0, "body page limit must be greater than zero");
-        let Some(byte_end) = self.byte_end else {
-            return content::read_bytes(connection, self.stream_id, offset, limit);
-        };
-        ensure!(offset <= byte_end, "body offset exceeds its visible extent");
-        let count = limit.min(byte_end - offset);
-        if count == 0 {
-            return Ok(content::ContentPage {
-                content: Vec::new(),
-                total: byte_end,
-                next_offset: None,
-            });
-        }
-        let mut page = content::read_bytes(connection, self.stream_id, offset, count)?;
-        ensure!(
-            page.total >= byte_end,
-            "body extent exceeds its committed stream"
-        );
-        page.total = byte_end;
-        page.next_offset = (offset + count < byte_end).then_some(offset + count);
-        Ok(page)
+  /// Read up to `limit` bytes inside the event's visible body extent.
+  ///
+  /// The caller owns the read snapshot. Invalid offsets and zero limits fail.
+  /// Byte boundaries can split UTF-8 sequences.
+  pub fn read(
+    &self,
+    connection: &Connection,
+    offset: usize,
+    limit: usize,
+  ) -> Result<content::ContentPage<Vec<u8>>> {
+    ensure!(limit > 0, "body page limit must be greater than zero");
+    let Some(byte_end) = self.byte_end
+    else {
+      return content::read_bytes(connection, self.stream_id, offset, limit);
+    };
+    ensure!(offset <= byte_end, "body offset exceeds its visible extent");
+    let count = limit.min(byte_end - offset);
+    if count == 0 {
+      return Ok(content::ContentPage {
+        content: Vec::new(),
+        total: byte_end,
+        next_offset: None,
+      });
     }
+    let mut page = content::read_bytes(connection, self.stream_id, offset, count)?;
+    ensure!(page.total >= byte_end, "body extent exceeds its committed stream");
+    page.total = byte_end;
+    page.next_offset = (offset + count < byte_end).then_some(offset + count);
+    Ok(page)
+  }
 }
 
 /// Get the saved tool identity for its exact owner and provider item.
 pub fn indexed_tool_opening(
-    connection: &Connection,
-    session_id: &str,
-    address: &forge_exchange::turn::ToolAddress,
+  connection: &Connection,
+  session_id: &str,
+  address: &forge_exchange::turn::ToolAddress,
 ) -> Result<Option<i64>> {
-    let scope = &address.turn.scope;
-    let exchange_id = scope.exchange_id.as_str().parse::<i64>()?;
-    let turn_id = scope.turn_id.as_str().parse::<i64>()?;
-    Ok(connection.query_row(
+  let scope = &address.turn.scope;
+  let exchange_id = scope.exchange_id.as_str().parse::<i64>()?;
+  let turn_id = scope.turn_id.as_str().parse::<i64>()?;
+  Ok(connection.query_row(
             "SELECT tool.id FROM tool_call AS tool JOIN exchange AS owner ON owner.id = tool.exchange_id
              WHERE owner.session_id = ?1 AND tool.exchange_id = ?2 AND tool.turn_id = ?3 AND tool.item_id = ?4",
             params![session_id, exchange_id, turn_id, address.item_id.as_str()],
@@ -68,28 +66,31 @@ pub fn indexed_tool_opening(
         ).optional()?)
 }
 
-/// Read the workspace and provider needed to resolve a saved preview's display settings.
+/// Read the workspace and provider needed to resolve a saved preview's display
+/// settings.
 pub fn indexed_preview_scope(
-    connection: &Connection,
-    session_id: &str,
+  connection: &Connection,
+  session_id: &str,
 ) -> Result<Option<(String, String)>> {
-    Ok(connection
-        .query_row(
-            "SELECT workspace_path, provider FROM session WHERE id = ?1 AND deleted = 0",
-            [session_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?)
+  Ok(
+    connection
+      .query_row(
+        "SELECT workspace_path, provider FROM session WHERE id = ?1 AND deleted = 0",
+        [session_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+      )
+      .optional()?,
+  )
 }
 
 /// Check whether a saved exchange needs a separator before its opening.
 pub(crate) fn has_preceding_entry(
-    connection: &Connection,
-    session_id: &str,
-    inherited_ids: &[i64],
-    opening: DisplayOrder,
+  connection: &Connection,
+  session_id: &str,
+  inherited_ids: &[i64],
+  opening: DisplayOrder,
 ) -> Result<bool> {
-    Ok(connection.query_row(
+  Ok(connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM exchange
                        WHERE session_id = ?1 AND (opened_at_ms, id) < (?2, ?3)
                          AND history_disposition = 0 AND retracted_at_ms IS NULL)
@@ -113,49 +114,52 @@ pub(crate) fn has_preceding_entry(
     )?)
 }
 
-/// Only exchange-owned, inherited rows may be opened through their source session.
+/// Only exchange-owned, inherited rows may be opened through their source
+/// session.
 pub(crate) enum InheritedRow {
-    Notice,
-    Compaction,
+  Notice,
+  Compaction,
 }
 
 pub(crate) fn inherited_row_exchange(
-    connection: &Connection,
-    session_id: &str,
-    kind: InheritedRow,
-    row_id: i64,
+  connection: &Connection,
+  session_id: &str,
+  kind: InheritedRow,
+  row_id: i64,
 ) -> Result<Option<i64>> {
-    let owner_query = match kind {
-        InheritedRow::Notice => "SELECT exchange_id FROM notice WHERE id = ?1",
-        InheritedRow::Compaction => "SELECT exchange_id FROM compaction WHERE id = ?1",
-    };
-    let stored_id = connection
-        .prepare_cached(owner_query)?
-        .query_row([row_id], |row| row.get::<_, Option<i64>>(0))
-        .optional()?
-        .flatten();
-    let Some(exchange_id) = stored_id else {
-        return Ok(None);
-    };
-    let inherited_ids = fork_lineage::inherited_exchange_ids(connection, session_id)?;
-    Ok(inherited_ids.contains(&exchange_id).then_some(exchange_id))
+  let owner_query = match kind {
+    InheritedRow::Notice => "SELECT exchange_id FROM notice WHERE id = ?1",
+    InheritedRow::Compaction => "SELECT exchange_id FROM compaction WHERE id = ?1",
+  };
+  let stored_id = connection
+    .prepare_cached(owner_query)?
+    .query_row([row_id], |row| row.get::<_, Option<i64>>(0))
+    .optional()?
+    .flatten();
+  let Some(exchange_id) = stored_id
+  else {
+    return Ok(None);
+  };
+  let inherited_ids = fork_lineage::inherited_exchange_ids(connection, session_id)?;
+  Ok(inherited_ids.contains(&exchange_id).then_some(exchange_id))
 }
 
-/// Distinguish an invisible exchange from a visible opening without a question set.
+/// Distinguish an invisible exchange from a visible opening without a question
+/// set.
 pub(crate) fn opening_question(
-    connection: &Connection,
-    viewing_session: &str,
-    exchange_id: i64,
+  connection: &Connection,
+  viewing_session: &str,
+  exchange_id: i64,
 ) -> Result<Option<Option<String>>> {
-    let local = connection
-        .query_row(
-            "SELECT owner.opening_question_set_id FROM exchange AS owner
+  let local = connection
+    .query_row(
+      "SELECT owner.opening_question_set_id FROM exchange AS owner
          WHERE owner.id = ?1 AND owner.session_id = ?2
            AND owner.history_disposition = 0 AND owner.retracted_at_ms IS NULL",
-            params![exchange_id, viewing_session],
-            |row| row.get::<_, Option<String>>(0),
-        )
-        .optional()?;
+      params![exchange_id, viewing_session],
+      |row| row.get::<_, Option<String>>(0),
+    )
+    .optional()?;
 
-    Ok(local)
+  Ok(local)
 }

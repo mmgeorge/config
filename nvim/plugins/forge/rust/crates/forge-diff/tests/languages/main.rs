@@ -1,6 +1,8 @@
 //! One filterable round trip per language, with optional focused assertions.
-use forge_diff::test_support::{assert_inverse, fixture_languages, fixtures, standalone};
-use forge_syntax::syntax::{LanguageCapability, SyntaxLanguage};
+use {
+  forge_diff::test_support::{assert_inverse, fixture_languages, fixtures, standalone},
+  forge_syntax::syntax::{LanguageCapability, SyntaxLanguage},
+};
 
 macro_rules! languages {
     ($($name:ident => $parser:expr $(, $tests:literal)?;)*) => {
@@ -63,17 +65,17 @@ languages! {
 }
 
 async fn round_trip(language: &str, expected: Option<SyntaxLanguage>) {
-    if let Some(parser) = expected {
-        assert!(
-            parser.supports(LanguageCapability::Units),
-            "{language} needs structural queries"
-        );
-    }
-    let (engine, _) = standalone(Default::default(), 2);
-    for (name, input) in fixtures(language) {
-        eprintln!("comparing {language}/{name}");
-        assert_eq!(input.language, expected, "{language}/{name}");
-        let diff = input.compare(&engine).await;
-        assert_inverse(&diff, &input.before, &input.after);
-    }
+  if let Some(parser) = expected {
+    assert!(
+      parser.supports(LanguageCapability::Units),
+      "{language} needs structural queries"
+    );
+  }
+  let (engine, _) = standalone(Default::default(), 2);
+  for (name, input) in fixtures(language) {
+    eprintln!("comparing {language}/{name}");
+    assert_eq!(input.language, expected, "{language}/{name}");
+    let diff = input.compare(&engine).await;
+    assert_inverse(&diff, &input.before, &input.after);
+  }
 }

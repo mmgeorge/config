@@ -1,32 +1,39 @@
-//! Preserve permission requests and their decisions alongside provider observations.
-use forge_permissions::directory::DirectoryGrant;
-use forge_protocol::timeout::InputDeadline;
-use forge_provider_api::permissions::PermissionTarget;
-use forge_provider_api::{ItemId, ProviderOperationError, SanitizedMessage, ThreadId, TurnId};
-use forge_shell::shell::{CommandHighlight, CommandShell};
-use serde::{Deserialize, Serialize};
-use std::ops::Range;
+//! Preserve permission requests and their decisions alongside provider
+//! observations.
+use {
+  forge_permissions::directory::DirectoryGrant,
+  forge_protocol::timeout::InputDeadline,
+  forge_provider_api::{
+    ItemId, ProviderOperationError, SanitizedMessage, ThreadId, TurnId,
+    permissions::PermissionTarget,
+  },
+  forge_shell::shell::{CommandHighlight, CommandShell},
+  serde::{Deserialize, Serialize},
+  std::ops::Range,
+};
 
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
-/// Preserves command context and source coordinates for formatting and scoped approval markers.
+/// Preserves command context and source coordinates for formatting and scoped
+/// approval markers.
 pub struct ApprovalCommand {
-    /// Retains the complete script payload with shell launchers removed for presentation.
-    pub source: String,
-    /// Selects the language of the retained source.
-    pub shell: CommandShell,
-    /// Locates only executable occurrences covered by this item's choices.
-    pub focus_range_list: Vec<Range<usize>>,
-    /// Colors the original source independently of its approval markers.
-    pub highlight_list: Vec<CommandHighlight>,
+  /// Retains the complete script payload with shell launchers removed for
+  /// presentation.
+  pub source: String,
+  /// Selects the language of the retained source.
+  pub shell: CommandShell,
+  /// Locates only executable occurrences covered by this item's choices.
+  pub focus_range_list: Vec<Range<usize>>,
+  /// Colors the original source independently of its approval markers.
+  pub highlight_list: Vec<CommandHighlight>,
 }
 
 /// Distinguish session-controlled actions from provider-managed actions.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalSource {
-    Managed,
-    #[serde(rename = "native_observed")]
-    Provider,
+  Managed,
+  #[serde(rename = "native_observed")]
+  Provider,
 }
 
 /// Identify one host approval request independently of its native RPC.
@@ -34,336 +41,336 @@ pub enum ApprovalSource {
 #[serde(try_from = "String", into = "String")]
 pub struct ApprovalRequestId(String);
 impl ApprovalRequestId {
-    /// Create a nonempty request identity.
-    pub fn new(
-        value: impl Into<String>,
-    ) -> Result<Self, forge_provider_api::identity::IdentityError> {
-        let value = value.into();
-        if value.trim().is_empty() {
-            return Err(forge_provider_api::identity::IdentityError);
-        }
-        Ok(Self(value))
+  /// Create a nonempty request identity.
+  pub fn new(
+    value: impl Into<String>,
+  ) -> Result<Self, forge_provider_api::identity::IdentityError> {
+    let value = value.into();
+    if value.trim().is_empty() {
+      return Err(forge_provider_api::identity::IdentityError);
     }
-    /// Get the opaque request identity.
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
+    Ok(Self(value))
+  }
+
+  /// Get the opaque request identity.
+  pub fn as_str(&self) -> &str {
+    &self.0
+  }
 }
 impl TryFrom<String> for ApprovalRequestId {
-    type Error = forge_provider_api::identity::IdentityError;
-    /// Validate a serialized identity.
-    fn try_from(value: String) -> Result<Self, Self::Error> {
-        Self::new(value)
-    }
+  type Error = forge_provider_api::identity::IdentityError;
+
+  /// Validate a serialized identity.
+  fn try_from(value: String) -> Result<Self, Self::Error> {
+    Self::new(value)
+  }
 }
 impl From<ApprovalRequestId> for String {
-    /// Encode the opaque identity.
-    fn from(value: ApprovalRequestId) -> Self {
-        value.0
-    }
+  /// Encode the opaque identity.
+  fn from(value: ApprovalRequestId) -> Self {
+    value.0
+  }
 }
 
 macro_rules! approval_identity {
-    ($name:ident, $description:literal) => {
-        #[doc = $description]
-        #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
-        #[serde(try_from = "String", into = "String")]
-        pub struct $name(String);
-        impl $name {
-            /// Create a checked opaque identity.
-            pub fn new(
-                value: impl Into<String>,
-            ) -> Result<Self, forge_provider_api::IdentityError> {
-                let value = value.into();
-                if value.trim().is_empty() {
-                    return Err(forge_provider_api::IdentityError);
-                }
-                Ok(Self(value))
-            }
-            /// Get the original opaque identity.
-            pub fn as_str(&self) -> &str {
-                &self.0
-            }
+  ($name:ident, $description:literal) => {
+    #[doc = $description]
+    #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+    #[serde(try_from = "String", into = "String")]
+    pub struct $name(String);
+    impl $name {
+      /// Create a checked opaque identity.
+      pub fn new(value: impl Into<String>) -> Result<Self, forge_provider_api::IdentityError> {
+        let value = value.into();
+        if value.trim().is_empty() {
+          return Err(forge_provider_api::IdentityError);
         }
-        impl TryFrom<String> for $name {
-            type Error = forge_provider_api::IdentityError;
-            /// Validate a deserialized identity.
-            fn try_from(value: String) -> Result<Self, Self::Error> {
-                Self::new(value)
-            }
-        }
-        impl From<$name> for String {
-            /// Encode the opaque identity at a transport boundary.
-            fn from(value: $name) -> Self {
-                value.0
-            }
-        }
-    };
+        Ok(Self(value))
+      }
+
+      /// Get the original opaque identity.
+      pub fn as_str(&self) -> &str {
+        &self.0
+      }
+    }
+    impl TryFrom<String> for $name {
+      type Error = forge_provider_api::IdentityError;
+
+      /// Validate a deserialized identity.
+      fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::new(value)
+      }
+    }
+    impl From<$name> for String {
+      /// Encode the opaque identity at a transport boundary.
+      fn from(value: $name) -> Self {
+        value.0
+      }
+    }
+  };
 }
-approval_identity!(
-    ApprovalTargetId,
-    "Identify one independently resolved approval target."
-);
-approval_identity!(
-    ApprovalChoiceId,
-    "Identify one concrete offered permission choice."
-);
+approval_identity!(ApprovalTargetId, "Identify one independently resolved approval target.");
+approval_identity!(ApprovalChoiceId, "Identify one concrete offered permission choice.");
 
 /// Identify the item, turn or thread affected by a permission request.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum ApprovalScope {
-    /// Authorize one identified item.
-    Item {
-        thread_id: ThreadId,
-        turn_id: TurnId,
-        item_id: ItemId,
-    },
-    /// Authorize a turn without a native item identity.
-    Turn {
-        thread_id: ThreadId,
-        turn_id: TurnId,
-    },
-    /// Authorize an action for the entire thread.
-    Thread { thread_id: ThreadId },
+  /// Authorize one identified item.
+  Item {
+    thread_id: ThreadId,
+    turn_id: TurnId,
+    item_id: ItemId,
+  },
+  /// Authorize a turn without a native item identity.
+  Turn {
+    thread_id: ThreadId,
+    turn_id: TurnId,
+  },
+  /// Authorize an action for the entire thread.
+  Thread { thread_id: ThreadId },
 }
 /// Preserve a target decision separately from its policy source.
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 pub enum PermissionDecision {
-    /// Permit the displayed authority scope.
-    Allow { scope: PermissionRuleScope },
-    /// Reject the displayed authority scope.
-    Deny {
-        scope: PermissionRuleScope,
-        reason: SanitizedMessage,
-    },
-    /// Reject because the deadline expired.
-    TimedOut,
+  /// Permit the displayed authority scope.
+  Allow { scope: PermissionRuleScope },
+  /// Reject the displayed authority scope.
+  Deny {
+    scope: PermissionRuleScope,
+    reason: SanitizedMessage,
+  },
+  /// Reject because the deadline expired.
+  TimedOut,
 }
 /// Describe the persistence authority explicitly offered to the user.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
 pub enum PermissionRuleScope {
-    Once,
-    ExactRule,
-    BroadRule,
+  Once,
+  ExactRule,
+  BroadRule,
 }
 /// Select an existing permission rule namespace.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
 pub enum ApprovalRuleCategory {
-    Command,
-    Read,
-    Write,
-    Network,
-    Mcp,
-    Tool,
+  Command,
+  Read,
+  Write,
+  Network,
+  Mcp,
+  Tool,
 }
 impl ApprovalRuleCategory {
-    /// Get the category name used in the permission document.
-    pub fn saved_category(self) -> &'static str {
-        use forge_permissions::document::*;
-        match self {
-            Self::Command => CATEGORY_BASH,
-            Self::Read => CATEGORY_READ,
-            Self::Write => CATEGORY_EDIT,
-            Self::Network => CATEGORY_WEBFETCH,
-            Self::Mcp => CATEGORY_MCP,
-            Self::Tool => CATEGORY_TOOL,
-        }
+  /// Get the category name used in the permission document.
+  pub fn saved_category(self) -> &'static str {
+    use forge_permissions::document::*;
+    match self {
+      Self::Command => CATEGORY_BASH,
+      Self::Read => CATEGORY_READ,
+      Self::Write => CATEGORY_EDIT,
+      Self::Network => CATEGORY_WEBFETCH,
+      Self::Mcp => CATEGORY_MCP,
+      Self::Tool => CATEGORY_TOOL,
     }
+  }
 }
 /// Identify the authority responsible for a committed decision.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, Eq, PartialEq)]
 pub enum ApprovalDecisionSource {
-    User,
-    SavedPolicy,
-    ApprovalMode,
-    Timeout,
+  User,
+  SavedPolicy,
+  ApprovalMode,
+  Timeout,
 }
 /// Explain why no permission decision committed.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum ApprovalCancellationReason {
-    UserCancelled,
-    TurnInterrupted,
-    RequesterGone,
-    PersistenceFailed(ProviderOperationError),
+  UserCancelled,
+  TurnInterrupted,
+  RequesterGone,
+  PersistenceFailed(ProviderOperationError),
 }
 /// Record a concrete validated saved rule.
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 pub struct ApprovalRulePattern {
-    pub category: ApprovalRuleCategory,
-    pub pattern: String,
+  pub category: ApprovalRuleCategory,
+  pub pattern: String,
 }
 /// Offer a concrete permission decision and exactly its disclosed effects.
 #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
 #[serde(try_from = "RawApprovalChoice")]
 pub struct PermissionApprovalChoice {
-    choice_id: ApprovalChoiceId,
-    label: String,
-    decision: PermissionDecision,
-    rules: Vec<ApprovalRulePattern>,
-    directory_grants: Vec<DirectoryGrant>,
+  choice_id: ApprovalChoiceId,
+  label: String,
+  decision: PermissionDecision,
+  rules: Vec<ApprovalRulePattern>,
+  directory_grants: Vec<DirectoryGrant>,
 }
 impl PermissionApprovalChoice {
-    /// Create an offered decision, rejecting timeout and undisclosed persistence.
-    pub fn new(
-        choice_id: String,
-        label: String,
-        decision: PermissionDecision,
-        rules: Vec<ApprovalRulePattern>,
-        directory_grants: Vec<DirectoryGrant>,
-    ) -> Result<Self, ApprovalChoiceError> {
-        if choice_id.trim().is_empty() {
-            return Err(ApprovalChoiceError::EmptyIdentity);
-        }
-        let scope = match &decision {
-            PermissionDecision::TimedOut => return Err(ApprovalChoiceError::TimeoutOffered),
-            PermissionDecision::Allow { scope } | PermissionDecision::Deny { scope, .. } => *scope,
-        };
-        if scope == PermissionRuleScope::Once && (!rules.is_empty() || !directory_grants.is_empty())
-        {
-            return Err(ApprovalChoiceError::UndisclosedPersistence);
-        }
-        if scope != PermissionRuleScope::Once && rules.is_empty() && directory_grants.is_empty() {
-            return Err(ApprovalChoiceError::MissingPersistence);
-        }
-        if rules.iter().any(|rule| rule.pattern.trim().is_empty()) {
-            return Err(ApprovalChoiceError::EmptyPattern);
-        }
-        Ok(Self {
-            choice_id: ApprovalChoiceId::new(choice_id)
-                .map_err(|error| ApprovalChoiceError::InvalidIdentity(Box::new(error)))?,
-            label,
-            decision,
-            rules,
-            directory_grants,
-        })
-    }
-    /// Get the identity an answer names to select this choice.
-    pub fn choice_id(&self) -> &str {
-        self.choice_id.as_str()
-    }
-    /// Get the decision this choice commits.
-    pub fn decision(&self) -> &PermissionDecision {
-        &self.decision
-    }
-    /// Get the rules this choice saves.
-    pub fn rules(&self) -> &[ApprovalRulePattern] {
-        &self.rules
-    }
-    /// Get the global directory access this choice saves.
-    pub fn directory_grants(&self) -> &[DirectoryGrant] {
-        &self.directory_grants
-    }
-}
-/// Reject an invalid offered permission choice.
-#[derive(Debug, thiserror::Error)]
-pub enum ApprovalChoiceError {
-    #[error("approval choice identity is empty")]
-    EmptyIdentity,
-    /// The identity parser rejected the supplied choice identifier.
-    #[error("approval choice identity is invalid")]
-    InvalidIdentity(#[source] Box<dyn std::error::Error + Send + Sync>),
-    #[error("timeout cannot be offered as a user choice")]
-    TimeoutOffered,
-    #[error("once-only choice contains persistent effects")]
-    UndisclosedPersistence,
-    #[error("persistent choice has no disclosed effects")]
-    MissingPersistence,
-    #[error("permission rule pattern is empty")]
-    EmptyPattern,
-}
-#[derive(Deserialize)]
-struct RawApprovalChoice {
+  /// Create an offered decision, rejecting timeout and undisclosed persistence.
+  pub fn new(
     choice_id: String,
     label: String,
     decision: PermissionDecision,
     rules: Vec<ApprovalRulePattern>,
     directory_grants: Vec<DirectoryGrant>,
+  ) -> Result<Self, ApprovalChoiceError> {
+    if choice_id.trim().is_empty() {
+      return Err(ApprovalChoiceError::EmptyIdentity);
+    }
+    let scope = match &decision {
+      PermissionDecision::TimedOut => return Err(ApprovalChoiceError::TimeoutOffered),
+      PermissionDecision::Allow { scope } | PermissionDecision::Deny { scope, .. } => *scope,
+    };
+    if scope == PermissionRuleScope::Once && (!rules.is_empty() || !directory_grants.is_empty()) {
+      return Err(ApprovalChoiceError::UndisclosedPersistence);
+    }
+    if scope != PermissionRuleScope::Once && rules.is_empty() && directory_grants.is_empty() {
+      return Err(ApprovalChoiceError::MissingPersistence);
+    }
+    if rules.iter().any(|rule| rule.pattern.trim().is_empty()) {
+      return Err(ApprovalChoiceError::EmptyPattern);
+    }
+    Ok(Self {
+      choice_id: ApprovalChoiceId::new(choice_id)
+        .map_err(|error| ApprovalChoiceError::InvalidIdentity(Box::new(error)))?,
+      label,
+      decision,
+      rules,
+      directory_grants,
+    })
+  }
+
+  /// Get the identity an answer names to select this choice.
+  pub fn choice_id(&self) -> &str {
+    self.choice_id.as_str()
+  }
+
+  /// Get the decision this choice commits.
+  pub fn decision(&self) -> &PermissionDecision {
+    &self.decision
+  }
+
+  /// Get the rules this choice saves.
+  pub fn rules(&self) -> &[ApprovalRulePattern] {
+    &self.rules
+  }
+
+  /// Get the global directory access this choice saves.
+  pub fn directory_grants(&self) -> &[DirectoryGrant] {
+    &self.directory_grants
+  }
+}
+/// Reject an invalid offered permission choice.
+#[derive(Debug, thiserror::Error)]
+pub enum ApprovalChoiceError {
+  #[error("approval choice identity is empty")]
+  EmptyIdentity,
+  /// The identity parser rejected the supplied choice identifier.
+  #[error("approval choice identity is invalid")]
+  InvalidIdentity(#[source] Box<dyn std::error::Error + Send + Sync>),
+  #[error("timeout cannot be offered as a user choice")]
+  TimeoutOffered,
+  #[error("once-only choice contains persistent effects")]
+  UndisclosedPersistence,
+  #[error("persistent choice has no disclosed effects")]
+  MissingPersistence,
+  #[error("permission rule pattern is empty")]
+  EmptyPattern,
+}
+#[derive(Deserialize)]
+struct RawApprovalChoice {
+  choice_id: String,
+  label: String,
+  decision: PermissionDecision,
+  rules: Vec<ApprovalRulePattern>,
+  directory_grants: Vec<DirectoryGrant>,
 }
 impl TryFrom<RawApprovalChoice> for PermissionApprovalChoice {
-    type Error = ApprovalChoiceError;
-    /// Validate every deserialized choice through its constructor.
-    fn try_from(raw: RawApprovalChoice) -> Result<Self, Self::Error> {
-        let RawApprovalChoice {
-            choice_id,
-            label,
-            decision,
-            rules,
-            directory_grants,
-        } = raw;
-        Self::new(choice_id, label, decision, rules, directory_grants)
-    }
+  type Error = ApprovalChoiceError;
+
+  /// Validate every deserialized choice through its constructor.
+  fn try_from(raw: RawApprovalChoice) -> Result<Self, Self::Error> {
+    let RawApprovalChoice {
+      choice_id,
+      label,
+      decision,
+      rules,
+      directory_grants,
+    } = raw;
+    Self::new(choice_id, label, decision, rules, directory_grants)
+  }
 }
 /// Preserve one independently identified target and its concrete choices.
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 pub struct PermissionApprovalTarget {
-    pub target_id: ApprovalTargetId,
-    pub target: PermissionTarget,
-    pub title: String,
-    pub detail: String,
-    pub commands: Vec<ApprovalCommand>,
-    pub choices: Vec<PermissionApprovalChoice>,
+  pub target_id: ApprovalTargetId,
+  pub target: PermissionTarget,
+  pub title: String,
+  pub detail: String,
+  pub commands: Vec<ApprovalCommand>,
+  pub choices: Vec<PermissionApprovalChoice>,
 }
 /// Present the original permission request without native event authority.
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 pub struct PermissionApprovalRequest {
-    pub request_id: ApprovalRequestId,
-    pub scope: ApprovalScope,
-    pub reason: Option<SanitizedMessage>,
-    pub targets: Vec<PermissionApprovalTarget>,
-    pub deadline: Option<InputDeadline>,
+  pub request_id: ApprovalRequestId,
+  pub scope: ApprovalScope,
+  pub reason: Option<SanitizedMessage>,
+  pub targets: Vec<PermissionApprovalTarget>,
+  pub deadline: Option<InputDeadline>,
 }
 /// Record the committed decision and effects for one target.
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 pub struct ResolvedPermissionTarget {
-    pub target_id: ApprovalTargetId,
-    pub decision: PermissionDecision,
-    pub source: ApprovalDecisionSource,
-    pub rules: Vec<ApprovalRulePattern>,
-    pub directory_grants: Vec<DirectoryGrant>,
+  pub target_id: ApprovalTargetId,
+  pub decision: PermissionDecision,
+  pub source: ApprovalDecisionSource,
+  pub rules: Vec<ApprovalRulePattern>,
+  pub directory_grants: Vec<DirectoryGrant>,
 }
 /// Resolve one approval without implying every target was allowed.
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 pub struct PermissionApprovalResolution {
-    pub request_id: ApprovalRequestId,
-    pub scope: ApprovalScope,
-    pub targets: Vec<ResolvedPermissionTarget>,
-    pub resolved_at_ms: i64,
+  pub request_id: ApprovalRequestId,
+  pub scope: ApprovalScope,
+  pub targets: Vec<ResolvedPermissionTarget>,
+  pub resolved_at_ms: i64,
 }
 /// End a pending request without fabricating a denied user decision.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct PermissionApprovalCancellation {
-    pub request_id: ApprovalRequestId,
-    pub scope: ApprovalScope,
-    pub reason: ApprovalCancellationReason,
-    pub cancelled_at_ms: i64,
+  pub request_id: ApprovalRequestId,
+  pub scope: ApprovalScope,
+  pub reason: ApprovalCancellationReason,
+  pub cancelled_at_ms: i64,
 }
 /// Announce a successfully persisted grant under its original permission scope.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct DirectoryAccessGrant {
-    pub request_id: ApprovalRequestId,
-    pub scope: ApprovalScope,
-    pub grant: DirectoryGrant,
+  pub request_id: ApprovalRequestId,
+  pub scope: ApprovalScope,
+  pub grant: DirectoryGrant,
 }
 /// Publish exactly one host permission lifecycle transition.
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 pub enum PermissionApprovalEvent {
-    Requested(PermissionApprovalRequest),
-    Resolved(PermissionApprovalResolution),
-    Cancelled(PermissionApprovalCancellation),
+  Requested(PermissionApprovalRequest),
+  Resolved(PermissionApprovalResolution),
+  Cancelled(PermissionApprovalCancellation),
 }
 
 impl PermissionApprovalEvent {
-    /// Get the ID shared by a request and its final decision.
-    pub fn request_id(&self) -> &ApprovalRequestId {
-        match self {
-            Self::Requested(request) => &request.request_id,
-            Self::Resolved(resolution) => &resolution.request_id,
-            Self::Cancelled(cancellation) => &cancellation.request_id,
-        }
+  /// Get the ID shared by a request and its final decision.
+  pub fn request_id(&self) -> &ApprovalRequestId {
+    match self {
+      Self::Requested(request) => &request.request_id,
+      Self::Resolved(resolution) => &resolution.request_id,
+      Self::Cancelled(cancellation) => &cancellation.request_id,
     }
+  }
 
-    /// Report whether this transition still needs the user's decision.
-    pub fn is_requested(&self) -> bool {
-        matches!(self, Self::Requested(_))
-    }
+  /// Report whether this transition still needs the user's decision.
+  pub fn is_requested(&self) -> bool {
+    matches!(self, Self::Requested(_))
+  }
 }

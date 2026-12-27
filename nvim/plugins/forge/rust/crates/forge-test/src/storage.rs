@@ -1,177 +1,181 @@
-//! Operate on disposable history through fixture-owned failure and seeding boundaries.
-use forge_harness::error::{Context, Result};
-use forge_harness::history::{objects, state};
-use forge_harness::session::checks::CheckRun;
-use forge_history::{
+//! Operate on disposable history through fixture-owned failure and seeding
+//! boundaries.
+use {
+  forge_harness::{
+    error::{Context, Result},
+    history::{objects, state},
+    session::checks::CheckRun,
+  },
+  forge_history::{
     check::runtime::{admit_check, finish_check},
     database::HistoryConnection,
+  },
+  rusqlite::{Connection, params},
+  std::path::Path,
 };
-use rusqlite::{Connection, params};
-use std::path::Path;
 
-/// Reject a specific statement on the host's real transaction without taking a lock.
+/// Reject a specific statement on the host's real transaction without taking a
+/// lock.
 pub enum WriteFailure {
-    Prompt,
-    ClosingCheckpoint,
-    ForkSession,
-    Rollback,
+  Prompt,
+  ClosingCheckpoint,
+  ForkSession,
+  Rollback,
 }
 
 impl WriteFailure {
-    pub fn install(self, data: impl AsRef<Path>) -> Result<RejectedWrite> {
-        let (trigger, condition, reason) = match self {
-            Self::Prompt => ("refuse_prompt", "INSERT ON prompt", "prompt refused"),
-            Self::ClosingCheckpoint => (
-                "reject_closing_checkpoint",
-                "INSERT ON checkpoint WHEN EXISTS (SELECT 1 FROM exchange
+  pub fn install(self, data: impl AsRef<Path>) -> Result<RejectedWrite> {
+    let (trigger, condition, reason) = match self {
+      Self::Prompt => ("refuse_prompt", "INSERT ON prompt", "prompt refused"),
+      Self::ClosingCheckpoint => (
+        "reject_closing_checkpoint",
+        "INSERT ON checkpoint WHEN EXISTS (SELECT 1 FROM exchange
                     WHERE baseline_checkpoint_id IS NOT NULL AND closed_at_ms IS NULL)",
-                "test refused closing checkpoint",
-            ),
-            Self::ForkSession => (
-                "reject_fork_session",
-                "INSERT ON session WHEN NEW.source_turn_id IS NOT NULL",
-                "test refused fork session",
-            ),
-            Self::Rollback => (
-                "refuse_rollback",
-                "UPDATE OF rolled_back_at_ms ON exchange",
-                "test refused rollback",
-            ),
-        };
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "install a scoped write failure independently of the service writer"
-        )]
-        let database = HistoryConnection::open(data.as_ref())?;
-        database.execute_batch(&format!(
-            "CREATE TRIGGER {trigger} BEFORE {condition} BEGIN SELECT RAISE(ABORT,'{reason}'); END;"
-        ))?;
-        Ok(RejectedWrite {
-            database,
-            trigger: Some(trigger),
-        })
-    }
+        "test refused closing checkpoint",
+      ),
+      Self::ForkSession => (
+        "reject_fork_session",
+        "INSERT ON session WHEN NEW.source_turn_id IS NOT NULL",
+        "test refused fork session",
+      ),
+      Self::Rollback => (
+        "refuse_rollback",
+        "UPDATE OF rolled_back_at_ms ON exchange",
+        "test refused rollback",
+      ),
+    };
+    #[expect(
+      clippy::disallowed_methods,
+      reason = "install a scoped write failure independently of the service writer"
+    )]
+    let database = HistoryConnection::open(data.as_ref())?;
+    database.execute_batch(&format!(
+      "CREATE TRIGGER {trigger} BEFORE {condition} BEGIN SELECT RAISE(ABORT,'{reason}'); END;"
+    ))?;
+    Ok(RejectedWrite {
+      database,
+      trigger: Some(trigger),
+    })
+  }
 }
 
 #[must_use = "keep the write failure active until the affected request completes"]
 pub struct RejectedWrite {
-    database: HistoryConnection,
-    trigger: Option<&'static str>,
+  database: HistoryConnection,
+  trigger: Option<&'static str>,
 }
 
 impl RejectedWrite {
-    pub fn restore(mut self) -> Result<()> {
-        self.remove()
-    }
+  pub fn restore(mut self) -> Result<()> {
+    self.remove()
+  }
 
-    fn remove(&mut self) -> Result<()> {
-        if let Some(trigger) = self.trigger {
-            self.database
-                .execute_batch(&format!("DROP TRIGGER {trigger}"))?;
-            self.trigger = None;
-        }
-        Ok(())
+  fn remove(&mut self) -> Result<()> {
+    if let Some(trigger) = self.trigger {
+      self
+        .database
+        .execute_batch(&format!("DROP TRIGGER {trigger}"))?;
+      self.trigger = None;
     }
+    Ok(())
+  }
 }
 
 impl Drop for RejectedWrite {
-    fn drop(&mut self) {
-        let _ = self.remove();
-    }
+  fn drop(&mut self) {
+    let _ = self.remove();
+  }
 }
 
-/// Seed archived rows that the live service cannot create, including malformed recovery inputs.
+/// Seed archived rows that the live service cannot create, including malformed
+/// recovery inputs.
 #[expect(
-    clippy::disallowed_methods,
-    reason = "seed a disposable existing database outside the live writer's transaction"
+  clippy::disallowed_methods,
+  reason = "seed a disposable existing database outside the live writer's transaction"
 )]
 pub(crate) fn archive(data: &Path) -> Result<Connection> {
-    Ok(Connection::open(state::database(data))?)
+  Ok(Connection::open(state::database(data))?)
 }
 
 /// Persist both sides of the real check writer without launching a command.
 pub fn seed_check_runs(data: &Path, runs: &[(CheckRun, CheckRun)]) -> Result<()> {
-    let mut database = archive(data)?;
-    let objects = objects::open(data)?;
-    for (admitted, finished) in runs {
-        let transaction = database.transaction()?;
-        transaction.execute(
-            "INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind, workspace_path)
+  let mut database = archive(data)?;
+  let objects = objects::open(data)?;
+  for (admitted, finished) in runs {
+    let transaction = database.transaction()?;
+    transaction.execute(
+      "INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind, workspace_path)
              SELECT ?1, id, 1, 1, 0, workspace_path FROM session WHERE id = ?2",
-            params![
-                admitted
-                    .placement
-                    .exchange_id()
-                    .context("check missing exchange")?,
-                admitted.placement.session_id()
-            ],
-        )?;
-        transaction.execute(
-            "INSERT INTO exchange_summary(exchange_id) VALUES (last_insert_rowid())",
-            [],
-        )?;
-        transaction.commit()?;
-        admit_check(&mut database, &objects, admitted)?;
-        finish_check(&mut database, &objects, finished, false)?;
-    }
-    Ok(())
+      params![
+        admitted
+          .placement
+          .exchange_id()
+          .context("check missing exchange")?,
+        admitted.placement.session_id()
+      ],
+    )?;
+    transaction
+      .execute("INSERT INTO exchange_summary(exchange_id) VALUES (last_insert_rowid())", [])?;
+    transaction.commit()?;
+    admit_check(&mut database, &objects, admitted)?;
+    finish_check(&mut database, &objects, finished, false)?;
+  }
+  Ok(())
 }
 
 pub fn seed_malformed_pending_receipt(data: &Path, session: &str) -> Result<()> {
-    archive(data)?.execute(
-        "INSERT INTO command_receipt(session_id, command_id, request_json, state)
+  archive(data)?.execute(
+    "INSERT INTO command_receipt(session_id, command_id, request_json, state)
          VALUES(?1, 'broken', 'invalid-json', 'pending')",
-        [session],
-    )?;
-    Ok(())
+    [session],
+  )?;
+  Ok(())
 }
 
 /// Include both incomplete child usage and usage outside the selected tree.
 pub fn seed_token_history(data: &Path, session: &str) -> Result<()> {
-    let mut connection = archive(data)?;
-    let transaction = connection.transaction()?;
-    transaction.execute(
+  let mut connection = archive(data)?;
+  let transaction = connection.transaction()?;
+  transaction.execute(
         "INSERT INTO session (id,workspace_path,name,session_type,provider,settings,deleted,created_at_ms,updated_at_ms)
          SELECT 'unrelated',workspace_path,'unrelated',0,provider,settings,0,1,1 FROM session WHERE id=?1",[session])?;
-    for (id, owner, input, output) in [
-        (1, session, 52_000, Some(8_100)),
-        (2, "child", 20_000, Some(2_000)),
-        (3, "child", 8_000, None),
-        (4, "nested", 4_000, Some(2_300)),
-        (5, "unrelated", 18_000, Some(10_000)),
-    ] {
-        let child = matches!(owner, "child" | "nested");
-        if !child {
-            transaction.execute("INSERT INTO exchange (id,session_id,state,opened_at_ms,closed_at_ms,opening_kind,workspace_path)
+  for (id, owner, input, output) in [
+    (1, session, 52_000, Some(8_100)),
+    (2, "child", 20_000, Some(2_000)),
+    (3, "child", 8_000, None),
+    (4, "nested", 4_000, Some(2_300)),
+    (5, "unrelated", 18_000, Some(10_000)),
+  ] {
+    let child = matches!(owner, "child" | "nested");
+    if !child {
+      transaction.execute("INSERT INTO exchange (id,session_id,state,opened_at_ms,closed_at_ms,opening_kind,workspace_path)
                 SELECT ?1,id,3,1,3,0,workspace_path FROM session WHERE id=?2",params![id,owner])?;
-            transaction.execute(
-                "INSERT INTO exchange_summary(exchange_id) VALUES (?1)",
-                [id],
-            )?;
-        } else if id != 3 {
-            transaction.execute("INSERT INTO agent(exchange_id,id,parent_id,origin_turn_id,invocation_key,native_id,
+      transaction.execute("INSERT INTO exchange_summary(exchange_id) VALUES (?1)", [id])?;
+    }
+    else if id != 3 {
+      transaction.execute("INSERT INTO agent(exchange_id,id,parent_id,origin_turn_id,invocation_key,native_id,
                 identity_json,definition,state,started_at_ms) VALUES(1,?1,?2,1,'fixture',?1,'{}','worker','completed',2)",
                 params![owner,(id==4).then_some("child")])?;
-        }
-        let mut breakdown = [(None, false); 6];
-        breakdown[0] = (Some(input), false);
-        breakdown[1] = (output, output.is_none());
-        transaction.execute("INSERT INTO turn (id,exchange_id,provider,state,requested_at_ms,started_at_ms,finished_at_ms,usage_breakdown_json,agent_id)
-            VALUES (?1,?3,'mock',4,1,2,3,?2,?4)",params![id,serde_json::to_string(&breakdown)?,if child {1}else{id},child.then_some(owner)])?;
     }
-    transaction.commit()?;
-    Ok(())
+    let mut breakdown = [(None, false); 6];
+    breakdown[0] = (Some(input), false);
+    breakdown[1] = (output, output.is_none());
+    transaction.execute("INSERT INTO turn (id,exchange_id,provider,state,requested_at_ms,started_at_ms,finished_at_ms,usage_breakdown_json,agent_id)
+            VALUES (?1,?3,'mock',4,1,2,3,?2,?4)",params![id,serde_json::to_string(&breakdown)?,if child {1}else{id},child.then_some(owner)])?;
+  }
+  transaction.commit()?;
+  Ok(())
 }
 
 /// Prepare a damaged schema only inside a fresh disposable service root.
 pub fn incomplete_history(root: &tempfile::TempDir) -> Result<()> {
-    let data = root.path().join("data");
-    std::fs::create_dir(&data)?;
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "create a disposable incomplete schema before service initialization"
-    )]
-    let database = forge_history::database::HistoryConnection::open(&data)?;
-    database.execute_batch("DROP TABLE command_receipt")?;
-    Ok(())
+  let data = root.path().join("data");
+  std::fs::create_dir(&data)?;
+  #[expect(
+    clippy::disallowed_methods,
+    reason = "create a disposable incomplete schema before service initialization"
+  )]
+  let database = forge_history::database::HistoryConnection::open(&data)?;
+  database.execute_batch("DROP TABLE command_receipt")?;
+  Ok(())
 }

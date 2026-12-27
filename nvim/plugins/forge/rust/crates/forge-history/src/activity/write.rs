@@ -1,36 +1,35 @@
 //! Save activity state within the exchange transaction.
 
-use crate::Result;
-use crate::ensure;
-use rusqlite::{Connection, params};
+use {
+  crate::{Result, ensure},
+  rusqlite::{Connection, params},
+};
 
 /// Identify the exchange and turn used by activity writes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TurnRowIds {
-    pub exchange_id: i64,
-    pub turn_id: i64,
+  pub exchange_id: i64,
+  pub turn_id: i64,
 }
 
-/// Mark completed manual compactions whose owning exchange has started another turn.
+/// Mark completed manual compactions whose owning exchange has started another
+/// turn.
 pub fn mark_restarted_compactions(
-    connection: &Connection,
-    exchange_id: i64,
-    started_at_ms: i64,
+  connection: &Connection,
+  exchange_id: i64,
+  started_at_ms: i64,
 ) -> Result<()> {
-    require_transaction(connection)?;
-    connection.execute(
-        "UPDATE compaction SET turn_restarted = 1
+  require_transaction(connection)?;
+  connection.execute(
+    "UPDATE compaction SET turn_restarted = 1
          WHERE exchange_id = ?1 AND manual = 1 AND state = 1 AND started_at_ms <= ?2
            AND turn_restarted = 0",
-        params![exchange_id, started_at_ms],
-    )?;
-    Ok(())
+    params![exchange_id, started_at_ms],
+  )?;
+  Ok(())
 }
 
 fn require_transaction(connection: &Connection) -> Result<()> {
-    ensure!(
-        !connection.is_autocommit(),
-        "activity writes require an owner transaction"
-    );
-    Ok(())
+  ensure!(!connection.is_autocommit(), "activity writes require an owner transaction");
+  Ok(())
 }
