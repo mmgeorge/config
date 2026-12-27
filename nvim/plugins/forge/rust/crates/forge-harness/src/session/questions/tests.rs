@@ -86,7 +86,8 @@ async fn partial_wait_answers_survive_rollback_and_session_close() -> Result<()>
         assert!(futures_util::poll!(pending.as_mut()).is_pending());
         if session_closed {
             drop(pending);
-            questions.retire_wait(
+            wait::retire_wait(
+                &questions,
                 &ids,
                 &QuestionWaitEnd::SessionClosed,
                 QuestionWaitPolicy::Closing,

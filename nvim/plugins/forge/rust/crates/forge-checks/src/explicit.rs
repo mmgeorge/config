@@ -9,7 +9,11 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     CheckCategory,
-    adapter::{AdapterConfig, AdapterError, CargoOptions, CargoTarget, RustFormatOptions},
+    adapter::{
+        AdapterConfig, AdapterError, CargoOptions, CargoTarget, PathSelection, RustFormatOptions,
+        TestSelection,
+    },
+    invocation::CheckInvocation,
 };
 
 pub use forge_protocol::checks::CaseAddress;
@@ -61,6 +65,60 @@ impl<'a> SelectorCapability<'a> {
             description: None,
         }
     }
+}
+
+/// A selected operation with resolved command arguments or adapter inputs.
+#[derive(Debug, Eq, PartialEq)]
+pub enum BoundInvocation {
+    /// Literal configured arguments with workspace paths resolved.
+    Command(CheckInvocation),
+    /// A build using the selected Cargo scope.
+    RustBuild(CargoOptions),
+    /// A type check using the selected Cargo scope.
+    RustCheck(CargoOptions),
+    /// A lint check or fix using the selected Cargo scope.
+    RustClippy {
+        options: CargoOptions,
+        operation: Operation,
+    },
+    /// A format check or fix over the selected files or configured packages.
+    RustFormat {
+        options: RustFormatOptions,
+        files: PathSelection,
+        operation: Operation,
+    },
+    /// Exact nextest IDs or a suite to narrow by name at discovery.
+    RustNextest(TestSelection),
+    /// Exact Vitest IDs or a suite to narrow by file or name at discovery.
+    Vitest(TestSelection),
+}
+
+impl BoundInvocation {
+    /// Show the command admitted for execution and permission review.
+    pub fn display(&self) -> String {
+        match self {
+            Self::Command(argv) => argv.display(),
+            Self::RustBuild(options) => options.display("build", Operation::Run),
+            Self::RustCheck(options) => options.display("check", Operation::Check),
+            Self::RustClippy { options, operation } => options.display("clippy", *operation),
+            Self::RustFormat { options, files, .. } => {
+                if files.paths.is_empty() {
+                    return super::invocation::display("cargo", &options.arguments());
+                }
+                let mut args = vec!["--skip-children".into()];
+                args.extend_from_slice(&files.paths);
+                super::invocation::display("rustfmt", &args)
+            }
+            Self::RustNextest(_) => "rust-nextest".into(),
+            Self::Vitest(_) => super::adapter::VITEST_COMMAND.into(),
+        }
+    }
+}
+
+/// A configured template still needs path resolution before execution.
+enum SelectedOperation<'a> {
+    Command(&'a Mapping),
+    Builtin(BoundInvocation),
 }
 
 /// Own one check definition independently of the execution backend.
@@ -395,13 +453,11 @@ pub fn test_target<'a>(
 }
 
 /// Validate tool input and bind explicit scopes inside the approved repository.
-pub trait ScopeBinding {
+trait ScopeBinding {
     fn selector_type(&self) -> SelectorType;
     fn validate(&self) -> Result<()>;
-    fn bindings(&self) -> BTreeMap<&'static str, Vec<&str>>;
-    fn nextest_selection(
-        &self,
-    ) -> Result<super::adapter::TestSelection, super::adapter::AdapterError>;
+    fn bindings(&self) -> BTreeMap<&'static str, &[String]>;
+    fn nextest_selection(&self) -> Result<TestSelection, AdapterError>;
 }
 
 impl ScopeBinding for Selector {
@@ -448,39 +504,39 @@ impl ScopeBinding for Selector {
         }
     }
 
-    fn bindings(&self) -> BTreeMap<&'static str, Vec<&str>> {
+    fn bindings(&self) -> BTreeMap<&'static str, &[String]> {
         match self {
             Self::All => BTreeMap::new(),
             Self::File(FileSelection::Single { path }) => {
-                BTreeMap::from([("{path}", vec![path.as_str()])])
+                BTreeMap::from([("{path}", std::slice::from_ref(path))])
             }
             Self::File(FileSelection::Multiple { paths }) => {
-                BTreeMap::from([("{paths}", paths.iter().map(String::as_str).collect())])
+                BTreeMap::from([("{paths}", paths.as_slice())])
             }
-            Self::Package { package } => BTreeMap::from([("{package}", vec![package.as_str()])]),
+            Self::Package { package } => {
+                BTreeMap::from([("{package}", std::slice::from_ref(package))])
+            }
             Self::Filter(FilterSelection::Single { filter }) => {
-                BTreeMap::from([("{filter}", vec![filter.as_str()])])
+                BTreeMap::from([("{filter}", std::slice::from_ref(filter))])
             }
             Self::Filter(FilterSelection::Multiple { filters }) => {
-                BTreeMap::from([("{filters}", filters.iter().map(String::as_str).collect())])
+                BTreeMap::from([("{filters}", filters.as_slice())])
             }
-            Self::Case(CaseAddress::Ids { ids }) => {
-                BTreeMap::from([("{ids}", ids.iter().map(String::as_str).collect())])
+            Self::Case(CaseAddress::Ids { ids }) => BTreeMap::from([("{ids}", ids.as_slice())]),
+            Self::Case(CaseAddress::InFile { path, name }) => {
+                BTreeMap::from([
+                    ("{path}", std::slice::from_ref(path)),
+                    ("{name}", std::slice::from_ref(name)),
+                ])
             }
-            Self::Case(CaseAddress::InFile { path, name }) => BTreeMap::from([
-                ("{path}", vec![path.as_str()]),
-                ("{name}", vec![name.as_str()]),
-            ]),
         }
     }
 
     /// Translate the admitted builtin scope without passing an impact selection to nextest.
-    fn nextest_selection(
-        &self,
-    ) -> Result<super::adapter::TestSelection, super::adapter::AdapterError> {
-        use super::adapter::{AdapterError, TestItemId, TestSelection};
+    fn nextest_selection(&self) -> Result<TestSelection, AdapterError> {
+        use super::adapter::TestItemId;
         let id = match self {
-            Self::All => return Ok(TestSelection::default()),
+            Self::All | Self::Filter(_) => return Ok(TestSelection::default()),
             Self::Package { package } => format!("package:{package}"),
             Self::Case(CaseAddress::Ids { ids }) => {
                 let mut selected = Vec::new();
@@ -497,7 +553,7 @@ impl ScopeBinding for Selector {
                 }
                 return Ok(TestSelection { ids: selected });
             }
-            Self::Filter(_) | Self::File(_) | Self::Case(CaseAddress::InFile { .. }) => {
+            Self::File(_) | Self::Case(CaseAddress::InFile { .. }) => {
                 return Err(AdapterError::Selection(
                     "nextest does not support this selector".into(),
                 ));
@@ -567,34 +623,13 @@ impl Definition {
         self.serial_group.is_none() && self.builtin() == Some(Builtin::RustNextest)
     }
 
-    /// Show the exact configured template without resolving paths or starting an executable.
+    /// Show the configured template without resolving paths or starting an executable.
     pub fn template(&self, invocation: &Invocation) -> Result<String> {
-        self.validate_invocation(invocation)?;
-        match &self.backend {
-            Backend::Command { command } => {
-                let argv = &command.mapping(invocation)?.argv;
-                Ok(super::invocation::display(&argv[0], &argv[1..]))
+        match self.select(invocation)? {
+            SelectedOperation::Command(mapping) => {
+                Ok(super::invocation::display(&mapping.argv[0], &mapping.argv[1..]))
             }
-            Backend::Builtin {
-                builtin: Builtin::RustNextest,
-            } => Ok("rust-nextest".into()),
-            Backend::Builtin {
-                builtin: Builtin::Vitest,
-            } => Ok(super::adapter::VITEST_COMMAND.into()),
-            Backend::Builtin { .. } => {
-                let config = self.cargo_config(&invocation.select)?;
-                if let AdapterConfig::RustClippy(options) = &config {
-                    return Ok(options.display("clippy", invocation.operation));
-                }
-                if let (AdapterConfig::RustFormat(_), Selector::File(files)) =
-                    (&config, &invocation.select)
-                {
-                    let mut args = vec!["--skip-children".into()];
-                    args.extend_from_slice(files.values());
-                    return Ok(super::invocation::display("rustfmt", &args));
-                }
-                Ok(config.display())
-            }
+            SelectedOperation::Builtin(bound) => Ok(bound.display()),
         }
     }
 
@@ -658,195 +693,160 @@ impl Definition {
 
     /// Bind the selected package without widening a fixed target or retaining workspace mode.
     pub fn cargo_config(&self, select: &Selector) -> Result<AdapterConfig, AdapterError> {
-        let mut saved = self.cargo.clone().unwrap_or_default();
-        match select {
-            Selector::All => {}
-            Selector::File(files)
-                if self.builtin() == Some(Builtin::RustFormat)
-                    && !files.values().is_empty()
-                    && files.values().iter().all(|path| path.ends_with(".rs")) => {}
-            Selector::Package { package } if self.accepts_package() => {
-                saved.workspace = Some(false);
-                saved.package = Some(package.clone());
-            }
-            _ => {
-                return Err(AdapterError::Unsupported(format!(
-                    "{} does not support this selector",
-                    self.name
-                )));
-            }
-        }
-        let config = self
+        let builtin = self
             .builtin()
-            .and_then(|builtin| builtin.cargo_config(saved))
+            .ok_or_else(|| AdapterError::Unsupported("expected a Cargo builtin".into()))?;
+        let invalid_files = matches!(
+            select,
+            Selector::File(files)
+                if files.values().is_empty() || files.values().iter().any(|path| !path.ends_with(".rs"))
+        );
+        if !self.supports_selector(builtin, select) || invalid_files {
+            return Err(AdapterError::Unsupported(format!(
+                "{} does not support this selector",
+                self.name
+            )));
+        }
+        let mut saved = self.cargo.clone().unwrap_or_default();
+        if let Selector::Package { package } = select {
+            saved.workspace = Some(false);
+            saved.package = Some(package.clone());
+        }
+        let config = builtin
+            .cargo_config(saved)
             .ok_or_else(|| AdapterError::Unsupported("expected a Cargo builtin".into()))?;
         config.validate(self.category())?;
         Ok(config)
     }
 
-    /// Validate a requested invocation without enumerating test cases or launching its command.
+    /// Validate a request without enumerating cases or accessing the workspace.
     pub fn validate_invocation(&self, invocation: &Invocation) -> Result<()> {
+        self.select(invocation).map(|_| ())
+    }
+
+    /// Bind the selected operation after the caller has authorized workspace access.
+    pub fn bind(&self, workspace: &Path, invocation: &Invocation) -> Result<BoundInvocation> {
+        match self.select(invocation)? {
+            SelectedOperation::Command(mapping) => {
+                let argv = mapping.bind(workspace, self.directory(), &invocation.select)?;
+                Ok(BoundInvocation::Command(argv))
+            }
+            SelectedOperation::Builtin(bound) => Ok(bound),
+        }
+    }
+
+    /// Get the supported operations and scopes without starting a process.
+    pub fn capabilities(&self) -> BTreeMap<Operation, Vec<SelectorCapability<'_>>> {
+        match &self.backend {
+            Backend::Command { command } => command
+                .operations()
+                .map(|(operation, mappings)| {
+                    (operation, mappings.select.iter().map(Mapping::capability).collect())
+                })
+                .collect(),
+            Backend::Builtin { builtin } => self
+                .builtin_operations(*builtin)
+                .map(|operation| (operation, self.builtin_selectors(*builtin)))
+                .collect(),
+        }
+    }
+
+    fn select(&self, invocation: &Invocation) -> Result<SelectedOperation<'_>> {
         ensure!(self.name == invocation.check, "check identity changed");
         invocation.select.validate()?;
-        match &self.backend {
+        let builtin = match &self.backend {
             Backend::Command { command } => {
-                let mapping = command.mapping(invocation)?;
-                let expected = invocation.select.bindings();
+                return Ok(SelectedOperation::Command(command.mapping(invocation)?));
+            }
+            Backend::Builtin { builtin } => *builtin,
+        };
+        self.validate_builtin_scope(builtin, invocation)?;
+        let select = &invocation.select;
+        let operation = invocation.operation;
+        let bound = match builtin {
+            Builtin::RustNextest => BoundInvocation::RustNextest(select.nextest_selection()?),
+            Builtin::Vitest => BoundInvocation::Vitest(match select {
+                Selector::Case(CaseAddress::Ids { ids }) => super::adapter::vitest_cases(ids)?,
+                _ => TestSelection::default(),
+            }),
+            Builtin::RustBuild | Builtin::RustCheck | Builtin::RustClippy | Builtin::RustFormat => {
+                self.bind_cargo(select, operation)?
+            }
+        };
+        Ok(SelectedOperation::Builtin(bound))
+    }
+
+    fn bind_cargo(&self, select: &Selector, operation: Operation) -> Result<BoundInvocation> {
+        Ok(match self.cargo_config(select)? {
+            AdapterConfig::RustBuild(options) => BoundInvocation::RustBuild(options),
+            AdapterConfig::RustCheck(options) => BoundInvocation::RustCheck(options),
+            AdapterConfig::RustClippy(options) => BoundInvocation::RustClippy { options, operation },
+            AdapterConfig::RustFormat(options) => BoundInvocation::RustFormat {
+                options,
+                files: PathSelection {
+                    paths: select.paths().unwrap_or_default().to_vec(),
+                },
+                operation,
+            },
+        })
+    }
+
+    fn validate_builtin_scope(&self, builtin: Builtin, invocation: &Invocation) -> Result<()> {
+        let operation = invocation.operation;
+        let supported = self.builtin_operations(builtin).any(|item| item == operation);
+        match builtin {
+            Builtin::RustNextest => ensure!(
+                supported && self.supports_selector(builtin, &invocation.select),
+                "{}: rust-nextest supports run.all, run.package, run.filter, and run.case by exact IDs",
+                self.name
+            ),
+            Builtin::Vitest => {
+                ensure!(supported, "vitest requires run");
                 ensure!(
-                    mapping.placeholders() == expected.keys().copied().collect(),
-                    "{}: this selector must use the configured address fields",
-                    self.name
+                    self.supports_selector(builtin, &invocation.select),
+                    "vitest supports run.all, run.file, run.filter and exact case IDs"
                 );
             }
-            Backend::Builtin {
-                builtin: Builtin::RustNextest,
-            } => {
-                ensure!(
-                    invocation.operation == Operation::Run
-                        && !matches!(
-                            invocation.select,
-                            Selector::File(_) | Selector::Case(CaseAddress::InFile { .. })
-                        ),
-                    "{}: rust-nextest supports run.all, run.package, run.filter, and run.case by exact IDs",
-                    self.name
-                );
-                if !matches!(invocation.select, Selector::Filter(_)) {
-                    invocation.select.nextest_selection()?;
-                }
-            }
-            Backend::Builtin {
-                builtin: Builtin::Vitest,
-            } => {
-                ensure!(
-                    invocation.operation == Operation::Run,
-                    "vitest requires run"
-                );
-                match &invocation.select {
-                    Selector::All | Selector::File(_) | Selector::Filter(_) => {}
-                    Selector::Case(CaseAddress::Ids { ids }) => {
-                        super::adapter::vitest_cases(ids)?;
-                    }
-                    _ => {
-                        crate::error::bail!(
-                            "vitest supports run.all, run.file, run.filter and exact case IDs"
-                        )
-                    }
-                }
-            }
-            Backend::Builtin { .. } => {
-                ensure!(
-                    self.capabilities().contains_key(&invocation.operation),
-                    "{} does not support {:?}",
-                    self.name,
-                    invocation.operation
-                );
-                self.cargo_config(&invocation.select)?;
+            Builtin::RustBuild | Builtin::RustCheck | Builtin::RustClippy | Builtin::RustFormat => {
+                ensure!(supported, "{} does not support {:?}", self.name, operation);
             }
         }
         Ok(())
     }
 
-    /// Get the literal argv operation, or none for an admitted builtin invocation.
-    pub fn bind(
-        &self,
-        workspace: &Path,
-        invocation: &Invocation,
-    ) -> Result<Option<super::invocation::CheckInvocation>> {
-        self.validate_invocation(invocation)?;
-        let Backend::Command { command } = &self.backend else {
-            return Ok(None);
-        };
-        let mapping = command.mapping(invocation)?;
-        let bindings = invocation.select.bindings();
-        let mut args = Vec::new();
-        for arg in &mapping.argv[1..] {
-            match bindings.get(arg.as_str()) {
-                Some(path) if arg == "{path}" => {
-                    args.push(
-                        confined(workspace, path[0], true)?
-                            .to_string_lossy()
-                            .into_owned(),
-                    );
-                }
-                Some(values) => args.extend(values.iter().map(|value| (*value).to_owned())),
-                None => args.push(arg.clone()),
-            }
-        }
-        Ok(Some(super::invocation::CheckInvocation {
-            program: mapping.argv[0].clone(),
-            args,
-            directory: self.directory().into(),
-        }))
+    fn supports_selector(&self, builtin: Builtin, selector: &Selector) -> bool {
+        let fields = selector.bindings();
+        self.builtin_selectors(builtin).iter().any(|capability| {
+            capability.selector == selector.selector_type()
+                && capability.fields.iter().copied().eq(
+                    fields.keys().map(|key| key.trim_matches(['{', '}'])),
+                )
+        })
     }
 
-    /// Get the supported operations and scopes without starting a process.
-    pub fn capabilities(&self) -> BTreeMap<Operation, Vec<SelectorCapability<'_>>> {
+    fn builtin_operations(&self, builtin: Builtin) -> impl Iterator<Item = Operation> {
+        let fix = matches!(builtin, Builtin::RustClippy | Builtin::RustFormat);
+        [Some(self.default_operation()), fix.then_some(Operation::Fix)]
+            .into_iter()
+            .flatten()
+    }
+
+    fn builtin_selectors(&self, builtin: Builtin) -> Vec<SelectorCapability<'static>> {
         use SelectorType::{All, Case, File, Package};
-        let options = match &self.backend {
-            Backend::Command { command } => {
-                return command
-                    .operations()
-                    .map(|(operation, mappings)| {
-                        let selectors = mappings
-                            .select
-                            .iter()
-                            .map(|mapping| SelectorCapability {
-                                selector: mapping.selector,
-                                fields: mapping
-                                    .placeholders()
-                                    .into_iter()
-                                    .map(|field| field.trim_matches(['{', '}']))
-                                    .collect(),
-                                description: mapping.description.as_deref(),
-                            })
-                            .collect();
-                        (operation, selectors)
-                    })
-                    .collect();
-            }
-            Backend::Builtin {
-                builtin: Builtin::RustFormat,
-            } => vec![
-                SelectorCapability::new(All, vec![]),
-                SelectorCapability::new(File, vec!["path"]),
-                SelectorCapability::new(File, vec!["paths"]),
-            ],
-            Backend::Builtin {
-                builtin: Builtin::RustNextest,
-            } => vec![
-                SelectorCapability::new(All, vec![]),
-                SelectorCapability::new(Package, vec!["package"]),
-                SelectorCapability::new(Case, vec!["ids"]),
-                SelectorCapability::test_filter("filter"),
-                SelectorCapability::test_filter("filters"),
-            ],
-            Backend::Builtin {
-                builtin: Builtin::Vitest,
-            } => vec![
-                SelectorCapability::new(All, vec![]),
-                SelectorCapability::new(File, vec!["path"]),
-                SelectorCapability::new(File, vec!["paths"]),
-                SelectorCapability::new(Case, vec!["ids"]),
-                SelectorCapability::test_filter("filter"),
-                SelectorCapability::test_filter("filters"),
-            ],
-            Backend::Builtin { .. } => {
-                let mut options = vec![SelectorCapability::new(All, vec![])];
-                if self.accepts_package() {
-                    options.push(SelectorCapability::new(Package, vec!["package"]));
-                }
-                options
-            }
-        };
-        let mut operations = BTreeMap::new();
-        if matches!(
-            self.builtin(),
-            Some(Builtin::RustClippy | Builtin::RustFormat)
-        ) {
-            operations.insert(Operation::Fix, options.clone());
+        let mut selectors = vec![SelectorCapability::new(All, vec![])];
+        if matches!(builtin, Builtin::RustFormat | Builtin::Vitest) {
+            selectors.push(SelectorCapability::new(File, vec!["path"]));
+            selectors.push(SelectorCapability::new(File, vec!["paths"]));
         }
-        operations.insert(self.default_operation(), options);
-        operations
+        if builtin == Builtin::RustNextest || self.accepts_package() {
+            selectors.push(SelectorCapability::new(Package, vec!["package"]));
+        }
+        if matches!(builtin, Builtin::RustNextest | Builtin::Vitest) {
+            selectors.push(SelectorCapability::new(Case, vec!["ids"]));
+            selectors.push(SelectorCapability::test_filter("filter"));
+            selectors.push(SelectorCapability::test_filter("filters"));
+        }
+        selectors
     }
 }
 
@@ -878,22 +878,26 @@ impl Command {
     }
 
     fn mapping(&self, invocation: &Invocation) -> Result<&Mapping> {
-        self.operations()
+        let selector = &invocation.select;
+        let mapping = self.operations()
             .find(|(operation, _)| invocation.operation == *operation)
             .and_then(|(_, mappings)| {
-                mappings
-                    .select
-                    .iter()
-                    .find(|mapping| mapping.selector == invocation.select.selector_type())
+                mappings.select.iter().find(|mapping| mapping.selector == selector.selector_type())
             })
             .with_context(|| {
                 format!(
                     "{} does not support {:?}.{:?}",
                     invocation.check,
                     invocation.operation,
-                    invocation.select.selector_type()
+                    selector.selector_type()
                 )
-            })
+            })?;
+        ensure!(
+            mapping.placeholders() == selector.bindings().keys().copied().collect(),
+            "{}: this selector must use the configured address fields",
+            invocation.check
+        );
+        Ok(mapping)
     }
 }
 
@@ -928,6 +932,36 @@ impl Mappings {
 }
 
 impl Mapping {
+    fn capability(&self) -> SelectorCapability<'_> {
+        SelectorCapability {
+            selector: self.selector,
+            fields: self.placeholders()
+                .into_iter()
+                .map(|field| field.trim_matches(['{', '}']))
+                .collect(),
+            description: self.description.as_deref(),
+        }
+    }
+
+    fn bind(&self, workspace: &Path, directory: &str, select: &Selector) -> Result<CheckInvocation> {
+        let bindings = select.bindings();
+        let mut args = Vec::new();
+        for arg in &self.argv[1..] {
+            match bindings.get(arg.as_str()) {
+                Some(path) if arg == "{path}" => {
+                    args.push(confined(workspace, &path[0], true)?.to_string_lossy().into_owned());
+                }
+                Some(values) => args.extend_from_slice(values),
+                None => args.push(arg.clone()),
+            }
+        }
+        Ok(CheckInvocation {
+            program: self.argv[0].clone(),
+            args,
+            directory: directory.into(),
+        })
+    }
+
     fn placeholders(&self) -> BTreeSet<&str> {
         self.argv
             .iter()

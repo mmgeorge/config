@@ -8,7 +8,6 @@ use crate::error::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::recovery::{RecoveryResource, RecoveryResourceKind, RecoveryStore};
-use crate::service::GithubService;
 
 pub(crate) struct DraftStore {
     repository: PathBuf,
@@ -73,6 +72,31 @@ struct CreationDraft {
 }
 
 impl<Review: ReviewPartition> DraftFields<Review> {
+    /// Save a creation form under the draft lock and capture its assigned sequence.
+    pub(crate) fn save_creation(
+        &mut self,
+        repository: &crate::model::GithubRepositoryId,
+        mutation: crate::review_mutation::ReviewMutation,
+    ) -> Result<u64> {
+        let sequence = self.creation.as_ref().map_or(0, |draft| draft.sequence);
+        ensure!(sequence < (1u64 << 53) - 1, "creation draft sequence is invalid");
+        let mut patch = Self::new(repository.repository_name(), 0);
+        patch.creation = Some(CreationDraft { sequence: sequence + 1, mutation });
+        self.merge(patch)?;
+        Ok(sequence + 1)
+    }
+
+    /// Restore the captured form on settlement unless a newer form has already been saved.
+    pub(crate) fn settle_creation(
+        &mut self,
+        request: crate::review_mutation::ReviewMutationRequest,
+    ) -> Result<()> {
+        let sequence = request.edit_sequence.context("creation draft sequence is missing")?;
+        let mut patch = Self::new(request.resource.repository.repository_name(), 0);
+        patch.creation = Some(CreationDraft { sequence, mutation: request.mutation });
+        self.merge(patch)
+    }
+
     /// Start a patch for an issue, pull request or repository.
     pub fn new(repo: String, number: u64) -> Self {
         Self {
@@ -218,44 +242,6 @@ pub(crate) fn validate_patch<Review: ReviewPartition>(
         "review draft has a different resource identity"
     );
     Ok(())
-}
-
-impl GithubService {
-    pub async fn review_draft<Review: ReviewPartition>(
-        &self,
-        resource: RecoveryResource,
-    ) -> Result<Option<DraftFields<Review>>> {
-        let store = DraftStore::new(&self.recovery_store()?, &resource)?;
-        self.submit(move || store.read())?
-            .await
-            .context("review draft read ended without collection")?
-    }
-
-    pub async fn review_draft_write<Review: ReviewPartition>(
-        &self,
-        resource: RecoveryResource,
-        draft: DraftFields<Review>,
-    ) -> Result<()> {
-        validate_patch(&resource, &draft)?;
-        let store = DraftStore::new(&self.recovery_store()?, &resource)?;
-        self.submit(move || store.merge(draft))?
-            .await
-            .context("review draft publication ended without collection")?
-    }
-
-    /// Run one owner-scoped read-validate-write of a review draft on the bounded storage pool.
-    /// `apply` sees the stored fields under the draft-file lock and changes only the fields its caller owns.
-    pub async fn review_draft_update<Review: ReviewPartition, T: Send + 'static>(
-        &self,
-        resource: RecoveryResource,
-        apply: impl FnOnce(&mut DraftFields<Review>) -> Result<T> + Send + 'static,
-    ) -> Result<T> {
-        resource.validate()?;
-        let store = DraftStore::new(&self.recovery_store()?, &resource)?;
-        self.submit(move || store.update(apply))?
-            .await
-            .context("review draft update ended without collection")?
-    }
 }
 
 #[cfg(test)]

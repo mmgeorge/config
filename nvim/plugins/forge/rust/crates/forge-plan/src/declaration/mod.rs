@@ -284,22 +284,6 @@ pub struct DeclarationResolver {
     returns: HashMap<PathBuf, Arc<forge_syntax::syntax::Callables>>,
 }
 
-/// Queries mutate traversal state. Only retain the pristine graph before any query.
-#[derive(Default)]
-pub(crate) struct ResolutionCache {
-    baseline: std::sync::Mutex<Option<Arc<DeclarationResolver>>>,
-    proposed: std::sync::Mutex<Option<Arc<DeclarationResolver>>>,
-}
-
-impl ResolutionCache {
-    pub(crate) fn entry_count(&self) -> usize {
-        [&self.baseline, &self.proposed]
-            .into_iter()
-            .filter(|slot| slot.lock().expect("resolution cache poisoned").is_some())
-            .count()
-    }
-}
-
 impl DeclarationResolver {
     /// Reuse a snapshot's parsed declaration evidence without another source read.
     pub fn index(&self, path: &str) -> Option<Arc<DeclarationIndex>> {
@@ -730,7 +714,7 @@ impl DeclarationResolver {
         navigation: bool,
     ) -> DeclarationResolution {
         if file.strategy == ModuleResolution::SourceModule {
-            return self.resolve_ts_import(file, import, path, value, &mut HashSet::new());
+            return typescript::resolve_ts_import(self, file, import, path, value, &mut HashSet::new());
         }
         let scope = joined(&file.module, &import.scope);
         self.resolve_rust_path(
@@ -1149,7 +1133,7 @@ impl DeclarationResolver {
             return unverified("qualified or dependent types require semantic evidence");
         }
         if file.strategy == ModuleResolution::SourceModule {
-            return self.resolve_ts(file, reference, &mut HashSet::new());
+            return typescript::resolve_ts(self, file, reference, &mut HashSet::new());
         }
         let scope = joined(&file.module, &reference.scope);
         for depth in (0..=scope.len()).rev() {
@@ -1521,6 +1505,22 @@ impl DeclarationResolver {
             ),
             _ => invalid(&format!("no accessible declaration resolves `{name}`")),
         }
+    }
+}
+
+/// Queries mutate traversal state. Only retain the pristine graph before any query.
+#[derive(Default)]
+pub(crate) struct ResolutionCache {
+    baseline: std::sync::Mutex<Option<Arc<DeclarationResolver>>>,
+    proposed: std::sync::Mutex<Option<Arc<DeclarationResolver>>>,
+}
+
+impl ResolutionCache {
+    pub(crate) fn entry_count(&self) -> usize {
+        [&self.baseline, &self.proposed]
+            .into_iter()
+            .filter(|slot| slot.lock().expect("resolution cache poisoned").is_some())
+            .count()
     }
 }
 

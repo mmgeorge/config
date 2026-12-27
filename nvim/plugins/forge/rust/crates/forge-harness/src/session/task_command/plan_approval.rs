@@ -1,5 +1,6 @@
 //! Record and reuse a plan approval independently of its execution turn.
 
+use crate::history::terminal as terminal_history;
 use crate::history::{ApprovedExecution, ReadStore, TerminalDisposition, writer::HistoryWriter};
 use crate::session::{
     SessionServices, ValidatedPlanExecution,
@@ -51,8 +52,7 @@ pub(super) fn committed(
     let store = ReadStore::current(&services.view.data_root)
         .map_err(|error| OperationError::Domain(error.into()))?;
     let session_id = services.view.session_id();
-    let Some(original) = store
-        .committed_plan_acceptance(session_id, selection)
+    let Some(original) = terminal_history::committed_plan_acceptance(&store, session_id, selection)
         .map_err(OperationError::Domain)?
     else {
         return Ok(None);
@@ -63,8 +63,7 @@ pub(super) fn committed(
     {
         return Err(OperationError::StorageUncommitted);
     }
-    let receipt = store
-        .terminal_disposition(session_id, &receipt_id(&original))
+    let receipt = terminal_history::terminal_disposition(&store, session_id, &receipt_id(&original))
         .map_err(OperationError::Domain)?;
     let Some(TerminalDisposition::Committed {
         result: ApprovedExecution {
@@ -99,11 +98,11 @@ pub(super) fn record(
             "Plan review decision recorded. Waiting for the planning exchange to close",
         ),
         None => (
-            store.plan_submission_placement(session_id, selection.source())?,
+            crate::history::plan::plan_submission_placement(&store, session_id, selection.source())?,
             "Plan approved. Execution is waiting to start",
         ),
     };
-    let new_notice = store.terminal_disposition(session_id, &id)?.is_none();
+    let new_notice = terminal_history::terminal_disposition(&store, session_id, &id)?.is_none();
     let exchange = placement
         .as_ref()
         .and_then(TimelinePlacement::exchange_id)
@@ -123,7 +122,7 @@ pub(super) fn record(
             })
         })
         .transpose()?;
-    store.record_plan_acceptance_request(session_id, &id, selection, validated.request(), event)?;
+    terminal_history::record_plan_acceptance_request(&mut store, session_id, &id, selection, validated.request(), event)?;
     drop(store);
     if new_notice {
         services.refresh_task_notices(exchange.into_iter().collect());
@@ -141,7 +140,7 @@ pub(super) fn reject(
     let session_id = services.view.session_id();
     let id = receipt_id(command_id);
     let placement = pending_notice(&store, session_id, &id)?;
-    store.reject_terminal_request(session_id, &id, reason)?;
+    terminal_history::reject_terminal_request(&mut store, session_id, &id, reason)?;
     drop(store);
     let exchange = placement
         .as_ref()
@@ -158,10 +157,10 @@ pub(super) fn pending_notice(
     receipt: &str,
 ) -> crate::error::Result<Option<TimelinePlacement>> {
     if matches!(
-        store.terminal_disposition(session_id, receipt)?,
+        terminal_history::terminal_disposition(&store, session_id, receipt)?,
         Some(TerminalDisposition::Pending)
     ) {
-        return store.terminal_request_placement(session_id, receipt);
+        return crate::history::plan::terminal_request_placement(&store, session_id, receipt);
     }
     Ok(None)
 }

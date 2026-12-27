@@ -15,8 +15,8 @@ use forge_github::{
     recovery::{RecoveryOperation, RecoveryPhase, RecoveryResource, RecoveryResourceKind},
     remote::{GithubRemote, RemoteError},
     review_mutation::{
-        PullRequestAction, RecoveryResolution, ReviewMutation, ReviewMutationOutcome,
-        ReviewMutationRequest,
+        PullRequestAction, RecoveryResolution, ReviewCreationRequest, ReviewCreationResult,
+        ReviewMutation, ReviewMutationOutcome, ReviewMutationRequest,
     },
     service::GithubService,
 };
@@ -27,7 +27,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 struct Review {
     note: Option<String>,
 }
@@ -44,7 +44,8 @@ struct Remote {
     store: forge_github::recovery::RecoveryStore,
     calls: AtomicUsize,
     changes: Mutex<Vec<NotificationChange>>,
-    wrong_actor: bool,
+    actor_change_after: usize,
+    actor_reads: AtomicUsize,
     uncertain: bool,
 }
 
@@ -56,7 +57,11 @@ impl GithubRemote for Remote {
         Box::pin(async move {
             Ok(RemoteActor {
                 login: "viewer".into(),
-                node_id: if self.wrong_actor { "OTHER" } else { "ACTOR" }.into(),
+                node_id: if self.actor_reads.fetch_add(1, Ordering::SeqCst) >= self.actor_change_after {
+                    "OTHER"
+                } else {
+                    "ACTOR"
+                }.into(),
             })
         })
     }
@@ -139,7 +144,7 @@ impl GithubRemote for Remote {
             let header = matches!(captured, ReviewMutation::HeaderEdit { .. });
             if header {
                 assert_eq!(record.confirmed_steps.len(), call);
-            } else {
+            } else if !matches!(captured, ReviewMutation::PullRequestCreate { .. }) {
                 assert!(
                     matches!(captured,ReviewMutation::ConversationCreate {body} if body=="exact\r\nbody")
                 );
@@ -383,6 +388,117 @@ async fn second_step_uncertainty_retains_first_confirmation_and_never_replays() 
     assert_eq!(remote.calls.load(Ordering::SeqCst), 2);
 }
 
+#[tokio::test]
+async fn conversation_submission_captures_and_retires_the_known_write() -> Result<()> {
+    let (_directory, service, remote) = setup(false, false);
+    let intent = conversation();
+    let resource = intent.resource.clone();
+    let result = service.create_review_item::<Review>(remote.clone(), intent).await?;
+    forge_test_support::protocol::assert_matches_recording("github-conversation-created.json", &result);
+    let ReviewCreationResult::Submitted { record } = result else {
+        panic!("expected a submitted comment");
+    };
+    assert!(matches!(record.state, RecoveryPhase::Confirmed { .. }));
+    assert_eq!(record.capture.submitted.actor_node_id, "ACTOR");
+    assert_eq!(record.capture.submitted.parent_node_id.as_deref(), Some("PR_node"));
+    assert!(service.recovery_inspect(resource).await?.is_none());
+    assert_eq!(remote.calls.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn changed_actor_rejects_the_captured_creation_before_dispatch() -> Result<()> {
+    let (_directory, service, mut remote) = setup(false, false);
+    Arc::get_mut(&mut remote).unwrap().actor_change_after = 1;
+    let intent = creation("First form");
+    let resource = intent.resource.clone();
+    let ReviewCreationResult::Submitted { record } =
+        service.create_review_item::<Review>(remote.clone(), intent).await?
+    else {
+        panic!("expected a rejected form");
+    };
+    assert!(matches!(record.state, RecoveryPhase::Rejected { .. }));
+    assert!(service.review_draft::<Review>(resource.clone()).await?.is_some());
+    assert!(service.recovery_inspect(resource).await?.is_none());
+    assert_eq!(remote.calls.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn recovery_preserves_a_newer_form_without_replaying_the_prior_creation() -> Result<()> {
+    let (_directory, service, remote) = setup(false, true);
+    let first = creation("First form");
+    let resource = first.resource.clone();
+    let ReviewCreationResult::Submitted { record } =
+        service.create_review_item::<Review>(remote.clone(), first).await?
+    else {
+        panic!("expected a submitted form");
+    };
+    assert!(matches!(record.state, RecoveryPhase::OutcomeUnknown { .. }));
+    let second = creation("Newer form");
+    let ReviewCreationResult::RecoveryRequired { record: retained } =
+        service.create_review_item::<Review>(remote.clone(), second).await?
+    else {
+        panic!("expected recovery instead of another write");
+    };
+    assert_eq!(retained, record);
+    let saved = service.review_draft::<Review>(resource.clone()).await?;
+    let resolved = service.recover_review_creation::<Review>(
+        remote.clone(), resource.clone(), record.capture.operation_id,
+        Some(RecoveryResolution::CloseUnknown),
+    ).await?;
+    assert!(matches!(resolved.state, RecoveryPhase::UserClosedUnknown { .. }));
+    assert_eq!(service.review_draft::<Review>(resource.clone()).await?, saved);
+    assert!(service.recovery_inspect(resource).await?.is_none());
+    assert_eq!(remote.calls.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn settlement_retry_cannot_release_an_uncertain_conversation() -> Result<()> {
+    let (_directory, service, remote) = setup(false, true);
+    let ReviewCreationResult::Submitted { record } =
+        service.create_review_item::<Review>(remote.clone(), conversation()).await?
+    else {
+        panic!("expected a submitted comment");
+    };
+    assert!(service.recover_review_creation::<Review>(
+        remote.clone(), record.resource.clone(), record.capture.operation_id.clone(), None,
+    ).await.is_err());
+    assert_eq!(service.recovery_inspect(record.resource.clone()).await?, Some(record));
+    assert_eq!(remote.calls.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+fn conversation() -> ReviewCreationRequest {
+    let capture = request();
+    ReviewCreationRequest {
+        resource: capture.resource,
+        parent_node_id: Some("PR_node".into()),
+        mutation: capture.mutation,
+    }
+}
+
+fn creation(title: &str) -> ReviewCreationRequest {
+    ReviewCreationRequest {
+        resource: RecoveryResource {
+            repository: GithubRepositoryId::new("github.com", "owner", "repo").unwrap(),
+            kind: RecoveryResourceKind::Repository,
+            number: 0,
+        },
+        parent_node_id: None,
+        mutation: ReviewMutation::PullRequestCreate {
+            repository_node_id: "repository".into(),
+            title: title.into(),
+            body: "Changes".into(),
+            base: "main".into(),
+            head: "feature".into(),
+            head_commit: "a".repeat(40),
+            draft: true,
+        },
+    }
+}
+
 fn request() -> ReviewMutationRequest {
     ReviewMutationRequest {
         parent_node_id: None,
@@ -410,7 +526,8 @@ fn setup(wrong_actor: bool, uncertain: bool) -> (tempfile::TempDir, GithubServic
         store: forge_github::recovery::RecoveryStore::new(root).unwrap(),
         calls: AtomicUsize::new(0),
         changes: Mutex::new(Vec::new()),
-        wrong_actor,
+        actor_change_after: if wrong_actor { 0 } else { usize::MAX },
+        actor_reads: AtomicUsize::new(0),
         uncertain,
     });
     (directory, service, remote)

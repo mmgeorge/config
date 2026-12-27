@@ -362,7 +362,7 @@ impl ReviewFixture {
         let store = self.store()?;
         let exchanges = store.list_exchange(&self.session_id)?;
         for exchange in &exchanges {
-            for event in store.settled_task_notices(&self.session_id, &exchange.id)? {
+            for event in crate::history::plan::settled_task_notices(&store, &self.session_id, &exchange.id)? {
                 assert!(
                     !matches!(
                         &event.detail,
@@ -434,9 +434,7 @@ impl ReviewFixture {
         drop(self.root);
         Ok(())
     }
-}
 
-impl ReviewFixture {
     /// Read the typed input of every turn the session submitted, in submission order.
     fn submitted_turns(&self) -> Result<Vec<forge_provider_api::forge::TurnInput>> {
         Ok(self

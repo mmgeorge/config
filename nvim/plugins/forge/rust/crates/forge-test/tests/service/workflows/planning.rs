@@ -486,6 +486,80 @@ async fn planner_submits_an_uncaptured_workspace_with_wildcard_exports() -> Resu
 }
 
 #[tokio::test]
+async fn plan_references_show_the_saved_type_use_and_jump_to_its_display_column() -> Result<()> {
+    use forge_harness::harness::sessions::ReviewResponse;
+    use super::super::plan_review::{open_review, review_response};
+
+    let mut test = SessionFixture::builder().open().await?;
+    let plan = submit_plan(&mut test).await?;
+    let file = plan_workspace(&test.state, &test.session).join(&plan.id).join("files/src/change.rs");
+    test.provider().turn([
+        step::write_file(file, "/// A published timetable.\npub struct Timetable;\n\n/// Find the next stop.\npub fn next_stop(\n    schedule: Timetable,\n);\n"),
+        step::submit_plan(&plan.id, None),
+    ]).await?;
+    test.client.rpc(
+        Some(&test.session),
+        TaskCommand::request_changes("schedule", plan_comment(&plan, "Describe the timetable.")),
+    ).await?;
+    settled(&test.store, &test.session, 2).await?;
+    let plan = test.store.load_plan(&plan.id)?.context("missing revised timetable")?;
+    let snapshot = open_review(&test, &plan, "schedule", Some(2)).await?.snapshot;
+    let definition = snapshot.block.iter()
+        .find(|block| block.text.row(0).is_some_and(|line| line.contains("struct Timetable")))
+        .context("missing timetable definition")?;
+    let column = definition.text.row(0).unwrap().find("Timetable").unwrap();
+    let mut input = DocumentInput {
+        document: snapshot.document.clone(),
+        view: ViewId("plan".into()),
+        revision: snapshot.revision,
+        sequence: InputSequence(1),
+        action: "references".into(),
+        block: definition.id.clone(),
+        position: TextPosition { row: 0, column },
+        target: Some(definition.metadata.target[0].id.clone()),
+    };
+    let reply = test.client.service.view(
+        Some(test.session.clone()),
+        ViewRequest::PlanAction { input: input.clone(), selected_blocks: None },
+    ).await?;
+    let ReviewResponse::ReferenceList(list) = review_response(reply)? else {
+        forge_harness::error::bail!("expected timetable references")
+    };
+    #[derive(Deserialize)]
+    struct References {
+        references: Vec<Reference>,
+    }
+    #[derive(Deserialize)]
+    struct Reference {
+        id: String,
+        text: String,
+        text_highlight: Vec<forge_buffer::block::Decoration>,
+    }
+    let list: References = serde_json::from_value(serde_json::to_value(list)?)?;
+    let usage = list.references.iter().find(|reference| reference.text.contains("schedule: Timetable"))
+        .context("missing timetable parameter")?;
+    assert!(!usage.text_highlight.is_empty());
+    input.sequence = InputSequence(2);
+    input.action = format!("reveal_reference:{}", usage.id);
+    let reply = test.client.service.view(
+        Some(test.session.clone()),
+        ViewRequest::PlanAction { input, selected_blocks: None },
+    ).await?;
+    let ReviewResponse::ReviewAction(action) = review_response(reply)? else {
+        forge_harness::error::bail!("expected a jump to the visible parameter")
+    };
+    #[derive(Deserialize)]
+    struct Destination {
+        jump: forge_buffer::block::BlockAnchor,
+    }
+    let Destination { jump } = serde_json::from_value(serde_json::to_value(action)?)?;
+    let block = snapshot.block.iter().find(|block| block.id == jump.block).context("missing parameter row")?;
+    let line = block.text.row(jump.position.row).context("missing parameter text")?;
+    assert!(line[jump.position.column..].starts_with("Timetable"));
+    test.shutdown().await
+}
+
+#[tokio::test]
 async fn automatic_execution_waits_for_resubmission_and_keeps_the_approval_policy() -> Result<()> {
     revised_plan(true).await
 }

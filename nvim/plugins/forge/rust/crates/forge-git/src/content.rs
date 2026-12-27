@@ -2,7 +2,6 @@ use std::{
     fs::OpenOptions,
     io::{self, Read},
     sync::Arc,
-    time::{Duration, Instant},
 };
 
 use crate::error::{Context, Result, ensure};
@@ -10,7 +9,7 @@ use forge_syntax::source::{Representation, SourceError, SourceIdentity, SourceVe
 
 use crate::{
     RepositoryIdentity, RepositoryPath, WorktreeId,
-    repository::{RepositoryRead, RepositoryState},
+    repository::RepositoryState,
     snapshot::{ObjectState, WorktreeStamp, metadata_stamp, read_worktree_stamp},
     store::RepositoryStore,
     validate_path,
@@ -20,7 +19,7 @@ mod batch;
 pub(crate) mod conversion;
 mod diff;
 pub(crate) use batch::ContentBatch;
-pub(crate) use diff::comparison_worktree_object;
+pub(crate) use diff::{comparison_worktree_object, read_diff, read_lfs_paths};
 pub use forge_diff::body::DiffContent;
 
 /// Explain why a requested source cannot participate in the comparison.
@@ -155,45 +154,6 @@ pub enum ContentResult {
     Missing,
     Unavailable(ContentUnavailable),
     Failed(crate::GitError),
-}
-
-impl RepositoryState {
-    /// Acquire complete source bytes on the shared read pool and reject invalidation.
-    ///
-    /// Object bytes use immutable object identity, index reads verify the selected stage before
-    /// and after acquisition, and worktree reads verify metadata without following leaf symlinks.
-    /// Worktree requests select raw bytes or canonical built-in conversion. Failures remain distinct from missing,
-    /// binary, and unsupported content. Admission and cancellation fail the outer read.
-    pub async fn content(
-        self: &Arc<Self>,
-        store: &RepositoryStore,
-        request: ContentRequest,
-    ) -> Result<RepositoryRead<ContentResult>> {
-        let worker = Arc::clone(self);
-        let generation = self.generation();
-        store
-            .read(Arc::clone(self), move |mut local, cancellation| {
-                local.objects.ignore_replacements = true;
-                let started = Instant::now();
-                let mut check = || {
-                    cancellation.check()?;
-                    if worker.generation() != generation {
-                        return Err(crate::GitError::ContentAcquisitionInvalidated);
-                    }
-                    ensure!(
-                        started.elapsed() < Duration::from_secs(30),
-                        "content acquisition exceeded 30-second deadline"
-                    );
-                    Ok(())
-                };
-                check()?;
-                let result = acquire(&mut local, &worker, request, &mut check)
-                    .unwrap_or_else(ContentResult::Failed);
-                check()?;
-                Ok(result)
-            })
-            .await
-    }
 }
 
 pub(crate) fn acquire(

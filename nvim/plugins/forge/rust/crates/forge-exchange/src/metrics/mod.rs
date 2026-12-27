@@ -77,6 +77,302 @@ pub struct ExchangeMetrics {
     usage_baseline: Vec<ThreadUsageBaseline>,
 }
 
+impl ExchangeMetrics {
+    /// Use the committed comparison once the exchange has settled.
+    pub fn edit_view(&self) -> Option<Arc<Edits>> {
+        self.edits.clone().or_else(|| {
+            self.live_edits
+                .as_ref()?
+                .0
+                .lock()
+                .expect("live edits")
+                .workspace
+                .clone()
+        })
+    }
+
+    /// Reports whether any permission request still suspends this exchange.
+    pub fn awaiting_approval(&self) -> bool {
+        self.waits_for(UserWait::Approval).next().is_some()
+    }
+
+    /// Reports whether a running tool still waits for the user's answer to a question.
+    pub fn awaiting_answer(&self) -> bool {
+        self.waits_for(UserWait::Answer).next().is_some()
+    }
+
+    /// Reports whether any wait for the user, an approval or an answer, suspends this exchange.
+    pub fn awaiting_user(&self) -> bool {
+        self.awaiting_approval() || self.awaiting_answer()
+    }
+
+    /// Identify the questions whose answers this exchange currently waits for.
+    pub(crate) fn awaited_questions(&self) -> impl Iterator<Item = &str> {
+        self.waits_for(UserWait::Answer)
+    }
+
+    fn waits_for(&self, wait: UserWait) -> impl Iterator<Item = &str> {
+        let prefix = wait.prefix();
+        self.blocker
+            .range::<str, _>((Bound::Included(prefix), Bound::Unbounded))
+            .map_while(move |id| id.strip_prefix(prefix))
+    }
+
+    pub(crate) fn has_blocker(&self, id: &str) -> bool {
+        self.blocker.contains(id)
+    }
+
+    /// Retains the latest active elapsed coordinate without counting offline time.
+    pub fn record_elapsed(&mut self, elapsed_ms: u64) {
+        self.elapsed_ms = self.elapsed_ms.max(elapsed_ms);
+    }
+
+    pub(crate) fn tool_blocker_id(turn_id: &str, tool_id: &str) -> String {
+        format!("tool:{turn_id}:{tool_id}")
+    }
+
+    /// Whether this tool still contributes to the current occupancy interval.
+    pub(crate) fn active_tool_ids_for_turn(&self, turn: &str) -> impl Iterator<Item = &str> {
+        let prefix = format!("tool:{turn}:");
+        self.tool
+            .range::<str, _>((Bound::Included(prefix.as_str()), Bound::Unbounded))
+            .map_while(move |id| id.strip_prefix(&prefix))
+    }
+
+    /// Record one identified activity transition in the exchange's active elapsed coordinate.
+    pub(crate) fn block(&mut self, id: String, running: bool, elapsed_ms: u64) {
+        self.record_elapsed(elapsed_ms);
+        if id.starts_with("tool:") {
+            if running {
+                if self.tool.insert(id.clone()) && self.tool_started_ms.is_none() {
+                    self.tool_started_ms = Some(elapsed_ms);
+                }
+            } else if self.tool.remove(&id) && self.tool.is_empty() {
+                self.close_tools(elapsed_ms);
+            }
+        }
+        if running {
+            if self.blocker.insert(id) && self.blocked_started_ms.is_none() {
+                self.blocked_started_ms = Some(elapsed_ms);
+            }
+        } else if self.blocker.remove(&id) && self.blocker.is_empty() {
+            self.close(elapsed_ms);
+        }
+    }
+
+    /// Cap outstanding activity at an interruption or finalization boundary.
+    pub fn settle(&mut self, elapsed_ms: u64) {
+        self.record_elapsed(elapsed_ms);
+        self.close(elapsed_ms);
+        self.blocker.clear();
+        self.close_tools(elapsed_ms);
+        self.tool.clear();
+        self.user_wait_resume = false;
+    }
+
+    fn close_tools(&mut self, elapsed_ms: u64) {
+        close_activity_interval(
+            &mut self.tool_started_ms,
+            &mut self.tool_duration_ms,
+            elapsed_ms,
+        );
+    }
+
+    fn close(&mut self, elapsed_ms: u64) {
+        close_activity_interval(
+            &mut self.blocked_started_ms,
+            &mut self.blocked_duration_ms,
+            elapsed_ms,
+        );
+    }
+
+    /// Merge one report without charging a repeated measurement again.
+    ///
+    /// Get the report as retained and the turns whose totals changed, or `None` when the report
+    /// adds nothing. A rejected report leaves the ledger unchanged.
+    pub fn usage_report(
+        &mut self,
+        address: &TurnAddress,
+        report: &TurnUsageReport,
+    ) -> Result<Option<(TurnUsageReport, UsageChanges)>, UsageReportError> {
+        self.validate_address(address)?;
+        let update = self.prepare_accounting(address, std::slice::from_ref(report))?;
+        let Some(retained) = update.reports.values().next() else {
+            return Ok(None);
+        };
+        let retained = retained.report.clone();
+        Ok(Some((retained, self.commit_accounting(update))))
+    }
+
+    /// Validate final reports before changing the running ledger.
+    pub(crate) fn prepare_turn_usage(
+        &self,
+        address: &TurnAddress,
+        result: &TurnResult,
+    ) -> Result<TurnUsageUpdate, UsageReportError> {
+        self.validate_address(address)?;
+        self.prepare_accounting(address, result.final_usage())
+    }
+
+    /// Apply final reports prepared from this ledger.
+    pub(crate) fn apply_turn_usage(&mut self, update: &TurnUsageUpdate) -> UsageChanges {
+        self.commit_accounting(update.clone())
+    }
+
+    fn prepare_accounting(
+        &self,
+        address: &TurnAddress,
+        incoming: &[TurnUsageReport],
+    ) -> Result<TurnUsageUpdate, UsageReportError> {
+        let reports = self.prepare_reports(address, incoming)?;
+        let accounting = self.accounting.prepare(
+            &self.reports,
+            reports.iter().map(|(&position, report)| (position, report)),
+        )?;
+        Ok(TurnUsageUpdate {
+            reports,
+            accounting,
+        })
+    }
+
+    /// Prepare only the retained reports the incoming evidence changes.
+    fn prepare_reports(
+        &self,
+        address: &TurnAddress,
+        incoming: &[TurnUsageReport],
+    ) -> Result<BTreeMap<usize, UsageSample>, UsageReportError> {
+        let mut updates = BTreeMap::<usize, UsageSample>::new();
+        let mut staged = HashMap::new();
+        let mut next = self.reports.len();
+        for report in incoming {
+            let id = report.report_id();
+            if let Some(index) = staged.get(id) {
+                updates
+                    .get_mut(index)
+                    .expect("staged usage report")
+                    .report
+                    .merge(report)?;
+            } else if let Some(&index) = self
+                .report_index
+                .get(address)
+                .and_then(|by_id| by_id.get(id))
+            {
+                let mut retained = self.reports[index].clone();
+                if retained.report.merge(report)? {
+                    updates.insert(index, retained);
+                    staged.insert(id, index);
+                }
+            } else {
+                updates.insert(
+                    next,
+                    UsageSample {
+                        address: address.clone(),
+                        report: report.clone(),
+                    },
+                );
+                staged.insert(id, next);
+                next += 1;
+            }
+        }
+        Ok(updates)
+    }
+
+    fn commit_accounting(&mut self, update: TurnUsageUpdate) -> UsageChanges {
+        let usage = self.accounting.commit(update.accounting);
+        self.commit_reports(update.reports);
+        self.reported_output_tokens = self.accounting.output();
+        usage
+    }
+
+    fn commit_reports(&mut self, updates: BTreeMap<usize, UsageSample>) {
+        for (index, sample) in updates {
+            if index == self.reports.len() {
+                self.remember_turn(&sample.address);
+                self.report_index
+                    .entry(sample.address.clone())
+                    .or_default()
+                    .insert(sample.report.report_id().clone(), index);
+                self.reports.push(sample);
+            } else {
+                self.reports[index] = sample;
+            }
+        }
+    }
+
+    /// Sum canonical expenditure while retaining unavailable categories across distinct calls.
+    pub fn usage(&self) -> TokenUsage {
+        self.accounting.usage()
+    }
+
+    /// Iterate the accepted reports in stable admission order for a durability boundary.
+    pub fn usage_records(&self) -> impl Iterator<Item = (usize, &TurnAddress, &TurnUsageReport)> {
+        self.reports
+            .iter()
+            .enumerate()
+            .map(|(position, sample)| (position, &sample.address, &sample.report))
+    }
+
+    /// Get the settled accounting breakdown for one addressed turn.
+    pub fn turn_usage_breakdown(&self, address: &TurnAddress) -> UsageBreakdown {
+        self.accounting
+            .turn_breakdown(address)
+            .map(ledger::MeasurementTotal::reported)
+    }
+
+    /// Read the canonical total for the turn whose evidence just changed.
+    pub(crate) fn turn_usage(&self, address: &TurnAddress) -> Option<TokenUsage> {
+        self.accounting.turn_usage(address)
+    }
+
+    /// Create the metrics of the exchange that follows `previous` on the same provider threads.
+    ///
+    /// The new exchange inherits each thread's latest cumulative total, including a total
+    /// `previous` itself inherited and never superseded, so a provider's repeat of that total
+    /// stays charged to the exchange that first received it.
+    pub fn following(previous: &Self) -> Self {
+        Self::from_usage_baseline(previous.following_usage_baseline())
+    }
+
+    /// Capture the cumulative provider counters inherited by the next exchange.
+    pub fn following_usage_baseline(&self) -> Vec<ThreadUsageBaseline> {
+        self.accounting.thread_totals(&self.usage_baseline)
+    }
+
+    pub fn usage_baseline(&self) -> &[ThreadUsageBaseline] {
+        &self.usage_baseline
+    }
+
+    pub fn from_usage_baseline(usage_baseline: Vec<ThreadUsageBaseline>) -> Self {
+        Self {
+            accounting: AccountingIndex::new(&usage_baseline),
+            usage_baseline,
+            ..Self::default()
+        }
+    }
+
+    /// Reject mismatched typed relationships before changing retained measurements.
+    fn validate_address(&self, address: &TurnAddress) -> Result<(), UsageReportError> {
+        if !address
+            .scope
+            .matches_turn(&address.thread_id, &address.turn_id)
+            || self
+                .turn_owner
+                .get(&address.turn_id)
+                .is_some_and(|turn| turn != address)
+        {
+            return Err(UsageReportError::IdentityConflict);
+        }
+        Ok(())
+    }
+
+    fn remember_turn(&mut self, address: &TurnAddress) {
+        if !self.turn_owner.contains_key(&address.turn_id) {
+            self.turn_owner
+                .insert(address.turn_id.clone(), address.clone());
+        }
+    }
+}
+
 impl PartialEq for ExchangeMetrics {
     /// Compare serialized fields without comparing indexes.
     fn eq(&self, other: &Self) -> bool {
@@ -117,6 +413,37 @@ impl PartialEq for ExchangeMetrics {
             && *blocker == other.blocker
             && *reports == other.reports
             && *usage_baseline == other.usage_baseline
+    }
+}
+
+impl Default for ExchangeMetrics {
+    fn default() -> Self {
+        Self {
+            elapsed_ms: 0,
+            blocked_duration_ms: 0,
+            blocked_started_ms: None,
+            timing_complete: true,
+            tool_duration_ms: 0,
+            tool_started_ms: None,
+            reported_output_tokens: None,
+            user_wait_resume: false,
+            saved_model_active_ms: 0,
+            agent_totals: None,
+            agent_closed_count: None,
+            agent_incomplete_count: None,
+            agent_revision: 0,
+            agent_has_plan_edits: false,
+            edits: None,
+            live_edits: None,
+            context: Default::default(),
+            tool: BTreeSet::new(),
+            blocker: BTreeSet::new(),
+            reports: Vec::new(),
+            report_index: HashMap::new(),
+            turn_owner: HashMap::new(),
+            accounting: AccountingIndex::default(),
+            usage_baseline: Vec::new(),
+        }
     }
 }
 
@@ -229,149 +556,8 @@ impl PartialEq for LivePlanChanges {
 
 impl Eq for LivePlanChanges {}
 
-impl ExchangeMetrics {
-    /// Use the committed comparison once the exchange has settled.
-    pub fn edit_view(&self) -> Option<Arc<Edits>> {
-        self.edits.clone().or_else(|| {
-            self.live_edits
-                .as_ref()?
-                .0
-                .lock()
-                .expect("live edits")
-                .workspace
-                .clone()
-        })
-    }
-
-    /// Reports whether any permission request still suspends this exchange.
-    pub fn awaiting_approval(&self) -> bool {
-        self.waits_for(UserWait::Approval).next().is_some()
-    }
-
-    /// Reports whether a running tool still waits for the user's answer to a question.
-    pub fn awaiting_answer(&self) -> bool {
-        self.waits_for(UserWait::Answer).next().is_some()
-    }
-
-    /// Reports whether any wait for the user, an approval or an answer, suspends this exchange.
-    pub fn awaiting_user(&self) -> bool {
-        self.awaiting_approval() || self.awaiting_answer()
-    }
-
-    /// Identify the questions whose answers this exchange currently waits for.
-    pub(crate) fn awaited_questions(&self) -> impl Iterator<Item = &str> {
-        self.waits_for(UserWait::Answer)
-    }
-
-    fn waits_for(&self, wait: UserWait) -> impl Iterator<Item = &str> {
-        let prefix = wait.prefix();
-        self.blocker
-            .range::<str, _>((Bound::Included(prefix), Bound::Unbounded))
-            .map_while(move |id| id.strip_prefix(prefix))
-    }
-
-    pub(crate) fn has_blocker(&self, id: &str) -> bool {
-        self.blocker.contains(id)
-    }
-
-    /// Retains the latest active elapsed coordinate without counting offline time.
-    pub fn record_elapsed(&mut self, elapsed_ms: u64) {
-        self.elapsed_ms = self.elapsed_ms.max(elapsed_ms);
-    }
-
-    pub(crate) fn tool_blocker_id(turn_id: &str, tool_id: &str) -> String {
-        format!("tool:{turn_id}:{tool_id}")
-    }
-
-    /// Whether this tool still contributes to the current occupancy interval.
-    pub(crate) fn active_tool_ids_for_turn(&self, turn: &str) -> impl Iterator<Item = &str> {
-        let prefix = format!("tool:{turn}:");
-        self.tool
-            .range::<str, _>((Bound::Included(prefix.as_str()), Bound::Unbounded))
-            .map_while(move |id| id.strip_prefix(&prefix))
-    }
-
-    /// Record one identified activity transition in the exchange's active elapsed coordinate.
-    pub(crate) fn block(&mut self, id: String, running: bool, elapsed_ms: u64) {
-        self.record_elapsed(elapsed_ms);
-        if id.starts_with("tool:") {
-            if running {
-                if self.tool.insert(id.clone()) && self.tool_started_ms.is_none() {
-                    self.tool_started_ms = Some(elapsed_ms);
-                }
-            } else if self.tool.remove(&id) && self.tool.is_empty() {
-                self.close_tools(elapsed_ms);
-            }
-        }
-        if running {
-            if self.blocker.insert(id) && self.blocked_started_ms.is_none() {
-                self.blocked_started_ms = Some(elapsed_ms);
-            }
-        } else if self.blocker.remove(&id) && self.blocker.is_empty() {
-            self.close(elapsed_ms);
-        }
-    }
-
-    /// Cap outstanding activity at an interruption or finalization boundary.
-    pub fn settle(&mut self, elapsed_ms: u64) {
-        self.record_elapsed(elapsed_ms);
-        self.close(elapsed_ms);
-        self.blocker.clear();
-        self.close_tools(elapsed_ms);
-        self.tool.clear();
-        self.user_wait_resume = false;
-    }
-
-    fn close_tools(&mut self, elapsed_ms: u64) {
-        close_activity_interval(
-            &mut self.tool_started_ms,
-            &mut self.tool_duration_ms,
-            elapsed_ms,
-        );
-    }
-
-    fn close(&mut self, elapsed_ms: u64) {
-        close_activity_interval(
-            &mut self.blocked_started_ms,
-            &mut self.blocked_duration_ms,
-            elapsed_ms,
-        );
-    }
-}
-
 pub(crate) fn close_activity_interval(start: &mut Option<u64>, duration: &mut u64, elapsed: u64) {
     if let Some(started) = start.take() {
         *duration = duration.saturating_add(elapsed.saturating_sub(started));
-    }
-}
-
-impl Default for ExchangeMetrics {
-    fn default() -> Self {
-        Self {
-            elapsed_ms: 0,
-            blocked_duration_ms: 0,
-            blocked_started_ms: None,
-            timing_complete: true,
-            tool_duration_ms: 0,
-            tool_started_ms: None,
-            reported_output_tokens: None,
-            user_wait_resume: false,
-            saved_model_active_ms: 0,
-            agent_totals: None,
-            agent_closed_count: None,
-            agent_incomplete_count: None,
-            agent_revision: 0,
-            agent_has_plan_edits: false,
-            edits: None,
-            live_edits: None,
-            context: Default::default(),
-            tool: BTreeSet::new(),
-            blocker: BTreeSet::new(),
-            reports: Vec::new(),
-            report_index: HashMap::new(),
-            turn_owner: HashMap::new(),
-            accounting: AccountingIndex::default(),
-            usage_baseline: Vec::new(),
-        }
     }
 }

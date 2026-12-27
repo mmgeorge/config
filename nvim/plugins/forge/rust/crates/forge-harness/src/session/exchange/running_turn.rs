@@ -26,7 +26,7 @@ pub(in crate::session) struct TurnQuestions {
 impl RunningTurn {
     /// Wait for one source without holding the session lock.
     pub(super) async fn next(&mut self) -> Result<ExchangeEvent> {
-        if self.turn.failing() {
+        if self.turn.draining() {
             return tokio::select! {
                 () = checkpoint_ready(&mut self.checkpoint) => Ok(ExchangeEvent::CheckpointReady),
                 event = self.turn.next_remaining() => event,

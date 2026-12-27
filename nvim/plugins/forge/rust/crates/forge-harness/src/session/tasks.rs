@@ -1,14 +1,14 @@
-use crate::task::Task;
+use crate::plan::{PlanExecutionRecord, PlanRecord};
+use crate::session::Exchange;
+use crate::task::{SubmittedApproval, Task};
 
 mod callback_permit;
 pub(crate) use callback_permit::TaskCallbackPermit;
 pub(crate) use callback_permit::TaskCallbackState;
 mod close;
 pub(crate) mod command;
-mod plan_amendment;
 mod session_tasks;
-pub(crate) use plan_amendment::ExecutionAmendment;
-pub(crate) use plan_amendment::ExecutionRevisionApproval;
+pub(crate) use forge_plan::ExecutionRevisionApproval;
 
 pub(crate) use close::ApprovedPlanClose;
 pub(crate) use close::PreparedPhaseClose;
@@ -39,6 +39,18 @@ impl ReviewTask {
             Self::Start(next)
         }
     }
+}
+
+/// Commit a proposed execution revision and its artifact under one task revision.
+pub(crate) struct ExecutionAmendment<'exchange> {
+    pub(crate) record: PlanExecutionRecord,
+    pub(crate) plan: PlanRecord,
+    pub(crate) plan_files: crate::plan::PlanFileWrite,
+    pub(crate) exchange: &'exchange Exchange,
+    pub(crate) scope: &'exchange crate::session::provider::InvocationScope,
+    pub(crate) artifact: &'exchange crate::session::ArtifactChange,
+    /// The approval an automatic task records, or none while review feedback is unsent.
+    pub(crate) approval: Option<SubmittedApproval>,
 }
 
 /// Hold a review's task decision and the records saved alongside it.

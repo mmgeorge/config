@@ -30,35 +30,23 @@ struct Image {
     bytes: Vec<u8>,
 }
 
-impl GithubClient {
-    /// Upload a dropped file to github.com only if its SHA-256 still matches the drop.
-    pub async fn upload_image(
-        &self,
-        repository: &GithubRepositoryId,
-        path: PathBuf,
-        digest: String,
-    ) -> Result<UploadedImage> {
-        ensure!(
-            repository.hostname() == "github.com",
-            "image uploads require github.com"
-        );
-        let image = tokio::task::spawn_blocking(move || Image::read(&path, &digest)).await??;
-        let name = repository.repository_name();
-        let lookup = ApiRequest::get(repository.hostname(), format!("repos/{name}"));
-        let target: Repository = self.send(lookup, |response| response.into_json()).await??;
-        ensure!(
-            target.id != 0 && target.full_name.eq_ignore_ascii_case(&name),
-            "GitHub returned a different repository for image upload"
-        );
-        let uploaded: UploadedImage = self
-            .send(image.request(target.id), |response| response.into_json())
-            .await??;
-        ensure!(
-            uploaded.valid_url(),
-            "GitHub returned an invalid attachment URL"
-        );
-        Ok(uploaded)
-    }
+pub(super) async fn upload(client: &GithubClient, repository: &GithubRepositoryId, path: PathBuf, digest: String) -> Result<UploadedImage> {
+    let image = tokio::task::spawn_blocking(move || Image::read(&path, &digest)).await??;
+    let name = repository.repository_name();
+    let lookup = ApiRequest::get(repository.hostname(), format!("repos/{name}"));
+    let target: Repository = client.send(lookup, |response| response.into_json()).await??;
+    ensure!(
+        target.id != 0 && target.full_name.eq_ignore_ascii_case(&name),
+        "GitHub returned a different repository for image upload"
+    );
+    let uploaded: UploadedImage = client
+        .send(image.request(target.id), |response| response.into_json())
+        .await??;
+    ensure!(
+        uploaded.valid_url(),
+        "GitHub returned an invalid attachment URL"
+    );
+    Ok(uploaded)
 }
 
 impl Image {

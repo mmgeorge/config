@@ -1,11 +1,12 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+use std::sync::Arc;
 
 use crate::error::{Context, Result};
-use forge_buffer::block::Decoration;
-use forge_buffer::width::WidthProfile;
+use forge_buffer::block::{BlockMetadata, Decoration};
+use forge_syntax::source::SourceSide;
+use forge_syntax::syntax::{DeclarationOverview, DeclarationPosition};
 use serde::Serialize;
 
-use super::PlanReviewTarget;
 use super::references::PlanReference;
 use super::review_source::PlanReviewSource;
 
@@ -24,106 +25,78 @@ pub(super) struct ReferenceEntry {
     line: ReferenceLine,
 }
 
-/// Caches full-line syntax independently of review folds, annotations, and viewport widths.
-pub(super) struct ReferenceContext {
-    /// Declaration rows keyed by path, side, and saved line.
-    row: HashMap<(String, String, u32), ReferenceLine>,
+/// Declaration-only rows and token positions shared by occurrences in one file.
+pub(super) struct ReferenceFile {
+    pub(super) presentation: Arc<forge_plan::calls::CallPresentation>,
+    positions: Option<HashMap<DeclarationPosition, DeclarationPosition>>,
 }
 
-impl ReferenceContext {
-    /// Project one saved side once, reusing the review's existing syntax handles.
-    pub(super) fn build(source: &PlanReviewSource, baseline: bool) -> Result<Self> {
-        let mut document = source.document.clone();
-        let design = &mut document.design;
-        if baseline {
-            design.proposed_source.clear();
-            let parsed = design.parsed_mut()?;
-            parsed.proposed.clear();
-            parsed.proposed_calls.clear();
-        } else {
-            design.baseline.clear();
-        }
-        // Each side renders independently, so its parsed structure must describe exactly the
-        // proposed source left after clearing the other side.
-        let fingerprint = design.source_fingerprint()?;
-        design.parsed_mut()?.source_fingerprint = fingerprint;
-        let (blocks, targets) = super::design_review::render_blocks(
-            &document,
-            &WidthProfile::default(),
-            &source.syntax,
-            None,
-            super::design_review::ReviewSelection {
-                filter: forge_syntax::syntax::DeclarationFilter::ALL,
-                revealed: &HashSet::new(),
-                body: None,
-            },
-        )?;
-        let mut row = HashMap::new();
-        for block in blocks {
-            for target in &block.metadata.target {
-                let anchor = targets
-                    .get(&target.id)
-                    .context("reference context target is unavailable")?;
-                let PlanReviewTarget::Declaration {
-                    path, side, line, ..
-                } = &anchor.target
-                else {
-                    continue;
+impl ReferenceEntry {
+    /// Read only the requested files on the indexed side, independently of review visibility.
+    pub(super) fn collect(
+        source: &PlanReviewSource,
+        side: SourceSide,
+        occurrences: Vec<&PlanReference>,
+    ) -> Result<Vec<Self>> {
+        let design = &source.document.design;
+        let mut files = HashMap::new();
+        let mut rows = HashMap::new();
+        source.analysis.clone().run(|| {
+            occurrences.into_iter().map(|reference| {
+                let path = reference.path.as_str();
+                let file = match files.entry(path) {
+                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(entry) => entry.insert(
+                        ReferenceFile::new(design, path, side)?,
+                    ),
                 };
-                let position = target.range.start.row;
-                let text = block
-                    .text
-                    .row(position)
-                    .context("reference context row is unavailable")?;
-                let text_highlight = block
-                    .metadata
-                    .visible_decoration
-                    .iter()
-                    .filter_map(|decoration| {
-                        if decoration.range.start.row > position
-                            || decoration.range.end.row < position
-                        {
-                            return None;
-                        }
-                        let mut decoration = decoration.clone();
-                        decoration.range.start.column = if decoration.range.start.row == position {
-                            decoration.range.start.column
-                        } else {
-                            0
-                        };
-                        decoration.range.end.column = if decoration.range.end.row == position {
-                            decoration.range.end.column
-                        } else {
-                            text.len()
-                        };
-                        decoration.range.start.row = 0;
-                        decoration.range.end.row = 0;
-                        Some(decoration)
-                    })
-                    .collect();
-                row.entry((path.clone(), side.clone(), *line))
-                    .or_insert_with(|| ReferenceLine {
-                        text: text.into(),
-                        text_highlight,
-                    });
-            }
-        }
-        Ok(Self { row })
+                let position = file.position(reference)?;
+                let row = position.line as usize - 1;
+                let line = match rows.entry((path, row)) {
+                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        let text = file.presentation.plain.lines().nth(row)
+                            .context("plan reference display line is unavailable")?;
+                        let mut metadata = BlockMetadata::default();
+                        super::design_review::declaration_highlights(
+                            &mut metadata, &source.syntax, path, side, row, text,
+                        )?;
+                        entry.insert(ReferenceLine {
+                            text: text.into(),
+                            text_highlight: metadata.visible_decoration,
+                        })
+                    }
+                };
+                Ok(Self { reference: reference.clone(), line: line.clone() })
+            }).collect()
+        })
+    }
+}
+
+impl ReferenceFile {
+    /// Reuse the canonical side's declaration layout and map reflowed tokens once per file.
+    pub(super) fn new(
+        design: &forge_plan::DeclarationDesign,
+        path: &str,
+        side: SourceSide,
+    ) -> Result<Self> {
+        let presentation = design.declaration(path, side)?.context("reference file is missing")?;
+        let saved = match side {
+            SourceSide::Old => &design.baseline[path].text,
+            SourceSide::New => &design.parsed()?.proposed[path],
+        };
+        let positions = (saved != &presentation.plain)
+            .then(|| DeclarationOverview::display_positions(path, saved, &presentation.plain))
+            .transpose()?;
+        Ok(Self { presentation, positions })
     }
 
-    /// Retain the display line after releasing the review lock.
-    pub(super) fn entry(&self, reference: &PlanReference) -> Result<ReferenceEntry> {
-        let line = self
-            .row
-            .get(&(
-                reference.path.clone(),
-                reference.side.clone(),
-                reference.line,
-            ))
-            .context("plan reference display line is unavailable")?;
-        Ok(ReferenceEntry {
-            reference: reference.clone(),
-            line: line.clone(),
-        })
+    /// Locate a token before behavior rows are inserted.
+    pub(super) fn position(&self, reference: &PlanReference) -> Result<DeclarationPosition> {
+        let saved = DeclarationPosition { line: reference.line, column: reference.column };
+        let Some(positions) = &self.positions else {
+            return Ok(saved);
+        };
+        positions.get(&saved).copied().context("plan reference display token is unavailable")
     }
 }

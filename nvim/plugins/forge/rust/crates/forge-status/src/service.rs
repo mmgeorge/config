@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -11,16 +11,22 @@ use std::{
 use crate::error::{Context, Result, ensure};
 use forge_buffer::{
     BodyState,
+    block::GapExpansion,
     admission::DocumentAdmissionStore,
     identity::{BlockId, DocumentId, DocumentRevision, TargetId},
     patch::{BufferPatch, BufferSnapshot},
 };
 use forge_diff::{engine::DiffEngine, line_mapping::LineMapping};
-use forge_diff_view::source_filter::SourceFilters;
+use forge_diff_view::{source_filter::SourceFilters, view::DiffViewOptions};
 use forge_git::{
+    RepositoryPath,
+    mutation::OperationId,
+    repository::RepositoryState,
+    revision::comparison::{ComparisonRequest, compare_stash},
     snapshot::LineStats,
+    stash::{self, StashEntry, StashSide, StashTarget},
     store::RepositoryStore,
-    writer::{GitWriteAction, GitWriteService, GitWriteTicket},
+    writer::{GitWriteAction, GitWriteService, GitWriteTicket, WriteOutcome, WriteTargetState},
 };
 use forge_syntax::{
     source::{SourceSide, SourceVersion},
@@ -28,11 +34,13 @@ use forge_syntax::{
     workers::WorkPriority,
 };
 use serde::Serialize;
-use tokio::time::timeout;
+use tokio::{sync::broadcast, time::timeout};
 
 use crate::{
-    StatusSection,
+    StatusOperationTicket, StatusSection, StatusUpdate,
+    stash::{StashAction, StashResult},
     document::{FileTarget, StatusDocument, label},
+    mutation::DocumentLifetime,
     protocol::{
         CountTarget, FileMatch, StatusDelta, StatusInput, StatusLocation, StatusSelection,
         StatusSnapshot, file_target,
@@ -149,31 +157,6 @@ pub struct StatusService {
     pub(crate) mutation: Arc<crate::mutation::MutationStore>,
 }
 
-fn initial_view(
-    document: &mut StatusDocument,
-    view: forge_diff_view::view::DiffViewOptions,
-) -> Result<()> {
-    if document.diff_view.committed() == view {
-        return Ok(());
-    }
-    let prepared = document.diff_view.request_options(view).map_err(|error| {
-        crate::StatusError::external("prepare initial comparison controls", error)
-    })?;
-    ensure!(
-        document.diff_view.commit(prepared),
-        "initial comparison controls were superseded"
-    );
-    Ok(())
-}
-
-struct LoadingLease(Arc<AtomicBool>);
-
-impl Drop for LoadingLease {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
-    }
-}
-
 impl StatusService {
     pub fn new(
         store: Arc<RepositoryStore>,
@@ -196,6 +179,267 @@ impl StatusService {
             ignored_directory: Arc::new(Mutex::new(None)),
             mutation: Arc::new(crate::mutation::MutationStore::default()),
         }
+    }
+
+    /// List the current Git stash stack for the owning Status repository.
+    pub async fn stash_list(&self, document: &DocumentId) -> Result<Vec<StashEntry>> {
+        Ok(stash::list(&self.store, self.stash_repository(document).await?).await?)
+    }
+
+    /// Open one immutable stash layer with the normal Status file body machinery.
+    pub async fn stash_open(
+        &self,
+        parent: &DocumentId,
+        id: DocumentId,
+        target: StashTarget,
+        side: StashSide,
+        options: DiffViewOptions,
+    ) -> Result<StatusSnapshot> {
+        id.validate()?;
+        let repository = self.stash_repository(parent).await?;
+        let admission = self.admitted.admit(id.clone())?;
+        let snapshot =
+            compare_stash(&self.store, Arc::clone(&repository), target.clone(), side).await?;
+        let comparison = ComparisonRequest {
+            reference: snapshot.commit.to_string(),
+            head: None,
+            worktree: false,
+            path: None,
+        };
+        let mut document = StatusDocument::comparison(
+            id,
+            repository,
+            &snapshot,
+            comparison,
+            admission,
+            "Stash".to_owned(),
+        )?;
+        document.stash = Some((target, side));
+        let request = document
+            .diff_view
+            .request_options(options)
+            .map_err(|error| crate::StatusError::external("prepare stash diff options", error))?;
+        ensure!(
+            document.diff_view.commit(request),
+            "stash diff options superseded"
+        );
+        crate::mutation::finish_open(self, document, DocumentLifetime::Registered).await
+    }
+
+    /// Validate editor identities, reserve a repository write, and wait for settlement.
+    pub async fn stash_write(
+        &self,
+        document: &DocumentId,
+        action: StashAction,
+    ) -> Result<StashResult> {
+        let repository = self.stash_repository(document).await?;
+        crate::stash::write(self, document, repository, action).await
+    }
+
+    /// Move captured changes between review sections without updating the Git index.
+    ///
+    /// Whole-file targets move the file. Normal body targets expand to their raw
+    /// hunks, while a Visual selection uses only the addressed changed lines.
+    /// Persist progress for the resolved base and checkout. Reject obsolete
+    /// inputs, changed source versions, and conflicting updates from another view.
+    pub async fn review(
+        &self,
+        input: StatusInput,
+        selection: Option<StatusSelection>,
+    ) -> Result<StatusDelta> {
+        let destination = match input.action.as_str() {
+            "viewed" => StatusSection::Staged,
+            "unviewed" => StatusSection::Unstaged,
+            _ => crate::error::bail!("invalid branch review action"),
+        };
+        crate::review::apply(self, input, selection, destination).await
+    }
+
+    /// Subscribe to status changes published by worktree mutations.
+    pub fn subscribe_updates(&self) -> broadcast::Receiver<Arc<StatusUpdate>> {
+        self.mutation.event.subscribe()
+    }
+
+    /// Adopt a confirmed discard only while its base document, HEAD, and repository
+    /// generation still match. Otherwise the editor requests a fresh snapshot.
+    pub async fn discard_settlement(
+        &self,
+        id: &DocumentId,
+        base: DocumentRevision,
+        outcome: &WriteOutcome,
+    ) -> Result<Option<crate::StatusDelta>> {
+        let Some(settled) = outcome.settled.as_ref().filter(|_| {
+            outcome.settlement_diagnostic.is_none()
+                && outcome
+                    .target
+                    .iter()
+                    .all(|target| target.state == WriteTargetState::Completed)
+        }) else {
+            return Ok(None);
+        };
+        let handle = self.get(id)?;
+        let repository = Arc::clone(&handle.lock().await.repository);
+        let mutations = self.mutation.lock(&repository).await?;
+        let mut document = handle.lock().await;
+        if mutations.has_pending()
+            || document.revision != base
+            || document.displayed_head != settled.head
+            || repository.generation() != settled.generation
+            || document.comparison.is_some()
+        {
+            return Ok(None);
+        }
+        document._admission.check()?;
+        let applicable = |path: &RepositoryPath| {
+            document
+                .local_path
+                .as_ref()
+                .is_none_or(|selected| selected == path)
+        };
+        let affected: HashSet<_> = outcome
+            .affected
+            .iter()
+            .filter(|path| applicable(path))
+            .cloned()
+            .chain(
+                settled
+                    .path
+                    .iter()
+                    .filter(|p| applicable(&p.change.path))
+                    .map(|p| p.change.path.clone()),
+            )
+            .collect();
+        let ids: Vec<_> = affected
+            .iter()
+            .flat_map(|path| document.path_targets(path))
+            .collect();
+        let paths: Vec<_> = settled
+            .path
+            .iter()
+            .filter(|p| affected.contains(&p.change.path))
+            .cloned()
+            .collect();
+        Ok(Some(crate::mutation::replace_paths(&mut document, &ids, &paths)?))
+    }
+
+    /// Close document admission and collect the outstanding write tickets for editor shutdown.
+    pub async fn close_for_editor_exit(&self) -> Vec<(OperationId, StatusOperationTicket)> {
+        self.close_all();
+        self.mutation.outstanding().await
+    }
+
+    /// Queue the submitted message against the index left by earlier writers.
+    pub async fn commit_message(
+        &self,
+        document: &DocumentId,
+        message: String,
+    ) -> Result<Arc<WriteOutcome>> {
+        let handle = self.get(document)?;
+        let repository = {
+            let doc = handle.lock().await;
+            ensure!(
+                doc.comparison.is_none(),
+                "comparison documents are read-only"
+            );
+            Arc::clone(&doc.repository)
+        };
+        crate::mutation::commit(self, repository, message).await
+    }
+
+    /// Commit linked inline comparisons with their owning status view in one native transaction.
+    pub async fn change_diff_views(
+        &self,
+        input: StatusInput,
+        related: Vec<DocumentId>,
+    ) -> Result<Vec<StatusUpdate>> {
+        let parent = self.get(&input.document)?;
+        let mut selected = Vec::new();
+        for id in related {
+            if id != input.document && !selected.iter().any(|(previous, _)| previous == &id) {
+                selected.push((id.clone(), self.get(&id)?));
+            }
+        }
+        let repository = parent.lock().await.repository.identity.worktree.clone();
+        for (_, document_handle) in &selected {
+            let related = document_handle.lock().await;
+            ensure!(
+                related.repository.identity.worktree == repository,
+                "linked diff belongs to another worktree"
+            );
+            ensure!(
+                related.comparison.is_some(),
+                "linked diff is not a read-only comparison"
+            );
+        }
+        crate::diff_view::change_views(self, input, parent, selected).await
+    }
+
+    /// Expand a control in the addressed body without resolving a Git action.
+    pub async fn expand_gap(
+        &self,
+        input: StatusInput,
+        gap: GapExpansion,
+    ) -> Result<FileBodyUpdate> {
+        let crate::StatusLocation::Body {
+            file,
+            block,
+            position,
+            ..
+        } = &input.location
+        else {
+            crate::error::bail!("expected a source gap in a file body");
+        };
+        crate::diff_view::expand_gap(self, &input, gap, file_target(*file), block, position.row).await
+    }
+
+    /// Resolve expansion from the captured native declaration target.
+    pub async fn source_section(&self, input: StatusInput) -> Result<FileBodyUpdate> {
+        if matches!(
+            input.action.as_str(),
+            "toggle_extraction" | "toggle_replacement"
+        ) {
+            return crate::diff_view::toggle_row(self, input).await;
+        }
+        let expanded = match input.action.as_str() {
+            "source_expand" => true,
+            "source_collapse" => false,
+            _ => crate::error::bail!("unknown source section action"),
+        };
+        let document_handle = self.get(&input.document)?;
+        let (target, identity) = {
+            let mut document = document_handle.lock().await;
+            let target = crate::selection::resolve_position(&document, &input)?
+                .context("source section target is missing")?;
+            let target = document
+                .hunk
+                .get(&target)
+                .context("source section expired")?;
+            let identity = target
+                .declaration
+                .clone()
+                .context("target is not a semantic declaration")?;
+            let target = target.file.clone();
+            document.input.insert(input.view.clone(), input.sequence);
+            (target, identity)
+        };
+        crate::diff_view::demand_source_view(
+            self,
+            &input.document,
+            &target,
+            crate::diff_view::SourceViewChange::Declaration { identity, expanded },
+        )
+        .await
+    }
+
+    async fn stash_repository(&self, document: &DocumentId) -> Result<Arc<RepositoryState>> {
+        let document_handle = self.get(document)?;
+        let document = document_handle.lock().await;
+        document._admission.check()?;
+        ensure!(
+            document.comparison.is_none() && document.local_path.is_none(),
+            "stash commands require ForgeStatus"
+        );
+        Ok(Arc::clone(&document.repository))
     }
 
     pub fn configure_ignored_directory(&self, directory: PathBuf) -> Result<()> {
@@ -261,6 +505,26 @@ impl StatusService {
         path: PathBuf,
         view: forge_diff_view::view::DiffViewOptions,
     ) -> Result<(StatusSnapshot, StatusOpenTiming)> {
+        self.read_worktree(id, path, view, DocumentLifetime::Registered)
+            .await
+    }
+
+    /// Read a worktree with pending index changes and release its admission before returning.
+    /// The snapshot has no live document, subscription or watcher.
+    pub async fn worktree_preview(&self, id: DocumentId, path: PathBuf) -> Result<StatusSnapshot> {
+        let (snapshot, _) = self
+            .read_worktree(id, path, Default::default(), DocumentLifetime::Preview)
+            .await?;
+        Ok(snapshot)
+    }
+
+    async fn read_worktree(
+        &self,
+        id: DocumentId,
+        path: PathBuf,
+        view: forge_diff_view::view::DiffViewOptions,
+        lifetime: DocumentLifetime,
+    ) -> Result<(StatusSnapshot, StatusOpenTiming)> {
         let started = Instant::now();
         id.validate()?;
         ensure!(
@@ -270,7 +534,7 @@ impl StatusService {
         let admission = self.admitted.admit(id.clone())?;
         let admission_ms = started.elapsed().as_millis();
         let stage_started = Instant::now();
-        let repository = timeout(OPEN_STAGE_DEADLINE, self.store.open(path.clone()))
+        let repository = timeout(OPEN_STAGE_DEADLINE, self.store.open(path))
             .await
             .context("status open timed out while discovering its repository")??
             .context("status path has no Git repository")?;
@@ -305,7 +569,7 @@ impl StatusService {
         initial_view(&mut document, view)?;
         let document_build_ms = stage_started.elapsed().as_millis();
         let stage_started = Instant::now();
-        let snapshot = self.register_document(document).await?;
+        let snapshot = crate::mutation::finish_open(self, document, lifetime).await?;
         let file_count = snapshot.file.len();
         let document_insert_ms = stage_started.elapsed().as_millis();
         Ok((
@@ -783,7 +1047,7 @@ impl StatusService {
         let mut document =
             StatusDocument::local(id.clone(), repository, &snapshot, path, admission, ignored)?;
         initial_view(&mut document, view)?;
-        self.register_document(document).await
+        crate::mutation::finish_open(self, document, DocumentLifetime::Registered).await
     }
 
     pub async fn open_comparison(
@@ -816,7 +1080,7 @@ impl StatusService {
             request.reference = snapshot.commit.to_string();
         }
         let review = if request.worktree {
-            self.restore_review(&repository, &mut snapshot).await?
+            crate::review::restore_review(self, &repository, &mut snapshot).await?
         } else {
             Default::default()
         };
@@ -830,7 +1094,7 @@ impl StatusService {
         )?;
         crate::review::attach(&mut document, &review);
         initial_view(&mut document, view)?;
-        self.register_document(document).await
+        crate::mutation::finish_open(self, document, DocumentLifetime::Registered).await
     }
 
     /// Discard confirmed branch-review selections from the index and worktree without moving HEAD.
@@ -865,7 +1129,7 @@ impl StatusService {
         let reconcile = Instant::now();
         self.writer.reconcile(&repository).await?;
         timing("writer_reconcile", reconcile);
-        if self.has_pending_mutation(&repository).await {
+        if self.mutation.has_pending(&repository).await {
             return Ok(None);
         }
         let comparison = document_handle.lock().await.comparison.clone();
@@ -883,7 +1147,7 @@ impl StatusService {
             timing("comparison_read", reading);
             let mut document = document_handle.lock().await;
             let review = if snapshot.worktree {
-                self.restore_review(&repository, &mut snapshot).await?
+                crate::review::restore_review(self, &repository, &mut snapshot).await?
             } else {
                 Default::default()
             };
@@ -921,7 +1185,7 @@ impl StatusService {
         timing("status_read", reading);
         let ignored = self.load_ignored(&repository).await?;
         if let Some(path) = local_path {
-            let mutations = self.lock_mutations(&repository).await?;
+            let mutations = self.mutation.lock(&repository).await?;
             if mutations.has_pending() {
                 return Ok(None);
             }
@@ -948,7 +1212,7 @@ impl StatusService {
             .context
             .collect_repository(Arc::clone(&repository))
             .await?;
-        let mutations = self.lock_mutations(&repository).await?;
+        let mutations = self.mutation.lock(&repository).await?;
         if mutations.has_pending() {
             return Ok(None);
         }
@@ -1233,8 +1497,8 @@ impl StatusService {
         }
         if document.file[&file_id].source_state.analysis().is_some() {
             drop(document);
-            let mut update = self
-                .demand_source_view(
+            let mut update = crate::diff_view::demand_source_view(
+                    self,
                     &input.document,
                     &file_id,
                     crate::diff_view::SourceViewChange::Demand,
@@ -1279,7 +1543,7 @@ impl StatusService {
             false
         };
         if matches!(input.action.as_str(), "stage" | "unstage") && !unignore {
-            let (accepted, ticket) = self.admit_mutation(input, selection).await?;
+            let (accepted, ticket) = crate::mutation::admit_mutation(self, input, selection).await?;
             return Ok(StatusAction::Accepted(accepted, ticket));
         }
         crate::write_selection::write_selection(self, input, selection, unignore).await
@@ -1483,6 +1747,31 @@ impl StatusService {
             return body_update(document, file, patch);
         }
         body_update(document, file, None)
+    }
+}
+
+fn initial_view(
+    document: &mut StatusDocument,
+    view: forge_diff_view::view::DiffViewOptions,
+) -> Result<()> {
+    if document.diff_view.committed() == view {
+        return Ok(());
+    }
+    let prepared = document.diff_view.request_options(view).map_err(|error| {
+        crate::StatusError::external("prepare initial comparison controls", error)
+    })?;
+    ensure!(
+        document.diff_view.commit(prepared),
+        "initial comparison controls were superseded"
+    );
+    Ok(())
+}
+
+struct LoadingLease(Arc<AtomicBool>);
+
+impl Drop for LoadingLease {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
     }
 }
 

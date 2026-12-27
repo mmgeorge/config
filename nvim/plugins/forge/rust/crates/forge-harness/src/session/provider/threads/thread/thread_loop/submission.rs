@@ -22,379 +22,369 @@ pub(super) struct SubmissionOutcome {
     result: Result<(), ProviderError>,
 }
 
-impl ThreadLoop {
-    pub(super) fn start_turn(
-        &mut self,
-        mut prompt: Box<ProviderPrompt>,
-        scope: InvocationScope,
-        sink: HarnessEventSink,
-        prior_revision: Option<SettlementRevision>,
-        abandoned: Arc<AtomicBool>,
-        reply: TurnReply,
-    ) {
-        if self.provider.session_lost() {
-            let _ = reply.send(Err(ProviderError::InputNotConsumed(None)));
+/// Admit the prompt under its original scope and begin its native send.
+pub(super) fn start_turn(
+    thread_loop: &mut ThreadLoop,
+    mut prompt: Box<ProviderPrompt>,
+    scope: InvocationScope,
+    sink: HarnessEventSink,
+    prior_revision: Option<SettlementRevision>,
+    abandoned: Arc<AtomicBool>,
+    reply: TurnReply,
+) {
+    if thread_loop.provider.session_lost() {
+        let _ = reply.send(Err(ProviderError::InputNotConsumed(None)));
+        return;
+    }
+    if thread_loop.cleanup.failed() {
+        let _ = reply.send(Err(turn_protocol_error()));
+        return;
+    }
+    if !thread_loop.healthy.load(Ordering::Acquire) {
+        let _ = reply.send(Err(ProviderError::Cancelled));
+        return;
+    }
+    let request = &prompt.request;
+    let Some(receipt) = request.submission.as_ref() else {
+        let _ = reply.send(Err(turn_protocol_error()));
+        return;
+    };
+    let record = match receipt.record() {
+        Ok(record) => record,
+        Err(error) => {
+            let _ = reply.send(Err(submission_error(error)));
             return;
         }
-        if self.cleanup.failed() {
+    };
+    let (scope, sink, previous_updates) = if let Some(revision) = prior_revision.as_ref() {
+        let previous_scope = &revision.scope;
+        let Some(predecessor) = thread_loop
+            .invocation
+            .as_ref()
+            .filter(|invocation| invocation.scope() == previous_scope)
+        else {
             let _ = reply.send(Err(turn_protocol_error()));
             return;
+        };
+        if scope.thread_id() != previous_scope.thread_id()
+            || scope.exchange_id != previous_scope.exchange_id
+            || predecessor.reply.is_some()
+            || !predecessor.settlement_ready(revision)
+            || !matches!(
+                predecessor.updates.revision(),
+                Ok(current) if current == revision.updates_revision
+            )
+        {
+            let _ = reply.send(Ok(PromptReply::Stale(prompt)));
+            return;
         }
-        if !self.healthy.load(Ordering::Acquire) {
+        if thread_loop.admission.is_fenced(&scope.exchange_id) {
             let _ = reply.send(Err(ProviderError::Cancelled));
             return;
         }
-        let request = &prompt.request;
-        let Some(receipt) = request.submission.as_ref() else {
-            let _ = reply.send(Err(turn_protocol_error()));
-            return;
-        };
-        let record = match receipt.record() {
-            Ok(record) => record,
-            Err(error) => {
-                let _ = reply.send(Err(submission_error(error)));
-                return;
-            }
-        };
-        let (scope, sink, previous_updates) = if let Some(revision) = prior_revision.as_ref() {
-            let previous_scope = &revision.scope;
-            let Some(predecessor) = self
-                .invocation
-                .as_ref()
-                .filter(|invocation| &invocation.scope == previous_scope)
-            else {
+        let thread_id = match request.thread() {
+            Ok(thread) => thread.thread_id(),
+            Err(_) => {
                 let _ = reply.send(Err(turn_protocol_error()));
                 return;
-            };
-            if scope.thread_id() != previous_scope.thread_id()
-                || scope.exchange_id != previous_scope.exchange_id
-                || predecessor.reply.is_some()
-                || !predecessor.settlement_ready(revision, &self.ledger)
-                || !matches!(
-                    predecessor.updates.revision(),
-                    Ok(current) if current == revision.updates_revision
-                )
-            {
-                let _ = reply.send(Ok(PromptReply::Stale(prompt)));
-                return;
             }
-            if self.admission.is_fenced(&scope.exchange_id) {
-                let _ = reply.send(Err(ProviderError::Cancelled));
-                return;
-            }
-            let thread_id = match request.thread() {
-                Ok(thread) => thread.thread_id(),
-                Err(_) => {
-                    let _ = reply.send(Err(turn_protocol_error()));
-                    return;
-                }
-            };
-            let input = TurnInput {
-                prompt_id: request.input.prompt_id(),
-                input_id: record.input_message_id.clone(),
-                requested_service_tier: Some(request.service_tier),
-            };
-            let turn_id = match crate::history::HistoryStore::record_provider_follow_up(
-                self.trace.root(),
-                &scope.exchange_id,
-                &self.provider.descriptor().kind.to_string(),
-                (!request.effort.is_empty()).then_some(request.effort.as_str()),
-                crate::clock::now_ms(),
-                &input,
-            ) {
-                Ok(turn_id) => turn_id,
-                Err(_) => {
-                    let _ = reply.send(Err(turn_protocol_error()));
-                    return;
-                }
-            };
-            let next = InvocationScope {
-                thread_id,
-                exchange_id: scope.exchange_id,
-                turn_id,
-            };
-            match sink.successor_invocation_sink(&next) {
-                Ok(sink) => (next, sink, Some(predecessor.updates.clone())),
-                Err(error) => {
-                    let _ = reply.send(Err(error.into()));
-                    return;
-                }
-            }
-        } else {
-            // A new request may follow a finished Stop, such as an answer continuing its exchange.
-            if !self.admission.is_stopped(&scope)
-                && self
-                    .invocation
-                    .as_ref()
-                    .is_none_or(|turn| turn.scope.exchange_id != scope.exchange_id)
-            {
-                self.admission.clear_fence(&scope.exchange_id);
-            }
-            (scope, sink, None)
         };
-        let attempt = match self.admission.claim(
-            &self.thread,
-            &scope,
-            receipt,
-            &record,
-            &request.pending_message_ids,
+        let input = TurnInput {
+            prompt_id: request.input.prompt_id(),
+            input_id: record.input_message_id.clone(),
+            requested_service_tier: Some(request.service_tier),
+        };
+        let turn_id = match crate::history::turn_start::record_provider_follow_up(
+            thread_loop.trace.root(),
+            &scope.exchange_id,
+            &thread_loop.provider.descriptor().kind.to_string(),
+            (!request.effort.is_empty()).then_some(request.effort.as_str()),
+            crate::clock::now_ms(),
+            &input,
         ) {
-            Ok(attempt) => attempt,
+            Ok(turn_id) => turn_id,
+            Err(_) => {
+                let _ = reply.send(Err(turn_protocol_error()));
+                return;
+            }
+        };
+        let next = InvocationScope {
+            thread_id,
+            exchange_id: scope.exchange_id,
+            turn_id,
+        };
+        match sink.successor_invocation_sink(&next) {
+            Ok(sink) => (next, sink, Some(predecessor.updates.clone())),
             Err(error) => {
-                let _ = reply.send(Err(error));
+                let _ = reply.send(Err(error.into()));
                 return;
             }
-        };
-        if previous_updates.is_none() && self.is_processing_prompt() {
-            let _ = reply.send(Err(turn_protocol_error()));
-            return;
         }
-        if self
-            .ledger
-            .admit(
-                scope.clone(),
-                receipt.receipt_id().clone(),
-                attempt.attempt_id.clone(),
-            )
-            .is_err()
-        {
-            let _ = reply.send(Err(turn_protocol_error()));
-            return;
-        }
-        let updates = if let Some(updates) = previous_updates {
-            prompt.tools.turn_updates = Arc::clone(&updates);
-            if let Err(error) = updates.begin_attempt() {
-                let _ = reply.send(Err(error));
-                self.fail_invariant("previous call updates could not be retained");
-                return;
-            }
-            let previous = self.invocation.take().expect("validated preceding call");
-            self.settled_turns.insert(previous.scope, None);
-            updates
-        } else {
-            Arc::clone(&prompt.tools.turn_updates)
-        };
-        let send_confirmation = request.send_tracker.subscribe();
-        let task = self.submissions.spawn(start(
-            self.provider.clone(),
-            *prompt,
-            scope.clone(),
-            attempt.clone(),
-            prior_revision.is_some(),
-        ));
-        let (joined, finished) = tokio::sync::watch::channel(false);
-        self.pending_start = Some((task.id(), joined));
-        self.invocation = Some(Invocation {
-            scope,
-            start: StartAttempt {
-                input: attempt,
-                send_confirmation,
-                task,
-                finished,
-            },
-            output: Arc::new(sink),
-            reply: Some(reply),
-            updates,
-            terminal: None,
-            evidence: TurnEvidence::default(),
-            callbacks: CallbackCollection::Pending,
-            pending_steers: 0,
-            revision: 0,
-            ticket_nonce: None,
-            abandoned,
-        });
-    }
-
-    pub(super) fn steer(
-        &mut self,
-        scope: InvocationScope,
-        submission: Arc<Submission>,
-        send_tracker: SendTracker,
-        reply: oneshot::Sender<Result<(), ProviderError>>,
-    ) {
-        if self.cleanup.failed()
-            || !self.ledger.is_active(&scope)
-            || self
+    } else {
+        // A new request may follow a finished Stop, such as an answer continuing its exchange.
+        if !thread_loop.admission.is_stopped(&scope)
+            && thread_loop
                 .invocation
                 .as_ref()
-                .is_none_or(|turn| turn.scope != scope || matches!(turn.terminal, Some(Ok(_))))
+                .is_none_or(|turn| turn.scope().exchange_id != scope.exchange_id)
         {
-            let _ = reply.send(Err(crate::session::provider::steering::not_admitted()));
+            thread_loop.admission.clear_fence(&scope.exchange_id);
+        }
+        (scope, sink, None)
+    };
+    let attempt = match thread_loop.admission.claim(
+        &thread_loop.thread,
+        &scope,
+        receipt,
+        &record,
+        &request.pending_message_ids,
+    ) {
+        Ok(attempt) => attempt,
+        Err(error) => {
+            let _ = reply.send(Err(error));
             return;
         }
-        let attempt = match self.admit_steering(&scope, submission) {
-            Ok(attempt) => attempt,
-            Err(error) => {
-                let _ = reply.send(Err(ProviderError::InputNotConsumed(Some(Box::new(error)))));
-                return;
-            }
-        };
-        self.submissions.spawn(steer(
-            self.provider.clone(),
-            scope,
-            attempt,
-            send_tracker,
-            reply,
-        ));
+    };
+    if previous_updates.is_none() && thread_loop.is_processing_prompt() {
+        let _ = reply.send(Err(turn_protocol_error()));
+        return;
     }
+    if thread_loop.retired.contains_key(&scope.turn_id)
+        || thread_loop.invocation.as_ref().is_some_and(|turn| turn.scope().turn_id == scope.turn_id)
+    {
+        let _ = reply.send(Err(turn_protocol_error()));
+        return;
+    }
+    let updates = if let Some(updates) = previous_updates {
+        prompt.tools.turn_updates = Arc::clone(&updates);
+        if let Err(error) = updates.begin_attempt() {
+            let _ = reply.send(Err(error));
+            thread_loop.fail_invariant("previous call updates could not be retained");
+            return;
+        }
+        let previous = thread_loop.invocation.take().expect("validated preceding call");
+        thread_loop.retire(previous, None);
+        updates
+    } else {
+        Arc::clone(&prompt.tools.turn_updates)
+    };
+    let send_confirmation = request.send_tracker.subscribe();
+    let task = thread_loop.submissions.spawn(start(
+        thread_loop.provider.clone(),
+        *prompt,
+        scope.clone(),
+        attempt.clone(),
+        prior_revision.is_some(),
+    ));
+    let (joined, finished) = tokio::sync::watch::channel(false);
+    thread_loop.pending_start = Some((task.id(), joined));
+    thread_loop.invocation = Some(Invocation {
+        native: NativeInvocation::new(
+            scope,
+            attempt.submission.receipt_id().clone(),
+            attempt.attempt_id.clone(),
+        ),
+        start: StartAttempt {
+            input: attempt,
+            send_confirmation,
+            task,
+            finished,
+        },
+        output: Arc::new(sink),
+        reply: Some(reply),
+        updates,
+        failure: None,
+        evidence: TurnEvidence::default(),
+        callbacks: CallbackCollection::Pending,
+        revision: 0,
+        ticket_nonce: None,
+        abandoned,
+    });
+}
 
-    fn admit_steering(
-        &mut self,
-        scope: &InvocationScope,
-        submission: Arc<Submission>,
-    ) -> Result<SendAttempt, ProviderError> {
-        let invocation = self
+/// Submit steering only to the invocation that admitted it.
+pub(super) fn send_steering(
+    thread_loop: &mut ThreadLoop,
+    scope: InvocationScope,
+    submission: Arc<Submission>,
+    send_tracker: SendTracker,
+    reply: oneshot::Sender<Result<(), ProviderError>>,
+) {
+    if thread_loop.cleanup.failed()
+        || thread_loop
             .invocation
-            .as_mut()
-            .expect("steering requires an active turn");
-        let revision = invocation
-            .revision
-            .checked_add(1)
-            .ok_or_else(|| turn_protocol_error())?;
-        let pending = invocation
-            .pending_steers
-            .checked_add(1)
-            .ok_or_else(|| turn_protocol_error())?;
-        let attempt_id = submission
-            .record()
-            .map_err(submission_error)?
-            .attempt_id
-            .clone();
-        self.ledger.admit(
-            scope.clone(),
-            submission.receipt_id().clone(),
-            attempt_id.clone(),
-        )?;
-        invocation.revision = revision;
-        invocation.pending_steers = pending;
-        Ok(SendAttempt {
-            submission,
-            attempt_id,
-        })
+            .as_ref()
+            .is_none_or(|turn| turn.scope() != &scope || !turn.native.active() || turn.native.completion().is_some())
+    {
+        let _ = reply.send(Err(crate::session::provider::steering::not_admitted()));
+        return;
     }
-
-    pub(super) fn apply_submission(
-        &mut self,
-        result: Result<(tokio::task::Id, SubmissionOutcome), tokio::task::JoinError>,
-    ) {
-        match result {
-            Ok((id, outcome)) => {
-                self.start_joined(id);
-                self.record_send(outcome);
-            }
-            Err(error) => {
-                self.start_joined(error.id());
-                if !error.is_cancelled() {
-                    self.fail_operation(
-                        ExecutionError::new(
-                            forge_provider_api::ExecutionErrorKind::ExecutionTaskLost,
-                        ),
-                        forge_provider_api::ProviderOperation::TurnStart,
-                        Arc::new(error),
-                    );
-                }
-            }
+    let attempt = match admit_steering(thread_loop, submission) {
+        Ok(attempt) => attempt,
+        Err(error) => {
+            let _ = reply.send(Err(ProviderError::InputNotConsumed(Some(Box::new(error)))));
+            return;
         }
-    }
+    };
+    thread_loop.submissions.spawn(steer(
+        thread_loop.provider.clone(),
+        scope,
+        attempt,
+        send_tracker,
+        reply,
+    ));
+}
 
-    pub(super) fn start_joined(&mut self, id: tokio::task::Id) {
-        if let Some((start, joined)) = &self.pending_start
-            && *start == id
-        {
-            joined.send_replace(true);
-            self.pending_start = None;
+fn admit_steering(
+    thread_loop: &mut ThreadLoop,
+    submission: Arc<Submission>,
+) -> Result<SendAttempt, ProviderError> {
+    let invocation = thread_loop
+        .invocation
+        .as_mut()
+        .expect("steering requires an active turn");
+    let revision = invocation
+        .revision
+        .checked_add(1)
+        .ok_or_else(|| turn_protocol_error())?;
+    let attempt_id = submission
+        .record()
+        .map_err(submission_error)?
+        .attempt_id
+        .clone();
+    invocation.native.admit(
+        submission.receipt_id().clone(),
+        attempt_id.clone(),
+    )?;
+    invocation.revision = revision;
+    Ok(SendAttempt {
+        submission,
+        attempt_id,
+    })
+}
+
+/// Reconcile a joined send with its exact submission and native attempt.
+pub(super) fn apply_submission(
+    thread_loop: &mut ThreadLoop,
+    result: Result<(tokio::task::Id, SubmissionOutcome), tokio::task::JoinError>,
+) {
+    match result {
+        Ok((id, outcome)) => {
+            start_joined(thread_loop, id);
+            record_send(thread_loop, outcome);
         }
-    }
-
-    /// Record the send without replacing a turn result that arrived independently.
-    fn record_send(&mut self, outcome: SubmissionOutcome) {
-        let SubmissionOutcome {
-            scope,
-            attempt,
-            not_started,
-            steering_reply,
-            mut result,
-        } = outcome;
-        let record = match attempt.submission.record() {
-            Ok(state) => state,
-            Err(error) => {
-                self.fail_execution_with_origin(
-                    ExecutionError::ResultUnconfirmed,
-                    Some(submission_error(error)),
+        Err(error) => {
+            start_joined(thread_loop, error.id());
+            if !error.is_cancelled() {
+                thread_loop.fail_operation(
+                    ExecutionError::new(
+                        forge_provider_api::ExecutionErrorKind::ExecutionTaskLost,
+                    ),
+                    forge_provider_api::ProviderOperation::TurnStart,
+                    Arc::new(error),
                 );
-                return;
             }
-        };
-        let receipt_state = &record.send_state;
-        let accepted = matches!(receipt_state, SubmissionStatus::Accepted);
-        let send_result = match &result {
-            Ok(()) => SendResult::Accepted,
-            Err(_) if accepted => SendResult::Accepted,
-            Err(ProviderError::InputNotConsumed(_)) => SendResult::NotConsumed,
-            Err(ProviderError::Cancelled)
-                if matches!(
-                    receipt_state,
-                    SubmissionStatus::Prepared | SubmissionStatus::Cancelled
-                ) =>
-            {
-                SendResult::NotConsumed
-            }
-            Err(_) => SendResult::Failed,
-        };
-        let collected_without_start = not_started.is_some();
-        if let Some(error) = not_started {
-            if steering_reply.is_some() || !matches!(self.ledger.cancel_unstarted(&scope), Ok(true))
-            {
-                self.fail_execution(ExecutionError::ownership_conflict());
-                return;
-            }
-            result = Err(error);
         }
-        let turn = self.invocation.as_mut().filter(|turn| turn.scope == scope);
-        if turn.is_none() && steering_reply.is_some() && self.settled_turns.contains_key(&scope) {
-            self.fail_invariant("steering reply arrived after settlement");
+    }
+}
+
+/// Release the matching startup task after its result has been collected.
+pub(super) fn start_joined(thread_loop: &mut ThreadLoop, id: tokio::task::Id) {
+    if let Some((start, joined)) = &thread_loop.pending_start
+        && *start == id
+    {
+        joined.send_replace(true);
+        thread_loop.pending_start = None;
+    }
+}
+
+/// Record the send without replacing a turn result that arrived independently.
+fn record_send(thread_loop: &mut ThreadLoop, outcome: SubmissionOutcome) {
+    let SubmissionOutcome {
+        scope,
+        attempt,
+        not_started,
+        steering_reply,
+        mut result,
+    } = outcome;
+    let record = match attempt.submission.record() {
+        Ok(state) => state,
+        Err(error) => {
+            thread_loop.fail_execution_with_origin(
+                ExecutionError::ResultUnconfirmed,
+                Some(submission_error(error)),
+            );
             return;
         }
-        if let Err(error) = self.ledger.record_send(
-            &scope,
-            attempt.submission.receipt_id(),
-            &attempt.attempt_id,
-            send_result,
-        ) {
-            if let Some(reply) = steering_reply {
-                let _ = reply.send(Err(turn_protocol_error()));
-            }
-            self.fail_with_source("provider turn validation failed", error);
+    };
+    let receipt_state = &record.send_state;
+    let accepted = matches!(receipt_state, SubmissionStatus::Accepted);
+    let send_result = match &result {
+        Ok(()) => SendResult::Accepted,
+        Err(_) if accepted => SendResult::Accepted,
+        Err(ProviderError::InputNotConsumed(_)) => SendResult::NotConsumed,
+        Err(ProviderError::Cancelled)
+            if matches!(
+                receipt_state,
+                SubmissionStatus::Prepared | SubmissionStatus::Cancelled
+            ) =>
+        {
+            SendResult::NotConsumed
+        }
+        Err(_) => SendResult::Failed,
+    };
+    let collected_without_start = not_started.is_some();
+    let Some(invocation) = thread_loop.invocation.as_mut().filter(|turn| turn.scope() == &scope) else {
+        if steering_reply.is_some() && thread_loop.retired(&scope).is_some() {
+            thread_loop.fail_invariant("steering reply arrived after settlement");
             return;
         }
-        let Some(invocation) = turn else {
-            if send_result == SendResult::Failed {
-                self.fail_execution(ExecutionError::EventStreamClosed);
-            }
-            if let Some(reply) = steering_reply {
-                let _ = reply.send(result);
-            }
-            return;
-        };
-        if steering_reply.is_some() {
-            invocation.pending_steers -= 1;
+        let validation = thread_loop.retired(&scope)
+            .ok_or(forge_provider_api::lifecycle::LifecycleError::OwnershipMismatch)
+            .and_then(|turn| turn.receipt.validate_send(
+                attempt.submission.receipt_id(), &attempt.attempt_id, send_result,
+            ));
+        if let Err(error) = validation {
+            thread_loop.fail_with_source("provider turn validation failed", error);
         }
         if let Some(reply) = steering_reply {
-            if send_result == SendResult::Failed {
-                invocation.terminal = result.as_ref().err().cloned().map(Err);
-            }
-            let _ = reply.send(result);
-        } else if let Err(error) = result
-            && (!accepted || collected_without_start)
-        {
-            invocation.terminal = Some(Err(error));
+            let _ = reply.send(Err(turn_protocol_error()));
         }
-        // Recheck every output and collection barrier before releasing the host waiter.
-        if collected_without_start {
-            self.begin_host_collection(&scope);
+        return;
+    };
+    if let Some(error) = not_started {
+        if steering_reply.is_some() || !invocation.native.cancel_unstarted() {
+            thread_loop.fail_execution(ExecutionError::ownership_conflict());
+            return;
         }
-        self.settle(&scope.turn_id);
+        result = Err(error);
     }
+    if let Err(error) = invocation.native.record_send(
+        attempt.submission.receipt_id(),
+        &attempt.attempt_id,
+        send_result,
+    ) {
+        if let Some(reply) = steering_reply {
+            let _ = reply.send(Err(turn_protocol_error()));
+        }
+        thread_loop.fail_with_source("provider turn validation failed", error);
+        return;
+    }
+    if let Some(reply) = steering_reply {
+        if send_result == SendResult::Failed {
+            invocation.failure = result.as_ref().err().cloned();
+        }
+        let _ = reply.send(result);
+    } else if let Err(error) = result
+        && (!accepted || collected_without_start)
+    {
+        invocation.failure = Some(error);
+    }
+    // Recheck every output and collection barrier before releasing the host waiter.
+    if collected_without_start {
+        settlement::begin_host_collection(thread_loop, &scope);
+    }
+    settlement::settle(thread_loop, &scope.turn_id);
 }
 
 /// Start a turn and preserve the original failure until the provider confirms its status.

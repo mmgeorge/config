@@ -1,33 +1,31 @@
 use super::*;
 
-impl MockProvider {
-    pub(super) async fn configure(
-        &self,
-        binding: &BindingId,
-        configuration: SessionConfiguration,
-    ) -> Result<ConfiguredSession, ProviderError> {
-        let session = self
-            .binding(binding, ProviderOperation::ThreadConfigure)
-            .await?;
-        let _admission = session.admission.lock().await;
-        ensure_open(&session, ProviderOperation::ThreadConfigure)?;
-        if session.active.lock().await.is_some() {
-            return Err(failure(
-                ProviderOperation::ThreadConfigure,
-                ProviderErrorKind::ExecutionActive,
-            ));
-        }
-        validate_model_selection(&configuration.model)?;
-        running_operation::start_mutation()?;
-        *session.model.lock().await = configuration.model.clone();
-        *session.access.lock().await = configuration.access.clone();
-        *session.approval.lock().await = configuration.approval;
-        Ok(ConfiguredSession {
-            configuration,
-            capabilities: mock_capabilities(),
-            watermark: session.sink.watermark(),
-        })
+pub(super) async fn configure(
+    adapter: &MockProvider,
+    binding: &BindingId,
+    configuration: SessionConfiguration,
+) -> Result<ConfiguredSession, ProviderError> {
+    let session = adapter
+        .binding(binding, ProviderOperation::ThreadConfigure)
+        .await?;
+    let _admission = session.admission.lock().await;
+    ensure_open(&session, ProviderOperation::ThreadConfigure)?;
+    if session.active.lock().await.is_some() {
+        return Err(failure(
+            ProviderOperation::ThreadConfigure,
+            ProviderErrorKind::ExecutionActive,
+        ));
     }
+    validate_model_selection(&configuration.model)?;
+    running_operation::start_mutation()?;
+    *session.model.lock().await = configuration.model.clone();
+    *session.access.lock().await = configuration.access.clone();
+    *session.approval.lock().await = configuration.approval;
+    Ok(ConfiguredSession {
+        configuration,
+        capabilities: mock_capabilities(),
+        watermark: session.sink.watermark(),
+    })
 }
 
 /// Validate every normalized model option the deterministic mock advertises.

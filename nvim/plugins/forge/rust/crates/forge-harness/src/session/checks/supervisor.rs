@@ -1,5 +1,11 @@
+use crate::history::{check as check_history, saved_timeline, writer::HistoryWriter};
+use super::tools::{self, Catalog, ConfigurationEdit};
+use super::{CHECK_CONFIG_PATH, ConfigureChecks};
+use crate::history::preferences::WorkspaceExclusion;
+use std::sync::atomic::AtomicBool;
 use super::cancellation::CheckCancellation;
 use super::check_progress::CheckProgressUpdates;
+use super::explicit::BoundInvocation;
 use super::model::{CheckCommand, CheckEventKind, CheckRunContext};
 use super::tool_runs::CheckRequests;
 use super::{CheckRun, CheckState, CommandCheck, ConfigSnapshot};
@@ -28,6 +34,7 @@ pub struct CheckSupervisorContext {
 /// Keep process ownership and collection shared by a check's launchers.
 #[derive(Clone, Copy)]
 struct CheckExecutionContext<'target> {
+    bound: &'target BoundInvocation,
     ticket: Option<&'target super::serial_group::Ticket>,
     process_owner: &'target Arc<dyn forge_process::process::ProcessOwner>,
     collection: &'target CheckCollection,
@@ -46,132 +53,7 @@ pub struct CheckSupervisor {
     changed: tokio::sync::Notify,
 }
 
-struct CheckRoutes {
-    requests: CheckRequests,
-    progress: CheckProgressUpdates,
-}
-
-/// Check state and its matching timeline revision captured under one lock.
-pub struct CheckSnapshot {
-    /// Requested run history in start order, empty when omitted.
-    pub(crate) history: Vec<CheckRun>,
-    /// Running and queued checks captured together for the timeline.
-    pub(crate) status: Option<super::CheckStatus>,
-    /// Presentation revision corresponding to this check state.
-    pub(crate) revision: u64,
-}
-
-#[derive(Default)]
-struct CheckStateStore {
-    records: BTreeMap<String, Arc<CheckRun>>,
-    /// Admitted runs awaiting collection, in arrival order.
-    active: Vec<ActiveCheck>,
-    published_errors: BTreeSet<String>,
-    stopped_runs: BTreeSet<String>,
-    stopped_exchanges: BTreeSet<String>,
-}
-
-struct ActiveCheck {
-    run_id: String,
-    cancellation: Arc<CheckCancellation>,
-    _uncollected: Option<UncollectedCheck>,
-}
-
-struct UncollectedCheck {
-    _workspace: super::reservation::CheckReservation,
-    _ticket: Option<super::serial_group::Ticket>,
-}
-
-impl CheckStateStore {
-    fn history(&self) -> Vec<CheckRun> {
-        let mut records: Vec<_> = self
-            .records
-            .values()
-            .map(|run| run.as_ref().clone())
-            .collect();
-        records.sort_by_key(|run| run.started_at_ms);
-        records
-    }
-
-    fn active(&self, id: &str) -> Option<&ActiveCheck> {
-        self.active.iter().find(|check| check.run_id == id)
-    }
-
-    /// List runs the exchange still waits for, in arrival order.
-    fn exchange_checks(&self, exchange_id: &str) -> impl Iterator<Item = &ActiveCheck> {
-        self.active.iter().filter(move |check| {
-            !check.cancellation.is_retired()
-                && self
-                    .records
-                    .get(&check.run_id)
-                    .is_some_and(|run| run.placement.exchange_id() == Some(exchange_id))
-        })
-    }
-
-    fn check_status(&self) -> Option<super::CheckStatus> {
-        let visible = || {
-            self.active
-                .iter()
-                .filter(|check| !check.cancellation.is_retired())
-                .filter_map(|check| self.records.get(&check.run_id).map(Arc::as_ref))
-        };
-        let mut running: Vec<_> = visible().collect();
-        running.sort_by_key(|run| run.started_at_ms);
-        let running: Vec<_> = running
-            .into_iter()
-            .filter_map(super::CheckActivity::from_run)
-            .collect();
-        let queued: Vec<_> = visible()
-            .filter(|run| run.state == CheckState::Pending)
-            .map(super::CheckActivity::queued)
-            .collect();
-        (!running.is_empty() || !queued.is_empty())
-            .then_some(super::CheckStatus { running, queued })
-    }
-
-    fn record(&mut self, run: Arc<CheckRun>) {
-        self.records.insert(run.id.clone(), run);
-    }
-}
-
-struct AdmittedCheckRun {
-    run: CheckRun,
-    cancellation: Arc<CheckCancellation>,
-    _workspace: super::reservation::CheckReservation,
-}
-
 impl CheckSupervisor {
-    /// Capture the authorized timeline placement for an exchange check.
-    pub(super) fn exchange_placement(
-        &self,
-        exchange_id: &str,
-    ) -> Result<crate::session::timeline::TimelinePlacement> {
-        crate::history::writer::HistoryWriter::lease_for(&self.data_root)?
-            .capture_timeline_placement(&self.session_id, exchange_id)
-    }
-
-    /// Check that the destination is an exchange of this session, live or saved.
-    pub(super) fn validate_placement(
-        &self,
-        placement: &crate::session::timeline::TimelinePlacement,
-    ) -> Result<()> {
-        ensure!(
-            placement.session_id() == self.session_id,
-            "check placement crosses sessions"
-        );
-        let live_exchange = self
-            .timeline
-            .lock()
-            .map_err(|_| crate::error::HarnessError::Poisoned("session timeline lock poisoned"))?
-            .validate_live_check_position(placement)?;
-        if live_exchange {
-            return Ok(());
-        }
-        crate::history::writer::HistoryWriter::lease_for(&self.data_root)?
-            .validate_timeline_placement(placement)?;
-        Ok(())
-    }
-
     /// Open check history after the session owner has settled detached exchange work.
     pub fn open(
         scope: CheckSupervisorContext,
@@ -188,8 +70,8 @@ impl CheckSupervisor {
         let mut state = CheckStateStore::default();
         state
             .stopped_runs
-            .extend(store.retired_check_results(&session_id)?);
-        for run in store.load_check_history(&session_id)? {
+            .extend(check_history::retired_results(&store, &session_id)?);
+        for run in check_history::load_history(&store, &session_id)? {
             state.record(Arc::new(run));
         }
         Ok(Arc::new(Self {
@@ -212,6 +94,64 @@ impl CheckSupervisor {
             .lock()
             .map_err(|_| crate::error::HarnessError::Poisoned("check state lock poisoned"))?;
         Ok(state.history())
+    }
+
+    /// Capture check status at its matching timeline revision and collect history on request.
+    pub fn snapshot(&self, include_history: bool) -> Result<CheckSnapshot> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| crate::error::HarnessError::Poisoned("check state lock poisoned"))?;
+        let revision = self
+            .timeline
+            .lock()
+            .map_err(|_| crate::error::HarnessError::Poisoned("session timeline lock poisoned"))?
+            .revision();
+        Ok(CheckSnapshot {
+            history: if include_history {
+                state.history()
+            } else {
+                Vec::new()
+            },
+            status: state.check_status(),
+            revision,
+        })
+    }
+
+    /// Read the current workspace configuration and check history.
+    pub fn catalog(&self, task_id: Option<&str>) -> Result<Catalog> {
+        let document = super::config::read_document(&self.workspace)?;
+        tools::catalog(self, document, task_id)
+    }
+
+    /// Capture the authorized timeline placement for an exchange check.
+    pub(super) fn exchange_placement(
+        &self,
+        exchange_id: &str,
+    ) -> Result<crate::session::timeline::TimelinePlacement> {
+        let store = HistoryWriter::lease_for(&self.data_root)?;
+        saved_timeline::capture_placement(&store, &self.session_id, exchange_id)
+    }
+
+    /// Check that the destination is an exchange of this session, live or saved.
+    pub(super) fn validate_placement(
+        &self,
+        placement: &crate::session::timeline::TimelinePlacement,
+    ) -> Result<()> {
+        ensure!(
+            placement.session_id() == self.session_id,
+            "check placement crosses sessions"
+        );
+        let live_exchange = self
+            .timeline
+            .lock()
+            .map_err(|_| crate::error::HarnessError::Poisoned("session timeline lock poisoned"))?
+            .validate_live_check_position(placement)?;
+        if live_exchange {
+            return Ok(());
+        }
+        let store = HistoryWriter::lease_for(&self.data_root)?;
+        saved_timeline::validate_placement(&store, placement)
     }
 
     /// Check whether setup recorded a configuration since the given source boundary.
@@ -244,28 +184,6 @@ impl CheckSupervisor {
             .map(|check| check.run_id.clone()))
     }
 
-    /// Capture check status at its matching timeline revision and collect history on request.
-    pub fn snapshot(&self, include_history: bool) -> Result<CheckSnapshot> {
-        let state = self
-            .state
-            .lock()
-            .map_err(|_| crate::error::HarnessError::Poisoned("check state lock poisoned"))?;
-        let revision = self
-            .timeline
-            .lock()
-            .map_err(|_| crate::error::HarnessError::Poisoned("session timeline lock poisoned"))?
-            .revision();
-        Ok(CheckSnapshot {
-            history: if include_history {
-                state.history()
-            } else {
-                Vec::new()
-            },
-            status: state.check_status(),
-            revision,
-        })
-    }
-
     /// Read one owned run, waiting up to `wait_ms` (at most a minute) for it to finish.
     pub(crate) async fn status(&self, id: &str, wait_ms: u64) -> Result<Arc<CheckRun>> {
         let deadline =
@@ -284,16 +202,6 @@ impl CheckSupervisor {
         }
     }
 
-    fn owned_run(&self, id: &str) -> Result<Arc<CheckRun>> {
-        self.state
-            .lock()
-            .map_err(|_| crate::error::HarnessError::Poisoned("check state lock poisoned"))?
-            .records
-            .get(id)
-            .cloned()
-            .context("unknown check run")
-    }
-
     /// Read a run for `check_detail`: this session's run when it owns one, otherwise a saved run
     /// of another live session in the same workspace.
     ///
@@ -305,8 +213,7 @@ impl CheckSupervisor {
         }
         let workspace = self.workspace.display().to_string();
         let store = crate::history::ReadStore::current(&self.data_root)?;
-        store
-            .load_check_run(id, &workspace)?
+        check_history::load_run(&store, id, &workspace)?
             .filter(|run| {
                 run.placement.session_id() == self.session_id || run.workspace == workspace
             })
@@ -501,7 +408,7 @@ impl CheckSupervisor {
         placement: crate::session::timeline::TimelinePlacement,
         invocation: super::explicit::Invocation,
         task_id: Option<String>,
-    ) -> Result<CheckRun> {
+    ) -> Result<PreparedCheck> {
         let snapshot = super::load_effective(workspace, &self.data_root)?;
         let mut run = self.new_run(workspace, placement, snapshot, task_id)?;
         let definition = run
@@ -509,7 +416,7 @@ impl CheckSupervisor {
             .snapshot
             .definition(&invocation.check)
             .with_context(|| format!("unknown check: {}", invocation.check))?;
-        let command =
+        let (command, bound) =
             Self::bind_command(workspace, definition, invocation, format!("{}:0", run.id))?;
         run.commands.push(command);
         run.record(
@@ -517,7 +424,7 @@ impl CheckSupervisor {
             None,
             "Checks started · 1 selected".into(),
         );
-        Ok(run)
+        Ok(PreparedCheck { run, bound })
     }
 
     /// Create the record for a new invocation or configuration change.
@@ -546,22 +453,22 @@ impl CheckSupervisor {
         })
     }
 
-    fn bind_command(
+    pub(super) fn bind_command(
         workspace: &Path,
         definition: &super::Definition,
         invocation: super::explicit::Invocation,
         id: String,
-    ) -> Result<CommandCheck> {
+    ) -> Result<(CommandCheck, BoundInvocation)> {
         let directory = definition.directory();
         super::explicit::confined(workspace, directory, false)?;
-        let argv = definition.bind(workspace, &invocation)?;
-        let description = match &argv {
-            Some(argv) => argv.display(),
-            None => definition.template(&invocation)?,
+        let bound = definition.bind(workspace, &invocation)?;
+        let argv = match &bound {
+            BoundInvocation::Command(argv) => Some(argv.clone()),
+            _ => None,
         };
-        Ok(CommandCheck {
+        let command = CommandCheck {
             id,
-            command: description,
+            command: bound.display(),
             context: CheckCommand {
                 outcome: None,
                 invocation: argv,
@@ -581,7 +488,8 @@ impl CheckSupervisor {
             preview: String::new(),
             result: None,
             adapter_progress: None,
-        })
+        };
+        Ok((command, bound))
     }
 
     /// Record a tool check as queued.
@@ -603,7 +511,7 @@ impl CheckSupervisor {
                 .is_none_or(|id| !state.stopped_exchanges.contains(id)),
             "check exchange was stopped before admission"
         );
-        crate::history::writer::HistoryWriter::lease_for(&self.data_root)?.admit_check(&pending)?;
+        check_history::admit(&mut *HistoryWriter::lease_for(&self.data_root)?, &pending)?;
         state.record(Arc::new(pending));
         let cancellation = Arc::default();
         state.active.push(ActiveCheck {
@@ -721,6 +629,192 @@ impl CheckSupervisor {
         }
     }
 
+    /// Save the configuration record before updating the view, within the task commit if present.
+    pub(super) async fn save_configuration_run(
+        self: &Arc<Self>,
+        run: CheckRun,
+        task: Option<&crate::session::tasks::TaskCallbackPermit>,
+    ) -> Result<()> {
+        self.validate_placement(&run.placement)?;
+        let run = Arc::new(run);
+        if let Some(task) = task {
+            return task.while_current(|| {
+                self.write_configuration_run(&run)?;
+                self.update(&run)
+            });
+        }
+        let supervisor = Arc::clone(self);
+        let saved = Arc::clone(&run);
+        tokio::task::spawn_blocking(move || supervisor.write_configuration_run(&saved))
+            .await
+            .context("check persistence worker failed")??;
+        self.update(&run)
+    }
+
+    /// Install check requests and session output together.
+    pub(crate) fn install_routes(
+        &self,
+        requests: CheckRequests,
+        editor: Arc<SessionEditor>,
+    ) -> Result<()> {
+        self.routes
+            .set(CheckRoutes {
+                requests,
+                progress: CheckProgressUpdates::new(editor),
+            })
+            .map_err(|_| {
+                crate::error::HarnessError::Rejected("check routes already installed".to_owned())
+            })
+    }
+
+    /// Get the installed route for check tools to request admission and cancellation.
+    pub(super) fn requests(&self) -> Result<&CheckRequests> {
+        self.routes
+            .get()
+            .map(|routes| &routes.requests)
+            .context("check request queue is unavailable")
+    }
+
+    /// Launch a queued tool check once its repository access is available.
+    pub(super) fn launch_tool(
+        self: &Arc<Self>,
+        run: CheckRun,
+        bound: BoundInvocation,
+        external_cancelled: tokio::sync::watch::Receiver<bool>,
+        ticket: Option<super::serial_group::Ticket>,
+    ) -> Result<tokio::task::JoinHandle<Result<()>>> {
+        let admitted = self.admit(run)?;
+        let id = admitted.run.id.clone();
+        if let Err(error) = self.update(&Arc::new(admitted.run.clone())) {
+            let cleanup = self
+                .state
+                .lock()
+                .map_err(|_| crate::error::HarnessError::Poisoned("check state lock poisoned"))
+                .map(|mut state| {
+                    state.active.retain(|check| check.run_id != id);
+                });
+            return Err(match cleanup {
+                Err(secondary) => error.with_secondary(secondary),
+                Ok(()) => error,
+            });
+        }
+        let supervisor = Arc::clone(self);
+        Ok(tokio::spawn(async move {
+            supervisor
+                .run_admitted(admitted, bound, ticket, external_cancelled)
+                .await
+        }))
+    }
+
+    /// Get admitted checks whose complete results have not reached their exchange.
+    pub(crate) fn pending_exchange_checks(
+        &self,
+        exchange: &crate::session::Exchange,
+    ) -> crate::error::Result<Vec<String>> {
+        crate::error::ensure!(
+            exchange.session_id == self.session_id,
+            "check dependency crosses sessions"
+        );
+        self.pending_exchange_check_ids(&exchange.id)
+    }
+
+    /// Get check names hidden by this worktree's personal preferences.
+    pub(super) fn ignored_checks(&self) -> Result<std::collections::BTreeSet<String>> {
+        WorkspaceExclusion::Check
+            .load(&self.data_root, &self.workspace)
+            .map_err(crate::HarnessError::from)
+    }
+
+    /// Replace the check definitions and their helpers, and record the new configuration.
+    pub(super) async fn replace_definitions(
+        self: &Arc<Self>,
+        placement: crate::session::timeline::TimelinePlacement,
+        request: ConfigureChecks,
+        directory: PathBuf,
+        editing: &AtomicBool,
+        task: Option<&crate::session::tasks::TaskCallbackPermit>,
+    ) -> Result<Catalog> {
+        if let Some(task) = task {
+            task.validate_scope()?;
+            task.admit_mutation()?;
+        }
+        self.validate_placement(&placement)?;
+        let expected_revision = request.expected_revision.clone();
+        let ignored = self.ignored_checks()?;
+        let count = tools::write_definitions(
+            self,
+            &directory,
+            &expected_revision,
+            Some(editing),
+            task,
+            |saved| {
+                let checks = request.replacement(saved, &ignored)?;
+                Ok((checks, request.helpers))
+            },
+        )?;
+        tools::record_configuration(self, placement, count, task).await?;
+        self.catalog(None)
+    }
+
+    /// Delete one saved check at the configuration revision seen by the editor.
+    pub(crate) fn delete_definition(
+        &self,
+        check_id: &str,
+        expected_revision: &str,
+    ) -> Result<Catalog> {
+        let reservation = super::CheckReservation::acquire(
+            &self.data_root,
+            &self.workspace,
+            crate::workspace_lock::RepositoryAccess::Write,
+        )?;
+        let directory = self.workspace.join(".forge");
+        tools::write_definitions(self, &directory, expected_revision, None, None, |saved| {
+            let mut checks = saved.entries()?.to_vec();
+            super::explicit::validate_definitions(&checks)?;
+            let index = checks
+                .iter()
+                .position(|entry| entry.name() == check_id)
+                .with_context(|| format!("unknown check: {check_id}"))?;
+            checks.remove(index);
+            Ok((checks, Vec::new()))
+        })?;
+        reservation.published()?;
+        self.catalog(None)
+    }
+
+    /// Apply a check picker toggle without waiting for provider or check execution.
+    pub(crate) fn set_definition_ignore(
+        &self,
+        params: crate::protocol::settings::SetCheckIgnored,
+    ) -> Result<Catalog> {
+        let check_id = params.check_id.as_str();
+        let expected = params.expected_revision;
+        let ignore = params.ignore;
+        let document = super::config::read_document(&self.workspace)?;
+        ensure!(
+            document.source_revision == expected,
+            "{CHECK_CONFIG_PATH} configuration changed since it was loaded"
+        );
+        ensure!(
+            super::explicit::definitions(&document)?
+                .iter()
+                .any(|definition| definition.name() == check_id),
+            "unknown check: {check_id}"
+        );
+        WorkspaceExclusion::Check.set(&self.data_root, &self.workspace, check_id, ignore)?;
+        self.catalog(None)
+    }
+
+    fn owned_run(&self, id: &str) -> Result<Arc<CheckRun>> {
+        self.state
+            .lock()
+            .map_err(|_| crate::error::HarnessError::Poisoned("check state lock poisoned"))?
+            .records
+            .get(id)
+            .cloned()
+            .context("unknown check run")
+    }
+
     fn admit(&self, mut run: CheckRun) -> Result<AdmittedCheckRun> {
         self.validate_placement(&run.placement)?;
         let [command] = run.commands.as_slice() else {
@@ -772,7 +866,7 @@ impl CheckSupervisor {
         {
             started.created_at_ms = now_ms();
         }
-        crate::history::writer::HistoryWriter::lease_for(&self.data_root)?.start_check(&run)?;
+        check_history::start(&mut *HistoryWriter::lease_for(&self.data_root)?, &run)?;
         state.record(Arc::new(run.clone()));
         Ok(AdmittedCheckRun {
             run,
@@ -793,6 +887,7 @@ impl CheckSupervisor {
     async fn run_admitted(
         self: &Arc<Self>,
         admitted: AdmittedCheckRun,
+        bound: BoundInvocation,
         ticket: Option<super::serial_group::Ticket>,
         external_cancelled: tokio::sync::watch::Receiver<bool>,
     ) -> Result<()> {
@@ -807,6 +902,7 @@ impl CheckSupervisor {
         let result = std::panic::AssertUnwindSafe(self.run_inner(
             &mut run,
             CheckExecutionContext {
+                bound: &bound,
                 ticket: ticket.as_ref(),
                 process_owner: &process_owner,
                 collection: &collection,
@@ -939,11 +1035,11 @@ impl CheckSupervisor {
             .state
             .lock()
             .map_err(|_| crate::error::HarnessError::Poisoned("check state lock poisoned"))?;
-        let writer = crate::history::writer::HistoryWriter::for_root(&self.data_root)?;
+        let writer = HistoryWriter::for_root(&self.data_root)?;
         writer.exclusive(|store| {
             // Stop holds the same state lock through commit and retirement.
             let owes_result = live_exchange && !cancellation.is_retired();
-            let message = store.finish_check(run, owes_result)?;
+            let message = check_history::finish(store, run, owes_result)?;
             if let (Some(message), Some(pending_inputs)) = (message, self.pending_inputs.as_deref())
             {
                 pending_inputs.publish(message);
@@ -1067,7 +1163,12 @@ impl CheckSupervisor {
             .snapshot
             .definition(&invocation.check)
             .context("admitted definition is missing")?;
-        definition.validate_invocation(invocation)?;
+        if matches!(target.bound, BoundInvocation::Command(_)) {
+            ensure!(
+                &definition.bind(&workspace, invocation)? == target.bound,
+                "check arguments changed before launch"
+            );
+        }
         let deadline = tokio::time::Instant::now() + self.execution_timeout()?;
         let (stop, stopped) = tokio::sync::watch::channel(false);
         let (progress_sink, mut progress) = tokio::sync::watch::channel(None);
@@ -1089,7 +1190,7 @@ impl CheckSupervisor {
             setup: &setup_sink,
         };
         let (outcome, inactive) = {
-            let execution = execute::execute(definition, &command, &context);
+            let execution = execute::execute(definition, target.bound, invocation, &context);
             tokio::pin!(execution);
             let mut interrupted = false;
             let mut inactive = false;
@@ -1145,31 +1246,9 @@ impl CheckSupervisor {
         Ok(())
     }
 
-    /// Save the configuration record before updating the view, within the task commit if present.
-    pub(super) async fn save_configuration_run(
-        self: &Arc<Self>,
-        run: CheckRun,
-        task: Option<&crate::session::tasks::TaskCallbackPermit>,
-    ) -> Result<()> {
-        self.validate_placement(&run.placement)?;
-        let run = Arc::new(run);
-        if let Some(task) = task {
-            return task.while_current(|| {
-                self.write_configuration_run(&run)?;
-                self.update(&run)
-            });
-        }
-        let supervisor = Arc::clone(self);
-        let saved = Arc::clone(&run);
-        tokio::task::spawn_blocking(move || supervisor.write_configuration_run(&saved))
-            .await
-            .context("check persistence worker failed")??;
-        self.update(&run)
-    }
-
     fn write_configuration_run(&self, run: &CheckRun) -> Result<()> {
-        let writer = crate::history::writer::HistoryWriter::for_root(&self.data_root)?;
-        writer.exclusive(|store| store.save_check_configuration(run))?
+        let writer = HistoryWriter::for_root(&self.data_root)?;
+        writer.exclusive(|store| check_history::save_configuration(store, run))?
     }
 
     fn update(&self, run: &Arc<CheckRun>) -> Result<()> {
@@ -1264,60 +1343,106 @@ impl CheckSupervisor {
             });
         }
     }
+}
 
-    /// Install check requests and session output together.
-    pub(crate) fn install_routes(
-        &self,
-        requests: CheckRequests,
-        editor: Arc<SessionEditor>,
-    ) -> Result<()> {
-        self.routes
-            .set(CheckRoutes {
-                requests,
-                progress: CheckProgressUpdates::new(editor),
-            })
-            .map_err(|_| {
-                crate::error::HarnessError::Rejected("check routes already installed".to_owned())
-            })
+struct CheckRoutes {
+    requests: CheckRequests,
+    progress: CheckProgressUpdates,
+}
+
+/// Check state and its matching timeline revision captured under one lock.
+pub struct CheckSnapshot {
+    /// Requested run history in start order, empty when omitted.
+    pub(crate) history: Vec<CheckRun>,
+    /// Running and queued checks captured together for the timeline.
+    pub(crate) status: Option<super::CheckStatus>,
+    /// Presentation revision corresponding to this check state.
+    pub(crate) revision: u64,
+}
+
+#[derive(Default)]
+struct CheckStateStore {
+    records: BTreeMap<String, Arc<CheckRun>>,
+    /// Admitted runs awaiting collection, in arrival order.
+    active: Vec<ActiveCheck>,
+    published_errors: BTreeSet<String>,
+    stopped_runs: BTreeSet<String>,
+    stopped_exchanges: BTreeSet<String>,
+}
+
+struct ActiveCheck {
+    run_id: String,
+    cancellation: Arc<CheckCancellation>,
+    _uncollected: Option<UncollectedCheck>,
+}
+
+struct UncollectedCheck {
+    _workspace: super::reservation::CheckReservation,
+    _ticket: Option<super::serial_group::Ticket>,
+}
+
+impl CheckStateStore {
+    fn history(&self) -> Vec<CheckRun> {
+        let mut records: Vec<_> = self
+            .records
+            .values()
+            .map(|run| run.as_ref().clone())
+            .collect();
+        records.sort_by_key(|run| run.started_at_ms);
+        records
     }
 
-    /// Get the installed route for check tools to request admission and cancellation.
-    pub(super) fn requests(&self) -> Result<&CheckRequests> {
-        self.routes
-            .get()
-            .map(|routes| &routes.requests)
-            .context("check request queue is unavailable")
+    fn active(&self, id: &str) -> Option<&ActiveCheck> {
+        self.active.iter().find(|check| check.run_id == id)
     }
 
-    /// Launch a queued tool check once its repository access is available.
-    pub(super) fn launch_tool(
-        self: &Arc<Self>,
-        run: CheckRun,
-        external_cancelled: tokio::sync::watch::Receiver<bool>,
-        ticket: Option<super::serial_group::Ticket>,
-    ) -> Result<tokio::task::JoinHandle<Result<()>>> {
-        let admitted = self.admit(run)?;
-        let id = admitted.run.id.clone();
-        if let Err(error) = self.update(&Arc::new(admitted.run.clone())) {
-            let cleanup = self
-                .state
-                .lock()
-                .map_err(|_| crate::error::HarnessError::Poisoned("check state lock poisoned"))
-                .map(|mut state| {
-                    state.active.retain(|check| check.run_id != id);
-                });
-            return Err(match cleanup {
-                Err(secondary) => error.with_secondary(secondary),
-                Ok(()) => error,
-            });
-        }
-        let supervisor = Arc::clone(self);
-        Ok(tokio::spawn(async move {
-            supervisor
-                .run_admitted(admitted, ticket, external_cancelled)
-                .await
-        }))
+    /// List runs the exchange still waits for, in arrival order.
+    fn exchange_checks(&self, exchange_id: &str) -> impl Iterator<Item = &ActiveCheck> {
+        self.active.iter().filter(move |check| {
+            !check.cancellation.is_retired()
+                && self
+                    .records
+                    .get(&check.run_id)
+                    .is_some_and(|run| run.placement.exchange_id() == Some(exchange_id))
+        })
     }
+
+    fn check_status(&self) -> Option<super::CheckStatus> {
+        let visible = || {
+            self.active
+                .iter()
+                .filter(|check| !check.cancellation.is_retired())
+                .filter_map(|check| self.records.get(&check.run_id).map(Arc::as_ref))
+        };
+        let mut running: Vec<_> = visible().collect();
+        running.sort_by_key(|run| run.started_at_ms);
+        let running: Vec<_> = running
+            .into_iter()
+            .filter_map(super::CheckActivity::from_run)
+            .collect();
+        let queued: Vec<_> = visible()
+            .filter(|run| run.state == CheckState::Pending)
+            .map(super::CheckActivity::queued)
+            .collect();
+        (!running.is_empty() || !queued.is_empty())
+            .then_some(super::CheckStatus { running, queued })
+    }
+
+    fn record(&mut self, run: Arc<CheckRun>) {
+        self.records.insert(run.id.clone(), run);
+    }
+}
+
+/// Keep the executable selection with its review and history record until launch.
+pub(super) struct PreparedCheck {
+    pub(super) run: CheckRun,
+    pub(super) bound: BoundInvocation,
+}
+
+struct AdmittedCheckRun {
+    run: CheckRun,
+    cancellation: Arc<CheckCancellation>,
+    _workspace: super::reservation::CheckReservation,
 }
 
 /// A fix edits source, so it excludes every other use of the workspace.

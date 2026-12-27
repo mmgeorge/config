@@ -46,6 +46,12 @@ pub struct PreviewRequest {
     pub suggestion: Option<SuggestionContext>,
 }
 
+impl forge_protocol::HostRequest for PreviewRequest {
+    fn method(&self) -> &'static str {
+        "markdown.preview"
+    }
+}
+
 /// The thread text a discussion card answers, from which the host reads a
 /// suggestion target.
 #[derive(Deserialize, Serialize)]

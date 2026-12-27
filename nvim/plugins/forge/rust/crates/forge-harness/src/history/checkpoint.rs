@@ -1,3 +1,4 @@
+use super::HistoryStore;
 pub(crate) use forge_history::checkpoint::EditsSummary;
 pub use forge_history::checkpoint::IndexedCheckpointDiff;
 pub(crate) use forge_history::checkpoint::Role;
@@ -5,36 +6,34 @@ pub(in crate::history) use forge_history::checkpoint::{
     ClosingCapture, capture_final, capture_initial, load_for_exchange,
 };
 
-impl crate::history::HistoryStore {
-    /// Validate the origin of each exchange whose file history the restore uses.
-    pub(crate) fn rollback_repository<'a>(
-        &self,
-        workspace: &std::path::Path,
-        exchanges: impl IntoIterator<Item = &'a forge_exchange::Exchange>,
-    ) -> crate::error::Result<String> {
-        self.read_snapshot(|| {
-            forge_history::checkpoint::restore_repository(
-                &self.connection,
-                &self.objects,
-                workspace,
-                exchanges,
-            )
-            .map_err(Into::into)
-        })
-    }
+/// Validate the origin of each exchange whose file history the restore uses.
+pub(crate) fn rollback_repository<'a>(
+    store: &HistoryStore,
+    workspace: &std::path::Path,
+    exchanges: impl IntoIterator<Item = &'a forge_exchange::Exchange>,
+) -> crate::error::Result<String> {
+    store.read_snapshot(|| {
+        forge_history::checkpoint::restore_repository(
+            &store.connection,
+            &store.objects,
+            workspace,
+            exchanges,
+        )
+        .map_err(Into::into)
+    })
+}
 
-    /// A missing or unreadable summary leaves the preview unverified. Checkpoint
-    /// availability and restore permissions are checked independently.
-    pub(crate) fn rollback_edit_summary(
-        &self,
-        session_id: &str,
-        exchange_id: &str,
-    ) -> Option<forge_history::exchange_summary::record::CompletedExchangeSummary> {
-        let id = forge_history::identity::row_id(exchange_id).ok()?;
-        forge_history::exchange_summary::saved(&self.connection, session_id, id)
-            .ok()
-            .flatten()
-    }
+/// A missing or unreadable summary leaves the preview unverified. Checkpoint
+/// availability and restore permissions are checked independently.
+pub(crate) fn rollback_edit_summary(
+    store: &HistoryStore,
+    session_id: &str,
+    exchange_id: &str,
+) -> Option<forge_history::exchange_summary::record::CompletedExchangeSummary> {
+    let id = forge_history::identity::row_id(exchange_id).ok()?;
+    forge_history::exchange_summary::saved(&store.connection, session_id, id)
+        .ok()
+        .flatten()
 }
 #[cfg(test)]
 use {
@@ -156,13 +155,13 @@ mod tests {
                     exchange_ordinal: exchange.ordinal,
                     turn_ordinal: exchange.turn.len(),
                 },
-                crate::task::progress::TaskTurnEvidence {
+                crate::task::TaskTurnEvidence {
                     progressed: true,
                     ..Default::default()
                 },
             )?;
             exchange.begin_finalization(ExchangeOutcome::Complete, now_ms + 2)?;
-            store.begin_exchange_close(&exchange, now_ms + 2)?;
+            crate::history::exchange::writes::begin_exchange_close(store, &exchange, now_ms + 2)?;
             exchange.finish(ExchangeOutcome::Complete, now_ms + 3)?;
             Ok(exchange)
         };
@@ -172,7 +171,7 @@ mod tests {
              BEGIN SELECT RAISE(ABORT, 'task close rejected'); END;",
         )?;
         let close = |store: &mut HistoryStore| {
-            store.close_exchange(&first, None, &[], |active, workspace_changed| {
+            crate::history::task::close_exchange(store, &first, None, &[], |active, workspace_changed| {
                 crate::session::tasks::task_outcome_apply(
                     active,
                     &first,

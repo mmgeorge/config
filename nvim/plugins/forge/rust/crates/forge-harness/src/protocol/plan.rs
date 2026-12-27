@@ -5,11 +5,6 @@ pub use crate::task::ExecuteSelection;
 use forge_protocol::{RpcRequest, checks::Invocation};
 use serde::{Deserialize, Serialize};
 
-impl RpcRequest for ExecuteSelection {
-    const METHOD: &'static str = "session.active.plan.accept";
-    type Response = TaskReceipt;
-}
-
 #[derive(Clone, Serialize, Deserialize)]
 pub struct PlanFreshness {
     pub plan_id: String,

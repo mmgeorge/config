@@ -308,75 +308,73 @@ struct Receipt {
     item: Option<Item<Node>>,
 }
 
-impl GithubClient {
-    /// Resolve the repository number for an older request without a number.
-    pub(crate) async fn project_target_number(
-        &self,
-        repository: &GithubRepositoryId,
-        change: &ProjectChange,
-    ) -> Result<u64, RemoteError> {
-        let target = GraphQuery {
-            query: TARGET,
-            variables: NodeVariables {
-                id: change.operation.item_id().unwrap_or(&change.content_id),
-            },
-        };
-        remote_result(
-            self.send(
-                ApiRequest::graphql(repository.hostname(), &target),
-                |response| change.verify_target(repository, response),
-            )
-            .await,
+/// Resolve the repository number for an older request without a number.
+pub(crate) async fn project_target_number(
+    client: &GithubClient,
+    repository: &GithubRepositoryId,
+    change: &ProjectChange,
+) -> Result<u64, RemoteError> {
+    let target = GraphQuery {
+        query: TARGET,
+        variables: NodeVariables {
+            id: change.operation.item_id().unwrap_or(&change.content_id),
+        },
+    };
+    remote_result(
+        client.send(
+            ApiRequest::graphql(repository.hostname(), &target),
+            |response| change.verify_target(repository, response),
         )
-    }
+        .await,
+    )
+}
 
-    /// Verify the content's repository and current membership before sending one project edit.
-    ///
-    /// A lost or mismatched response after dispatch leaves the write unconfirmed.
-    /// Refresh the project item before submitting another change.
-    pub(crate) async fn project_change(
-        &self,
-        repository: &GithubRepositoryId,
-        number: u64,
-        change: ProjectChange,
-        mut owner: RemoteOperation,
-    ) -> crate::error::Result<ProjectChangeResult> {
-        crate::error::ensure!(
-            self.project_target_number(repository, &change).await? == number,
-            "The project target does not match the selected issue or pull request number"
-        );
-        let hostname = repository.hostname();
-        let mutation_id = uuid::Uuid::new_v4().to_string();
-        let mutation = change.operation.mutation();
-        let payload = GraphQuery {
-            query: &mutation,
-            variables: MutationVariables {
-                input: MutationInput {
-                    project_id: &change.project_id,
-                    client_mutation_id: &mutation_id,
-                    operation: &change.operation,
-                },
+/// Verify the content's repository and current membership before sending one project edit.
+///
+/// A lost or mismatched response after dispatch leaves the write unconfirmed.
+/// Refresh the project item before submitting another change.
+pub(crate) async fn project_change(
+    client: &GithubClient,
+    repository: &GithubRepositoryId,
+    number: u64,
+    change: ProjectChange,
+    mut owner: RemoteOperation,
+) -> crate::error::Result<ProjectChangeResult> {
+    crate::error::ensure!(
+        project_target_number(client, repository, &change).await? == number,
+        "The project target does not match the selected issue or pull request number"
+    );
+    let hostname = repository.hostname();
+    let mutation_id = uuid::Uuid::new_v4().to_string();
+    let mutation = change.operation.mutation();
+    let payload = GraphQuery {
+        query: &mutation,
+        variables: MutationVariables {
+            input: MutationInput {
+                project_id: &change.project_id,
+                client_mutation_id: &mutation_id,
+                operation: &change.operation,
             },
-        };
-        owner.begin_mutation()?;
-        match self
-            .send(ApiRequest::graphql(hostname, &payload), |response| {
-                let data: ChangeData = project_data(response)?;
-                change.confirm(&mutation_id, data.change)
-            })
-            .await
-        {
-            Ok(Ok(result)) => {
-                owner.finish_known();
-                Ok(result)
+        },
+    };
+    owner.begin_mutation()?;
+    match client
+        .send(ApiRequest::graphql(hostname, &payload), |response| {
+            let data: ChangeData = project_data(response)?;
+            change.confirm(&mutation_id, data.change)
+        })
+        .await
+    {
+        Ok(Ok(result)) => {
+            owner.finish_known();
+            Ok(result)
+        }
+        Ok(Err(failure)) => Err(failure.into()),
+        Err(failure) => {
+            if super::request_not_sent(&failure) {
+                owner.mutation_not_sent();
             }
-            Ok(Err(failure)) => Err(failure.into()),
-            Err(failure) => {
-                if super::request_not_sent(&failure) {
-                    owner.mutation_not_sent();
-                }
-                Err(failure)
-            }
+            Err(failure)
         }
     }
 }

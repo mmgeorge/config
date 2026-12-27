@@ -294,68 +294,66 @@ pub(super) fn reasoning(
     Ok(())
 }
 
-impl CodexNormalization {
-    /// Preserve live responses, including unphased messages that may already be the answer.
-    pub(crate) fn needs_child_reply(&self, address: &TurnAddress) -> bool {
-        !self.terminal.contains_key(&address.turn_id)
-            && !self.items.iter().any(|((turn, _, _), item)| {
-                turn == &address.turn_id
-                    && item.completed.is_some()
-                    && matches!(
-                        item.kind,
-                        NativeItemKind::AgentMessage(
-                            MessageClassification::Known(AgentMessageRole::Response)
-                                | MessageClassification::Unclassified
-                        )
+/// Preserve live responses, including unphased messages that may already be the answer.
+pub(crate) fn needs_child_reply(normalization: &CodexNormalization, address: &TurnAddress) -> bool {
+    !normalization.terminal.contains_key(&address.turn_id)
+        && !normalization.items.iter().any(|((turn, _, _), item)| {
+            turn == &address.turn_id
+                && item.completed.is_some()
+                && matches!(
+                    item.kind,
+                    NativeItemKind::AgentMessage(
+                        MessageClassification::Known(AgentMessageRole::Response)
+                            | MessageClassification::Unclassified
                     )
-            })
-    }
+                )
+        })
+}
 
-    /// Complete a missing final answer through the live message path without replacing
-    /// an unrelated item, a conflicting partial text or an abandoned draft.
-    pub(crate) fn recover_child_reply(
-        &mut self,
-        address: &TurnAddress,
-        id: String,
-        text: &str,
-    ) -> Vec<AdapterActivity> {
-        if id.trim().is_empty() || text.trim().is_empty() || !self.needs_child_reply(address) {
-            return Vec::new();
-        }
-        let classification = MessageClassification::Known(AgentMessageRole::Response);
-        if self.items.iter().any(|((turn, native, _), item)| {
-            if turn != &address.turn_id {
-                return false;
-            }
-            let reply = matches!(item.kind, NativeItemKind::AgentMessage(role)
-                if role == classification || role == MessageClassification::Unclassified);
-            if native == &id {
-                !reply || !text.starts_with(&item.text)
-            } else {
-                reply
-            }
-        }) {
-            return Vec::new();
-        }
-        let mut events = Vec::new();
-        if record_text(
-            self,
-            address,
-            id,
-            ItemPart::Message,
-            ItemStart::AgentMessage(AgentMessageStart {
-                text: Default::default(),
-                classification,
-            }),
-            TextUpdate::Final(Some(text)),
-            &mut events,
-        )
-        .is_err()
-        {
-            return Vec::new();
-        }
-        events
+/// Complete a missing final answer through the live message path without replacing
+/// an unrelated item, a conflicting partial text or an abandoned draft.
+pub(crate) fn recover_child_reply(
+    normalization: &mut CodexNormalization,
+    address: &TurnAddress,
+    id: String,
+    text: &str,
+) -> Vec<AdapterActivity> {
+    if id.trim().is_empty() || text.trim().is_empty() || !needs_child_reply(normalization, address) {
+        return Vec::new();
     }
+    let classification = MessageClassification::Known(AgentMessageRole::Response);
+    if normalization.items.iter().any(|((turn, native, _), item)| {
+        if turn != &address.turn_id {
+            return false;
+        }
+        let reply = matches!(item.kind, NativeItemKind::AgentMessage(role)
+            if role == classification || role == MessageClassification::Unclassified);
+        if native == &id {
+            !reply || !text.starts_with(&item.text)
+        } else {
+            reply
+        }
+    }) {
+        return Vec::new();
+    }
+    let mut events = Vec::new();
+    if record_text(
+        normalization,
+        address,
+        id,
+        ItemPart::Message,
+        ItemStart::AgentMessage(AgentMessageStart {
+            text: Default::default(),
+            classification,
+        }),
+        TextUpdate::Final(Some(text)),
+        &mut events,
+    )
+    .is_err()
+    {
+        return Vec::new();
+    }
+    events
 }
 
 /// Freeze partial or final text while retaining the admitted message representation.

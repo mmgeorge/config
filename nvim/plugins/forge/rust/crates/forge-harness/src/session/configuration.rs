@@ -51,7 +51,7 @@ fn commit_configuration(
     };
     match change {
         ConfigurationChange::Permission(PermissionChange::SetCheckEditing { enabled }) => {
-            live.set_check_editing(*enabled)
+            super::provider_settings::set_check_editing(live, *enabled)
                 .map_err(ConfigurationCommitError::Settings)?;
             Ok(ConfigurationOutcome::CheckEditing {
                 enabled: *enabled,

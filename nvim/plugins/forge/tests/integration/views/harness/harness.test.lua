@@ -1572,8 +1572,7 @@ T["attachment_adopts_document_and_input_without_startup_reads"] = function()
   }, runtime_epoch = "opened-owner" }
   assert(session_open.bind_attachment(result, requested))
   mock.host.requests = {}
-  require("forge.views.harness.session_sync").activate_snapshot(result)
-  require("forge.views.harness.session_sync").attach(require("forge.session").harness, require("forge.views.harness.commands").bind)
+  require("forge.views.harness.session_sync").activate_snapshot(result, nil, state, require("forge.views.harness.commands").bind)
   wait_until(function() return buffer.find_row(state.transcript_buf, "Attached transcript") end, "bundled transcript did not render")
   mock.host:expect_no_request(rpc.active.state_get)
   mock.host:expect_no_request(rpc.active.input_get)
@@ -1591,6 +1590,35 @@ T["attachment_adopts_document_and_input_without_startup_reads"] = function()
   eq(client.host_get_generation(), mock.host.generation)
 end
 
+T["redrawing local controls leaves the document alone but a status wake refreshes it"] = function()
+  local state, mock = harness_view.open()
+  wait_until(function() return mock.sync_count > 0 and not state.transcript_view.syncing end, "initial sync did not settle")
+  local before = mock.sync_count
+  require("forge.views.harness.winbar").render(state)
+  eq(mock.sync_count, before)
+  mock.host:publish("document_changed", { session_id = state.session.id, revision = state.timeline_revision,
+    status_revision = state.status_revision + 1, status = { kind = "working" } }, state.session.id)
+  wait_until(function() return mock.sync_count == before + 1 end, "status update did not wake the document")
+  eq(state.status.kind, "working")
+end
+
+T["a wake replayed during attachment updates the bundled document once"] = function()
+  local state, mock = harness_view.attach()
+  local opening = require("forge.views.harness.session_open")
+  local request = opening.attachment(state.transcript_win)
+  local result = mock_client.attachment({ attachment = request }, { session = state.session },
+    mock.snapshot(request.document_id, "First harvest"), mock.snapshot(request.document_id .. ":status", "Waiting"))
+  result.attachment.publication = { epoch = "orchard", sequence = 1 }
+  assert(opening.bind_attachment(result, request))
+  stub(require("forge.client"), "adopt_event_cursor", function()
+    mock.host:publish("document_changed", { session_id = state.session.id, revision = 1 }, state.session.id)
+  end)
+  require("forge.views.harness.session_sync").activate_snapshot(result, nil, state, require("forge.views.harness.commands").bind)
+  wait_until(function() return mock.sync_count > 0 and not state.transcript_view.syncing end, "replayed wake was lost")
+  eq({ #mock.initial, mock.sync_count, state.timeline_revision }, { 0, 1, 1 })
+  eq(buffer.line(state.transcript_buf, 1), "First harvest")
+end
+
 T["attached_document_recovers_from_a_revision_gap_with_a_fresh_open"] = function()
   local state, mock = harness_view.attach()
   local rpc = require("forge.rpc")
@@ -1603,8 +1631,7 @@ T["attached_document_recovers_from_a_revision_gap_with_a_fresh_open"] = function
       status = mock.snapshot(requested.document_id .. ":status", "Idle") },
   } }
   assert(session_open.bind_attachment(result, requested))
-  require("forge.views.harness.session_sync").activate_snapshot(result)
-  require("forge.views.harness.session_sync").attach(require("forge.session").harness, require("forge.views.harness.commands").bind)
+  require("forge.views.harness.session_sync").activate_snapshot(result, nil, state, require("forge.views.harness.commands").bind)
   wait_until(function() return state.transcript_view.ready end, "bundled transcript did not render")
   local gap = true
   mock.host:handle(rpc.active.document, function(request)
@@ -2492,8 +2519,10 @@ T["restarting_host_keeps_draft_local"] = function()
   local state, mock = harness_view.open()
   buffer.set(state.composer_buf, { "" })
   vim.api.nvim_buf_set_text(state.composer_buf, 0, 0, 0, 0, { "draft after host collection" })
+  local old_window, old_buffer = state.transcript_win, state.transcript_buf
   mock.host.generation = 2
-  require("forge.views.harness.winbar").render()
+  require("forge.views.harness.session_navigation").activate({ session = state.session }, { state = state })
+  eq(vim.api.nvim_win_get_buf(old_window), old_buffer)
   wait_until(function() return state.transcript_view and state.transcript_view.ready and state.transcript_view.host_generation == 2 end, "presentation did not reopen on the new host generation")
   assert(mock.initial[2].initial == nil, "new host received an unsent draft")
   assert(buffer.line(state.composer_buf, 1) == "draft after host collection")
@@ -3234,7 +3263,11 @@ T["saved_transcript_releases_its_pinned_preview_when_closed"] = function()
       metadata = { target = {}, decoration = {}, editable_region = {}, transcript_exchange = "42" },
     } })
   result.attachment = { request = requested, document = result.document }
+  local before = #vim.api.nvim_list_bufs()
   local view = saved.open(result, window, { retry = function() end, open_parent = function() end, fork = function() end })
+  eq(#vim.api.nvim_list_bufs(), before + 2)
+  local prompt, failure = view.transcript_view.capture_prompt()
+  eq({ prompt, failure }, { nil, "This timeline is read-only" })
   MiniTest.finally(function() pcall(saved.release, view) end)
   wait_until(function() return view.transcript_view.ready end, "saved transcript did not render")
   vim.fn.winrestview({ topline = 12, lnum = 18, col = 0 })
@@ -4937,9 +4970,12 @@ state.capability = { native_steer = true }
 state.composer_buf = buffer.scratch()
 state.queue, state.pending_steer = {}, {}
 local current = true
-state.transcript_view = { capture_prompt = function()
-  return { buffer = state.composer_buf, document = "original", is_current = function() return current end }
-end }
+state.transcript_view = {
+  capture_prompt = function()
+    return { buffer = state.composer_buf, document = "original", is_current = function() return current end }
+  end,
+  sync = function() assert(current, "submission refreshed a retired transcript") end,
+}
 client:handle(rpc.active.state_get, function(request)
   request:reply({ session = state.session, capability = state.capability,
     status = { kind = "idle" }, runtime_epoch = state.runtime_epoch })
@@ -6006,6 +6042,28 @@ T["session_picker_stop_failure_can_be_retried"] = function()
   assert(tabs.registry.bravo == bravo, "stop discarded the composer needed for resume")
   assert(vim.api.nvim_buf_is_valid(bravo.composer_buf), "stop deleted the composer buffer")
   eq(tabs.failures:messages(), { "mock stop failure" })
+end
+
+T["a superseded hidden transcript cannot take focus or consume either draft"] = function()
+  local tabs, rpc = session_tabs(), require("forge.rpc")
+  local source = tabs.create("orchard")
+  local navigation = require("forge.views.harness.session_navigation")
+  buffer.set(source.composer_buf, { "Count trees" })
+  local window, tab = source.transcript_win, source.timeline_tab
+  tabs.host:defer(rpc.session.resume)
+  navigation.resume("meadow", { open_mode = "current" })
+  local first = tabs.host:take(rpc.session.resume)
+  first:reply(tabs.attached(first, tabs.snapshot("meadow")))
+  eq(vim.api.nvim_win_get_buf(window), source.transcript_buf)
+  eq(tabs.session.selected_harness(), source)
+  navigation.resume("river", { open_mode = "current" })
+  local second = tabs.host:take(rpc.session.resume)
+  second:reply(tabs.attached(second, tabs.snapshot("river")))
+  wait_until(function() return tabs.registry.river.timeline_tab == tab end, "replacement did not settle")
+  eq(tabs.session.selected_harness(), tabs.registry.river)
+  eq(tabs.registry.meadow.timeline_tab, nil)
+  eq(buffer.text(source.composer_buf), "Count trees")
+  tabs.failures:assert_none()
 end
 
 T["retained_session_replaces_current_tab_with_draft_intact"] = function()

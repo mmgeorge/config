@@ -112,9 +112,25 @@ struct CommandParameters<T> {
     payload: T,
 }
 
-impl<T: serde::de::DeserializeOwned + Default> CommandParameters<T> {
-    fn parse(request: &Request) -> Result<Self> {
+impl<T> CommandParameters<T> {
+    fn parse(request: &Request) -> Result<Self>
+    where
+        T: serde::de::DeserializeOwned + Default,
+    {
         Ok(request.decode_params::<Option<Self>>()?.unwrap_or_default())
+    }
+
+    fn into_command(self, action: impl FnOnce(T) -> SessionAction) -> SessionCommand {
+        let operation_id = self
+            .operation_id
+            .filter(|id| !id.is_empty())
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        SessionCommand {
+            operation_id,
+            action: action(self.payload),
+            display_text: self.display_text,
+            attachments: None,
+        }
     }
 }
 
@@ -262,20 +278,5 @@ impl SessionAction {
             _ => {}
         }
         Ok(())
-    }
-}
-
-impl<T> CommandParameters<T> {
-    fn into_command(self, action: impl FnOnce(T) -> SessionAction) -> SessionCommand {
-        let operation_id = self
-            .operation_id
-            .filter(|id| !id.is_empty())
-            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-        SessionCommand {
-            operation_id,
-            action: action(self.payload),
-            display_text: self.display_text,
-            attachments: None,
-        }
     }
 }

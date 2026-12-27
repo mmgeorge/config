@@ -18,7 +18,7 @@ use forge_provider_api::lifecycle::ExecutionError;
 use forge_provider_api::submission::SendTracker;
 use forge_provider_api::{ProviderConnectionEvent, ProviderEvent as NativeEvent, TurnEvent};
 
-use super::{InvocationLedger, SendResult, SettlementStatus};
+use super::{SendResult, SettlementStatus};
 use crate::session::provider::events::{NativeEventSource, QueueItem};
 use crate::session::provider::{
     HarnessEvent, HarnessEventSink, InvocationScope, Provider, ProviderError, ProviderPrompt,

@@ -2864,6 +2864,45 @@ async fn collapsed_stage_move_keeps_requested_counts() {
 }
 
 #[tokio::test]
+async fn worktree_preview_includes_pending_index_without_retaining_a_document() {
+    use forge_git::{RepositoryPath, writer::GitWriteAction};
+    let (directory, service, store, writer) = fixture().await;
+    let root = directory.path();
+    let id = DocumentId("live".into());
+    let snapshot = service.open(id.clone(), root.to_owned()).await.unwrap();
+    let repository = store.open(root.to_owned()).await.unwrap().unwrap();
+    let blocker = writer
+        .reserve(
+            repository,
+            GitWriteAction::Stage {
+                path: vec![RepositoryPath::new(b"sample.txt".to_vec()).unwrap()],
+            },
+        )
+        .unwrap();
+    let StatusAction::Accepted(_, ticket) = service
+        .act(input(&snapshot, "sample.txt", 1, "stage"), None)
+        .await
+        .unwrap()
+    else {
+        panic!("expected staging to be queued");
+    };
+    let preview_id = DocumentId("preview".into());
+    let preview = service
+        .worktree_preview(preview_id.clone(), root.to_owned())
+        .await
+        .unwrap();
+    let live = service.snapshot(&id).await.unwrap();
+    assert_eq!(preview.pending, live.pending);
+    assert_eq!(preview.pending.len(), 1);
+    file(&preview, "sample.txt", Some(StatusSection::Staged));
+    assert!(service.snapshot(&preview_id).await.is_err());
+    drop(blocker);
+    ticket.finish().await.unwrap();
+    let reopened = service.open(preview_id, root.to_owned()).await.unwrap();
+    assert!(reopened.pending.is_empty());
+}
+
+#[tokio::test]
 async fn collapsed_stage_move_expires_counts_when_git_stages_different_bytes() {
     use forge_git::{RepositoryPath, writer::GitWriteAction};
     let (directory, service, store, writer) = fixture().await;

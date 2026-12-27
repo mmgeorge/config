@@ -1,7 +1,9 @@
 //! Group native child results independently of the number of turns each child reported.
 
 use super::{AgentResultRow, aligned_agent_results, summary_label};
+use crate::action::TranscriptAction;
 use crate::heading::HeadingDisplay;
+use forge_buffer::identity::BlockId;
 pub use forge_exchange::agent::ChildSummary;
 use forge_exchange::agent::{AgentState, aggregate_child_summaries};
 use forge_exchange::notice_text::{distinct_profile, metadata_label};
@@ -35,11 +37,31 @@ fn row(child: &ChildSummary, metadata: Option<String>, display: HeadingDisplay) 
 /// One visible row in an expanded Agents fold.
 pub(crate) struct SummaryRow<'child> {
     /// Stable portion of the block ID following the fold ID.
-    pub(crate) suffix: String,
+    suffix: String,
     /// Child inspection target, absent from group headings.
-    pub(crate) child_key: Option<&'child str>,
+    child_key: Option<&'child str>,
     /// Rendered label.
     pub(crate) label: String,
+}
+
+impl SummaryRow<'_> {
+    /// Identify the child or profile group for rendering and in-place refresh.
+    pub(crate) fn block_id(&self, exchange_id: &str) -> BlockId {
+        BlockId(format!("{exchange_id}:agents:{}", self.suffix))
+    }
+
+    /// Link individual children to their exchange while leaving group headings inert.
+    pub(crate) fn action(&self, exchange_id: &str) -> Option<TranscriptAction> {
+        self.child_key.map(|key| child_action(exchange_id, key))
+    }
+}
+
+/// Address the same child transcript from a launch or its result.
+pub(crate) fn child_action(exchange_id: &str, key: &str) -> TranscriptAction {
+    TranscriptAction::AgentExchange {
+        session_id: key.to_owned(),
+        exchange_id: exchange_id.to_owned(),
+    }
 }
 
 /// Build group headings and individually selectable child rows in group creation order.

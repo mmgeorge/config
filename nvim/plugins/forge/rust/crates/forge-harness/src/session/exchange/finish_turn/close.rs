@@ -15,7 +15,7 @@ struct PlanVerificationNotice<'a> {
 }
 
 /// Release the turn's tools and save the exchange if nothing keeps it open.
-pub(super) fn end_turn(session: &mut Session, finishing: &mut Finishing<'_>) -> Result<()> {
+pub(super) fn end_turn(session: &mut Session, finishing: &mut Finishing<'_>, next: NextStep) -> Result<ExchangeAction> {
     let closes = finishing.active.record().state() == ExchangeState::Finalizing;
     if closes {
         close_exchange(session, finishing)?;
@@ -25,30 +25,28 @@ pub(super) fn end_turn(session: &mut Session, finishing: &mut Finishing<'_>) -> 
         finishing.running.turn.settlement().is_empty()?,
         "provider acknowledgment is still pending"
     );
-    session.discard_answered_timeout_feedback(finishing.active.record())?;
-    let response = response::turn_reply(session, finishing)?;
+    crate::session::exchange::start::approval_timeout::discard_answered_timeout_feedback(session, finishing.active.record())?;
+    let response = reply::turn_reply(session, finishing);
     let Finishing {
         active,
         running,
         input,
-        finished,
-        ending,
+        ..
     } = finishing;
-    running.turn.close_steering();
+    running.turn.steering.close();
     if active.record().awaiting_input()
-        || finished.waiting_for_checks
+        || matches!(next, NextStep::Wait)
         || (running.turn.pausing() && active.record().is_waiting())
     {
-        session.wait_for_next_turn(active)?;
+        crate::session::exchange::open_exchange::wait_for_next_turn(session, active)?;
     } else if closes {
-        let patch = session.update_shared_exchange(active.shared_mut())?;
+        let patch = crate::session::exchange::timeline_updates::update_shared_exchange(session, active.shared_mut())?;
         input.events.extend(patch.into_update());
     }
-    **ending = Some(InputEnding::Reply(Box::new(ExchangeResult {
+    Ok(ExchangeAction::Finish(Box::new(ExchangeResult {
         response,
-        event: std::mem::take(&mut input.events),
-    })));
-    Ok(())
+        events: std::mem::take(&mut input.events),
+    })))
 }
 
 fn close_exchange(session: &mut Session, finishing: &mut Finishing<'_>) -> Result<()> {
@@ -76,7 +74,7 @@ fn close_exchange(session: &mut Session, finishing: &mut Finishing<'_>) -> Resul
         None => None,
     };
     let checkpoint = finished.closing_checkpoint.take();
-    events.extend(session.save_close(
+    events.extend(crate::session::checkpoint_settlement::save_close(session,
         active.record_mut(),
         outcome,
         checkpoint.map(Ok),
@@ -107,7 +105,7 @@ fn verify_execution_phase(
     {
         return Ok(None);
     }
-    let refusal = match session.validate_phase_report(pending, exchange) {
+    let refusal = match crate::session::plan_execution::validate_phase_report(session, pending, exchange) {
         Ok(verified) => return Ok(Some(verified)),
         Err(error) => error.to_string(),
     };

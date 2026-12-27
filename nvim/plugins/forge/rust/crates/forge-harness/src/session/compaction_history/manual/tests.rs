@@ -59,11 +59,11 @@ async fn compaction_preserves_capabilities_and_rejects_unconfirmed_evidence() ->
         install(&connection)?;
     }
     let settlement = (|| -> Result<_> {
-        let (job, _started) = live.begin_manual_compaction(None)?;
+        let (job, _started) = super::begin_manual_compaction(&mut live, None)?;
         let mut completed = job.state.compaction.clone();
         completed.state = crate::session::provider::CompactionState::Completed;
         completed.result.context_tokens_after = Some(100);
-        let saved = live.save_manual_compaction_result(&CompactionResult {
+        let saved = super::save_manual_compaction_result(&mut live, &CompactionResult {
             state: job.state,
             output: Ok(completed),
         })?;
@@ -112,11 +112,11 @@ async fn compaction_preserves_capabilities_and_rejects_unconfirmed_evidence() ->
         assert_eq!(compacted(&attached).len(), 1);
         assert_eq!(compacted(&attached), compacted(&cold));
     }
-    let (job, _started) = live.begin_manual_compaction(None)?;
+    let (job, _started) = super::begin_manual_compaction(&mut live, None)?;
     let mut unconfirmed = job.state.compaction.clone();
     unconfirmed.state = crate::session::provider::CompactionState::Unconfirmed;
     unconfirmed.result.context_tokens_after = Some(1);
-    let (terminal, failure) = live.save_manual_compaction_result(&CompactionResult {
+    let (terminal, failure) = super::save_manual_compaction_result(&mut live, &CompactionResult {
         state: job.state,
         output: Ok(unconfirmed),
     })?;

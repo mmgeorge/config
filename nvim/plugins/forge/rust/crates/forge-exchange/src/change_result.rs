@@ -1,9 +1,7 @@
-use super::{Exchange, ExchangeState};
-
 /// Borrows a saved comparison with both checkpoint identities present.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CheckpointComparison<'exchange> {
-    text: &'exchange str,
+    pub(super) text: &'exchange str,
     pub session_id: &'exchange str,
     pub before: &'exchange str,
     pub after: &'exchange str,
@@ -32,67 +30,4 @@ pub enum ExchangeChangeResult<'exchange> {
         previous: Option<CheckpointComparison<'exchange>>,
         reason: &'exchange str,
     },
-}
-
-impl Exchange {
-    /// Select saved evidence, retaining earlier captures while work is unsettled or failed.
-    pub fn change_result(&self) -> ExchangeChangeResult<'_> {
-        if self.opening == super::ExchangeOpening::NativeAgent {
-            return ExchangeChangeResult::Delegated;
-        }
-        let before = self.checkpoint_before.as_deref();
-        let after = self.checkpoint_after.as_deref();
-        let previous = match (before, after, self.checkpoint_diff_text.as_deref()) {
-            (Some(before), Some(after), Some(text)) => Some(CheckpointComparison {
-                text,
-                session_id: &self.session_id,
-                before,
-                after,
-            }),
-            _ => None,
-        };
-        // A failed exchange records its execution diagnostic in the close record.
-        // Checkpoint evidence determines whether its edits are available.
-        if self.state() != ExchangeState::Failed
-            && let Some(reason) = self.finalization_error.as_deref()
-        {
-            return ExchangeChangeResult::Unavailable { previous, reason };
-        }
-        if matches!(
-            self.state(),
-            ExchangeState::Queued | ExchangeState::Running | ExchangeState::Finalizing
-        ) || self.tool_clock().completed_at_ms.is_none()
-        {
-            return ExchangeChangeResult::Pending { previous };
-        }
-        if self.state() == ExchangeState::Cancelled
-            && before.is_none()
-            && after.is_none()
-            && self.turn.is_empty()
-        {
-            return ExchangeChangeResult::NotStarted;
-        }
-        match (previous, before, after) {
-            (Some(comparison), _, _) => ExchangeChangeResult::Captured(comparison),
-            (None, Some(_), None) => ExchangeChangeResult::Unavailable {
-                previous: None,
-                reason: "closing workspace checkpoint is missing",
-            },
-            (None, Some(_), Some(_)) => ExchangeChangeResult::Unavailable {
-                previous: None,
-                reason: "saved checkpoint comparison is missing",
-            },
-            // A managed child shares its root's workspace, and the delegating exchange captures
-            // the checkpoints that cover the child's edits.
-            (None, None, _)
-                if self.agent_id != forge_thread_identity::primary_agent_id(&self.session_id) =>
-            {
-                ExchangeChangeResult::Delegated
-            }
-            (None, None, _) => ExchangeChangeResult::Unavailable {
-                previous: None,
-                reason: "checkpoint identities are missing",
-            },
-        }
-    }
 }

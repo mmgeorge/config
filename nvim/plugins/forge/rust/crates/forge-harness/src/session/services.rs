@@ -1,6 +1,9 @@
 //! Retain domain services without exposing mutable exchange state to callers.
 
-use crate::session::{command::CommandError, provider::submission::SubmissionStore};
+use crate::session::{
+    command::{CommandError, InputId, StopTarget},
+    provider::submission::SubmissionStore,
+};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::{sync::OwnedSemaphorePermit, task::JoinHandle};
@@ -66,6 +69,81 @@ impl SessionServices {
             permissions: self.view.approvals.clone(),
             checks: self.view.check_runner.clone(),
         }
+    }
+
+    /// Check that Stop still refers to the work selected by the editor.
+    pub(crate) fn matches_stop(&self, target: &StopTarget, operation: Option<uuid::Uuid>) -> bool {
+        match target {
+            StopTarget::Unspecified => true,
+            StopTarget::Absent => operation.is_none(),
+            StopTarget::Exact(id) => operation == Some(*id),
+            StopTarget::Idle {
+                runtime_epoch,
+                previous_operation,
+                operation_with_terminals,
+            } => {
+                if self.view.runtime_epoch() != runtime_epoch {
+                    return false;
+                }
+                if operation.is_some() {
+                    return operation == *operation_with_terminals;
+                }
+                let activity = self
+                    .view
+                    .activity
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                activity.last_operation_id == *previous_operation
+                    && matches!(self.view.check_runner.active(), Ok(None))
+            }
+            StopTarget::Checks {
+                operation: selected,
+                run,
+            } => {
+                (operation.is_none() || operation == *selected)
+                    && self
+                        .view
+                        .check_runner
+                        .active()
+                        .is_ok_and(|current| current.as_deref() == Some(run))
+            }
+        }
+    }
+
+    /// Select a check result only while the requesting exchange is active.
+    pub(super) fn pending_check_result(
+        &self,
+        exchange_id: &str,
+        active: Option<&forge_provider_api::InvocationScope>,
+        in_flight: impl Fn(&str) -> bool,
+    ) -> crate::error::Result<Option<crate::session::input::InputMessage>> {
+        use crate::session::input::{InputDraft, InputKind, InputMessage};
+
+        for (message, run_id) in self.view.input.pending.check_results(exchange_id) {
+            if in_flight(&message.id)
+                || !self.submissions.can_send_pending(
+                    self.view.session_id(),
+                    &message.id,
+                    active,
+                )?
+            {
+                continue;
+            }
+            let turn = message.input.turn();
+            let input = InputMessage::queued(InputDraft {
+                id: InputId::new(message.id.as_str())?,
+                text: turn.label(),
+                kind: InputKind::CheckResult {
+                    exchange_id: exchange_id.to_owned(),
+                    run_id,
+                },
+                attachments: Vec::new(),
+                config: None,
+                can_steer: true,
+            });
+            return Ok(Some(input.with_turn(turn.clone())));
+        }
+        Ok(None)
     }
 
     /// Check whether the current binding has lost native admission.

@@ -31,8 +31,6 @@ pub(crate) enum ModelSelectionError {
     EffortUnavailable,
 }
 
-crate::error::external_sources!(ModelSelectionError);
-
 impl ValidatedModelSelection {
     /// Validate executor tuning and retain the source tier only when the target supports it.
     pub(crate) fn executor(

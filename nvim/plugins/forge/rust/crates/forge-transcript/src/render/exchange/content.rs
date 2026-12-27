@@ -32,7 +32,7 @@ pub(super) fn render_content<'exchange>(
             Part::Agents(kind, notices) => {
                 content_nodes(renderer, exchange, &pending, questions)?;
                 pending.clear();
-                renderer.agent_notices(&exchange.id, kind, notices)?;
+                activity::agent_notices(renderer, &exchange.id, kind, notices)?;
             }
             Part::Exchange(EntryPart::Event(nodes)) => pending.extend_from_slice(nodes),
             Part::Exchange(EntryPart::Commentary(index)) => {
@@ -264,7 +264,9 @@ pub(super) fn content_nodes<'exchange>(
                 id,
                 reference,
                 report,
-            } => renderer.implementation_report(id, reference, report.as_deref())?,
+            } => crate::render::implementation_report::render(
+                renderer, id, reference, report.as_deref(),
+            )?,
             ExchangeNode::ArtifactChange { change } => {
                 plan::artifact_change(renderer, change)?;
             }
@@ -281,11 +283,7 @@ fn render_reads(
 ) -> Result<()> {
     let group = if reads.len() > 1 {
         let kind = ContentGroupKind::Instructions;
-        let id = format!(
-            "{exchange_id}:activity-group:{}:{}",
-            kind.key(),
-            reads[0].id()
-        );
+        let id = kind.id(exchange_id, reads[0].id());
         renderer.literal(&id, &kind.heading(reads.len()), None)?;
         Some((renderer.blocks.begin_section(2), id))
     } else {

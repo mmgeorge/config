@@ -15,8 +15,8 @@ use super::command::{
     Command, CommandError, CommandId, CommandOutcome, CommandRequest, ConfigurationError,
     ExecuteCommandError, InputId, InputRevision,
 };
-use super::failure::{OperationError, StopError};
-use super::failure_action::{BlockReason, FailureAction};
+use super::error::{OperationError, StopError};
+use super::recovery::{BlockReason, RecoveryAction};
 use super::input::send::{
     InputCleanup, InputSend, InputSendEvent, InputSendProgress, SteeringRoute,
 };
@@ -24,12 +24,13 @@ use super::input::submissions::{InputOutcome, InputSubmissions, SubmissionUpdate
 use super::services::SessionServices;
 use super::task_command::TaskCommandProgress;
 use super::turn_stop::{StoppedWork, TurnStatus};
-use crate::session::input::{ScheduleError, ScheduleResult};
+use crate::session::input::ScheduleError;
 use crate::session::{ExchangeAction, ExchangeEvent, ExchangeResult, InputRequest, Session};
 
 mod running_input;
 use super::exchange::jobs::{ExchangeJobs, ExchangeProgress, ExchangeWake};
-use running_input::{QueuedInput, RunningInput, queue_stop_events};
+use super::exchange::QueuedTurn;
+use running_input::{RunningInput, queue_stop_events};
 mod approval_timeout;
 mod checks;
 mod cleanup;
@@ -56,7 +57,6 @@ use cleanup::{
 use ended_input::{InputEnd, finish_ended_input};
 use provider::{FailedWork, ProviderConnection, ProviderState};
 use questions::QuestionWork;
-use step::StepGate;
 
 const EVENT_BUDGET: usize = 32;
 const SESSION_FAILED: &str =
@@ -66,7 +66,7 @@ const SESSION_FAILED: &str =
 struct SessionLoop {
     queue: SessionQueue,
     /// The next turn holds its provider permit while waiting to start.
-    queued_input: Option<QueuedInput>,
+    queued_turn: Option<QueuedTurn>,
     /// The active provider turn.
     running_input: Option<RunningInput>,
     /// The single caller command the session is executing.
@@ -91,128 +91,6 @@ struct SessionLoop {
     session_updates: crate::session::updates::SessionUpdateStream,
     reconnect_requests:
         VecDeque<oneshot::Sender<Result<super::ReconnectSnapshot, super::ReconnectError>>>,
-}
-
-/// Resources shared with operations that can outlive an individual turn.
-struct SessionContext {
-    live: Arc<Mutex<Session>>,
-    session_id: String,
-    services: Arc<SessionServices>,
-}
-
-impl Drop for SessionContext {
-    fn drop(&mut self) {
-        // A registry handle can outlive the loop, including when its task is aborted.
-        self.services.editor.close();
-    }
-}
-
-/// Independently schedule the opening prompt, steering sends and provider acceptance.
-struct Inputs {
-    /// Opening prompt being prepared or sent.
-    prompt: Option<InputSend>,
-    /// Steering sends indexed by the exact input identity.
-    steering: HashMap<InputId, InputSend>,
-    /// A steering event that became ready while the session polled ahead.
-    steering_ready: Option<(InputId, InputSendEvent)>,
-    /// FIFO order for this session's steering sends.
-    order: Arc<tokio::sync::Semaphore>,
-    /// Provider acceptances waiting to be recorded.
-    submissions: InputSubmissions,
-    /// Something queued input could be waiting for has changed.
-    changed: bool,
-    /// The next input can only start once the running turn releases the provider.
-    waits_for_turn: bool,
-    /// Finished plan approval that the editor has already been told about.
-    reported_acceptance: Option<CommandId>,
-}
-
-impl Inputs {
-    /// Take the send whose wake the loop is processing.
-    fn take(&mut self, target: &InputSendTarget) -> InputSend {
-        match target {
-            InputSendTarget::Prompt => self.prompt.take(),
-            InputSendTarget::Steering(id) => self.steering.remove(id),
-        }
-        .expect("input event belongs to its retained send")
-    }
-
-    /// Return a waiting send to its original slot.
-    fn restore(&mut self, target: InputSendTarget, send: InputSend) {
-        match target {
-            InputSendTarget::Prompt => self.prompt = Some(send),
-            InputSendTarget::Steering(id) => {
-                self.steering.insert(id, send);
-            }
-        }
-    }
-}
-
-/// Settings the provider refused during a turn, sent again once it can take them.
-#[derive(Default)]
-struct SettingsRetry {
-    /// What the provider could change when the latest settings command started.
-    attempted: Option<crate::session::provider::threads::NativeAvailability>,
-    refused: Option<RefusedSettings>,
-}
-
-struct RefusedSettings {
-    patch: Box<super::command::SessionConfigurationPatch>,
-    /// Retry only after the provider reports a different availability.
-    after: Option<crate::session::provider::threads::NativeAvailability>,
-}
-
-impl Session {
-    /// Bind check requests before exposing the session and spawn the single update loop.
-    pub(crate) fn run(
-        live: Arc<Mutex<Self>>,
-        queue: SessionQueue,
-        services: Arc<SessionServices>,
-    ) -> tokio::task::JoinHandle<()> {
-        let (check_sender, check_events) =
-            crate::session::checks::tool_runs::CheckRequests::channel();
-        let (session_update_sink, session_updates) = crate::session::updates::channel();
-        let mut session = SessionLoop {
-            queue,
-            queued_input: None,
-            running_input: None,
-            command: None,
-            history_failures: services.history.failed(),
-            cleanup: CleanupJobs::default(),
-            provider: ProviderConnection::default(),
-            questions: QuestionWork::new(&services),
-            checks: CheckWork::new(check_events, &services),
-            settings_retry: SettingsRetry::default(),
-            shutdown: None,
-            pending_wake: None,
-            session_update_sink,
-            session_updates,
-            inputs: Inputs {
-                prompt: None,
-                steering: HashMap::new(),
-                steering_ready: None,
-                order: Arc::new(tokio::sync::Semaphore::new(1)),
-                submissions: InputSubmissions::default(),
-                changed: true,
-                waits_for_turn: false,
-                reported_acceptance: None,
-            },
-            reconnect_requests: VecDeque::new(),
-        };
-        if let Err(error) = services
-            .view
-            .check_runner
-            .install_routes(check_sender, services.editor.clone())
-        {
-            session.fail_startup(&services, "Register check commands", &error);
-        }
-        let context = SessionContext {
-            live,
-            session_id: services.view.session_id().to_owned(),
-            services,
-        };
-        tokio::spawn(session.process(context))
-    }
 }
 
 impl SessionLoop {
@@ -253,71 +131,72 @@ impl SessionLoop {
         } = env;
         let command_at_step_entry = self.command.is_some();
         let mut event_budget = EVENT_BUDGET;
-        let mut continuing_ready_events = false;
         loop {
-            self.begin_step(env, step);
+            step::begin(self, env, step);
             let had_request = self.running_input.is_some();
-            let received = self
-                .receive_events(env, step, continuing_ready_events)
+            let received = step::receive_events(self, env, step, event_budget < EVENT_BUDGET)
                 .await;
             flush_visual_batch(services, session_id, step);
-            self.handle_storage_error(env, step).await;
-            self.deliver_updates(env, step).await;
+            storage_failure::handle(self, env, step).await;
+            step::deliver_updates(self, env, step).await;
             // Apply requests already in the queue before polling more ready events.
             // A new request waits only for the event currently being applied.
             let budget = if received { 0 } else { event_budget };
-            let ready_wake = self.take_ready_wake(env, budget).await;
-            let mut waiting_for_state = false;
-            continuing_ready_events = ready_wake.is_some() && self.queue.receiver.is_empty();
-            if continuing_ready_events {
-                event_budget = event_budget.saturating_sub(1);
-            }
-            if ready_wake.is_none() {
-                self.restart_provider(env, step).await;
-                self.start_command(env, step, command_at_step_entry).await;
-                // A compaction that has just become active is recorded before anything else
-                // in this step can yield, so a status read after its start sees it waiting.
-                self.show_pending_compaction(env, step).await;
-                self.start_question_tools(env);
-                self.start_checks(env, &mut waiting_for_state);
-                if let Err(error) = self
-                    .start_approval_timeout(env, step, &mut waiting_for_state)
-                    .await
-                {
-                    tracing::warn!(session = %env.session_id, step, %error, "could not start approval timeout turn");
-                }
-                self.retry_configuration(env, step, &mut waiting_for_state)
-                    .await;
-                self.deliver_input(env, step).await;
-                self.advance_turn(env, step, had_request).await;
-                self.close_interrupted_turn(env, step).await;
-                if let Err(error) = self.send_pending_check_result(env, step).await {
-                    tracing::debug!(session = %env.session_id, step, %error, "could not send check result");
-                }
-            }
-            match self.finish_step(env, step, &ready_wake) {
-                StepGate::Proceed => {}
-                StepGate::Restart => return ControlFlow::Continue(()),
-                StepGate::Exit => return ControlFlow::Break(()),
-            }
-            let Some(wake) = ready_wake else {
-                self.wait_for_wake(env, step, waiting_for_state).await;
-                return ControlFlow::Continue(());
+            let ready = wake::take_ready(self, env, budget).await;
+            let waiting_for_state = if ready.is_none() {
+                self.advance(env, step, command_at_step_entry, had_request).await
+            } else {
+                false
             };
+            // A stopped turn must still drain its running jobs.
+            if let Some(turn) = self.running_input.as_mut() {
+                turn.start_cleanup_jobs();
+            }
+            let Some(wake) = ready else {
+                return step::finish(self, env, step, waiting_for_state).await;
+            };
+            let continue_batch = self.queue.receiver.is_empty();
             let command_wake = matches!(&wake, Wake::Command(_));
-            let wake_end = self.handle_wake(env, step, wake).await;
+            let wake_end = wake::handle(self, env, step, wake).await;
             // Admission, an attempt's start, and a command's end all arrive as wakes.
-            self.show_pending_compaction(env, step).await;
+            step::show_pending_compaction(self, env, step).await;
             if matches!(wake_end, WakeEnd::Finished) {
                 if command_wake {
                     services.view.input.changed.notify_one();
                 }
                 tokio::task::yield_now().await;
             }
-            if !continuing_ready_events {
+            if !continue_batch {
                 return ControlFlow::Continue(());
             }
+            event_budget = event_budget.saturating_sub(1);
         }
+    }
+
+    /// Start work in admission order once earlier requests and completions have been applied.
+    async fn advance(&mut self, env: &SessionContext, step: u64, command_at_step_entry: bool, had_request: bool) -> bool {
+        let mut waiting_for_state = false;
+        step::restart_provider(self, env, step).await;
+        step::start_command(self, env, step, command_at_step_entry).await;
+        // A compaction that has just become active is recorded before anything else
+        // in this step can yield, so a status read after its start sees it waiting.
+        step::show_pending_compaction(self, env, step).await;
+        step::start_question_tools(self, env);
+        handlers::checks::start_checks(self, env, &mut waiting_for_state);
+        if let Err(error) = approval_timeout::start(self, env, step, &mut waiting_for_state)
+            .await
+        {
+            tracing::warn!(session = %env.session_id, step, %error, "could not start approval timeout turn");
+        }
+        step::retry_configuration(self, env, step, &mut waiting_for_state)
+            .await;
+        input_delivery::deliver(self, env, step).await;
+        step::advance_turn(self, env, step, had_request).await;
+        step::close_interrupted_turn(self, env, step).await;
+        if let Err(error) = handlers::checks::send_pending_check_result(self, env, step).await {
+            tracing::debug!(session = %env.session_id, step, %error, "could not send check result");
+        }
+        waiting_for_state
     }
 
     /// Wait for earlier editor updates before serving a reconnect snapshot.
@@ -382,6 +261,151 @@ impl SessionLoop {
         self.provider
             .fail(services, format!("{stage}: {}", error.display_message()));
     }
+}
+
+/// Resources shared with operations that can outlive an individual turn.
+struct SessionContext {
+    live: Arc<Mutex<Session>>,
+    session_id: String,
+    services: Arc<SessionServices>,
+}
+
+impl Drop for SessionContext {
+    fn drop(&mut self) {
+        // A registry handle can outlive the loop, including when its task is aborted.
+        self.services.editor.close();
+    }
+}
+
+/// Identify what can unblock the next input selection.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InputDelivery {
+    Ready,
+    /// A fork can release the provider without publishing a session event.
+    WaitForTurn,
+    WaitForChange,
+}
+
+/// Independently schedule the opening prompt, steering sends and provider acceptance.
+struct Inputs {
+    /// Opening prompt being prepared or sent.
+    prompt: Option<InputSend>,
+    /// Steering sends indexed by the exact input identity.
+    steering: HashMap<InputId, InputSend>,
+    /// A steering event that became ready while the session polled ahead.
+    steering_ready: Option<(InputId, InputSendEvent)>,
+    /// FIFO order for this session's steering sends.
+    order: Arc<tokio::sync::Semaphore>,
+    /// Provider acceptances waiting to be recorded.
+    submissions: InputSubmissions,
+    delivery: InputDelivery,
+    /// Finished plan approval that the editor has already been told about.
+    reported_acceptance: Option<CommandId>,
+}
+
+impl Inputs {
+    /// Check whether a change has arrived that delivery has not looked at yet.
+    fn ready(&self, services: &SessionServices) -> bool {
+        self.delivery == InputDelivery::Ready
+            && services.view.input.can_deliver()
+            && !services.provider_slot.is_closed()
+    }
+
+    fn steering_permit(&self, input: &InputId) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        if self.steering.len() >= crate::session::provider::SteeringLane::CAPACITY
+            || self.steering.contains_key(input)
+        {
+            return None;
+        }
+        self.order.clone().try_acquire_owned().ok()
+    }
+
+    fn active(&self) -> bool {
+        self.prompt.is_some() || !self.steering.is_empty()
+    }
+
+    /// Take the send whose wake the loop is processing.
+    fn take(&mut self, target: &InputSendTarget) -> InputSend {
+        match target {
+            InputSendTarget::Prompt => self.prompt.take(),
+            InputSendTarget::Steering(id) => self.steering.remove(id),
+        }
+        .expect("input event belongs to its retained send")
+    }
+
+    /// Return a waiting send to its original slot.
+    fn restore(&mut self, target: InputSendTarget, send: InputSend) {
+        match target {
+            InputSendTarget::Prompt => self.prompt = Some(send),
+            InputSendTarget::Steering(id) => {
+                self.steering.insert(id, send);
+            }
+        }
+    }
+}
+
+/// Settings the provider refused during a turn, sent again once it can take them.
+#[derive(Default)]
+struct SettingsRetry {
+    /// What the provider could change when the latest settings command started.
+    attempted: Option<crate::session::provider::threads::NativeAvailability>,
+    refused: Option<RefusedSettings>,
+}
+
+struct RefusedSettings {
+    patch: Box<super::command::SessionConfigurationPatch>,
+    /// Retry only after the provider reports a different availability.
+    after: Option<crate::session::provider::threads::NativeAvailability>,
+}
+
+/// Bind check requests before exposing the session and spawn the single update loop.
+pub(crate) fn start(
+    live: Arc<Mutex<Session>>,
+    queue: SessionQueue,
+    services: Arc<SessionServices>,
+) -> tokio::task::JoinHandle<()> {
+    let (check_sender, check_events) =
+        crate::session::checks::tool_runs::CheckRequests::channel();
+    let (session_update_sink, session_updates) = crate::session::updates::channel();
+    let mut session = SessionLoop {
+        queue,
+        queued_turn: None,
+        running_input: None,
+        command: None,
+        history_failures: services.history.failed(),
+        cleanup: CleanupJobs::default(),
+        provider: ProviderConnection::default(),
+        questions: QuestionWork::new(&services),
+        checks: CheckWork::new(check_events, &services),
+        settings_retry: SettingsRetry::default(),
+        shutdown: None,
+        pending_wake: None,
+        session_update_sink,
+        session_updates,
+        inputs: Inputs {
+            prompt: None,
+            steering: HashMap::new(),
+            steering_ready: None,
+            order: Arc::new(tokio::sync::Semaphore::new(1)),
+            submissions: InputSubmissions::default(),
+            delivery: InputDelivery::Ready,
+            reported_acceptance: None,
+        },
+        reconnect_requests: VecDeque::new(),
+    };
+    if let Err(error) = services
+        .view
+        .check_runner
+        .install_routes(check_sender, services.editor.clone())
+    {
+        session.fail_startup(&services, "Register check commands", &error);
+    }
+    let context = SessionContext {
+        live,
+        session_id: services.view.session_id().to_owned(),
+        services,
+    };
+    tokio::spawn(session.process(context))
 }
 
 enum InputSendTarget {

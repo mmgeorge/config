@@ -1,9 +1,14 @@
 local M = {}
+local position = require("forge.buffer_position")
 local cooperative = require("forge.cooperative")
 
 -- Visibility travels with document choices through incremental file updates.
 local filters = require("forge.diff_filters")
 M.toggle_imports = filters.toggle_imports
+M.source_position = position.source_position
+M.exact_position = position.exact_position
+M.contains = position.contains_source_row
+M.visible_position = position.visible_position
 
 -- Source blocks remain outside Neovim. Visible blocks supply the buffer rows.
 local function clipped(values, mapping, editable)
@@ -47,43 +52,6 @@ local function clipped(values, mapping, editable)
     end
   end
   return result
-end
-
-local function mapped_row(mapping, row)
-  for _, span in ipairs(mapping) do
-    if row >= span.first and row < span.last then return span.offset + row - span.first end
-  end
-end
-
-function M.source_position(session, block, position)
-  local mapping = session.block_view and session.block_view.mapping[block]
-  if not mapping then return position end
-  for _, span in ipairs(mapping) do
-    if position.row >= span.offset and position.row < span.offset + span.last - span.first then
-      return { row = span.first + position.row - span.offset, column = position.column }
-    end
-  end
-  return position
-end
-
----Unlike cursor relocation, an annotation requires its exact source row.
-function M.exact_position(mapping, block, row)
-  local spans = mapping[block]
-  if spans then return mapped_row(spans, row) end
-end
-
-function M.contains(owner, block, row)
-  return M.exact_position(owner.mapping, block, row) ~= nil
-end
-
-function M.visible_position(mapping, block, row)
-  local previous
-  for _, span in ipairs(mapping[block] or {}) do
-    if row >= span.first and row < span.last then return span.offset + row - span.first end
-    if row < span.first then return previous or span.offset end
-    previous = span.offset + span.last - span.first - 1
-  end
-  return previous
 end
 
 local function fold_rows(source, record)
@@ -233,7 +201,7 @@ local function render_blocks(owner)
   for _, range in pairs(ranges) do
     local record = range.record
     local item = by_id[record.owner]
-    local start = item and mapped_row(item.spans, record.fold.start.row)
+    local start = item and position.mapped_row(item.spans, record.fold.start.row)
     if start then
       local fold = vim.tbl_extend("force", {}, record.fold)
       fold.start = { row = start, column = record.fold.start.column }
@@ -308,7 +276,7 @@ local function render_blocks(owner)
           end
           local marker = metadata.node_marker
           if marker then
-            local marker_row = mapped_row(spans, marker.row)
+            local marker_row = position.mapped_row(spans, marker.row)
             if marker_row then
               metadata.gutter[#metadata.gutter + 1] = {
                 position = { row = marker_row, column = 0 }, placement = "sign", priority = 200,
@@ -340,7 +308,7 @@ local function render_blocks(owner)
         metadata.markdown_segment = {}
         for _, segment in ipairs(entry.metadata.markdown_segment) do
           local first, last = segment.display.start, segment.display["end"]
-          local row = mapped_row(spans, first.row)
+          local row = position.mapped_row(spans, first.row)
           if row then
             metadata.markdown_segment[#metadata.markdown_segment + 1] = vim.tbl_extend("force", segment, {
               display = { start = { row = row, column = first.column },
@@ -353,12 +321,12 @@ local function render_blocks(owner)
       if entry.metadata.gaps then
         metadata.gaps = {}
         for _, gap in ipairs(entry.metadata.gaps) do
-          local row = mapped_row(spans, gap.row)
+          local row = position.mapped_row(spans, gap.row)
           if row then metadata.gaps[#metadata.gaps + 1] = vim.tbl_extend("force", gap, { row = row }) end
         end
       end
       for _, gutter in ipairs(entry.metadata.gutter or {}) do
-        local target = mapped_row(spans, gutter.position.row)
+        local target = position.mapped_row(spans, gutter.position.row)
         if target then
           local copy = vim.tbl_extend("force", {}, gutter)
           copy.position = { row = target, column = gutter.position.column }
@@ -375,7 +343,7 @@ local function render_blocks(owner)
         end
         local marker = metadata.node_marker
         if marker then
-          local marker_row = mapped_row(spans, marker.row)
+          local marker_row = position.mapped_row(spans, marker.row)
           if marker_row then
             metadata.gutter[#metadata.gutter + 1] = {
               position = { row = marker_row, column = 0 }, placement = "sign", priority = 200,

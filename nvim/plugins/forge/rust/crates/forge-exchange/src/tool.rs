@@ -54,16 +54,20 @@ fn update_tool(
             return Ok(None);
         }
         ItemEvent::Completed(_) => lifecycle(call, ToolLifecycle::Completed),
-        ItemEvent::Tool { event } => match event {
+        ItemEvent::Tool { event: tool_event } => match tool_event {
             ToolItemEvent::ExecutionStarted => lifecycle(call, ToolLifecycle::ExecutionStarted),
             ToolItemEvent::Backgrounded => lifecycle(call, ToolLifecycle::Backgrounded),
-            ToolItemEvent::Output(TextUpdate::Append(delta)) => {
+            ToolItemEvent::Output(TextUpdate::Append(_)) => {
+                let offset = record.tool(turn_id, item).expect("admitted tool").output.len();
+                if !record.record_tool_event(turn_id, &call.turn, item, event, now_ms)? {
+                    return Ok(None);
+                }
                 let tool = record.tool(turn_id, item).expect("admitted tool");
-                ToolEdit::Append(ToolOutputAppend {
+                return Ok(Some(ToolEdit::Append(ToolOutputAppend {
                     call: call.clone(),
-                    offset: tool.output.len(),
-                    delta: delta.clone(),
-                })
+                    offset,
+                    output: tool.output.clone(),
+                })));
             }
             ToolItemEvent::Output(TextUpdate::Replace(_)) => ToolEdit::Replace(call.clone()),
             ToolItemEvent::Input(_) => ToolEdit::Input,

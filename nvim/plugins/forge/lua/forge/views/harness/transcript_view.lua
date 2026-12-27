@@ -439,7 +439,7 @@ function M.open(options, callback)
     owner.transcript, owner.group, options.show_sticky_prompt ~= false)
   request_open(function(opened, failure)
     if not alive() then
-      request({ operation = "close", document = identity }, function() end)
+      if not owner.closed then request({ operation = "close", document = identity }, function() end) end
       settle_rendered(false)
       return
     end
@@ -468,7 +468,7 @@ function M.open(options, callback)
     owner.diff_view = opened.diff_view or { visibility = "all", presentation = "full" }
     clamp_preview()
     vim.schedule(function() if alive() then owner.observe_sections() end end)
-    if not options.read_only then owner.terminals = require("forge.views.harness.terminals").watch({
+    if options.composer_buffer then owner.terminals = require("forge.views.harness.terminals").watch({
       session_id = options.session_id, alive = alive, notice = notice, capability = options.capability,
       update = function(snapshot)
         owner.status_view.context.background_terminals = snapshot
@@ -476,7 +476,7 @@ function M.open(options, callback)
         if options.on_update then options.on_update() end
       end,
     }) end
-    vim.bo[options.composer_buffer].modifiable = not options.read_only
+    if options.composer_buffer then vim.bo[options.composer_buffer].modifiable = true end
     callback(owner)
     if vim.api.nvim_get_current_buf() ~= options.transcript_buffer then owner.follow_tail() end
     settle_rendered(true)
@@ -677,10 +677,10 @@ function M.open(options, callback)
 
   ---@param on_synced? fun() Run after displaying the synchronized transcript.
   function owner.sync(on_synced)
-    if not alive() or not owner.ready or owner.failure then return end
+    if not alive() or owner.failure then return end
     if on_synced then sync_waiter_list[#sync_waiter_list + 1] = on_synced end
     owner.pending = true
-    if owner.syncing or owner.selecting then return end
+    if not owner.ready or owner.syncing or owner.selecting then return end
     if owner.next_timeline and not owner.restore_timeline then
       owner.select_agent(owner.next_timeline, nil, owner.next_timeline_navigation, owner.next_timeline_exchange)
       return
@@ -1413,7 +1413,7 @@ function M.open(options, callback)
   ---@return ForgePromptContext? context
   ---@return string? failure
   function owner.capture_prompt()
-    if options.read_only then return nil, "This timeline is read-only" end
+    if not options.composer_buffer then return nil, "This timeline is read-only" end
     if not alive() or not (requested or owner.ready) then return nil, "Harness documents are not ready" end
     if owner.failure then return nil, owner.failure end
     if owner.ready then owner.follow_tail() end
@@ -1426,7 +1426,8 @@ function M.open(options, callback)
     if suggestion_event then pcall(vim.api.nvim_del_autocmd, suggestion_event) end
     session_stopped = close_options and close_options.session_stopped == true or false
     local collected = session_stopped or not host_session_current()
-      or not vim.api.nvim_buf_is_valid(options.composer_buffer) or not vim.api.nvim_buf_is_valid(options.transcript_buffer)
+      or not vim.api.nvim_buf_is_valid(options.transcript_buffer)
+      or (options.composer_buffer and not vim.api.nvim_buf_is_valid(options.composer_buffer))
     owner.closed = true
     owner.settle_selection("Harness transcript view closed")
     settle_rendered(false)
@@ -1447,7 +1448,7 @@ function M.open(options, callback)
     for _, view in pairs(owner.views) do input.close(view) end
     owner.views = {}
     if collected then Buffer.invalidate(owner.transcript) else Buffer.close(owner.transcript, close_options) end
-    if not collected and not (close_options and close_options.preserve_buffer) then
+    if options.composer_buffer and not collected and not (close_options and close_options.preserve_buffer) then
       vim.api.nvim_buf_delete(options.composer_buffer, { force = true })
     end
     if not session_stopped then
@@ -1500,30 +1501,24 @@ function M.open(options, callback)
   return owner
 end
 
-function M.render(state, callbacks)
-  if state.initial_snapshot_pending or state.host_error or state.switching_provider then
-    callbacks.refresh_winbar(state)
-    return
-  end
+---Mount the session document, or wake the current document after a host update.
+---@param state ForgeHarnessViewState
+---@param startup_attachment? table
+function M.synchronize(state, startup_attachment)
+  if state.initial_snapshot_pending or state.host_error or state.switching_provider or not state.session then return end
   if not (state.transcript_buf and vim.api.nvim_buf_is_valid(state.transcript_buf)
       and state.composer_buf and vim.api.nvim_buf_is_valid(state.composer_buf)) then return end
-  if not (state.session and state.session.id) then
-    callbacks.refresh_winbar(state)
-    return
-  end
-  ---@type HarnessTranscriptView?
+  local winbar = require("forge.views.harness.winbar")
   local owner = state.transcript_view
-  -- Open fresh document IDs after a session replacement or host restart.
   if owner and (owner.session_id ~= state.session.id or owner.host_generation ~= client.host_get_generation()
-      or (owner.runtime_epoch ~= nil and owner.runtime_epoch ~= state.runtime_epoch)) then
+      or (owner.runtime_epoch ~= nil and owner.runtime_epoch ~= state.runtime_epoch)
+      or (startup_attachment and startup_attachment.request.document_id ~= owner.document)) then
     if not owner.close({ preserve_buffer = true }) then return end
     state.transcript_view = nil
     owner = nil
   end
   if owner and not owner.closed then
-    callbacks.render_status_hint(state)
     owner.sync()
-    callbacks.write_winbar(state)
     return
   end
   if not (state.transcript_win and vim.api.nvim_win_is_valid(state.transcript_win)) then
@@ -1532,9 +1527,6 @@ function M.render(state, callbacks)
   end
   local opening_session_id, opening_generation = state.session.id, client.host_get_generation()
   local opening_epoch = state.runtime_epoch
-  local opening_revision = state.timeline_revision
-  local startup_attachment = state.startup_attachment
-  state.startup_attachment = nil
   local function displays_session()
     return state.session ~= nil and state.session.id == opening_session_id
   end
@@ -1559,14 +1551,16 @@ function M.render(state, callbacks)
     capability = function() return state.capability end,
     runtime_epoch = session_epoch,
     session_id = state.session.id, transcript_buffer = state.transcript_buf, composer_buffer = state.composer_buf,
-    -- A presentation rebuilt behind the view binds the composer once the retired one releases it.
-    transcript_window = state.transcript_win, composer_window = not state.pending_rebuild and state.composer_win or nil,
+    -- The visible presentation owns the composer until the hidden transcript takes its place.
+    transcript_window = state.transcript_win,
+    composer_window = not (state.pending_presentation and state.pending_presentation.target == state)
+      and state.composer_win or nil,
     is_alive = function() return displays_session()
       and vim.api.nvim_buf_is_valid(state.transcript_buf) and vim.api.nvim_buf_is_valid(state.composer_buf) end,
     notice = function(message) if transcript_is_current() then notifications.error(message, "ForgeHarness") end end,
-    status_context = callbacks.status_context,
+    status_context = function() return winbar.status_context(state), state.command_set end,
     on_update = function(speed_changed)
-      if speed_changed and transcript_is_current() then callbacks.write_winbar(state) end
+      if speed_changed and transcript_is_current() then winbar.refresh(state) end
     end,
   }, function(opened, failure)
     if not transcript_is_current() then return end
@@ -1577,13 +1571,12 @@ function M.render(state, callbacks)
         if selection_failure and transcript_is_current() and state.selected_agent_run_id == run_id
           and state.selected_agent_exchange_id == exchange_id then
           state.selected_agent_run_id, state.selected_agent_exchange_id = nil, nil
-          callbacks.render(state)
+          winbar.render(state)
         end
       end, nil, exchange_id)
     end
-    if not startup_attachment or state.timeline_revision ~= opening_revision then opened.sync() end
+    if not startup_attachment or opened.pending then opened.sync() end
   end)
-  callbacks.refresh_winbar(state)
 end
 
 

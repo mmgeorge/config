@@ -3,9 +3,11 @@
 use std::sync::Arc;
 
 use crate::error::{Context, Result, ensure};
-use crate::plan::{PlanExecutionRecord, PlanExecutionState, PlanPrompt, PlanRecord, PlanState};
+use crate::plan::{
+    ExchangeAnchor, PlanExecutionRecord, PlanExecutionState, PlanPrompt, PlanRecord, PlanState,
+};
 use forge_provider_api::forge::TurnInput;
-use progress::TaskExchangeProgress;
+use forge_plan::ExecutionRevisionApproval;
 use serde::{Deserialize, Serialize};
 use state::snapshot_status;
 
@@ -19,7 +21,6 @@ pub(crate) use execute_selection::ReviewMetadata;
 pub(crate) use execute_selection::specified;
 mod goal;
 pub(crate) use goal::{GoalRequest, GoalTermination};
-pub(crate) mod progress;
 mod state;
 pub(crate) use state::{TaskPhase, suspension_reason};
 
@@ -97,6 +98,39 @@ pub struct TaskSnapshot {
     pub(crate) submitted_approval: Option<SubmittedApproval>,
     #[serde(flatten)]
     pub workflow: WorkflowSnapshot,
+}
+
+/// Retain progress across all turns that contribute to one task-owned exchange.
+#[derive(Clone, Debug)]
+pub(crate) struct TaskExchangeProgress {
+    exchange_id: String,
+    turn_revision: TaskRevision,
+    task_kind: TaskKind,
+    pub(crate) progressed: bool,
+    /// Why Harness declined the latest request to finish the task.
+    pub(crate) refusal: Option<String>,
+    pub(crate) goal_request: Option<(TaskTurnId, GoalRequest)>,
+}
+
+impl TaskExchangeProgress {
+    /// Check the exchange and task turn that observed the progress.
+    pub(crate) fn belongs_to(&self, task: &TaskSnapshot, exchange_id: &str) -> bool {
+        self.exchange_id == exchange_id
+            && self.turn_revision == task.turn_revision
+            && self.task_kind == task.kind()
+    }
+}
+
+/// Evidence that one finished turn adds to its exchange.
+#[derive(Default)]
+pub(crate) struct TaskTurnEvidence<'turn> {
+    pub(crate) progressed: bool,
+    pub(crate) goal_request: Option<&'turn GoalRequest>,
+    /// Why Harness declined `goal_request`. The goal then stays active, and its next turn carries
+    /// the reason to the model.
+    pub(crate) refusal: Option<String>,
+    /// Workspace that the goal's next turn compares against.
+    pub(crate) workspace: Option<Arc<forge_checkpoint::CheckpointRecord>>,
 }
 
 /// Identify the exact submission approved during an open planning exchange.
@@ -894,6 +928,56 @@ impl TaskPermit {
 }
 
 impl TaskSnapshot {
+    /// Adopt a submitted amendment and record its handoff in the same task update.
+    pub(crate) fn accept_execution_revision(
+        &mut self,
+        plan: &mut PlanRecord,
+        digest: String,
+        manual_verification: Vec<String>,
+        approval: ExecutionRevisionApproval,
+        anchor: Option<ExchangeAnchor>,
+        now_ms: i64,
+    ) -> Result<()> {
+        let WorkflowSnapshot::Implement { execution } = &mut self.workflow else {
+            crate::error::bail!("revision acceptance requires the current execution task");
+        };
+        let record = &mut execution.record;
+        ensure!(
+            record.plan_id == plan.id
+                && plan.state == PlanState::AwaitingReview
+                && plan.model_revision > record.revision,
+            "execution revision is no longer awaiting acceptance"
+        );
+        let edits = match &approval {
+            ExecutionRevisionApproval::Automatic => Vec::new(),
+            ExecutionRevisionApproval::Manual { .. } => {
+                // Manual review settles a separately committed submission.
+                if record.state == PlanExecutionState::Paused {
+                    execution.budget.reset();
+                }
+                plan.user_revision += 1;
+                plan.manual_changes.clone()
+            }
+        };
+        // Bind implementation work to the accepted artifact and retire prior evidence.
+        plan.accept(digest, now_ms)?;
+        let resume = record.accept_amendment(
+            plan.model_revision,
+            manual_verification,
+            approval,
+            anchor,
+            now_ms,
+        )?;
+
+        // Adoption consumes the approval, including when a reviewer accepts a failed submission.
+        self.submitted_approval = None;
+        self.turn_revision = TaskRevision::fresh();
+        if resume {
+            self.request_resume_entry(PlanPrompt::accepted(plan.model_revision, edits), now_ms)?;
+        }
+        Ok(())
+    }
+
     /// Apply a provider event to the current task draft.
     pub(crate) fn apply_event(&mut self, event: TaskEvent, now_ms: i64) -> Result<()> {
         match event {
@@ -1134,6 +1218,65 @@ impl TaskSnapshot {
             self.updated_at_ms = now_ms;
         }
         true
+    }
+
+    /// Get the exchange's progress, starting it when another exchange or task turn owns the last one.
+    pub(crate) fn exchange_progress_mut(&mut self, exchange_id: &str) -> &mut TaskExchangeProgress {
+        let current = self
+            .exchange_progress
+            .take()
+            .filter(|progress| progress.belongs_to(self, exchange_id));
+        let started = current.unwrap_or_else(|| TaskExchangeProgress {
+            exchange_id: exchange_id.to_owned(),
+            turn_revision: self.turn_revision.clone(),
+            task_kind: self.kind(),
+            progressed: false,
+            refusal: None,
+            goal_request: None,
+        });
+        self.exchange_progress.insert(started)
+    }
+
+    /// Add a finished turn's evidence without spending the exchange's turn allowance.
+    pub(crate) fn record_turn_evidence(
+        &mut self,
+        exchange_id: &str,
+        turn: TaskTurnId,
+        evidence: TaskTurnEvidence<'_>,
+    ) -> Result<()> {
+        if let Some(checkpoint) = evidence.workspace {
+            let WorkflowSnapshot::Goal { goal } = &mut self.workflow else {
+                crate::error::bail!("workspace evidence requires a Goal task");
+            };
+            goal.workspace_checkpoint = Some(checkpoint.id.clone());
+            self.unsaved_checkpoint = Some(checkpoint);
+        }
+        let progress = self.exchange_progress_mut(exchange_id);
+        progress.progressed |= evidence.progressed;
+        if let Some(request) = evidence.goal_request {
+            // An accepted request also replaces the refusal of an earlier one.
+            progress.goal_request = Some((turn.clone(), request.clone()));
+            progress.refusal = evidence.refusal;
+        }
+        self.last_recorded_turn = Some(turn);
+        Ok(())
+    }
+
+    /// Keep evidence that no commit saved yet when the saved task is loaded again.
+    pub(crate) fn retain_unsaved_evidence(&mut self, previous: &Self) {
+        if self.id != previous.id {
+            return;
+        }
+        self.last_recorded_turn
+            .clone_from(&previous.last_recorded_turn);
+        self.exchange_progress
+            .clone_from(&previous.exchange_progress);
+        if let (Some(checkpoint), WorkflowSnapshot::Goal { goal }) =
+            (&previous.unsaved_checkpoint, &mut self.workflow)
+        {
+            goal.workspace_checkpoint = Some(checkpoint.id.clone());
+            self.unsaved_checkpoint = Some(Arc::clone(checkpoint));
+        }
     }
 
     /// Check whether evidence from this turn or a later one was already recorded.

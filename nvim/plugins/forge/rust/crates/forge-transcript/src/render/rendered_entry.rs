@@ -14,7 +14,6 @@ use crate::error::Result;
 use crate::identity::DisplayId;
 use crate::message::RenderedTail;
 use crate::rows::{activity_literal, finalize};
-use crate::tool_group::refresh_saved_tool_labels;
 use crate::tool_output::ToolOutputView;
 
 /// Rendered document blocks and the source data needed to inspect or update them.
@@ -126,33 +125,17 @@ impl RenderedEntry {
         let action = TranscriptAction::Diff {
             source: DiffSource::Saved(source),
         };
-        let target = TargetId(id.clone());
         let row_width = forge_buffer::width::LayoutWidth::from(width);
-        let mut heading = crate::rows::changes::summary_heading(
+        let heading = crate::rows::changes::summary_heading(
             row_width,
-            BlockId(id.clone()),
+            BlockId(id),
             label,
             unit,
             "",
             stats,
         )?;
-        heading.metadata.transcript_exchange = Some(exchange_id.to_owned());
-        let range = crate::rows::changes::whole_block(&heading);
-        heading.metadata.target.push(TargetRange {
-            id: target.clone(),
-            range,
-        });
-        let mut rendered = Self::saved_block(heading, width, false)?;
-        rendered.entry.block.push(BufferBlock {
-            id: BlockId(format!("{id}:unloaded")),
-            text: Default::default(),
-            metadata: Default::default(),
-        });
-        crate::rows::saved_fold(&mut rendered.entry.block, 0, NodeKind::Changes)?;
-        blocks::fold_marker(&mut rendered.entry.block[0]);
-        blocks::resolve_marker(&mut rendered.entry.block[0])?;
-        rendered.action.insert(target, action);
-        Ok(rendered)
+        let tree = crate::rows::changes::ChangeTree::folded(heading, action)?;
+        super::workspace::retained(tree, width, exchange_id)
     }
 
     /// Render the loaded calls under the stable fold for their original activity boundary.
@@ -160,17 +143,21 @@ impl RenderedEntry {
         width: &WidthProfile,
         exchange_id: &str,
         boundary: i64,
+        summary: &ToolGroupSummary,
         rows: impl IntoIterator<Item = Self>,
     ) -> Result<Self> {
         let id = format!("history-tools:{boundary}");
         let row_width = forge_buffer::width::LayoutWidth::from(width);
-        let mut heading = activity_literal(row_width, BlockId(id.clone()), "▸ Tools")?;
+        let label = summary.label(forge_exchange::turn::ToolInstant::wall(0));
+        let mut heading = activity_literal(row_width, BlockId(id.clone()), &label)?;
         heading.metadata.transcript_exchange = Some(exchange_id.to_owned());
         let mut group = Self::saved_block(heading, width, false)?;
         group.retain_rows(rows);
         group.finish_activity(&id, NodeKind::ToolGroup)?;
-        refresh_saved_tool_labels(&mut group.entry.block, width, |id| group.tool.get(&id))?;
-        group.tool.clear();
+        let heading = &mut group.entry.block[0];
+        if let Some(fold) = heading.metadata.fold.first_mut() {
+            fold.start.row = heading.text.row_count();
+        }
         Ok(group)
     }
 
@@ -196,7 +183,7 @@ impl RenderedEntry {
         }
     }
 
-    /// Register a saved tool with the ordinary fold and output action.
+    /// Render a saved tool heading and its outcome without loading the output body.
     pub(crate) fn saved_tool(
         width: &WidthProfile,
         exchange_id: &str,
@@ -226,9 +213,6 @@ impl RenderedEntry {
                 blocks::literal(row_width, BlockId(format!("{call_id}:outcome")), outcome, 3)?;
             entry.retain_rows([Self::saved_block(outcome, width, false)?]);
         }
-        let mut heading_source = ToolOutputView::new(call_id, "");
-        heading_source.heading(call, instant);
-        entry.tool.insert(call_id, heading_source);
         Ok(entry)
     }
 

@@ -35,38 +35,6 @@ pub struct WidthProfile {
     pub cell_width: Vec<CellWidthRange>,
 }
 
-/// Borrow display rules for one effective layout width.
-#[derive(Clone, Copy)]
-pub struct LayoutWidth<'profile> {
-    profile: &'profile WidthProfile,
-    columns: usize,
-}
-
-/// The visible prefix of a physical row under a fixed display width.
-pub struct WrappedRowPreview {
-    /// End byte of the preview, including any excluded leading source columns.
-    pub end: usize,
-    /// Display rows consumed by the preview.
-    pub rows: usize,
-    /// Whether the physical row has bytes beyond the retained prefix.
-    pub more: bool,
-    /// Whether the boundary survives further appends to the same physical row.
-    pub stable: bool,
-}
-
-impl Default for WidthProfile {
-    fn default() -> Self {
-        Self {
-            columns: 80,
-            tabstop: 8,
-            variable_tabstop: Vec::new(),
-            minimum_wrapped_text_width: None,
-            ambiguous: AmbiguousWidth::Single,
-            cell_width: Vec::new(),
-        }
-    }
-}
-
 impl WidthProfile {
     /// Measure the visible text using the viewport's columns and display rules.
     pub fn clip_plain(&self, text: &str, ellipsis: &str) -> Result<String, ContractError> {
@@ -103,6 +71,134 @@ impl WidthProfile {
         continuation_indent_cells: usize,
     ) -> Result<Vec<String>, ContractError> {
         LayoutWidth::from(self).wrap_plain(text, continuation_indent_cells)
+    }
+
+    pub fn validate(&self) -> Result<(), ContractError> {
+        self.validate_columns(self.columns)
+    }
+
+    fn validate_columns(&self, columns: usize) -> Result<(), ContractError> {
+        if columns == 0 || self.tabstop == 0 || self.variable_tabstop.contains(&0) {
+            return Err(ContractError("columns and tab stops must be positive"));
+        }
+        let mut previous = None;
+        for range in &self.cell_width {
+            if range.first > range.last
+                || range.last > 0x10ffff
+                || !(1..=2).contains(&range.cells)
+                || previous.is_some_and(|last| range.first <= last)
+            {
+                return Err(ContractError(
+                    "cell width ranges must be ordered and disjoint",
+                ));
+            }
+            previous = Some(range.last);
+        }
+        Ok(())
+    }
+
+    pub fn cells(&self, text: &str, start_column: usize) -> Result<usize, ContractError> {
+        self.validate()?;
+        self.measure_cells(text, start_column)
+    }
+
+    fn measure_cells(&self, text: &str, start_column: usize) -> Result<usize, ContractError> {
+        if text.contains('\n') {
+            return Err(ContractError("display width requires one physical row"));
+        }
+        let mut column = start_column;
+        let mut segment_start = 0;
+        let plain = |value: &str, leading: bool| {
+            let width = match self.ambiguous {
+                AmbiguousWidth::Single => value.width(),
+                AmbiguousWidth::Double => value.width_cjk(),
+            };
+            if !value.is_empty() && leading {
+                width.max(1)
+            } else {
+                width
+            }
+        };
+        for (offset, character) in text.char_indices() {
+            let codepoint = u32::from(character);
+            let index = self
+                .cell_width
+                .partition_point(|range| range.last < codepoint);
+            let custom = self
+                .cell_width
+                .get(index)
+                .filter(|range| range.first <= codepoint);
+            if character == '\t' || character.is_control() || custom.is_some() {
+                column = column
+                    .checked_add(plain(&text[segment_start..offset], segment_start == 0))
+                    .ok_or(ContractError("display width overflow"))?;
+                let width = if character == '\t' {
+                    self.tab_cells(column)
+                } else if let Some(range) = custom {
+                    range.cells
+                } else if character as u32 <= 0x7f {
+                    2
+                } else {
+                    4
+                };
+                column = column
+                    .checked_add(width)
+                    .ok_or(ContractError("display width overflow"))?;
+                segment_start = offset + character.len_utf8();
+            }
+        }
+        column = column
+            .checked_add(plain(&text[segment_start..], segment_start == 0))
+            .ok_or(ContractError("display width overflow"))?;
+        Ok(column - start_column)
+    }
+
+    fn tab_cells(&self, column: usize) -> usize {
+        let mut remaining = column;
+        for width in &self.variable_tabstop {
+            if *width > remaining {
+                return *width - remaining;
+            }
+            remaining -= width;
+        }
+        let width = self
+            .variable_tabstop
+            .last()
+            .copied()
+            .unwrap_or(self.tabstop);
+        width - remaining % width
+    }
+}
+
+/// Borrow display rules for one effective layout width.
+#[derive(Clone, Copy)]
+pub struct LayoutWidth<'profile> {
+    profile: &'profile WidthProfile,
+    columns: usize,
+}
+
+/// The visible prefix of a physical row under a fixed display width.
+pub struct WrappedRowPreview {
+    /// End byte of the preview, including any excluded leading source columns.
+    pub end: usize,
+    /// Display rows consumed by the preview.
+    pub rows: usize,
+    /// Whether the physical row has bytes beyond the retained prefix.
+    pub more: bool,
+    /// Whether the boundary survives further appends to the same physical row.
+    pub stable: bool,
+}
+
+impl Default for WidthProfile {
+    fn default() -> Self {
+        Self {
+            columns: 80,
+            tabstop: 8,
+            variable_tabstop: Vec::new(),
+            minimum_wrapped_text_width: None,
+            ambiguous: AmbiguousWidth::Single,
+            cell_width: Vec::new(),
+        }
     }
 }
 
@@ -373,103 +469,5 @@ impl LayoutWidth<'_> {
             }
         }
         Ok(rows)
-    }
-}
-
-impl WidthProfile {
-    pub fn validate(&self) -> Result<(), ContractError> {
-        self.validate_columns(self.columns)
-    }
-
-    fn validate_columns(&self, columns: usize) -> Result<(), ContractError> {
-        if columns == 0 || self.tabstop == 0 || self.variable_tabstop.contains(&0) {
-            return Err(ContractError("columns and tab stops must be positive"));
-        }
-        let mut previous = None;
-        for range in &self.cell_width {
-            if range.first > range.last
-                || range.last > 0x10ffff
-                || !(1..=2).contains(&range.cells)
-                || previous.is_some_and(|last| range.first <= last)
-            {
-                return Err(ContractError(
-                    "cell width ranges must be ordered and disjoint",
-                ));
-            }
-            previous = Some(range.last);
-        }
-        Ok(())
-    }
-
-    pub fn cells(&self, text: &str, start_column: usize) -> Result<usize, ContractError> {
-        self.validate()?;
-        self.measure_cells(text, start_column)
-    }
-
-    fn measure_cells(&self, text: &str, start_column: usize) -> Result<usize, ContractError> {
-        if text.contains('\n') {
-            return Err(ContractError("display width requires one physical row"));
-        }
-        let mut column = start_column;
-        let mut segment_start = 0;
-        let plain = |value: &str, leading: bool| {
-            let width = match self.ambiguous {
-                AmbiguousWidth::Single => value.width(),
-                AmbiguousWidth::Double => value.width_cjk(),
-            };
-            if !value.is_empty() && leading {
-                width.max(1)
-            } else {
-                width
-            }
-        };
-        for (offset, character) in text.char_indices() {
-            let codepoint = u32::from(character);
-            let index = self
-                .cell_width
-                .partition_point(|range| range.last < codepoint);
-            let custom = self
-                .cell_width
-                .get(index)
-                .filter(|range| range.first <= codepoint);
-            if character == '\t' || character.is_control() || custom.is_some() {
-                column = column
-                    .checked_add(plain(&text[segment_start..offset], segment_start == 0))
-                    .ok_or(ContractError("display width overflow"))?;
-                let width = if character == '\t' {
-                    self.tab_cells(column)
-                } else if let Some(range) = custom {
-                    range.cells
-                } else if character as u32 <= 0x7f {
-                    2
-                } else {
-                    4
-                };
-                column = column
-                    .checked_add(width)
-                    .ok_or(ContractError("display width overflow"))?;
-                segment_start = offset + character.len_utf8();
-            }
-        }
-        column = column
-            .checked_add(plain(&text[segment_start..], segment_start == 0))
-            .ok_or(ContractError("display width overflow"))?;
-        Ok(column - start_column)
-    }
-
-    fn tab_cells(&self, column: usize) -> usize {
-        let mut remaining = column;
-        for width in &self.variable_tabstop {
-            if *width > remaining {
-                return *width - remaining;
-            }
-            remaining -= width;
-        }
-        let width = self
-            .variable_tabstop
-            .last()
-            .copied()
-            .unwrap_or(self.tabstop);
-        width - remaining % width
     }
 }

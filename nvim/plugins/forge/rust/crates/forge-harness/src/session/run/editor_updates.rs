@@ -1,11 +1,13 @@
 //! Send committed session changes and apply the metadata that accompanies them.
 
+use super::scheduling;
+use super::{ProviderState, SessionLoop};
 use forge_protocol::{contract::SessionEventName, message::SessionEvent};
-use tokio::sync::{Mutex, oneshot};
+use tokio::sync::Mutex;
 
 use crate::error::Result;
 use crate::session::{
-    EditorUpdate, ExchangeResult, Session, command::CommandId, command_queue::CommandQueue,
+    EditorUpdate, Session, command::CommandId, command_queue::CommandQueue,
     services::SessionServices,
 };
 
@@ -70,7 +72,7 @@ pub(super) fn refresh_idle_status(
     step: u64,
     source: &str,
 ) {
-    let result = live.refresh_idle_status().and_then(|events| {
+    let result = crate::session::exchange::timeline_updates::refresh_idle_status(live).and_then(|events| {
         if !events.is_empty() {
             services.editor.send_batch(events)?;
         }
@@ -81,20 +83,34 @@ pub(super) fn refresh_idle_status(
     }
 }
 
-/// Record session activity for snapshots and notify the attached view.
-pub(super) fn send_activity(
-    phase: crate::session::ActivityPhase,
-    operation_id: Option<uuid::Uuid>,
-    reason: Option<&str>,
-    services: &SessionServices,
-) {
+/// Publish the session's current activity, including immediately after Stop.
+pub(super) fn publish_activity(runner: &SessionLoop, services: &SessionServices) {
+    use crate::session::ActivityPhase;
+
+    let phase = match runner.provider.state {
+        ProviderState::Failed(_) => ActivityPhase::Unavailable,
+        ProviderState::Retiring => ActivityPhase::Idle,
+        ProviderState::Stopping | ProviderState::Restarting => ActivityPhase::Working,
+        ProviderState::Ready
+            if runner.running_input.is_some()
+                || runner.command.is_some()
+                || runner.queued_turn.is_some()
+                || runner.queue.commands.has_pending()
+                || runner.inputs.active()
+                || !scheduling::background_idle(runner) =>
+        {
+            ActivityPhase::Working
+        }
+        ProviderState::Ready => ActivityPhase::Idle,
+    };
+    let operation_id = runner.running_input.as_ref().map(|turn| turn.id);
     let view = &services.view;
     let session = view.session_id();
     let activity = view
         .activity
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .changed(phase, operation_id, reason);
+        .changed(phase, operation_id, runner.provider.failure_reason());
     let Some(activity) = activity else {
         return;
     };
@@ -170,26 +186,5 @@ pub(super) async fn send_updates(
             services.provider_slot.close();
             return;
         }
-    }
-}
-
-/// Give terminal events to the editor if the queued input already confirmed its send.
-pub(super) fn send_input_result(
-    reply: Option<oneshot::Sender<Result<ExchangeResult>>>,
-    outcome: Result<ExchangeResult>,
-    services: &SessionServices,
-    step: u64,
-) {
-    let outcome = match reply {
-        Some(reply) => match reply.send(outcome) {
-            Ok(()) => return,
-            Err(outcome) => outcome,
-        },
-        None => outcome,
-    };
-    if let Ok(result) = outcome
-        && let Err(error) = services.editor.send_batch(result.event)
-    {
-        tracing::warn!(session = services.view.session_id(), step, %error, "failed to send final editor events");
     }
 }

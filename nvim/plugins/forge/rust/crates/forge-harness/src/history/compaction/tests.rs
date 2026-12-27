@@ -94,15 +94,13 @@ fn late_compaction_appends_to_its_admitted_turn_atomically() -> Result<()> {
     unknown.scope.turn_id = forge_provider_api::TurnId::new("99")?;
     unknown.turn_id.clone_from(&unknown.scope.turn_id);
     assert!(
-        store
-            .admit_late_exchange_compaction(&original.session_id, &unknown, &late, 54)?
+        super::admit_late_exchange(store, &original.session_id, &unknown, &late, 54)?
             .is_none()
     );
     let mut wrong_native_turn = address.clone();
     wrong_native_turn.turn_id = forge_provider_api::TurnId::new("unrecognized")?;
     assert!(
-        store
-            .admit_late_exchange_compaction(session, &wrong_native_turn, &late, 50)?
+        super::admit_late_exchange(store, session, &wrong_native_turn, &late, 50)?
             .is_none()
     );
 
@@ -113,8 +111,7 @@ fn late_compaction_appends_to_its_admitted_turn_atomically() -> Result<()> {
          WHEN NEW.provider_operation_id = 'late'
          BEGIN SELECT RAISE(ABORT,'late compaction append refused'); END;",
     )?;
-    let error = store
-        .admit_late_exchange_compaction(session, &address, &late, 50)
+    let error = super::admit_late_exchange(store, session, &address, &late, 50)
         .expect_err("the refused event must abort admission");
     assert!(format!("{error:#}").contains("late compaction append refused"));
     let restored = store
@@ -129,15 +126,13 @@ fn late_compaction_appends_to_its_admitted_turn_atomically() -> Result<()> {
         .connection()
         .execute_batch("DROP TRIGGER forbid_late_compaction_event")?;
 
-    let first = store
-        .admit_late_exchange_compaction(session, &address, &late, 50)?
+    let first = super::admit_late_exchange(store, session, &address, &late, 50)?
         .context("missing admitted late compaction")?;
     assert!(matches!(
         &first.predecessor,
         CompactionPredecessor::DetachedOpening
     ));
-    let repeat = store
-        .admit_late_exchange_compaction(session, &address, &late, 50)?
+    let repeat = super::admit_late_exchange(store, session, &address, &late, 50)?
         .context("missing replayed late compaction")?;
     assert_eq!(repeat.node.id(), first.node.id());
     assert!(matches!(
@@ -145,8 +140,7 @@ fn late_compaction_appends_to_its_admitted_turn_atomically() -> Result<()> {
         CompactionPredecessor::Existing(_)
     ));
     assert!(
-        store
-            .admit_late_exchange_compaction(session, &current_address, &late, 50)?
+        super::admit_late_exchange(store, session, &current_address, &late, 50)?
             .is_none()
     );
     let restored = store
@@ -197,7 +191,8 @@ fn save_active_compaction(
     compaction: &Compaction,
     at: i64,
 ) -> Result<()> {
-    let edit = store.retain_active_exchange_compaction(
+    let edit = super::retain_active_exchange(
+        store,
         &exchange.session_id,
         exchange,
         compaction,

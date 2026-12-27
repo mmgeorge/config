@@ -11,115 +11,113 @@ use forge_provider_api::error::{ProviderErrorKind, ProviderOperation};
 use forge_provider_api::session::BindingId;
 use std::{sync::atomic::Ordering, time::Instant};
 
-impl CodexProvider {
-    /// Collect only the interrupted attempt's binding, without selecting a later pending or active successor.
-    pub(super) async fn collect_interrupted_input(
-        &self,
-        binding: &BindingId,
-        scope: &forge_provider_api::InvocationScope,
-    ) -> Result<(), ProviderError> {
-        let session = match self.binding(binding).await {
-            Ok(session) => session,
-            Err(_) if self.closed_bindings.lock().await.contains(binding) => return Ok(()),
-            Err(error) => return Err(error),
-        };
-        let admission = session.admission.lock().await;
-        if session
-            .admitting
+/// Collect only the interrupted attempt's binding, without selecting a later pending or active successor.
+pub(super) async fn collect_interrupted_input(
+    adapter: &CodexProvider,
+    binding: &BindingId,
+    scope: &forge_provider_api::InvocationScope,
+) -> Result<(), ProviderError> {
+    let session = match super::session::binding(adapter, binding).await {
+        Ok(session) => session,
+        Err(_) if adapter.closed_bindings.lock().await.contains(binding) => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let admission = session.admission.lock().await;
+    if session
+        .admitting
+        .lock()
+        .await
+        .as_ref()
+        .is_some_and(|admitting| &admitting.scope != scope)
+        || session
+            .active
             .lock()
             .await
             .as_ref()
-            .is_some_and(|admitting| &admitting.scope != scope)
-            || session
-                .active
-                .lock()
-                .await
-                .as_ref()
-                .is_some_and(|execution| &execution.scope != scope)
-            || session
-                .settlements
-                .record(scope, ProviderOperation::TurnInterrupt)
-                .is_ok_and(|settlement| matches!(settlement.result(), Some(Ok(_))))
-        {
-            return Ok(());
-        }
-        session.revoke(Revocation::Fenced);
-        drop(admission);
-        self.close_binding(binding).await
-    }
-
-    /// Interrupt only the named invocation, sharing retained completion with automatic collection.
-    pub(super) async fn cancel_invocation(
-        &self,
-        binding: &BindingId,
-        scope: &forge_provider_api::InvocationScope,
-    ) -> Result<forge_provider_api::EventSequence, ProviderError> {
-        self.pending_inputs.cancel(binding, scope).await;
-        let session = self.binding(binding).await?;
-        let admitting = session
-            .admitting
-            .lock()
-            .await
-            .as_ref()
-            .filter(|admitting| &admitting.scope == scope)
-            .cloned();
-        if let Some(admitting) = admitting {
-            admitting.cancel.store(true, Ordering::Release);
-            let mut done = admitting.done.subscribe();
-            while !*done.borrow() {
-                done.changed().await.map_err(|source| {
-                    failure(
-                        ProviderOperation::TurnInterrupt,
-                        ProviderErrorKind::Transport,
-                    )
-                    .with_source(source)
-                })?;
-            }
-        }
-        let settlement = session
+            .is_some_and(|execution| &execution.scope != scope)
+        || session
             .settlements
-            .record(scope, ProviderOperation::TurnInterrupt)?;
-        if let Some(settled) = settlement.result() {
-            settled?;
-            return settlement.watermark();
-        }
-        {
-            let _admission = session.admission.lock().await;
-            let active = session.active.lock().await;
-            if let Some(execution) = active
-                .as_ref()
-                .filter(|execution| &execution.scope == scope && !execution.has_ended())
-            {
-                execution.cancel.send(()).map_err(|source| {
-                    failure(
-                        ProviderOperation::TurnInterrupt,
-                        ProviderErrorKind::Transport,
-                    )
-                    .with_source(source)
-                })?;
-            }
-        }
-        let settled = settlement.wait().await;
-        tracing::trace!(
-            target: "forge::record",
-            event_name = "adapter.interrupt.collection",
-            provider = "codex",
-            session_id = scope.thread_id.host_parts().ok().map(|(session, _)| session).as_deref(),
-            binding_id = binding.as_str(),
-            exchange_id = scope.exchange_id.as_str(),
-            turn_id = scope.turn_id.as_str(),
-            succeeded = settled.is_ok(),
-            kind = settled.as_ref().err().and_then(ProviderError::primary_failure)
-                .map(|failure| tracing::field::debug(failure.kind())),
-            outcome = match &settled {
-                Ok(_) => "collected",
-                Err(error) if error.is_clean_cancellation() => "cancelled",
-                Err(_) => "failed",
-            },
-        );
-        settled?;
-        settlement.watermark()
+            .record(scope, ProviderOperation::TurnInterrupt)
+            .is_ok_and(|settlement| matches!(settlement.result(), Some(Ok(_))))
+    {
+        return Ok(());
     }
+    session.revoke(Revocation::Fenced);
+    drop(admission);
+    super::close::close_binding(adapter, binding).await
+}
+
+/// Interrupt only the named invocation, sharing retained completion with automatic collection.
+pub(super) async fn cancel_invocation(
+    adapter: &CodexProvider,
+    binding: &BindingId,
+    scope: &forge_provider_api::InvocationScope,
+) -> Result<forge_provider_api::EventSequence, ProviderError> {
+    adapter.pending_inputs.cancel(binding, scope).await;
+    let session = super::session::binding(adapter, binding).await?;
+    let admitting = session
+        .admitting
+        .lock()
+        .await
+        .as_ref()
+        .filter(|admitting| &admitting.scope == scope)
+        .cloned();
+    if let Some(admitting) = admitting {
+        admitting.cancel.store(true, Ordering::Release);
+        let mut done = admitting.done.subscribe();
+        while !*done.borrow() {
+            done.changed().await.map_err(|source| {
+                failure(
+                    ProviderOperation::TurnInterrupt,
+                    ProviderErrorKind::Transport,
+                )
+                .with_source(source)
+            })?;
+        }
+    }
+    let settlement = session
+        .settlements
+        .record(scope, ProviderOperation::TurnInterrupt)?;
+    if let Some(settled) = settlement.result() {
+        settled?;
+        return settlement.watermark();
+    }
+    {
+        let _admission = session.admission.lock().await;
+        let active = session.active.lock().await;
+        if let Some(execution) = active
+            .as_ref()
+            .filter(|execution| &execution.scope == scope && !execution.has_ended())
+        {
+            execution.cancel.send(()).map_err(|source| {
+                failure(
+                    ProviderOperation::TurnInterrupt,
+                    ProviderErrorKind::Transport,
+                )
+                .with_source(source)
+            })?;
+        }
+    }
+    let settled = settlement.wait().await;
+    tracing::trace!(
+        target: "forge::record",
+        event_name = "adapter.interrupt.collection",
+        provider = "codex",
+        session_id = scope.thread_id.host_parts().ok().map(|(session, _)| session).as_deref(),
+        binding_id = binding.as_str(),
+        exchange_id = scope.exchange_id.as_str(),
+        turn_id = scope.turn_id.as_str(),
+        succeeded = settled.is_ok(),
+        kind = settled.as_ref().err().and_then(ProviderError::primary_failure)
+            .map(|failure| tracing::field::debug(failure.kind())),
+        outcome = match &settled {
+            Ok(_) => "collected",
+            Err(error) if error.is_clean_cancellation() => "cancelled",
+            Err(_) => "failed",
+        },
+    );
+    settled?;
+    settlement.watermark()
 }
 
 /// Report whether Codex registered the root turn named by one `turn/interrupt` request.

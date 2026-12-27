@@ -150,7 +150,12 @@ impl QuestionSnapshot {
 
     /// Check the required-input gate without interpreting optional questions as waits.
     pub fn required_pending(&self) -> bool {
-        self.questions.iter().any(|question| {
+        self.required_question().is_some()
+    }
+
+    /// Find the first unanswered question that blocks progress.
+    pub fn required_question(&self) -> Option<&QuestionRecord> {
+        self.questions.iter().find(|question| {
             question.pending() && question.requirement == QuestionRequirement::Required
         })
     }

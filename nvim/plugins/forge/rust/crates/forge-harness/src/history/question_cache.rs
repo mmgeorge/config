@@ -14,33 +14,31 @@ use crate::error::{Context, Result, ensure};
 
 use super::{HistoryStore, session_cache::SessionCacheRegistry};
 
-impl HistoryStore {
-    /// Load committed questions and stopped sources under the caller's writer lease.
-    pub(crate) fn open_questions(
-        &self,
-        session_id: &str,
-        revision: Option<u64>,
-    ) -> Result<(Arc<QuestionCache>, BTreeSet<String>)> {
-        let connection = &self.connection;
-        let snapshot = match revision {
-            Some(0) => QuestionSnapshot::default(),
-            Some(revision) => QuestionSnapshot {
-                revision,
-                questions: question::records(connection, session_id, None)?,
-            },
-            None => question::snapshot(connection, session_id)?,
-        };
-        let mut cancelled_exchanges = BTreeSet::new();
-        if !snapshot.questions.is_empty() {
-            cancelled_exchanges = question::stopped_sources(connection, session_id)?;
-        }
-        if let Some(cache) = self.session_caches.question_cache(session_id)? {
-            cache.refresh_on_open(snapshot);
-            return Ok((cache, cancelled_exchanges));
-        }
-        let cache = QuestionCache::open(connection, &self.session_caches, session_id, snapshot)?;
-        Ok((cache, cancelled_exchanges))
+/// Load committed questions and stopped sources under the caller's writer lease.
+pub(crate) fn open_questions(
+    store: &HistoryStore,
+    session_id: &str,
+    revision: Option<u64>,
+) -> Result<(Arc<QuestionCache>, BTreeSet<String>)> {
+    let connection = &store.connection;
+    let snapshot = match revision {
+        Some(0) => QuestionSnapshot::default(),
+        Some(revision) => QuestionSnapshot {
+            revision,
+            questions: question::records(connection, session_id, None)?,
+        },
+        None => question::snapshot(connection, session_id)?,
+    };
+    let mut cancelled_exchanges = BTreeSet::new();
+    if !snapshot.questions.is_empty() {
+        cancelled_exchanges = question::stopped_sources(connection, session_id)?;
     }
+    if let Some(cache) = store.session_caches.question_cache(session_id)? {
+        cache.refresh_on_open(snapshot);
+        return Ok((cache, cancelled_exchanges));
+    }
+    let cache = QuestionCache::open(connection, &store.session_caches, session_id, snapshot)?;
+    Ok((cache, cancelled_exchanges))
 }
 
 /// Index question positions by id and source exchange.

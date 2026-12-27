@@ -1,4 +1,5 @@
 //! Run provider turns, apply session commands and keep the active exchange available between turns.
+use crate::history::session::repository as session_history;
 pub(crate) use crate::error::SessionUnavailableError;
 pub(crate) use crate::session_info::AsideOrigin;
 pub(crate) use crate::session_info::ContextUsage;
@@ -91,7 +92,7 @@ mod compaction;
 
 mod configuration;
 
-mod failure;
+mod error;
 
 #[cfg(test)]
 pub mod fixture;
@@ -104,7 +105,7 @@ pub(crate) use input_command::prepare_provisional_input;
 
 pub(crate) mod input_target;
 
-pub(crate) mod failure_action;
+pub(crate) mod recovery;
 
 pub use forge_exchange::ExchangeChange;
 pub(crate) use forge_exchange::ExchangeEdit;
@@ -124,10 +125,11 @@ mod turn_stop;
 
 pub(crate) use services::SessionServices;
 
-mod run;
+pub(crate) mod run;
 
 pub(crate) mod command_records;
 
+mod turn_change;
 mod turn_command;
 
 use forge_exchange::node;
@@ -140,6 +142,7 @@ pub(crate) use editor::SessionEditor;
 pub(crate) use updates::EditorUpdate;
 
 mod question_input;
+pub(crate) use question_input::QuestionInputError;
 
 mod question_event;
 
@@ -207,14 +210,14 @@ use crate::session::provider::events::QueueItem;
 use crate::session::provider::{HostEvent, PermissionApprovalEvent};
 use forge_provider_api::ProviderEvent;
 mod plan_review;
-mod rollback_job;
+pub(crate) mod rollback_job;
 pub(crate) use plan_review::PlanExecutionDecision;
 pub(crate) use plan_review::ValidatedPlanExecution;
 
 mod checkpoint_settlement;
 pub(crate) mod compaction_history;
 mod edits;
-mod provider_settings;
+pub(crate) mod provider_settings;
 pub(crate) use compaction_history::CompactionEvidenceError;
 pub use compaction_history::CompactionResult;
 pub(crate) use provider_settings::ConfigurationCatalogResult;
@@ -225,22 +228,24 @@ pub(crate) use provider_settings::ProviderSettingsWrite;
 pub(crate) use provider_settings::SettingsActivation;
 pub(crate) use provider_settings::SettingsDraft;
 pub(crate) use provider_settings::ValidatedSettings;
-mod exchange;
+pub(crate) mod exchange;
 mod plan_execution;
+pub(crate) use plan_execution::PlanVerificationError;
 pub(crate) use exchange::ActiveExchange;
 use exchange::ExchangeAction;
-pub(crate) use exchange::ExchangeEvent;
+use exchange::ExchangeEvent;
 pub(crate) use exchange::ExchangeResult;
 pub(crate) use exchange::InputRequest;
 pub(crate) use exchange::RunningTurn;
 pub(crate) use exchange::SendStage;
 pub(crate) use exchange::StopReason;
-mod fork;
+pub(crate) mod fork;
 mod pending_updates;
 mod provider_events;
-mod provider_request;
+pub(crate) mod provider_request;
 mod todos;
 mod tool_callback;
+pub(crate) use tool_callback::ToolRejectedError;
 pub(crate) mod updates;
 use pending_updates::PendingUpdates;
 use updates::SessionUpdate;
@@ -278,7 +283,7 @@ use crate::session::timeline::SessionTimeline;
 use crate::session::timeline::TimelineChange;
 use crate::session::timeline::{SessionEventKind, SessionEventRecord, TimelineEntry};
 use crate::workspace::WorkspaceKind;
-use forge_protocol::message::{ProtocolError, SessionEvent};
+use forge_protocol::message::SessionEvent;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -392,6 +397,47 @@ pub struct Session {
 }
 
 impl Session {
+    /// Acquire the session lease and create the state the session loop needs.
+    pub(crate) fn open(
+        request: InitializeRequest,
+        runtime: Arc<WorkspaceRuntime>,
+        opening: SessionOpening<'_>,
+    ) -> Result<Self> {
+        open::open_with_clock(request, runtime, Arc::new(SystemClock), opening)
+    }
+
+    /// Apply one event and decide what the session needs from the next independent operation.
+    pub(in crate::session) fn update_input(
+        &mut self,
+        request: &mut InputRequest,
+        event: ExchangeEvent,
+    ) -> Result<ExchangeAction> {
+        let sink = request.update_sink();
+        self.with_update_sink(&sink, |session| {
+            let action = exchange::update_exchange(session, request, event)
+                .or_else(|error| exchange::end_input::end_input(request, error))?;
+            if matches!(action, ExchangeAction::Finish(_) | ExchangeAction::Stopped(..)) {
+                exchange::release_exchange_after(session, request);
+            }
+            Ok(action)
+        })
+    }
+
+    /// Collect session updates for one operation, then restore the previous sink.
+    pub(crate) fn with_update_sink<T>(
+        &mut self,
+        sink: &updates::SessionUpdateSink,
+        apply: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        let previous = self.event_sink.replace(sink.clone());
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| apply(self)));
+        self.event_sink = previous;
+        match result {
+            Ok(result) => result,
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    }
+
     pub(crate) fn is_provisional(&self) -> bool {
         self.provisional.is_some()
     }
@@ -444,7 +490,8 @@ impl Session {
             self.info.provider_session_id = Some(identity.as_str().to_owned());
         }
         if let Some(fork) = &creation.fork {
-            self.store.commit_fork(
+            session_history::commit_fork(
+                &mut self.store,
                 fork.pending.record.clone(),
                 fork.pending.creation.clone(),
                 &self.info,
@@ -452,7 +499,7 @@ impl Session {
             )?;
             SessionTimeline::lock(&self.view.timeline)?.commit_fork_lineage();
         } else {
-            self.store.insert_session(&self.info, &self.client_id)?;
+            session_history::insert_session(&self.store, &self.info, &self.client_id)?;
         }
         let seed_preference = creation.seed_preference;
         self.provisional = None;
@@ -538,7 +585,7 @@ impl Session {
                 .provisional
                 .as_ref()
                 .is_some_and(|creation| creation.fork.is_some()))
-        .then(|| self.provider_request(ProviderInput::from_user_text(""), PromptMode::Chat))
+        .then(|| provider_request::provider_request(self, ProviderInput::from_user_text(""), PromptMode::Chat))
         .transpose()
     }
 
@@ -556,7 +603,7 @@ impl Session {
         &self,
         source: view::SnapshotSource<'_>,
     ) -> Result<LiveSessionSnapshot> {
-        let metadata = self.snapshot_metadata();
+        let metadata = exchange::timeline_updates::snapshot_metadata(self);
         let mut session = self.info.clone();
         if let Some(name) = self.name.cached_name() {
             session.name = name;
@@ -566,7 +613,7 @@ impl Session {
                 .build_snapshot(&self.store, session, &metadata, metadata.revision, source)?;
         // Opening and live snapshots leave the child destinations to the session.
         if snapshot.agent.children.is_empty() {
-            snapshot.agent.children = self.child_destinations()?;
+            snapshot.agent.children = agent_events::child_destinations(self)?;
         }
         self.view.cache_metadata(metadata)?;
         Ok(snapshot)
@@ -620,7 +667,7 @@ impl Session {
     fn agent_snapshot(&self) -> Result<AgentSnapshot> {
         let revision = self.view.snapshot_revision.fetch_add(1, Ordering::Relaxed) + 1;
         Ok(AgentSnapshot {
-            children: self.child_destinations()?,
+            children: agent_events::child_destinations(self)?,
             revision,
             runtime_epoch: self.view.runtime_epoch().to_owned(),
         })
@@ -651,7 +698,7 @@ impl Session {
         let Some(task) = self.tasks.current()? else {
             return Ok(None);
         };
-        Ok(self.execution_record(&task)?.cloned())
+        Ok(plan_execution::execution_record(self, &task)?.cloned())
     }
 
     fn interaction_provider_change_index(&self, interaction: &Exchange) -> ProviderChangeIndex {
@@ -693,7 +740,8 @@ impl Session {
 
     /// Clear the generated name once the opening exchange is gone.
     fn release_automatic_session_name(&mut self, opening_exchange_id: &str) -> Result<()> {
-        if let Some(updated_at_ms) = self.store.release_automatic_session_name(
+        if let Some(updated_at_ms) = session_history::release_automatic_session_name(
+            &self.store,
             &self.info.id,
             &self.client_id,
             opening_exchange_id,
@@ -727,7 +775,8 @@ impl Session {
             return Ok(());
         }
         let updated_at_ms = self.clock.now_ms();
-        self.store.save_resolved_session_model(
+        session_history::save_resolved_session_model(
+            &self.store,
             &self.info.id,
             &self.client_id,
             model.as_deref(),
@@ -740,7 +789,8 @@ impl Session {
 
     fn save_turn_metadata(&mut self) -> Result<()> {
         let approval_timeout = self.view.approvals.approval_timeout(&self.info.id)?;
-        let (name, updated_at_ms) = self.store.save_completed_session_metadata(
+        let (name, updated_at_ms) = session_history::save_completed_session_metadata(
+            &self.store,
             &self.info.id,
             &self.client_id,
             &self.info.provider_label,
@@ -758,8 +808,7 @@ impl Session {
         let now_ms = self.clock.now_ms();
         self.info.acquire_lease(&self.client_id)?;
         self.info.updated_at_ms = now_ms;
-        self.store
-            .save_leased_session(&self.info, &self.client_id)?;
+        session_history::save_leased_session(&mut self.store, &self.info, &self.client_id)?;
         self.info.name = self
             .store
             .load_session(&self.info.id)?
@@ -813,39 +862,6 @@ fn preference_for_session(
         approval_timeout: session.approval_timeout,
         tool_timeout: session.tool_timeout,
     }
-}
-
-/// Carry a session command result until the selected caller publishes it.
-#[derive(Debug, Default, Serialize)]
-#[serde(untagged)]
-pub(crate) enum CommandReply {
-    #[default]
-    Empty,
-    Snapshot {
-        #[serde(flatten)]
-        snapshot: Box<LiveSessionSnapshot>,
-    },
-    Prompt(Box<PromptReceipt>),
-}
-
-impl CommandReply {
-    fn snapshot(snapshot: LiveSessionSnapshot) -> Self {
-        Self::Snapshot {
-            snapshot: Box::new(snapshot),
-        }
-    }
-}
-
-#[derive(Debug, Serialize)]
-pub(crate) struct PromptReceipt {
-    exchange: SettledExchange,
-    session: SessionInfo,
-    capability: ProviderCapability,
-}
-#[derive(Debug, Serialize)]
-struct SettledExchange {
-    id: String,
-    state: ExchangeState,
 }
 
 pub(crate) use forge_provider_api::error::TurnCancelledError;

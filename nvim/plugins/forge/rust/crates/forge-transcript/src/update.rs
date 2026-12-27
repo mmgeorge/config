@@ -8,8 +8,7 @@ use forge_exchange::timeline::TimelineEntry;
 use forge_provider_api::ExchangeId;
 
 use crate::Transcript;
-use crate::action::TranscriptAction;
-use crate::entry::EntryState;
+use crate::entry::EntryResources;
 use crate::entry_document::TranscriptChange;
 use crate::error::{Context, Result};
 use crate::heading::HeadingDisplay;
@@ -86,10 +85,11 @@ pub enum TimelineOperation {
         exchange_id: ExchangeId,
         output: forge_exchange::ToolOutputAppend,
     },
-    /// Replace a tool's output with the bytes in its exchange record.
+    /// Replace a tool's output with the bytes committed at this operation.
     ToolOutputReplaced {
         exchange_id: ExchangeId,
         call: forge_exchange::turn::ToolAddress,
+        output: forge_exchange::turn::ToolOutputText,
     },
     Message {
         exchange_id: ExchangeId,
@@ -107,7 +107,7 @@ impl TimelineOperation {
         }
     }
 
-    fn changes_responses(&self, timeline: &TimelineView<'_>) -> bool {
+    pub(super) fn changes_responses(&self, timeline: &TimelineView<'_>) -> bool {
         match self {
             Self::Remove { .. } => true,
             Self::Message { change, .. } => change.layout_changed,
@@ -170,31 +170,16 @@ impl From<&TimelineEntry> for TranscriptEntryUpdate {
 }
 
 #[derive(Default)]
-struct TranscriptEdits<'timeline, 'operation> {
-    changed: Vec<TranscriptChange>,
-    rendered: Vec<StagedEntry>,
+pub(super) struct TranscriptEdits<'timeline, 'operation> {
+    pub(super) changed: Vec<TranscriptChange>,
+    rendered: Vec<EntryResources>,
     removed: Vec<&'operation str>,
     starts: Vec<(String, BlockId, &'timeline str)>,
 }
 
-struct StagedEntry {
-    id: String,
-    entry: EntryState,
-    action: HashMap<TargetId, TranscriptAction>,
-    tool: HashMap<crate::identity::DisplayId, crate::tool_output::ToolOutputView>,
-    syntax: HashMap<TargetId, crate::source_excerpt::MarkdownSyntax>,
-}
-
 impl TranscriptEdits<'_, '_> {
     fn stage_entry(&mut self, index: usize, insert: bool, mut source: RenderedEntry) {
-        let entry = EntryState::take(&mut source);
-        self.rendered.push(StagedEntry {
-            id: source.entry.id.clone(),
-            entry,
-            action: source.action,
-            tool: source.tool,
-            syntax: source.syntax,
-        });
+        self.rendered.push(EntryResources::take(&mut source));
         self.changed.push(if insert {
             TranscriptChange::Insert {
                 index,
@@ -209,71 +194,37 @@ impl TranscriptEdits<'_, '_> {
     }
 }
 
-impl Transcript {
-    /// Recalculate recent responses only when content or a saved page could change that set.
-    pub fn needs_response_window(
-        &self,
-        timeline: &TimelineView<'_>,
-        operations: &[TimelineOperation],
-    ) -> bool {
-        (self.history.is_some() && operations.is_empty())
-            || operations
-                .iter()
-                .any(|operation| operation.changes_responses(timeline))
-    }
+pub(super) fn stage_child<'exchange>(
+    open: &mut Transcript,
+    timeline: &TimelineView<'_>,
+    exchange: &'exchange Exchange,
+    change: &forge_exchange::ExchangeChange,
+    width: &WidthProfile,
+    edits: &mut TranscriptEdits<'exchange, '_>,
+) -> Result<()> {
+    use forge_exchange::{ExchangeChange, ToolEdit};
 
-    /// Render changed rows and commit the visible edits as a single revision.
-    pub fn update<'operation>(
-        &mut self,
-        timeline: &TimelineView<'_>,
-        base_revision: u64,
-        operations: impl Iterator<Item = &'operation TimelineOperation>,
-        unsettled: Option<&[String]>,
-    ) -> Result<()> {
-        let width = self.width().clone();
-        let mut edits = TranscriptEdits::default();
-        settle_departed_responses(self, unsettled, &mut edits.changed);
-        for operation in operations {
-            update_entry(self, timeline, operation, &width, &mut edits)?;
+    match change {
+        ExchangeChange::Tool(ToolEdit::Append(output)) => {
+            append_tool_output(open, &exchange.id, output, width, &mut edits.changed)?;
         }
-        apply_edits(self, timeline, base_revision, &width, edits)
-    }
-
-    /// Apply a child message or tool append without rebuilding its siblings.
-    /// Reject changes that require rebuilding the selected scope.
-    pub fn update_child(
-        &mut self,
-        timeline: &TimelineView<'_>,
-        base_revision: u64,
-        exchange: &Exchange,
-        change: &forge_exchange::ExchangeChange,
-    ) -> Result<()> {
-        use forge_exchange::{ExchangeChange, ToolEdit};
-
-        let width = self.width().clone();
-        let mut edits = TranscriptEdits::default();
-        match change {
-            ExchangeChange::Tool(ToolEdit::Append(output)) => {
-                append_tool_output(self, &exchange.id, output, &width, &mut edits.changed)?;
+        ExchangeChange::Message(message) => {
+            if !update_message(open, exchange, message, width, edits)? {
+                let position = open
+                    .transcript
+                    .entry_position(&exchange.id)
+                    .context("selected child exchange has no transcript entry")?;
+                let source = EntrySource::standalone(exchange);
+                let row = render_live_entry(open, timeline, width, position > 0, source)?;
+                edits.stage_entry(position, false, row);
             }
-            ExchangeChange::Message(message) => {
-                if !update_message(self, exchange, message, &width, &mut edits)? {
-                    let position = self
-                        .transcript
-                        .entry_position(&exchange.id)
-                        .context("selected child exchange has no transcript entry")?;
-                    let source = EntrySource::standalone(exchange);
-                    let row = render_live_entry(self, timeline, &width, position > 0, source)?;
-                    edits.stage_entry(position, false, row);
-                }
-            }
-            _ => crate::error::bail!("child update requires a message or a tool output append"),
         }
-        apply_edits(self, timeline, base_revision, &width, edits)
+        _ => crate::error::bail!("child update requires a message or a tool output append"),
     }
+    Ok(())
 }
 
-fn update_entry<'timeline, 'operation>(
+pub(super) fn update_entry<'timeline, 'operation>(
     open: &mut Transcript,
     timeline: &'timeline TimelineView<'_>,
     operation: &'operation TimelineOperation,
@@ -382,14 +333,12 @@ fn update_entry<'timeline, 'operation>(
                 &mut edits.changed,
             );
         }
-        TimelineOperation::ToolOutputReplaced { exchange_id, call } => {
-            let id = exchange_id.as_str();
-            let (_, tool, _) = timeline
-                .changed_entry(id)?
-                .exchange()
-                .and_then(|exchange| exchange.tool_history_record(call))
-                .context("replacement tool output is missing")?;
-            return replace_tool_output(open, id, call, &tool.output, now_ms);
+        TimelineOperation::ToolOutputReplaced {
+            exchange_id,
+            call,
+            output,
+        } => {
+            return replace_tool_output(open, exchange_id.as_str(), call, output, now_ms);
         }
         TimelineOperation::Message {
             exchange_id,
@@ -477,7 +426,7 @@ fn summary_heading<'a>(
     Some((heading, previous))
 }
 
-fn settle_departed_responses(
+pub(super) fn settle_departed_responses(
     open: &mut Transcript,
     unsettled: Option<&[String]>,
     changed: &mut Vec<TranscriptChange>,
@@ -507,7 +456,7 @@ fn settle_departed_responses(
     open.unsettled_exchange = unsettled.to_vec();
 }
 
-fn apply_edits(
+pub(super) fn apply_edits(
     open: &mut Transcript,
     timeline: &TimelineView<'_>,
     base_revision: u64,
@@ -558,45 +507,13 @@ fn apply_edits(
         .into_iter()
         .chain(rendered.iter().map(|entry| entry.id.as_str()))
     {
-        if let Some(previous) = open.entry.remove(id) {
-            for target in previous.target {
-                open.highlight_state.remove(&target);
-                open.action.remove(&target);
-            }
-            for call in previous.tool {
-                if let Some(tool) = open.sections.nodes.tool.remove(&call) {
-                    retained_tool.insert(call, tool);
-                }
-            }
-            for target in previous.syntax {
-                open.highlight_state.remove(&target);
-                open.syntax.remove(&target);
-            }
-        }
+        open.retire_resources(id, &Default::default(), &mut retained_tool);
     }
-    for StagedEntry {
-        id,
-        entry,
-        action,
-        mut tool,
-        syntax,
-    } in rendered
-    {
-        if saved_root && open.transcript.entry_position(&id).is_none() {
+    for resources in rendered {
+        if saved_root && open.transcript.entry_position(&resources.id).is_none() {
             continue;
         }
-        for (call, output) in &mut tool {
-            output.set_entry(&id);
-            if let Some(mut previous) = retained_tool.remove(call)
-                && previous.retain(output)
-            {
-                *output = previous;
-            }
-        }
-        open.entry.insert(id, entry);
-        open.action.extend(action);
-        open.sections.nodes.tool.extend(tool);
-        open.syntax.extend(syntax);
+        resources.install(open, &mut retained_tool);
     }
     // Start fragments after the event installs their message blocks and entry state.
     for (entry_id, id, text) in starts {

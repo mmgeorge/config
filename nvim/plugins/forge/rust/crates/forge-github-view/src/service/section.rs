@@ -7,344 +7,258 @@ use crate::review::section::{
     ReviewSectionItem, ReviewSectionKind, ReviewSectionState, ReviewSectionTiming,
     SectionMeasurement,
 };
-use forge_buffer::identity::DocumentId;
 use forge_github::remote::GithubRemote;
 use forge_github::review_api::{ReviewId, ReviewReadRequest, ReviewRecord};
 
 use super::ReviewService;
 
-impl ReviewService {
-    /// Returns bounded phase timings without section content.
-    pub fn section_timings(
-        &self,
-        id: &DocumentId,
-    ) -> Result<std::collections::BTreeMap<String, ReviewSectionTiming>> {
-        let owner = self.owner(id)?;
-        let document = owner.document.lock().expect("review document poisoned");
-        Ok(document
-            .section
-            .iter()
-            .map(|(kind, state)| (format!("{kind:?}"), state.timing.clone()))
-            .collect())
-    }
-
-    /// Load the header and report whether a previously loaded comparison changed.
-    pub async fn header(
-        &self,
-        id: &DocumentId,
-        directory: PathBuf,
-        remote: Arc<dyn GithubRemote>,
-    ) -> Result<bool> {
-        let previous = self
-            .owner(id)?
-            .document
+pub(super) async fn read_section(
+    owner: std::sync::Arc<super::RetainedReview>,
+    started: std::time::Instant,
+    reviews: &ReviewService,
+    directory: PathBuf,
+    remote: Arc<dyn GithubRemote>,
+    section: ReviewSectionKind,
+    cursor: Option<String>,
+) -> Result<ReviewSectionState> {
+    let analysis = reviews
+        .analysis
+        .clone()
+        .context("review analysis service is unavailable")?;
+    let (request, parent_node) = {
+        let _section_render = owner.section_render.lock().await;
+        let mut document = owner.document.lock().expect("review document poisoned");
+        document.section_revision = document
+            .section_revision
+            .checked_add(1)
+            .context("review section revision exhausted")?;
+        let target = document.target.clone();
+        let state = document.section.entry(section).or_default();
+        ensure!(!state.loading, "review section read is already running");
+        ensure!(
+            cursor.is_none() || cursor == state.next_cursor,
+            "review section cursor is stale"
+        );
+        state.loading = true;
+        state.diagnostic = None;
+        (
+            ReviewReadRequest {
+                repository: target.repository,
+                number: target.number,
+                view: section.remote(),
+                cursor: cursor.clone(),
+            },
+            target.node_id,
+        )
+    };
+    let service = reviews.clone();
+    let rollback = owner.clone();
+    let started_job = reviews.jobs.start(async move {
+        let number = request.number;
+        let remote_started = std::time::Instant::now();
+        let initial = owner
+            .initial_page
             .lock()
-            .expect("review document poisoned")
-            .comparison()
-            .cloned();
-        let (overview, reviewer) = tokio::join!(
-            self.read_section(
-                id,
-                directory.clone(),
-                remote.clone(),
-                ReviewSectionKind::Overview,
-                None
-            ),
-            self.read_section(
-                id,
-                directory,
-                remote,
-                ReviewSectionKind::RequestedReviewers,
-                None
-            ),
+            .expect("review initial page poisoned")
+            .remove(&section);
+        let refresh_fields = section == ReviewSectionKind::Overview
+            && (initial.is_none()
+                || owner
+                    .document
+                    .lock()
+                    .expect("review document poisoned")
+                    .section
+                    .get(&section)
+                    .is_some_and(|state| !state.item.is_empty()));
+        let metadata_repository = request.repository.clone();
+        let (page, metadata) = tokio::join!(
+            async {
+                match initial {
+                    Some(page) => Ok(page),
+                    None => service.github.review_page(directory, remote, request).await,
+                }
+            },
+            async {
+                if section == ReviewSectionKind::Overview {
+                    Some(
+                        owner
+                            .remote
+                            .read_header(metadata_repository, number, Some(parent_node.clone()))
+                            .await,
+                    )
+                } else {
+                    None
+                }
+            }
         );
-        let overview = overview?;
-        ensure!(
-            overview.complete && overview.item.len() == 1,
-            "PR header requires one complete overview"
-        );
-        ensure!(
-            reviewer?.complete,
-            "PR header reviewer metadata is incomplete"
-        );
-        let current = overview
-            .item
-            .first()
-            .and_then(|item| item.comparison.as_ref());
-        Ok(previous.is_some() && current != previous.as_ref())
-    }
-
-    /// Loads independent overview sections concurrently and retains each successful result.
-    pub async fn load(
-        &self,
-        id: &DocumentId,
-        directory: PathBuf,
-        remote: Arc<dyn GithubRemote>,
-    ) -> Vec<crate::error::GithubViewError> {
-        let read =
-            |section| self.read_section(id, directory.clone(), remote.clone(), section, None);
-        let (file, check, conversation, commit) = tokio::join!(
-            read(ReviewSectionKind::Files),
-            read(ReviewSectionKind::Checks),
-            read(ReviewSectionKind::Conversation),
-            read(ReviewSectionKind::Commits),
-        );
-        [file, check, conversation, commit]
-            .into_iter()
-            .filter_map(std::result::Result::err)
-            .collect()
-    }
-
-    pub async fn read_section(
-        &self,
-        id: &DocumentId,
-        directory: PathBuf,
-        remote: Arc<dyn GithubRemote>,
-        section: ReviewSectionKind,
-        cursor: Option<String>,
-    ) -> Result<ReviewSectionState> {
-        let started = std::time::Instant::now();
-        let owner = self.owner(id)?;
-        owner.validate_directory(&directory)?;
-        let analysis = self
-            .analysis
-            .clone()
-            .context("review analysis service is unavailable")?;
-        let (request, parent_node) = {
-            let _section_render = owner.section_render.lock().await;
+        let remote_us = remote_started.elapsed().as_micros() as u64;
+        let analysis_started = std::time::Instant::now();
+        let loaded_section = async {
+            let page = page?;
+            ensure!(
+                page.records.len() <= 100 && page.complete == page.next_cursor.is_none(),
+                "review section page has inconsistent pagination"
+            );
+            ensure!(
+                page.next_cursor.is_none() || page.next_cursor != cursor,
+                "review section cursor did not advance"
+            );
+            analysis
+                .run(forge_syntax::workers::WorkPriority::Foreground, move || {
+                    let bytes = serde_json::to_vec(&page.records)?.len();
+                    let fields = match page.records.first() {
+                        Some(ReviewRecord::Overview(record)) if refresh_fields => {
+                            Some(forge_github::pull_request::PullRequestEdit {
+                                title: Some(record.title.clone()),
+                                body: record.body.clone(),
+                            })
+                        }
+                        _ => None,
+                    };
+                    let item = page
+                        .records
+                        .into_iter()
+                        .map(|record| {
+                            normalize(section, record, number, &parent_node).map(Arc::new)
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    Ok::<_, GithubViewError>((
+                        item,
+                        bytes,
+                        page.next_cursor,
+                        page.complete,
+                        fields,
+                    ))
+                })
+                .await?
+                .context("review section analysis ended without a result")?
+        }
+        .await;
+        let analysis_us = analysis_started.elapsed().as_micros() as u64;
+        let render_lock_started = std::time::Instant::now();
+        let _section_render = owner.section_render.lock().await;
+        let timing = ReviewSectionTiming {
+            measured: Some(SectionMeasurement {
+                admission_us: remote_started.duration_since(started).as_micros() as u64,
+                remote_us,
+                analysis_us,
+                section_render_lock_wait_us: render_lock_started.elapsed().as_micros() as u64,
+                total_us: started.elapsed().as_micros() as u64,
+            }),
+        };
+        (|| {
             let mut document = owner.document.lock().expect("review document poisoned");
             document.section_revision = document
                 .section_revision
                 .checked_add(1)
                 .context("review section revision exhausted")?;
-            let target = document.target.clone();
-            let state = document.section.entry(section).or_default();
-            ensure!(!state.loading, "review section read is already running");
-            ensure!(
-                cursor.is_none() || cursor == state.next_cursor,
-                "review section cursor is stale"
-            );
-            state.loading = true;
-            state.diagnostic = None;
-            (
-                ReviewReadRequest {
-                    repository: target.repository,
-                    number: target.number,
-                    view: section.remote(),
-                    cursor: cursor.clone(),
-                },
-                target.node_id,
-            )
-        };
-        let service = self.clone();
-        let rollback = owner.clone();
-        let started_job = self.jobs.start(async move {
-            let number = request.number;
-            let remote_started = std::time::Instant::now();
-            let initial = owner
-                .initial_page
-                .lock()
-                .expect("review initial page poisoned")
-                .remove(&section);
-            let refresh_fields = section == ReviewSectionKind::Overview
-                && (initial.is_none()
-                    || owner
-                        .document
-                        .lock()
-                        .expect("review document poisoned")
-                        .section
-                        .get(&section)
-                        .is_some_and(|state| !state.item.is_empty()));
-            let metadata_repository = request.repository.clone();
-            let (page, metadata) = tokio::join!(
-                async {
-                    match initial {
-                        Some(page) => Ok(page),
-                        None => service.github.review_page(directory, remote, request).await,
-                    }
-                },
-                async {
-                    if section == ReviewSectionKind::Overview {
-                        Some(
-                            owner
-                                .remote
-                                .read_header(metadata_repository, number, Some(parent_node.clone()))
-                                .await,
-                        )
-                    } else {
-                        None
+            let outcome = (|| {
+                let (item, page_bytes, next_cursor, complete, fields) = loaded_section?;
+                let previous = document.section.get(&section).expect("admitted section");
+                let mut candidate = if cursor.is_some() {
+                    previous.clone()
+                } else {
+                    ReviewSectionState::default()
+                };
+                candidate.item.extend(item);
+                candidate.bytes = candidate
+                    .bytes
+                    .checked_add(page_bytes)
+                    .context("section byte count overflow")?;
+                let mut identities = std::collections::HashSet::new();
+                ensure!(
+                    candidate
+                        .item
+                        .iter()
+                        .all(|item| identities.insert(item.identity.clone())),
+                    "review section contains duplicate identities"
+                );
+                candidate.next_cursor = next_cursor;
+                candidate.complete = complete;
+                candidate.loading = false;
+                candidate.timing = timing.clone();
+                candidate.diagnostic = None;
+                if section == ReviewSectionKind::RequestedReviewers && complete {
+                    let detail = candidate
+                        .item
+                        .iter()
+                        .flat_map(|item| item.detail.clone())
+                        .collect::<Vec<_>>();
+                    crate::review::reviewer::refresh_reviewers(&mut document, &detail)?;
+                }
+                match metadata {
+                    Some(Ok(values)) if complete => document.refresh_metadata(values)?,
+                    other => {
+                        if let Some(Err(error)) = other {
+                            candidate.diagnostic =
+                                Some(format!("PR metadata unavailable: {error}"));
+                        }
+                        if let Some(fields) = fields {
+                            document.refresh_fields(fields)?;
+                        }
                     }
                 }
-            );
-            let remote_us = remote_started.elapsed().as_micros() as u64;
-            let analysis_started = std::time::Instant::now();
-            let loaded_section = async {
-                let page = page?;
-                ensure!(
-                    page.records.len() <= 100 && page.complete == page.next_cursor.is_none(),
-                    "review section page has inconsistent pagination"
-                );
-                ensure!(
-                    page.next_cursor.is_none() || page.next_cursor != cursor,
-                    "review section cursor did not advance"
-                );
-                analysis
-                    .run(forge_syntax::workers::WorkPriority::Foreground, move || {
-                        let bytes = serde_json::to_vec(&page.records)?.len();
-                        let fields = match page.records.first() {
-                            Some(ReviewRecord::Overview(record)) if refresh_fields => {
-                                Some(forge_github::pull_request::PullRequestEdit {
-                                    title: Some(record.title.clone()),
-                                    body: record.body.clone(),
-                                })
-                            }
-                            _ => None,
-                        };
-                        let item = page
-                            .records
-                            .into_iter()
-                            .map(|record| {
-                                normalize(section, record, number, &parent_node).map(Arc::new)
-                            })
-                            .collect::<Result<Vec<_>>>()?;
-                        Ok::<_, GithubViewError>((
-                            item,
-                            bytes,
-                            page.next_cursor,
-                            page.complete,
-                            fields,
-                        ))
-                    })
-                    .await?
-                    .context("review section analysis ended without a result")?
-            }
-            .await;
-            let analysis_us = analysis_started.elapsed().as_micros() as u64;
-            let render_lock_started = std::time::Instant::now();
-            let _section_render = owner.section_render.lock().await;
-            let timing = ReviewSectionTiming {
-                measured: Some(SectionMeasurement {
-                    admission_us: remote_started.duration_since(started).as_micros() as u64,
-                    remote_us,
-                    analysis_us,
-                    section_render_lock_wait_us: render_lock_started.elapsed().as_micros() as u64,
-                    total_us: started.elapsed().as_micros() as u64,
-                }),
-            };
-            (|| {
-                let mut document = owner.document.lock().expect("review document poisoned");
-                document.section_revision = document
-                    .section_revision
-                    .checked_add(1)
-                    .context("review section revision exhausted")?;
-                let outcome = (|| {
-                    let (item, page_bytes, next_cursor, complete, fields) = loaded_section?;
-                    let previous = document.section.get(&section).expect("admitted section");
-                    let mut candidate = if cursor.is_some() {
-                        previous.clone()
-                    } else {
-                        ReviewSectionState::default()
-                    };
-                    candidate.item.extend(item);
-                    candidate.bytes = candidate
-                        .bytes
-                        .checked_add(page_bytes)
-                        .context("section byte count overflow")?;
-                    let mut identities = std::collections::HashSet::new();
-                    ensure!(
-                        candidate
-                            .item
-                            .iter()
-                            .all(|item| identities.insert(item.identity.clone())),
-                        "review section contains duplicate identities"
-                    );
-                    candidate.next_cursor = next_cursor;
-                    candidate.complete = complete;
-                    candidate.loading = false;
-                    candidate.timing = timing.clone();
-                    candidate.diagnostic = None;
-                    if section == ReviewSectionKind::RequestedReviewers && complete {
-                        let detail = candidate
-                            .item
-                            .iter()
-                            .flat_map(|item| item.detail.clone())
-                            .collect::<Vec<_>>();
-                        document.refresh_reviewers(&detail)?;
-                    }
-                    match metadata {
-                        Some(Ok(values)) if complete => document.refresh_metadata(values)?,
-                        other => {
-                            if let Some(Err(error)) = other {
-                                candidate.diagnostic =
-                                    Some(format!("PR metadata unavailable: {error}"));
-                            }
-                            if let Some(fields) = fields {
-                                document.refresh_fields(fields)?;
-                            }
-                        }
-                    }
-                    Ok::<_, GithubViewError>(candidate)
-                })();
-                match outcome {
-                    Ok(candidate) => {
-                        if section == ReviewSectionKind::Overview {
-                            if !candidate.complete || candidate.diagnostic.is_some() {
-                                document.invalidate_metadata();
-                            }
-                            let comparison = candidate
-                                .item
-                                .first()
-                                .and_then(|item| item.comparison.as_ref());
-                            if document.comparison() != comparison {
-                                for file in std::mem::take(&mut document.file).into_values() {
-                                    for target in file.target.keys() {
-                                        document.rendered_targets.remove(target);
-                                    }
-                                }
-                                for commit in
-                                    std::mem::take(&mut document.commit_view).into_values()
-                                {
-                                    for (target, _) in commit.targets() {
-                                        document.rendered_targets.remove(target);
-                                    }
-                                }
-                            }
-                        }
-                        document.section.insert(section, candidate.clone());
-                        Ok(candidate)
-                    }
-                    Err(failure) => {
-                        if section == ReviewSectionKind::Overview {
+                Ok::<_, GithubViewError>(candidate)
+            })();
+            match outcome {
+                Ok(candidate) => {
+                    if section == ReviewSectionKind::Overview {
+                        if !candidate.complete || candidate.diagnostic.is_some() {
                             document.invalidate_metadata();
                         }
-                        let state = document
-                            .section
-                            .get_mut(&section)
-                            .expect("admitted section");
-                        state.loading = false;
-                        state.timing = timing;
-                        state.diagnostic = Some(failure.to_string());
-                        Err(failure)
+                        let comparison = candidate
+                            .item
+                            .first()
+                            .and_then(|item| item.comparison.as_ref());
+                        if document.comparison() != comparison {
+                            for file in std::mem::take(&mut document.file).into_values() {
+                                for target in file.target.keys() {
+                                    document.rendered_targets.remove(target);
+                                }
+                            }
+                            for commit in
+                                std::mem::take(&mut document.commit_view).into_values()
+                            {
+                                for (target, _) in commit.targets() {
+                                    document.rendered_targets.remove(target);
+                                }
+                            }
+                        }
                     }
+                    document.section.insert(section, candidate.clone());
+                    Ok(candidate)
                 }
-            })()
-        });
-        let receiver = started_job.inspect_err(|failure| {
-            if let Some(state) = rollback
-                .document
-                .lock()
-                .expect("review document poisoned")
-                .section
-                .get_mut(&section)
-            {
-                state.loading = false;
-                state.diagnostic = Some(failure.to_string());
+                Err(failure) => {
+                    if section == ReviewSectionKind::Overview {
+                        document.invalidate_metadata();
+                    }
+                    let state = document
+                        .section
+                        .get_mut(&section)
+                        .expect("admitted section");
+                    state.loading = false;
+                    state.timing = timing;
+                    state.diagnostic = Some(failure.to_string());
+                    Err(failure)
+                }
             }
-        })?;
-        receiver
-            .await
-            .context("review section ended without a result")?
-    }
+        })()
+    });
+    let receiver = started_job.inspect_err(|failure| {
+        if let Some(state) = rollback
+            .document
+            .lock()
+            .expect("review document poisoned")
+            .section
+            .get_mut(&section)
+        {
+            state.loading = false;
+            state.diagnostic = Some(failure.to_string());
+        }
+    })?;
+    receiver
+        .await
+        .context("review section ended without a result")?
 }
 
 fn required(value: String, key: &str) -> Result<String> {

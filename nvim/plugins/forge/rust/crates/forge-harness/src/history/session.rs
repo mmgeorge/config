@@ -11,7 +11,7 @@ use forge_provider_api::{ServiceTier, access::AccessPolicy, approval::ApprovalMo
 
 pub(in crate::history) use forge_history::session::resume;
 pub(super) mod record;
-mod repository;
+pub(crate) mod repository;
 pub(in crate::history) use forge_history::session::SessionParent;
 use forge_history::session::row;
 pub(crate) use repository::ForkCheckpoints;

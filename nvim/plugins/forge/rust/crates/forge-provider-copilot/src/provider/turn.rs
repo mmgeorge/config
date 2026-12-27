@@ -74,9 +74,8 @@ impl CopilotTurn {
             )
             .with_source(error)
         })?;
-        let settlement = binding
-            .settlements
-            .reserve(&scope, request.input_coverage())?;
+        // The Copilot turn reducer owns prompt and steering coverage.
+        let settlement = binding.settlements.reserve(&scope, Vec::new())?;
         if binding.repaired.load(Ordering::Acquire) {
             request
                 .input

@@ -1,223 +1,119 @@
-//! Get queued input ready to send: apply its settings, pause the turn and read its attachments.
-
-use std::sync::Arc;
-use std::time::Duration;
+//! Apply queued settings or pause an existing exchange before dispatch.
 
 use tokio::sync::OwnedSemaphorePermit;
 
-use crate::attachment::InputAttachment;
-use crate::session::command::{CommandError, SessionConfigurationPatch};
-use crate::session::compaction::{check_compaction, compact_context};
-use crate::session::failure::{OperationError, StopError};
-use crate::session::input::submissions::InputAbandonment;
-use crate::session::provider::{ExchangeId, ProviderReadGuard};
-use crate::session::settings::{
-    check_settings, required_stop, save_settings, send_settings, settings_error,
+use crate::session::{
+    EditorUpdate, InputRequest, Session,
+    command::SessionConfigurationPatch,
+    error::OperationError,
+    input::{InputKind, submissions::InputAbandonment},
+    provider::ProviderReadGuard,
+    services::SessionServices,
+    settings::settings_error,
+    turn_change::{Change, Changed, TurnChange},
+    turn_stop::{PAUSE, StopEvent, TurnStatus, TurnStop},
+    updates::{self, SessionUpdateStream},
 };
-use crate::session::turn_stop::{
-    CommandPermit, PAUSE, SessionLocks, StopOutcome, StopPurpose, StopSteps, stop_turn,
-};
-use crate::session::updates::{self, SessionUpdateStream};
-use crate::session::{InputRequest, input::InputKind};
 
 use super::queued_input::QueuedInput;
 
-/// What the session loop does with an input once its settings are applied.
-pub(in crate::session) enum PreparedInput {
-    Send {
-        attachments: Vec<InputAttachment>,
-        provider: ProviderReadGuard,
-        /// Keeps other commands out until the send is recorded. A paused turn holds it instead.
-        _permit: Option<OwnedSemaphorePermit>,
-    },
-    /// The input only changed settings or compacted the context.
+/// Hold the command and provider leases until the session can dispatch this revision.
+pub(in crate::session) struct InputClaim {
+    pub(super) provider: ProviderReadGuard,
+    pub(super) permit: OwnedSemaphorePermit,
+    pub(super) settings: Option<SessionConfigurationPatch>,
+}
+
+/// What follows the last editor updates from a settings change or compaction.
+pub(super) enum PreparedInput {
+    Send,
     Applied,
-    /// The exchange that compaction paused continues with this turn.
     Resume(Box<InputRequest>, SessionUpdateStream),
     Abandon(InputAbandonment),
 }
 
-/// Prepare one input. Return it to the queue if the session starts closing first.
-pub(super) async fn prepare_input(
-    steps: StopSteps,
-    locks: SessionLocks,
-    input: Arc<QueuedInput>,
-    settings: Option<SessionConfigurationPatch>,
-    permit: OwnedSemaphorePermit,
-) -> Result<PreparedInput, OperationError> {
-    let provider = locks.read_provider().await;
-    let queued = input.clone();
-    let interruption = steps
-        .apply(move |scope| queued.interruption(scope.services, scope.session_closing))
-        .await?;
-    if let Some(reason) = interruption {
-        return Ok(PreparedInput::Abandon(reason));
-    }
-    let preparation = Preparation {
-        steps,
-        provider,
-        permit: Some(permit),
-        paused: None,
-    };
-    match preparation.run(&input, settings).await {
-        Err(Interrupted::Closing) => Ok(PreparedInput::Abandon(InputAbandonment::ReturnToQueue)),
-        Err(Interrupted::Failed(error)) => Err(error),
-        Ok(prepared) => Ok(prepared),
-    }
-}
-
-struct Preparation {
-    steps: StopSteps,
-    provider: ProviderReadGuard,
-    permit: Option<OwnedSemaphorePermit>,
-    /// Set once the turn has stopped, with the exchange that can continue.
-    paused: Option<Option<ExchangeId>>,
-}
-
-enum Interrupted {
-    /// The session is closing, so the input waits for the next one.
-    Closing,
-    Failed(OperationError),
-}
-
-impl From<OperationError> for Interrupted {
-    fn from(error: OperationError) -> Self {
-        Self::Failed(error)
-    }
-}
-
-impl From<StopError> for Interrupted {
-    fn from(error: StopError) -> Self {
-        Self::Failed(error.into())
-    }
+pub(super) struct Preparation {
+    pub(super) change: TurnChange,
+    prepared: Option<PreparedInput>,
 }
 
 impl Preparation {
-    async fn run(
-        mut self,
-        input: &QueuedInput,
-        settings: Option<SessionConfigurationPatch>,
-    ) -> Result<PreparedInput, Interrupted> {
-        if let Some(patch) = settings {
-            self.change_settings(&patch).await?;
-        }
-        if matches!(input.message.kind, InputKind::Compact) {
-            return self.compact().await;
-        }
-        if !input.has_content() {
-            return Ok(PreparedInput::Applied);
-        }
-        self.require_open_session().await?;
-        if !input.steering {
-            self.pause(PAUSE).await?;
-        }
-        let workspace = self
-            .steps
-            .apply(|scope| Ok(scope.services.view.input.workspace().to_owned()))
-            .await?;
-        let attachments = input.message.attachments.clone();
-        let attachments = crate::attachment::resolve_selections(&workspace, attachments)
-            .map_err(|error| error.context(CommandError::AttachmentUnavailable))
-            .map_err(OperationError::Validation)?;
-        self.require_open_session().await?;
-        Ok(PreparedInput::Send {
-            attachments,
-            provider: self.provider,
-            _permit: self.permit,
-        })
+    pub(super) fn start(input: &QueuedInput, claim: InputClaim) -> Self {
+        let action = match claim.settings {
+            Some(settings) => Change::Settings(Box::new(settings)),
+            None if input.message.kind == InputKind::Compact => Change::Compact,
+            None => Change::Pause(PAUSE),
+        };
+        let mut change = TurnChange::new(TurnStop::for_input(input.input.clone()));
+        change.then(action);
+        change.provider = Some(claim.provider);
+        change.permit = Some(claim.permit);
+        Self { change, prepared: None }
     }
 
-    async fn change_settings(
-        &mut self,
-        patch: &SessionConfigurationPatch,
-    ) -> Result<(), Interrupted> {
-        self.require_open_session().await?;
-        self.steps
-            .apply(|scope| {
-                scope.limit_work(Duration::from_secs(30), || OperationError::JobDeadline);
-                Ok(())
-            })
-            .await?;
-        let mut settings = check_settings(&self.steps, patch)
-            .await
-            .map_err(settings_error)?;
-        if let Some(purpose) = required_stop(&settings) {
-            self.pause(purpose).await?;
-            // The turn can have changed the session before it stopped.
-            settings = check_settings(&self.steps, patch)
-                .await
-                .map_err(settings_error)?;
+    pub(super) async fn next(&mut self, status: TurnStatus) -> StopEvent {
+        if self.prepared.is_some() {
+            return StopEvent::Ready;
         }
-        self.require_open_session().await?;
-        let sent = send_settings(&self.steps, settings)
-            .await
-            .map_err(settings_error)?;
-        let saved = self.steps.apply(move |scope| {
-            save_settings(scope, sent)?;
-            scope.remove_limit();
-            let mut updates = Vec::new();
-            scope
-                .live
-                .finish_configuration(None, None, None, &mut updates)
-                .map_err(OperationError::Domain)?;
-            scope.send_updates(updates);
-            Ok(())
-        });
-        saved.await.map_err(settings_error)?;
+        self.change.next(status).await
+    }
+
+    pub(super) fn update(
+        &mut self,
+        input: &QueuedInput,
+        event: StopEvent,
+        status: TurnStatus,
+        live: &mut Session,
+        services: &SessionServices,
+        events: &mut Vec<EditorUpdate>,
+        closing: bool,
+    ) -> Result<Option<PreparedInput>, OperationError> {
+        if let Some(prepared) = self.prepared.take() {
+            return Ok(Some(prepared));
+        }
+        match self.change.update(event, status, live, services, events, closing)? {
+            None => {}
+            Some(Changed::Closing) => return Ok(Some(PreparedInput::Abandon(InputAbandonment::ReturnToQueue))),
+            Some(Changed::Paused) => return Ok(Some(PreparedInput::Send)),
+            Some(Changed::Settings) => self.after_settings(input, live).map_err(settings_error)?,
+            Some(Changed::Compacted(result)) => {
+                result?;
+                self.prepared = Some(self.continue_exchange(live, closing)?);
+            }
+        }
+        Ok(None)
+    }
+
+    fn after_settings(&mut self, input: &QueuedInput, live: &mut Session) -> Result<(), OperationError> {
+        self.change.stop.remove_limit();
+        let mut updates = Vec::new();
+        crate::session::provider_settings::finish_configuration(live, None, None, None, &mut updates).map_err(OperationError::Domain)?;
+        self.change.stop.send_updates(updates);
+        if input.message.kind == InputKind::Compact {
+            self.change.then(Change::Compact);
+        } else if !input.has_content() {
+            self.prepared = Some(PreparedInput::Applied);
+        } else if input.steering || self.change.stop.began() {
+            self.prepared = Some(PreparedInput::Send);
+        } else {
+            self.change.then(Change::Pause(PAUSE));
+        }
         Ok(())
     }
 
-    async fn compact(mut self) -> Result<PreparedInput, Interrupted> {
-        self.require_open_session().await?;
-        self.steps.apply(check_compaction).await?;
-        self.pause(PAUSE).await?;
-        let exchange = self.paused.flatten();
-        let compacted = compact_context(&self.steps, exchange.clone()).await?;
-        compacted.map_err(OperationError::from)?;
-        let resume = self.steps.apply(move |scope| {
-            scope.remove_limit();
-            let mut updates = Vec::new();
-            let prompt = scope
-                .live
-                .finish_configuration(None, exchange.as_ref(), None, &mut updates)
-                .map_err(OperationError::Domain)?;
-            scope.send_updates(updates);
-            let (false, Some(prompt), Some(exchange)) = (scope.session_closing, prompt, exchange)
-            else {
-                return Ok(None);
-            };
-            let (sink, stream) = updates::channel();
-            let request = scope
-                .live
-                .resume_prompt(&exchange, prompt, None, sink)
-                .map_err(OperationError::Domain)?;
-            Ok(request.map(|request| (request, stream)))
-        });
-        Ok(match resume.await? {
-            Some((request, updates)) => PreparedInput::Resume(Box::new(request), updates),
+    fn continue_exchange(&mut self, live: &mut Session, closing: bool) -> Result<PreparedInput, OperationError> {
+        let exchange = self.change.exchange.as_ref();
+        let mut updates = Vec::new();
+        let prompt = crate::session::provider_settings::finish_configuration(live, None, exchange, None, &mut updates).map_err(OperationError::Domain)?;
+        self.change.stop.send_updates(updates);
+        let (false, Some(prompt), Some(exchange)) = (closing, prompt, exchange) else {
+            return Ok(PreparedInput::Applied);
+        };
+        let (sink, stream) = updates::channel();
+        let request = crate::session::exchange::start::resume::resume_prompt(live, exchange, prompt, None, sink).map_err(OperationError::Domain)?;
+        Ok(match request {
+            Some(request) => PreparedInput::Resume(Box::new(request), stream),
             None => PreparedInput::Applied,
         })
-    }
-
-    /// Stop the turn unless this input already did.
-    async fn pause(&mut self, purpose: StopPurpose) -> Result<(), Interrupted> {
-        if self.paused.is_none() {
-            let permit = CommandPermit::Held(self.permit.take());
-            let provider = Some(self.provider.clone());
-            let stopped = stop_turn(&self.steps, purpose, permit, provider).await?;
-            let StopOutcome::Paused { exchange } = stopped else {
-                unreachable!("queued input only pauses a turn")
-            };
-            self.paused = Some(exchange);
-        }
-        self.require_open_session().await
-    }
-
-    async fn require_open_session(&self) -> Result<(), Interrupted> {
-        let closing = self.steps.apply(|scope| Ok(scope.session_closing)).await?;
-        if closing {
-            return Err(Interrupted::Closing);
-        }
-        Ok(())
     }
 }

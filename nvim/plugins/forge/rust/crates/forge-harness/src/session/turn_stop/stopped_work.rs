@@ -4,6 +4,9 @@ use tokio::sync::OwnedSemaphorePermit;
 use tokio::task::JoinHandle;
 
 use super::*;
+use crate::session::compaction::Compaction;
+use crate::session::rollback::RollbackError;
+use crate::session::rollback_job::RollbackRun;
 use crate::session::exchange::StopUpdate;
 
 /// How long a stop can keep the session waiting after its owner already reported a timeout.
@@ -14,44 +17,35 @@ const COLLECTION_LIMIT: std::time::Duration = std::time::Duration::from_secs(20)
 /// Hold the locks and jobs of an operation that failed or timed out until they finish.
 pub(in crate::session) struct StoppedWork {
     stop_checks: bool,
-    stop: Option<JoinHandle<Result<(), OperationError>>>,
-    steps: Option<mpsc::Receiver<StopStep>>,
-    /// The provider must confirm the interrupt within [`COLLECTION_LIMIT`].
-    stopping: bool,
+    stage: StopStage,
     selected: SelectedTurn,
     /// Other work whose result only shows whether the provider is still in a known state.
     jobs: Vec<JoinHandle<Result<(), ProviderError>>>,
-    /// Results to save once the session loop applies this cleanup.
-    unrecorded: Vec<Save>,
+    /// A change whose provider or workspace result still needs to be saved.
+    change: Option<Unrecorded>,
     /// Forge stopped waiting for its own cleanup.
     timed_out: bool,
 }
 
-impl<T: Send + 'static> TurnStop<T> {
-    /// Stop changing the session, and let the job finish the provider work it started.
-    pub(in crate::session) fn into_stopped_work(self) -> StoppedWork {
-        let stopping = match self.selected.phase {
-            StopPhase::NotBegun => {
-                matches!(&self.timing, Some(timing) if matches!(timing.limit, Limit::Stop { .. }))
-            }
-            // Work after the stop is never abandoned, even if there was no turn to collect.
-            StopPhase::Stopping => !self.selected.collected && !self.working(),
-            StopPhase::Stopped => false,
+pub(in crate::session) enum Unrecorded {
+    Compaction(Compaction),
+    Rollback(RollbackRun),
+    RollbackFailed,
+}
+
+impl From<TurnStop> for StoppedWork {
+    /// Transfer outstanding work without waiting for an unclaimed command permit.
+    fn from(stop: TurnStop) -> Self {
+        let stage = match stop.stage {
+            job @ (StopStage::Collecting(_) | StopStage::Capturing(_)) => job,
+            _ => StopStage::Inactive,
         };
-        StoppedWork {
-            stop_checks: self.source.stops_checks(self.selected.purpose),
-            stop: self.job.map(|job| {
-                tokio::spawn(async move {
-                    job.await
-                        .unwrap_or_else(|error| Err(OperationError::WorkerFailed(error)))
-                        .map(drop)
-                })
-            }),
-            steps: Some(self.steps),
-            stopping,
-            selected: self.selected,
+        Self {
+            stop_checks: stop.source.stops_checks(stop.selected.purpose),
+            stage,
+            selected: stop.selected,
             jobs: Vec::new(),
-            unrecorded: self.unrecorded,
+            change: None,
             timed_out: false,
         }
     }
@@ -64,14 +58,16 @@ impl StoppedWork {
         selected.permit = permit;
         Self {
             stop_checks: true,
-            stop: None,
-            steps: None,
-            stopping: false,
+            stage: StopStage::Inactive,
             selected,
             jobs: Vec::new(),
-            unrecorded: Vec::new(),
+            change: None,
             timed_out: false,
         }
+    }
+
+    pub(in crate::session) fn retain_change(&mut self, change: Unrecorded) {
+        self.change = Some(change);
     }
 
     /// Wait for a job whose result no longer matters.
@@ -94,6 +90,11 @@ impl StoppedWork {
         let mut errors = Vec::new();
         errors.extend(self.selected.failure.take());
         errors.extend(self.join_stop().await.err());
+        match &mut self.change {
+            Some(Unrecorded::Compaction(job)) => job.ready().await,
+            Some(Unrecorded::Rollback(job)) => job.ready().await,
+            Some(Unrecorded::RollbackFailed) | None => {}
+        }
         for job in self.jobs.drain(..) {
             let finished = job.await.unwrap_or_else(|error| Err(worker_failure(error)));
             errors.extend(finished.err());
@@ -109,16 +110,9 @@ impl StoppedWork {
 
     /// Limit the wait for provider work, but always wait for a checkpoint already being written.
     async fn join_stop(&mut self) -> Result<(), ProviderError> {
-        let Some(mut stop) = self.stop.take() else {
-            return Ok(());
-        };
-        let joined = if !self.stopping {
-            finish_job(&mut stop, self.steps.take(), &mut self.unrecorded).await
-        } else {
-            let finished = finish_job(&mut stop, self.steps.take(), &mut self.unrecorded);
-            match tokio::time::timeout(COLLECTION_LIMIT, finished).await {
-                Ok(joined) => joined,
-                Err(_) => {
+        match &mut self.stage {
+            StopStage::Collecting(job) => {
+                if tokio::time::timeout(COLLECTION_LIMIT, &mut *job).await.is_err() {
                     self.timed_out = true;
                     return Err(forge_provider_api::ProviderOperationError::new(
                         forge_provider_api::ProviderOperation::TurnInterrupt,
@@ -130,23 +124,16 @@ impl StoppedWork {
                     )
                     .into());
                 }
+                Pin::new(job).take_output().expect("collection completed").map_err(worker_failure)??;
+                self.selected.collected = true;
             }
-        };
-        match joined.map_err(worker_failure)? {
-            // The job reached its next session change, so the work before it is finished.
-            Ok(()) | Err(OperationError::Stop(StopError::Overdue | StopError::Rejected(_))) => {
-                self.selected.collected |= self.selected.interrupt.is_some();
-                Ok(())
+            StopStage::Capturing(job) => {
+                (&mut *job).await;
+                Pin::new(job).take_output().expect("checkpoint completed").map_err(worker_failure)?;
             }
-            Err(OperationError::Stop(StopError::UncertainProvider(error))) => Err(error),
-            Err(OperationError::Stop(StopError::Domain(error)) | OperationError::Domain(error)) => {
-                Err(collection_failure(error))
-            }
-            Err(OperationError::WorkerFailed(error)) => Err(worker_failure(error)),
-            // The provider answered, so its state is known.
-            Err(OperationError::Compaction { .. } | OperationError::Validation(_)) => Ok(()),
-            Err(_) => Err(ProviderError::MutationUnconfirmed),
+            _ => {}
         }
+        Ok(())
     }
 
     /// Select the approvals and checks that the stop never reached.
@@ -185,7 +172,7 @@ impl StoppedWork {
         &self,
         live: &mut Session,
     ) -> Result<Vec<EditorUpdate>, StopError> {
-        live.finish_turn_collection(
+        crate::session::stop::finish_turn_collection(live,
             self.selected.exchange_id(),
             self.selected.purpose.label(false),
         )
@@ -206,22 +193,27 @@ impl StoppedWork {
     }
 
     /// Save the results that arrived after the caller had its answer.
-    ///
-    /// Each save runs once, and the first failure drops the rest.
     pub(in crate::session) fn save_results(
         &mut self,
         live: &mut Session,
         services: &SessionServices,
     ) -> Result<Vec<SessionUpdate>, StopError> {
-        let mut updates = Vec::new();
-        for mut save in std::mem::take(&mut self.unrecorded) {
-            let result = save(live, services).map_err(stop_error)?;
-            if let Some(failure) = result.failure {
-                return Err(stop_error(failure));
+        match self.change.take() {
+            None => Ok(Vec::new()),
+            Some(Unrecorded::Compaction(mut job)) => {
+                let (updates, _) = job.save(live).map_err(stop_error)?;
+                Ok(updates)
             }
-            updates.extend(result.updates);
+            Some(Unrecorded::Rollback(job)) => {
+                let (result, updates) = job.save(live, services)
+                    .map_err(|error| StopError::UncertainProvider(worker_failure(error)))?;
+                if matches!(result, Err(RollbackError::RecoveryRequired)) {
+                    return Err(stop_error(RollbackError::RecoveryRequired.into()));
+                }
+                Ok(updates)
+            }
+            Some(Unrecorded::RollbackFailed) => Err(stop_error(RollbackError::RecoveryRequired.into())),
         }
-        Ok(updates)
     }
 
     /// Release the provider and command permits.
@@ -229,20 +221,4 @@ impl StoppedWork {
         self.selected.provider_guard = None;
         self.selected.permit = None;
     }
-}
-
-/// Wait for a job without applying its changes, but keep the results it wants saved.
-async fn finish_job(
-    job: &mut JoinHandle<Result<(), OperationError>>,
-    steps: Option<mpsc::Receiver<StopStep>>,
-    unrecorded: &mut Vec<Save>,
-) -> Result<Result<(), OperationError>, tokio::task::JoinError> {
-    if let Some(mut steps) = steps {
-        while let Some(step) = steps.recv().await {
-            if let StopStep::Record(record) = step {
-                unrecorded.push(record.save);
-            }
-        }
-    }
-    job.await
 }

@@ -152,8 +152,8 @@ pub(crate) async fn apply_settings(
     .map_err(workspace_config_failure)?;
     *thread.disabled_instruction_sources.lock_unpoisoned() = disabled;
     if options.resources.native_agents {
-        thread
-            .apply_agents(
+        crate::agent_settings::apply_agents(
+                thread,
                 &options.resources.agent_overrides,
                 ProviderOperation::ThreadOpen,
             )
@@ -532,8 +532,7 @@ mod tests {
         let choice = selection.get_mut("miller").unwrap();
         choice.effort = None;
         choice.enabled = None;
-        session
-            .apply_agents(&selection, ProviderOperation::ThreadConfigure)
+        crate::agent_settings::apply_agents(&session, &selection, ProviderOperation::ThreadConfigure)
             .await
             .unwrap();
         old.record("miller", "wheat".into(), Some("low".into()));
@@ -546,8 +545,7 @@ mod tests {
         settings.describe(&mut roles);
         assert_eq!(roles[0].applied.as_ref(), selection.get("miller"));
         drop(settings);
-        session
-            .apply_agents(&Default::default(), ProviderOperation::TurnStart)
+        crate::agent_settings::apply_agents(&session, &Default::default(), ProviderOperation::TurnStart)
             .await
             .unwrap();
         session.disconnect().await.unwrap();

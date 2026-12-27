@@ -4,18 +4,14 @@ use std::sync::{Arc, OnceLock};
 
 use crate::error::{Result, ensure};
 use forge_buffer::identity::DocumentId;
-use forge_diff_view::view::DiffViewOptions;
 use forge_git::{
     repository::RepositoryState,
-    revision::comparison::{ComparisonRequest, compare_stash},
-    stash::{self, StashDestination, StashEntry, StashSide, StashTarget, StashWrite},
+    stash::{StashDestination, StashEntry, StashTarget, StashWrite},
     writer::{GitWriteAction, WriteTargetState},
 };
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    StatusInput, StatusSelection, StatusService, StatusSnapshot, document::StatusDocument,
-};
+use crate::{StatusInput, StatusSelection, StatusService};
 
 /// Input captured from one current Status comparison.
 #[derive(Deserialize)]
@@ -54,136 +50,78 @@ pub struct StashResult {
     pub(crate) diagnostic: Option<String>,
 }
 
-impl StatusService {
-    /// List the current Git stash stack for the owning Status repository.
-    pub async fn stash_list(&self, document: &DocumentId) -> Result<Vec<StashEntry>> {
-        Ok(stash::list(&self.store, self.stash_repository(document).await?).await?)
-    }
-
-    /// Open one immutable stash layer with the normal Status file body machinery.
-    pub async fn stash_open(
-        &self,
-        parent: &DocumentId,
-        id: DocumentId,
-        target: StashTarget,
-        side: StashSide,
-        options: DiffViewOptions,
-    ) -> Result<StatusSnapshot> {
-        id.validate()?;
-        let repository = self.stash_repository(parent).await?;
-        let admission = self.admitted.admit(id.clone())?;
-        let snapshot =
-            compare_stash(&self.store, Arc::clone(&repository), target.clone(), side).await?;
-        let comparison = ComparisonRequest {
-            reference: snapshot.commit.to_string(),
-            head: None,
-            worktree: false,
-            path: None,
-        };
-        let mut document = StatusDocument::comparison(
-            id,
-            repository,
-            &snapshot,
-            comparison,
-            admission,
-            "Stash".to_owned(),
-        )?;
-        document.stash = Some((target, side));
-        let request = document
-            .diff_view
-            .request_options(options)
-            .map_err(|error| crate::StatusError::external("prepare stash diff options", error))?;
-        ensure!(
-            document.diff_view.commit(request),
-            "stash diff options superseded"
-        );
-        self.register_document(document).await
-    }
-
-    /// Validate editor identities, reserve a repository write, and wait for settlement.
-    pub async fn stash_write(
-        &self,
-        document: &DocumentId,
-        action: StashAction,
-    ) -> Result<StashResult> {
-        let repository = self.stash_repository(document).await?;
-        let updated = Arc::new(OnceLock::new());
-        let mut expected = None;
-        let action = match action {
-            StashAction::Apply { target, pop } => StashWrite::Apply { target, pop },
-            StashAction::Drop { target } => StashWrite::Drop { target },
-            StashAction::Save {
-                target,
-                message,
-                capture,
-            } => {
-                ensure!(
-                    capture.input.document == *document,
-                    "stash selection belongs to another document"
-                );
-                let (path, head, snapshot) = self.stash_paths(&repository, capture, None).await?;
-                expected = Some((head, snapshot));
-                let destination = match (target, message) {
-                    (Some(target), None) => StashDestination::Saved(target),
-                    (None, Some(message)) => StashDestination::New { message },
-                    _ => crate::error::bail!("select one stash destination"),
-                };
-                StashWrite::Save {
-                    destination,
-                    path,
-                    updated: Arc::clone(&updated),
-                }
+/// Reserve a stash write and report its settled identity.
+pub(crate) async fn write(
+    service: &StatusService,
+    document: &DocumentId,
+    repository: Arc<RepositoryState>,
+    action: StashAction,
+) -> Result<StashResult> {
+    let updated = Arc::new(OnceLock::new());
+    let mut expected = None;
+    let action = match action {
+        StashAction::Apply { target, pop } => StashWrite::Apply { target, pop },
+        StashAction::Drop { target } => StashWrite::Drop { target },
+        StashAction::Save {
+            target,
+            message,
+            capture,
+        } => {
+            ensure!(
+                capture.input.document == *document,
+                "stash selection belongs to another document"
+            );
+            let (path, head, snapshot) = crate::mutation::stash_paths(service, &repository, capture, None).await?;
+            expected = Some((head, snapshot));
+            let destination = match (target, message) {
+                (Some(target), None) => StashDestination::Saved(target),
+                (None, Some(message)) => StashDestination::New { message },
+                _ => crate::error::bail!("select one stash destination"),
+            };
+            StashWrite::Save {
+                destination,
+                path,
+                updated: Arc::clone(&updated),
             }
-            StashAction::Restore { target, capture } => {
-                ensure!(!capture.is_empty(), "select changes within the stash");
-                let mut path = Vec::new();
-                for capture in capture {
-                    path.extend(
-                        self.stash_paths(&repository, capture, Some(&target))
-                            .await?
-                            .0,
-                    );
-                }
-                StashWrite::Restore {
-                    target,
-                    path,
-                    updated: Arc::clone(&updated),
-                }
-            }
-        };
-        let intent = self
-            .writer
-            .reserve(repository, GitWriteAction::Stash(Box::new(action)))?;
-        if let Some((head, snapshot)) = expected {
-            intent.validate_source_snapshots(&head, snapshot)?;
         }
-        let outcome = self.writer.submit(intent)?.finish().await?;
-        let diagnostic = outcome
-            .target
-            .iter()
-            .find_map(|target| {
-                (target.state != WriteTargetState::Completed).then(|| {
-                    target
-                        .diagnostic
-                        .clone()
-                        .unwrap_or_else(|| "stash operation did not complete".into())
-                })
+        StashAction::Restore { target, capture } => {
+            ensure!(!capture.is_empty(), "select changes within the stash");
+            let mut path = Vec::new();
+            for capture in capture {
+                path.extend(
+                    crate::mutation::stash_paths(service, &repository, capture, Some(&target))
+                        .await?
+                        .0,
+                );
+            }
+            StashWrite::Restore {
+                target,
+                path,
+                updated: Arc::clone(&updated),
+            }
+        }
+    };
+    let intent = service
+        .writer
+        .reserve(repository, GitWriteAction::Stash(Box::new(action)))?;
+    if let Some((head, snapshot)) = expected {
+        intent.validate_source_snapshots(&head, snapshot)?;
+    }
+    let outcome = service.writer.submit(intent)?.finish().await?;
+    let diagnostic = outcome
+        .target
+        .iter()
+        .find_map(|target| {
+            (target.state != WriteTargetState::Completed).then(|| {
+                target
+                    .diagnostic
+                    .clone()
+                    .unwrap_or_else(|| "stash operation did not complete".into())
             })
-            .or_else(|| outcome.settlement_diagnostic.clone());
-        Ok(StashResult {
-            updated: updated.get().cloned(),
-            diagnostic,
         })
-    }
-
-    async fn stash_repository(&self, document: &DocumentId) -> Result<Arc<RepositoryState>> {
-        let document_handle = self.get(document)?;
-        let document = document_handle.lock().await;
-        document._admission.check()?;
-        ensure!(
-            document.comparison.is_none() && document.local_path.is_none(),
-            "stash commands require ForgeStatus"
-        );
-        Ok(Arc::clone(&document.repository))
-    }
+        .or_else(|| outcome.settlement_diagnostic.clone());
+    Ok(StashResult {
+        updated: updated.get().cloned(),
+        diagnostic,
+    })
 }

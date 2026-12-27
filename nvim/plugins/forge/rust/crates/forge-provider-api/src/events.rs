@@ -11,9 +11,9 @@ use tokio::sync::{
     watch,
 };
 
+use super::event::{can_extend, output_text};
 use super::{
     BindingId, BoundProviderEvent, EventScope, InvocationScope, ProviderError, ProviderEvent,
-    TextUpdate,
 };
 
 /// Send and order events for one provider binding.
@@ -865,7 +865,7 @@ impl ProviderEventStream {
                 break;
             };
             if let Some(pending) = &mut self.pending
-                && merge_output(&mut pending.event, &event.event)
+                && pending.event.coalesce_output(&event.event)
             {
                 pending.sequence = event.sequence;
             } else {
@@ -893,7 +893,7 @@ impl ProviderEventStream {
             let Ok(next) = self.try_receive() else {
                 break;
             };
-            if !merge_output(&mut event.event, &next.event) {
+            if !event.event.coalesce_output(&next.event) {
                 self.queued = Some(next);
                 break;
             }
@@ -932,104 +932,6 @@ impl ProviderEventStream {
 
 /// How long output deltas for one item merge before the stream emits them.
 const OUTPUT_WINDOW: Duration = Duration::from_millis(16);
-
-/// The most text that merged output deltas can carry in one event.
-const OUTPUT_BYTES: usize = 64 * 1024;
-
-impl ProviderEvent {
-    /// Append `following` to this output delta when both extend the same item.
-    ///
-    /// Returns `false` and leaves both events unchanged when they are not adjacent output for one
-    /// thread, turn, and item, or when the merged text would pass the 64 KiB merge boundary.
-    pub fn coalesce_output(&mut self, following: &ProviderEvent) -> bool {
-        merge_output(self, following)
-    }
-}
-
-/// Report whether later output for the same item can still join this event.
-fn can_extend(event: &ProviderEvent) -> bool {
-    output_text(event).is_some_and(|text| text.len() < OUTPUT_BYTES)
-}
-
-fn output_text(event: &ProviderEvent) -> Option<&str> {
-    match event {
-        ProviderEvent::Item {
-            event:
-                crate::message::ItemEvent::Message {
-                    event: crate::message::MessageItemEvent::Delta(text),
-                },
-            ..
-        }
-        | ProviderEvent::Item {
-            event:
-                crate::message::ItemEvent::Tool {
-                    event: crate::tool::ToolItemEvent::Output(TextUpdate::Append(text)),
-                },
-            ..
-        } => Some(text),
-        ProviderEvent::Provider { .. }
-        | ProviderEvent::Thread { .. }
-        | ProviderEvent::Turn { .. }
-        | ProviderEvent::Item { .. }
-        | ProviderEvent::Agent { .. } => None,
-    }
-}
-
-fn output_bytes(event: &ProviderEvent) -> usize {
-    output_text(event).map_or(0, str::len)
-}
-
-fn merge_output(pending: &mut ProviderEvent, event: &ProviderEvent) -> bool {
-    if output_bytes(pending).saturating_add(output_bytes(event)) > OUTPUT_BYTES {
-        return false;
-    }
-    match (pending, event) {
-        (
-            ProviderEvent::Item {
-                thread_id: prior_thread,
-                turn_id: prior_turn,
-                item_id: prior_item,
-                event:
-                    crate::message::ItemEvent::Message {
-                        event: crate::message::MessageItemEvent::Delta(previous),
-                    },
-            },
-            ProviderEvent::Item {
-                thread_id,
-                turn_id,
-                item_id,
-                event:
-                    crate::message::ItemEvent::Message {
-                        event: crate::message::MessageItemEvent::Delta(text),
-                    },
-            },
-        )
-        | (
-            ProviderEvent::Item {
-                thread_id: prior_thread,
-                turn_id: prior_turn,
-                item_id: prior_item,
-                event:
-                    crate::message::ItemEvent::Tool {
-                        event: crate::tool::ToolItemEvent::Output(TextUpdate::Append(previous)),
-                    },
-            },
-            ProviderEvent::Item {
-                thread_id,
-                turn_id,
-                item_id,
-                event:
-                    crate::message::ItemEvent::Tool {
-                        event: crate::tool::ToolItemEvent::Output(TextUpdate::Append(text)),
-                    },
-            },
-        ) if prior_thread == thread_id && prior_turn == turn_id && prior_item == item_id => {
-            previous.push_str(text);
-            true
-        }
-        _ => false,
-    }
-}
 
 /// Read immutable native turn registrations independently of the sole event receiver.
 #[derive(Clone)]

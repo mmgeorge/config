@@ -533,16 +533,8 @@ pub(super) fn render(
                         .new_coordinate()
                         .map(|source| source.line..source.line + 1),
                 });
-                if let Some(source_row) = syntax_row
-                    && let Some(handle) = syntax.declarations(coordinate.side).get(&path)
-                {
-                    forge_diff_view::blocks::append_syntax_row(
-                        metadata,
-                        &handle.declaration,
-                        source_row,
-                        0,
-                        row_text,
-                    )?;
+                if let Some(source_row) = syntax_row {
+                    declaration_highlights(metadata, syntax, &path, coordinate.side, source_row, row_text)?;
                 }
                 if let Some(behavior) = behavior.filter(|behavior| behavior.offset > 0)
                     && let Some(handle) = syntax
@@ -725,6 +717,21 @@ pub(super) fn render(
         if contextual_path.contains(&path) {
             contextual_block.extend(block[start..].iter().map(|row| row.id.clone()));
         }
+    }
+    Ok(())
+}
+
+/// Apply the saved declaration's syntax to an unfolded row or its visible replacement.
+pub(crate) fn declaration_highlights(
+    metadata: &mut BlockMetadata,
+    syntax: &crate::review_source::ReviewSyntaxCache,
+    path: &str,
+    side: SourceSide,
+    source_row: usize,
+    text: &str,
+) -> Result<()> {
+    if let Some(handle) = syntax.declarations(side).get(path) {
+        forge_diff_view::blocks::append_syntax_row(metadata, &handle.declaration, source_row, 0, text)?;
     }
     Ok(())
 }

@@ -4,7 +4,7 @@ use crate::error::Result;
 use crate::history::HistoryStore;
 use crate::session::checks::CheckSupervisor;
 use crate::session::phase::SessionPhase;
-use crate::session::questions::{QuestionRequirement, QuestionSnapshot};
+use crate::session::questions::QuestionRecord;
 use crate::session::{Exchange, ExchangeState, PlanRecord, SessionTimeline};
 use crate::task::{Task, TaskStatus};
 
@@ -82,7 +82,7 @@ impl ExchangeStatus {
         task: Option<&Task>,
         compaction_started_at_ms: Option<i64>,
         plan: Option<&PlanRecord>,
-        questions: &QuestionSnapshot,
+        required: Option<&QuestionRecord>,
     ) -> Result<SessionPhase> {
         let mut phase = self.phase;
         if let Some((exchange_id, working)) = self.waiting_with_checks
@@ -99,19 +99,13 @@ impl ExchangeStatus {
                 turn_waiting: self.unfinished,
             };
         }
-        if questions.required_pending()
+        if let Some(question) = required
             && !matches!(phase, SessionPhase::Paused { .. })
             && !self.running
         {
             phase = SessionPhase::AwaitingInput {
                 plan_id: plan.map(|plan| plan.id.clone()),
-                exchange_id: questions
-                    .questions
-                    .iter()
-                    .find(|question| {
-                        question.pending() && question.requirement == QuestionRequirement::Required
-                    })
-                    .map(|question| question.exchange_id.clone()),
+                exchange_id: Some(question.exchange_id.clone()),
             };
         }
         Ok(phase)

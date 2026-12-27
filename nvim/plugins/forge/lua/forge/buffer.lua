@@ -5,8 +5,16 @@ local nodes = require("forge.nodes")
 local node_index = require("forge.node_index")
 local decorations = require("forge.decorations")
 local buffer_view = require("forge.buffer_view")
+local position = require("forge.buffer_position")
+local edits = require("forge.buffer_edits")
 local cooperative = require("forge.cooperative")
 local MAX_COUNTER = 9007199254740991
+
+M.locate = position.locate
+M.display_location = position.display_location
+M.target_at = position.target_at
+M.physical_row = position.physical_row
+M.physical_column = position.physical_column
 
 local function counter(value)
   assert(type(value) == "number" and value >= 0 and value <= MAX_COUNTER and value == math.floor(value), "invalid counter")
@@ -29,10 +37,6 @@ local function rows(value)
     cooperative.checkpoint()
   end
   return value
-end
-
-local function before_or_equal(left, right)
-  return left.row < right.row or (left.row == right.row and left.column <= right.column)
 end
 
 local function format_elapsed_seconds(seconds)
@@ -152,6 +156,7 @@ function M.open(document, options)
     changedtick = vim.api.nvim_buf_get_changedtick(buffer), status = "Desynchronized",
     editable = editable.new(document), recover = options.recover, notice = options.notice,
     edit_options = options.editable,
+    set_expansion = M.set_expansion,
   }
   session.lifecycle_autocmd = vim.api.nvim_create_autocmd("BufWipeout", { buffer = buffer, once = true, callback = function()
     session.lifecycle_autocmd = nil
@@ -651,53 +656,6 @@ local function attach_regions(session, prepared)
   end
 end
 
---- Writes one row run, keeping a one-row replacement on the cheaper in-row path.
----@param buffer integer
----@param start_row integer
----@param finish integer
----@param text string[]
-local function write_rows(buffer, start_row, finish, text)
-  if finish - start_row == 1 and #text == 1 then
-    local previous = vim.api.nvim_buf_get_lines(buffer, start_row, finish, true)[1]
-    if previous == text[1] then return end
-    vim.api.nvim_buf_set_text(buffer, start_row, 0, start_row, #previous, text)
-  else
-    vim.api.nvim_buf_set_lines(buffer, start_row, finish, true, text)
-  end
-end
-
---- Applies descending edits while retaining untouched text and extmarks.
---- Exact patches write each edit range directly. Set `diff` for whole-buffer replacements
---- (such as editable-region restores) that must skip unchanged rows to preserve marks.
----@param buffer integer
----@param edits {start_row: integer, removed_rows: integer, text: string[], append_column: integer?}[]
----@param empty? boolean Whether the old document consists only of Neovim's placeholder line.
----@param diff? boolean Whether multi-row edits should diff against existing buffer lines.
-function M.apply_text_edits(buffer, edits, empty, diff)
-  for _, edit in ipairs(edits) do
-    local finish = empty and 1 or edit.start_row + edit.removed_rows
-    if edit.append_column then
-      vim.api.nvim_buf_set_text(buffer, edit.start_row, edit.append_column, edit.start_row, edit.append_column, edit.text)
-    elseif not diff or empty or edit.removed_rows < 2 or #edit.text < 2 then
-      write_rows(buffer, edit.start_row, finish, edit.text)
-    else
-      local previous = vim.api.nvim_buf_get_lines(buffer, edit.start_row, finish, true)
-      local hunk_list = vim.text.diff(table.concat(previous, "\n") .. "\n", table.concat(edit.text, "\n") .. "\n",
-        { result_type = "indices" })
-      ---@cast hunk_list integer[][]
-      for index = #hunk_list, 1, -1 do
-        local hunk = hunk_list[index]
-        local removed_first, removed_count, inserted_first, inserted_count = hunk[1], hunk[2], hunk[3], hunk[4]
-        -- An insertion names the row it follows; a replacement or deletion names its first row.
-        local first = edit.start_row + (removed_count == 0 and removed_first or removed_first - 1)
-        local text = {}
-        for row = inserted_first, inserted_first + inserted_count - 1 do text[#text + 1] = edit.text[row] end
-        write_rows(buffer, first, first + removed_count, text)
-      end
-    end
-  end
-end
-
 local function validate_and_apply_patch(session, patch)
   if editable.suspend_generated_text(session.editable) then
     return { kind = "Deferred", edit_sequence = session.editable.sequence }
@@ -759,7 +717,7 @@ local function validate_and_apply_patch(session, patch)
       end
       if session.editable.native then session.editable.native.update_ns, session.editable.native.update_count = 0, 0 end
       local text_started = timing and perf.now()
-      M.apply_text_edits(session.buffer, patch.text_edit, session.row_count == 0)
+      edits.apply(session.buffer, patch.text_edit, session.row_count == 0)
       if timing then
         timing.buffer_api_ms = perf.elapsed_ms(assert(text_started))
         timing.editable_callback_ms = (session.editable.native and session.editable.native.update_ns or 0) / 1e6
@@ -891,7 +849,7 @@ function M.apply_buffer_snapshot(session, snapshot, render_source, mark_phase, d
         vim.bo[session.buffer].modifiable = true
         if render_source then render_source()
         elseif session.editable.policy then
-          M.apply_text_edits(session.buffer, { { start_row = 0, removed_rows = vim.api.nvim_buf_line_count(session.buffer),
+          edits.apply(session.buffer, { { start_row = 0, removed_rows = vim.api.nvim_buf_line_count(session.buffer),
             text = prepared.text } }, false, true)
         else vim.api.nvim_buf_set_lines(session.buffer, 0, -1, true, prepared.text) end
         vim.bo[session.buffer].modifiable = false
@@ -1043,91 +1001,6 @@ end
 ---@param session table
 function M.invalidate(session)
   release(session, true)
-end
-
---- Select the first matching target in native metadata order at an exact source position.
----@param targets {id: string, range: {start: {row: integer, column: integer}, ["end"]: {row: integer, column: integer}}}[]
----@param position {row: integer, column: integer}
----@return string?
-function M.target_at(targets, position)
-  for _, target in ipairs(targets) do
-    if before_or_equal(target.range.start, position) and not before_or_equal(target.range["end"], position) then
-      return target.id
-    end
-  end
-end
-
----@param session table
----@param row integer
----@param column integer
----@return {block: string, position: {row: integer, column: integer}, target: string?, display_indent?: integer}?
-local function block_location(session, row, column)
-  local native = session.editable and session.editable.native
-  if native then
-    local low, high = 0, session.sequence:count() - 1
-    local selected
-    while low <= high do
-      local index = math.floor((low + high) / 2)
-      local candidate = session.sequence:at(index)
-      local _, source_row = session.sequence:position(candidate.id)
-      local physical = M.physical_row(session, source_row)
-      if physical <= row then selected = candidate low = index + 1 else high = index - 1 end
-    end
-    if not selected then return nil end
-    local _, source_row = session.sequence:position(selected.id)
-    local offset = row - M.physical_row(session, source_row)
-    local position = { row = offset, column = column }
-    return { block = selected.id, position = position, target = M.target_at(selected.entry.metadata.target, position) }
-  end
-  local node = session.sequence:locate(row)
-  if not node then return nil end
-  local _, start_row = session.sequence:position(node.id)
-  local position = { row = row - start_row, column = column }
-  return { block = node.id, position = position, target = M.target_at(node.entry.metadata.target, position) }
-end
-
----Resolve a position in the displayed block, never an action's source coordinates.
-function M.display_location(session, row, column)
-  if session.decoration_location then return session.decoration_location(row) end
-  return block_location(session, row, column)
-end
-
----Resolve a command target, which may use unfiltered source coordinates.
-function M.locate(session, row, column)
-  if session.locate then return session.locate(row, column) end
-  return block_location(session, row, column)
-end
-
----@param session table
----@param row integer Canonical generated source row.
----@return integer
-function M.physical_row(session, row)
-  if session.physical_row then return session.physical_row(row) end
-  local native = session.editable.native
-  if not native then return row end
-  local delta, preceding = 0, -1
-  for region, anchor in pairs(native.anchor) do
-    local owner = session.region_owner[region]
-    if owner then
-      local _, start = session.sequence:position(owner)
-      for _, metadata in ipairs(session.block[owner].metadata.editable_region) do
-        local finish = start + metadata.range["end"].row
-        if metadata.id == region and finish < row and finish > preceding then
-          delta, preceding = anchor.finish.row - finish, finish
-        end
-      end
-    end
-  end
-  return row + delta
-end
-
----Map a canonical source column into its displayed row.
----@param session table
----@param row integer Canonical generated source row.
----@param column integer Canonical byte column.
----@return integer
-function M.physical_column(session, row, column)
-  return session.physical_column and session.physical_column(row, column) or column
 end
 
 ---@class ForgeBufferFragment

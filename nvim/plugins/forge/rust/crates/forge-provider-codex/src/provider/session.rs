@@ -19,18 +19,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use tokio::sync::{Mutex, mpsc, watch};
 
-impl CodexProvider {
-    pub(super) async fn binding(&self, id: &BindingId) -> Result<Arc<CodexBinding>, ProviderError> {
-        if let Some(binding) = self.bindings.lock_unpoisoned().get(id).cloned() {
-            return Ok(binding);
-        }
-        let kind = if self.closed_bindings.lock().await.contains(id) {
-            ProviderErrorKind::BindingClosed
-        } else {
-            ProviderErrorKind::SessionMissing
-        };
-        Err(failure(ProviderOperation::TurnStart, kind))
+pub(super) async fn binding(adapter: &CodexProvider, id: &BindingId) -> Result<Arc<CodexBinding>, ProviderError> {
+    if let Some(binding) = adapter.bindings.lock_unpoisoned().get(id).cloned() {
+        return Ok(binding);
     }
+    let kind = if adapter.closed_bindings.lock().await.contains(id) {
+        ProviderErrorKind::BindingClosed
+    } else {
+        ProviderErrorKind::SessionMissing
+    };
+    Err(failure(ProviderOperation::TurnStart, kind))
 }
 
 #[derive(Deserialize)]

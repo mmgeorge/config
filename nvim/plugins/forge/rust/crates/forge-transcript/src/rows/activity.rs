@@ -1,4 +1,7 @@
-use forge_exchange::{EntryPart, ExchangeContentView, ExchangeNode};
+use forge_buffer::identity::BlockId;
+use forge_exchange::{EntryPart, ExchangeContentView, ExchangeNode, agent::ChildSummary};
+
+use crate::action::TranscriptAction;
 
 /// Placeholder for an exchange that has yet to show its first commentary.
 pub(crate) const INITIAL_COMMENTARY: &str = "Considering initial steps";
@@ -76,6 +79,18 @@ pub(crate) fn commentary_sections(
     sections
 }
 
+/// Identify a child launch and its navigation target independently of row layout.
+pub(crate) fn spawn(
+    exchange_id: &str,
+    child: &ChildSummary,
+) -> (BlockId, String, TranscriptAction) {
+    (
+        BlockId(format!("{exchange_id}:spawn:{}", child.key)),
+        crate::agent::summary::spawn_label(child),
+        crate::agent::summary::child_action(exchange_id, &child.key),
+    )
+}
+
 /// Label an instruction file with its path from the working or home directory.
 pub(crate) fn instruction_label(path: &str) -> String {
     format!("≡ Instruction · {}", instruction_display_path(path))
@@ -120,12 +135,13 @@ impl ContentGroupKind {
         }
     }
 
-    /// Get the stable group segment of an entry ID.
-    pub(crate) fn key(self) -> &'static str {
-        match self {
+    /// Identify a group by its first observation, preserving the fold when more rows arrive.
+    pub(crate) fn id(self, exchange_id: &str, first: &str) -> String {
+        let key = match self {
             Self::Instructions => "instructions",
             Self::SpawnedAgents => "spawned-agents",
             Self::InteractedAgents => "interacted-agents",
-        }
+        };
+        format!("{exchange_id}:activity-group:{key}:{first}")
     }
 }

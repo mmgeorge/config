@@ -1,34 +1,9 @@
 //! Send the turn's reply and prepare its acknowledgment.
 
-use super::session_changes::SessionChanges;
 use super::*;
 
-/// Send the final updates before the provider can treat the turn as finished.
-pub(super) async fn send_reply(session: &SessionChanges) -> Result<()> {
-    let (updates, linked_diff) = session.finish(prepare_reply).await?;
-    let pinned = match linked_diff {
-        Some(diff) => match diff.resolve().await {
-            Ok(pinned) => Some(pinned),
-            Err(error) => {
-                tracing::warn!(%error, "could not pin linked diff revisions");
-                None
-            }
-        },
-        None => None,
-    };
-    session.send(updates).await?;
-    if let Some(pinned) = pinned {
-        session
-            .finish(move |session, _| {
-                session.store.stage_diff_revisions(pinned);
-                Ok(())
-            })
-            .await?;
-    }
-    Ok(())
-}
-
-fn prepare_reply(
+/// Prepare the final updates and any source revisions the reply references.
+pub(super) fn prepare_reply(
     session: &mut Session,
     finishing: &mut Finishing<'_>,
 ) -> Result<(
@@ -42,14 +17,14 @@ fn prepare_reply(
         finishing.finished.input_finished = true;
     }
     let active = &mut *finishing.active;
-    let published = session.live_exchange(&active.record().id)?;
+    let published = crate::session::exchange::open_exchange::live_exchange(session, &active.record().id)?;
     let still_live = published.is_some();
     let patch = match published {
         Some(published) if std::ptr::eq(published.as_ref(), active.record()) => {
-            session.update_exchange_status(active.record())?
+            crate::session::exchange::timeline_updates::update_exchange_status(session, active.record())?
         }
-        Some(_) => session.update_shared_exchange(active.shared_mut())?,
-        None => session.idle_status_change()?,
+        Some(_) => crate::session::exchange::timeline_updates::update_shared_exchange(session, active.shared_mut())?,
+        None => crate::session::exchange::timeline_updates::idle_status_change(session)?,
     };
     let linked_diff = if still_live && finishing.finished.outcome.is_ok() {
         prepare_linked_diff(session, active.record())
@@ -57,44 +32,28 @@ fn prepare_reply(
         None
     };
     let updates =
-        session.pending_updates_with_events(vec![SessionUpdate::DocumentChanged(patch)], events)?;
+        crate::session::pending_updates::pending_updates_with_events(session, vec![SessionUpdate::DocumentChanged(patch)], events)?;
     Ok((updates, linked_diff))
 }
 
-/// Report how the turn ended to the caller that sent the prompt.
-pub(super) fn turn_reply(
-    session: &Session,
-    finishing: &Finishing<'_>,
-) -> Result<Result<CommandReply, ProtocolError>> {
-    let pausing = finishing.running.turn.pausing();
-    let (code, message) = match &finishing.finished.outcome {
+/// Preserve the distinction between a refused send, a pause and user cancellation.
+pub(super) fn turn_reply(session: &Session, finishing: &Finishing<'_>) -> Result<(), PromptFailure> {
+    match &finishing.finished.outcome {
         Err(ProviderError::Interrupted) if session.provider_runtime.provider.session_lost() => {
-            ("provider_session_lost", "Provider session binding was lost")
+            Err(PromptFailure::ReturnToQueue("Provider session binding was lost".into()))
         }
-        Err(ProviderError::Interrupted) => ("turn_interrupted", "Provider turn interrupted"),
-        Err(ProviderError::Cancelled) if pausing => (
-            "turn_reconfigured",
-            "Turn interrupted to apply configuration",
-        ),
-        Err(ProviderError::Cancelled) => ("turn_cancelled", "Turn cancelled by user"),
-        _ => {
-            let exchange = finishing.active.record();
-            return Ok(Ok(CommandReply::Prompt(Box::new(PromptReceipt {
-                exchange: SettledExchange {
-                    id: exchange.id.clone(),
-                    state: exchange.state(),
-                },
-                session: session.live_session_view()?,
-                capability: session.capability.clone(),
-            }))));
+        Err(ProviderError::Interrupted) => Err(PromptFailure::Interrupted),
+        Err(ProviderError::Cancelled) if finishing.running.turn.pausing() => {
+            Err(PromptFailure::ReturnToQueue("Turn interrupted to apply configuration".into()))
         }
-    };
-    Ok(Err(ProtocolError::new(code, message)))
+        Err(ProviderError::Cancelled) => Err(PromptFailure::Cancelled("Turn cancelled by user".into())),
+        _ => Ok(()),
+    }
 }
 
 fn finish_input(session: &mut Session, input: &mut Input) -> Result<()> {
     if let Some(discussion) = input.question_discussion.take() {
-        session.finish_question_discussion(discussion)?;
+        crate::session::exchange::start::question::finish_question_discussion(session, discussion)?;
     }
     Ok(())
 }
@@ -125,7 +84,7 @@ pub(super) fn prepare_acknowledgment(
     let running = &mut *finishing.running;
     running.turn.settlement().validate_mutations()?;
     let requirement = settlement_requirement(session, finishing.finished, running)?;
-    let unsent = running.turn.take_unsent_steering();
+    let unsent = running.turn.steering.take_unsent();
     Ok(TurnAcknowledgment {
         cell: running.turn.settlement().clone(),
         requirement,

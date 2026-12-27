@@ -3,52 +3,59 @@
 //! The caller decides whether the running turn must stop between the check and the send.
 
 use super::command::{ConfigurationError, SessionConfigurationPatch};
-use super::failure::OperationError;
+use super::error::OperationError;
 use super::provider::lifecycle_error;
-use super::turn_stop::{CheckCollectionPolicy, StopPurpose, StopScope, StopSteps};
+use super::turn_stop::{CheckCollectionPolicy, StopPurpose};
+use std::pin::Pin;
+use futures_util::future::{BoxFuture, MaybeDone, maybe_done};
+use tokio::task::JoinHandle;
+use tokio::time::Instant;
 use super::{
     ConfigurationCatalogResult, ProviderSettingsUpdate, ProviderSettingsWrite, Session,
-    SettingsActivation, SettingsDraft, ValidatedSettings, provider_settings::SettingsModelQuery,
+    SettingsActivation, SettingsDraft, ValidatedSettings,
 };
 use crate::error::HarnessError;
 use forge_provider_api::ProviderOperation;
 
-/// Check a patch against the session. Load the provider's models if the patch names one.
-pub(super) async fn check_settings(
-    steps: &StopSteps,
+/// Check host-only patches immediately. Load the catalog only for model changes.
+pub(super) fn check_settings(
+    live: &Session,
     patch: &SessionConfigurationPatch,
-) -> Result<Box<ValidatedSettings>, OperationError> {
-    let fields = patch.fields();
-    let draft = steps.apply(move |scope| {
-        let live = &*scope.live;
-        let draft = live
-            .draft_settings(fields)
-            .map_err(OperationError::Domain)?;
-        if !draft.needs_catalog() {
-            return validate(live, draft, None).map(Draft::Checked);
-        }
-        let mut models = live
-            .configuration_catalog()
-            .map_err(OperationError::Domain)?;
-        if let Some(deadline) = scope.deadline() {
-            models.restrict_deadline(deadline);
-        }
-        Ok(Draft::NeedsModels(draft, models))
-    });
-    match draft.await? {
-        Draft::Checked(validated) => Ok(validated),
-        Draft::NeedsModels(draft, models) => {
-            let models = models.run().await.map_err(model_list_error)?;
-            steps
-                .apply(move |scope| validate(scope.live, draft, Some(models)))
-                .await
-        }
+    deadline: Option<Instant>,
+) -> Result<SettingsCheck, OperationError> {
+    let draft = super::provider_settings::draft_settings(live, patch.fields()).map_err(OperationError::Domain)?;
+    if !draft.needs_catalog() {
+        return validate(live, draft, None).map(SettingsCheck::Checked);
     }
+    let mut models = super::provider_settings::configuration_catalog(live).map_err(OperationError::Domain)?;
+    if let Some(deadline) = deadline {
+        models.restrict_deadline(deadline);
+    }
+    Ok(SettingsCheck::Load(ModelList {
+        draft,
+        models: maybe_done(Box::pin(models.run())),
+    }))
 }
 
-enum Draft {
+pub(super) enum SettingsCheck {
     Checked(Box<ValidatedSettings>),
-    NeedsModels(Box<SettingsDraft>, SettingsModelQuery),
+    Load(ModelList),
+}
+
+pub(super) struct ModelList {
+    draft: Box<SettingsDraft>,
+    models: MaybeDone<BoxFuture<'static, crate::error::Result<ConfigurationCatalogResult>>>,
+}
+
+impl ModelList {
+    pub(super) async fn ready(&mut self) {
+        (&mut self.models).await;
+    }
+
+    pub(super) fn validate(mut self, live: &Session) -> Result<Box<ValidatedSettings>, OperationError> {
+        let models = Pin::new(&mut self.models).take_output().expect("model list is ready");
+        validate(live, self.draft, Some(models.map_err(model_list_error)?))
+    }
 }
 
 fn validate(
@@ -57,11 +64,11 @@ fn validate(
     models: Option<ConfigurationCatalogResult>,
 ) -> Result<Box<ValidatedSettings>, OperationError> {
     let models = match models {
-        Some(models) => live.validate_configuration_catalog(models),
+        Some(models) => super::provider_settings::validate_configuration_catalog(live, models),
         None => Ok(Vec::new()),
     };
     models
-        .and_then(|models| live.validate_settings(draft, &models))
+        .and_then(|models| super::provider_settings::validate_settings(live, draft, &models))
         .map_err(OperationError::Domain)
 }
 
@@ -89,65 +96,66 @@ pub(super) fn required_stop(settings: &ValidatedSettings) -> Option<StopPurpose>
     Some(StopPurpose::Reconfigure { checks })
 }
 
-/// Settings that the provider has accepted but the session has not saved.
-///
-/// Dropping them leaves the session marked as uncertain about the provider's settings.
-pub(super) struct SentSettings {
+/// Apply local settings immediately. Keep a native write until its outcome is known.
+pub(super) fn send_settings(
+    live: &mut Session,
     validated: Box<ValidatedSettings>,
-    write: Option<ProviderSettingsWrite>,
-}
-
-/// Send checked settings to the provider, if they reach it.
-pub(super) async fn send_settings(
-    steps: &StopSteps,
-    validated: Box<ValidatedSettings>,
-) -> Result<SentSettings, OperationError> {
-    let update = steps.apply(move |scope| {
-        let mut update = scope
-            .live
-            .provider_settings_update(&validated)
-            .map_err(OperationError::Domain)?;
-        if let (Some(update), Some(deadline)) = (&mut update, scope.deadline()) {
-            update.restrict_deadline(deadline);
-        }
-        Ok((validated, update))
-    });
-    let (validated, update) = update.await?;
-    let write = match update {
-        Some(update) => Some(update.run().await.map_err(|error| {
-            OperationError::Reconciliation(lifecycle_error::classify(
-                ProviderOperation::ThreadConfigure,
-                error,
-            ))
-        })?),
-        None => None,
+    deadline: Option<Instant>,
+) -> Result<Option<SettingsWrite>, OperationError> {
+    let update = super::provider_settings::provider_settings_update(live, &validated).map_err(OperationError::Domain)?;
+    let Some(mut update) = update else {
+        save_settings(live, validated, deadline)?;
+        return Ok(None);
     };
-    Ok(SentSettings { validated, write })
+    if let Some(deadline) = deadline {
+        update.restrict_deadline(deadline);
+    }
+    Ok(Some(SettingsWrite { validated, work: maybe_done(tokio::spawn(update.run())) }))
 }
 
-/// Save settings after the provider has them.
-pub(super) fn save_settings(
-    scope: &mut StopScope<'_>,
-    settings: SentSettings,
-) -> Result<(), OperationError> {
-    let SentSettings {
-        mut validated,
-        write,
-    } = settings;
-    if let Some(write) = write {
-        scope
-            .live
-            .record_provider_settings(&mut validated, write)
-            .map_err(OperationError::Domain)?;
+pub(super) struct SettingsWrite {
+    validated: Box<ValidatedSettings>,
+    work: MaybeDone<JoinHandle<crate::error::Result<ProviderSettingsWrite>>>,
+}
+
+impl SettingsWrite {
+    pub(super) async fn ready(&mut self) {
+        (&mut self.work).await;
     }
-    if let Some(deadline) = scope.deadline() {
+
+    pub(super) fn save(mut self, live: &mut Session, deadline: Option<Instant>) -> Result<(), OperationError> {
+        let result = Pin::new(&mut self.work).take_output().expect("settings write is ready");
+        let write = result.map_err(OperationError::WorkerFailed)?.map_err(|error| {
+            OperationError::Reconciliation(lifecycle_error::classify(ProviderOperation::ThreadConfigure, error))
+        })?;
+        super::provider_settings::record_provider_settings(live, &mut self.validated, write).map_err(OperationError::Domain)?;
+        save_settings(live, self.validated, deadline)
+    }
+
+    /// Finish the write with the old lease held. Dropping a successful, unsaved write
+    /// leaves the provider configuration fenced until recovery reconciles it.
+    pub(super) async fn discard(mut self) -> Result<(), super::provider::ProviderError> {
+        self.ready().await;
+        let result = Pin::new(&mut self.work).take_output().expect("settings write is ready");
+        match result {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(error)) => {
+                let cause = lifecycle_error::classify(ProviderOperation::ThreadConfigure, error);
+                if ProviderSettingsUpdate::unchanged_failure(&cause) {
+                    return Ok(());
+                }
+                Err(cause)
+            }
+            Err(_) => Err(super::provider::ProviderError::MutationUnconfirmed),
+        }
+    }
+}
+
+fn save_settings(live: &mut Session, mut validated: Box<ValidatedSettings>, deadline: Option<Instant>) -> Result<(), OperationError> {
+    if let Some(deadline) = deadline {
         validated.retry_commit_until(deadline.into_std());
     }
-    scope
-        .live
-        .save_settings(validated)
-        .map(drop)
-        .map_err(OperationError::Domain)
+    super::provider_settings::save_settings(live, validated).map(drop).map_err(OperationError::Domain)
 }
 
 /// Report settings as rejected when the provider still has the old ones.

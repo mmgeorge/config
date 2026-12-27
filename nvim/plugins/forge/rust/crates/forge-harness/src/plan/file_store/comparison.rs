@@ -1,20 +1,19 @@
 //! Compare one accepted revision against a single observation of workspace sources.
 
 use super::DeclarationDesign;
-use super::conformance;
-use super::implementation_report::ImplementationFile;
-use super::{PlanExecutionRecord, PlanFileStore};
+use forge_plan::implementation_report::FileDifference;
+use forge_plan::{FileComparison, comparison_text};
 use crate::error::Result;
 use forge_checkpoint::CheckpointRecord;
 use forge_checkpoint::ObjectStore;
 use forge_plan::SemanticProgress;
-use forge_syntax::syntax::{ConfigurationFormat, DeclarationOverview};
+use forge_syntax::syntax::DeclarationOverview;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 /// Explain the reduced progress evidence when no repository baseline exists.
-const CHECKPOINT_WARNING: &str =
+pub(super) const CHECKPOINT_WARNING: &str =
     "Workspace-wide deviation detection is unavailable without a repository checkpoint.";
 
 /// Hold progress and report inputs from the same source observation.
@@ -26,25 +25,10 @@ pub(crate) struct ExecutionComparison {
     pub(crate) workspace_wide: bool,
 }
 
-/// Preserve both sides of each file for review.
-pub(crate) struct FileDifference {
-    pub(crate) file: ImplementationFile,
-    pub(crate) accepted: Option<String>,
-    pub(crate) implemented: Option<String>,
-}
-
 struct WorkspaceChanges<'a> {
     initial: Option<&'a CheckpointRecord>,
     objects: &'a ObjectStore,
     candidates: BTreeSet<String>,
-}
-
-/// Pair the expected contents with the current workspace source for one path.
-struct FileComparison<'a> {
-    path: &'a str,
-    planned: bool,
-    accepted: Option<String>,
-    source: Option<&'a str>,
 }
 
 impl ExecutionComparison {
@@ -123,9 +107,10 @@ impl ExecutionComparison {
                 if before.as_deref() == source.as_deref().map(str::as_bytes) {
                     continue;
                 }
-                before
-                    .map(|bytes| comparison_text(&path, std::str::from_utf8(&bytes)?))
-                    .transpose()?
+                match before {
+                    Some(bytes) => Some(comparison_text(&path, std::str::from_utf8(&bytes)?)?),
+                    None => None,
+                }
             } else {
                 continue;
             };
@@ -139,16 +124,15 @@ impl ExecutionComparison {
                 accepted,
                 source: source.as_deref(),
             };
-            if let Err(error) = result.inspect(
+            match comparison.inspect(
                 workspace,
-                comparison,
-                &source_at,
+                &mut result.progress,
+                &|path| source_at(path).map_err(|error| forge_plan::PlanError::Callback(Box::new(error))),
                 workspace_changes.is_some(),
             ) {
-                result
-                    .progress
-                    .unverified
-                    .push(format!("{path}: {error:#}"));
+                Ok(Some(difference)) => result.differences.push(difference),
+                Ok(None) => {}
+                Err(error) => result.progress.unverified.push(format!("{path}: {error:#}")),
             }
         }
         if workspace_changes.is_some() {
@@ -163,144 +147,10 @@ impl ExecutionComparison {
         Ok(result)
     }
 
-    /// Derive progress and optional report differences from a single file pair.
-    fn inspect(
-        &mut self,
-        workspace: &Path,
-        comparison: FileComparison<'_>,
-        source_at: &impl Fn(&str) -> Result<Option<String>>,
-        reporting: bool,
-    ) -> Result<()> {
-        let FileComparison {
-            path,
-            planned,
-            accepted,
-            source,
-        } = comparison;
-        let configuration = ConfigurationFormat::for_path(path).is_some();
-        let mut file = ImplementationFile {
-            path: path.into(),
-            internal: Vec::new(),
-            contract: Vec::new(),
-        };
-        let progress = &mut self.progress;
-        match (accepted.as_deref(), source) {
-            (None, None) => {
-                progress.matched.push(path.into());
-                return Ok(());
-            }
-            (None, Some(_)) => {
-                file.contract.push("Added file".into());
-                if planned {
-                    progress
-                        .different
-                        .push(format!("{path}: planned deletion still exists"));
-                } else if configuration {
-                    progress
-                        .warning
-                        .push(format!("{path}: additional configuration artifact"));
-                }
-            }
-            (Some(_), None) => {
-                file.contract.push("Removed file".into());
-                if planned {
-                    progress.missing.push(path.into());
-                } else {
-                    progress
-                        .different
-                        .push(format!("{path}: unplanned deletion"));
-                }
-            }
-            (Some(expected), Some(source)) if configuration => {
-                let differences = conformance::compare(path, expected, source)?;
-                if let Some(message) = differences.first() {
-                    progress.different.push(format!("{path}: {message}"));
-                    file.contract.push("Configuration changed".into());
-                } else if planned {
-                    progress.matched.push(path.into());
-                }
-            }
-            _ => {}
-        }
-        let compare_contract = source.is_some() && (!planned || accepted.is_some());
-        if !reporting && (configuration || !compare_contract) {
-            return Ok(());
-        }
-        let implemented = source.map(|text| comparison_text(path, text)).transpose()?;
-        if !configuration {
-            let delta = conformance::delta(
-                workspace,
-                path,
-                accepted.as_deref().unwrap_or(""),
-                implemented.as_deref().unwrap_or(""),
-                &|path| {
-                    source_at(path)
-                        .map_err(|error| forge_plan::PlanError::Callback(Box::new(error)))
-                },
-            )?;
-            if compare_contract {
-                if planned && delta.changes.is_empty() {
-                    progress.matched.push(path.into());
-                }
-                for change in &delta.changes {
-                    progress
-                        .different
-                        .push(format!("{path}: {}", change.message));
-                }
-            }
-            if reporting {
-                file.internal = delta.internal;
-                for change in delta.changes {
-                    file.contract.push(if change.expected.is_empty() {
-                        format!("Added {}", change.identity)
-                    } else if change.actual.is_empty() {
-                        format!("Removed {}", change.identity)
-                    } else {
-                        format!("{} → {}", change.expected.trim(), change.actual.trim())
-                    });
-                }
-            }
-        }
-        if reporting
-            && accepted != implemented
-            && (!file.internal.is_empty() || !file.contract.is_empty())
-        {
-            self.differences.push(FileDifference {
-                file,
-                accepted,
-                implemented,
-            });
-        }
-        Ok(())
-    }
-}
-
-impl PlanFileStore {
-    /// Compare the workspace now with the revision an unfinished execution implements.
-    pub(crate) fn compare_execution(
-        &self,
-        execution: &PlanExecutionRecord,
-    ) -> Result<SemanticProgress> {
-        let design = self
-            .read_submitted_document(
-                &execution.session_id,
-                &execution.plan_id,
-                execution.revision,
-            )?
-            .design;
-        let mut progress = self
-            .analysis
-            .clone()
-            .run(|| scan_progress(&design, &self.workspace))?;
-        if execution.baseline_checkpoint.is_none() {
-            progress.warning.push(CHECKPOINT_WARNING.into());
-        }
-        Ok(progress)
-    }
 }
 
 /// Scan only accepted paths, without the workspace-wide differences a report needs.
-fn scan_progress(design: &DeclarationDesign, workspace: &Path) -> Result<SemanticProgress> {
+pub(super) fn scan_progress(design: &DeclarationDesign, workspace: &Path) -> Result<SemanticProgress> {
     let comparison = ExecutionComparison::scan(design, workspace, None, |path| {
         super::workspace_source(workspace, path)
     })?;
@@ -313,14 +163,6 @@ pub(crate) fn digest(source: Option<&str>) -> String {
         || "absent".into(),
         |source| super::digest(source.as_bytes()),
     )
-}
-
-/// Keep full configuration contents and declaration-only source text.
-fn comparison_text(path: &str, source: &str) -> Result<String> {
-    if ConfigurationFormat::for_path(path).is_some() {
-        return Ok(super::design_artifact::lf_line_endings(source));
-    }
-    Ok((*super::analysis::overview(path, source)?).clone())
 }
 
 #[cfg(test)]

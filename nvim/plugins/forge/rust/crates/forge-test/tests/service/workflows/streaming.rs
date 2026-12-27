@@ -184,7 +184,7 @@ async fn a_failed_closing_checkpoint_preserves_the_reply_and_allows_new_input() 
         .submit(&session, "earlier", "Catalog the sketches")
         .await?;
     assert!(
-        settled(&store, &session, 1).await?[0]
+        client.idle_exchanges(&store, &session, 1).await?[0]
             .checkpoint_after
             .is_some()
     );
@@ -193,7 +193,7 @@ async fn a_failed_closing_checkpoint_preserves_the_reply_and_allows_new_input() 
     let failure =
         forge_test::storage::WriteFailure::ClosingCheckpoint.install(data.path().join("data"))?;
     client.release(&session, &first).await?;
-    let exchanges = settled(&store, &session, 2).await?;
+    let exchanges = client.idle_exchanges(&store, &session, 2).await?;
     let exchange = &exchanges[1];
     assert_eq!(exchange.state(), ExchangeState::Complete);
     assert!(exchange.checkpoint_before.is_some());
@@ -208,7 +208,7 @@ async fn a_failed_closing_checkpoint_preserves_the_reply_and_allows_new_input() 
     );
     failure.restore()?;
     client.submit(&session, "second", "Second question").await?;
-    let exchanges = settled(&store, &session, 3).await?;
+    let exchanges = client.idle_exchanges(&store, &session, 3).await?;
     assert_eq!(exchanges[2].state(), ExchangeState::Complete);
     for exchange in &exchanges[1..] {
         let response = client

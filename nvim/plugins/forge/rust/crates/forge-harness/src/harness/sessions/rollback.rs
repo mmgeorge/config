@@ -20,7 +20,7 @@ pub(super) async fn apply(
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
     )?;
     let selected = capture_rollback(handle, method, request).await?;
-    let command = Command::Rollback(handle.session.lock().await.capture_rollback(&selected)?);
+    let command = Command::Rollback(crate::session::rollback_job::capture_rollback(&*handle.session.lock().await, &selected)?);
     let result = handle
         .execute_command(CommandRequest { id, command }, sink)
         .await;
@@ -78,15 +78,11 @@ async fn capture_rollback(
                 "rollback command requires preview_id"
             );
             Ok(RollbackCommand::Apply(
-                handle
-                    .session
-                    .lock()
-                    .await
-                    .rollback_token(&input.preview_id)?,
+                crate::session::rollback_job::rollback_token(&*handle.session.lock().await, &input.preview_id)?,
             ))
         }
         RuntimeMethod::SessionExchangeRecovery => {
-            let revision = handle.session.lock().await.restore_revision()?;
+            let revision = crate::session::rollback_job::restore_revision(&*handle.session.lock().await)?;
             if let Some(expected) = RollbackTarget::deserialize(&request.params)?.preview_id {
                 ensure!(expected == revision.preview_id, "restore journal changed");
             }

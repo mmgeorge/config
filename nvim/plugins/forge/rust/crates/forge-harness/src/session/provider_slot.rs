@@ -25,8 +25,6 @@ enum SlotState {
 #[error("execution admission is permanently closed")]
 pub(crate) struct ProviderSlotClosedError;
 
-crate::error::external_sources!(ProviderSlotClosedError);
-
 /// Allow one turn at a time for the lifetime of the session.
 pub(crate) struct ProviderSlot {
     permits: Arc<Semaphore>,

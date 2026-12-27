@@ -378,7 +378,7 @@ impl Children {
                 .links
                 .get(thread)
                 .is_none_or(|link| link.sender != started.parent_thread_id)
-            || !child.normalization.lock().await.needs_child_reply(address)
+            || !crate::events::normalization::needs_child_reply(&*child.normalization.lock().await, address)
         {
             return Ok(false);
         }
@@ -417,11 +417,9 @@ impl Children {
         let missing = match history {
             Ok(Ok(history)) => match history.reply(started, &child.turn) {
                 Some((id, text)) => {
-                    let events = child
-                        .normalization
-                        .lock()
-                        .await
-                        .recover_child_reply(address, id, &text);
+                    let events = crate::events::normalization::recover_child_reply(
+                        &mut *child.normalization.lock().await, address, id, &text,
+                    );
                     if !events.is_empty() {
                         for event in events {
                             child.agent.writer().send_wait(event).await?;

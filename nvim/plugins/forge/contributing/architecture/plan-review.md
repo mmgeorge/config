@@ -22,6 +22,8 @@ Neovim resolves a delayed jump against the open review view even if its cursor o
 
 Walkthroughs connect design notes to declarations. The review resolves proposed symbols from the saved design, including files that do not yet exist. A request for a definition in real project source can use an existing [language server](lsp.md). The editor verifies the captured source digest before and after the lookup so a later edit cannot redirect the reviewer.
 
+For a reference list, `forge-plan-review` resolves the selected symbol in the review index and renders only the files with matching occurrences on the selected side. It maps saved token positions to the unfolded declaration layout and highlights each requested row once. Selecting an occurrence reveals the destination even when the interactive view has folded it. [Reference rows](../../rust/crates/forge-plan-review/src/reference_context.rs)
+
 ## Review edits
 
 A reviewer can rename a declaration, remove a planned test or change check selection. The host checks the captured review version before applying the edit. A rename follows references the review can identify and rejects a name already in scope. Changing the planned tests also updates the check preview.

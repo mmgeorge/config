@@ -46,39 +46,35 @@ struct RepositoryNode {
     url: String,
 }
 
-impl GithubClient {
-    /// Captures the repository, branch, and head commit that a new pull request starts from.
-    pub async fn creation_context(&self, directory: PathBuf) -> Result<CreationContext> {
-        let checkout = std::path::absolute(directory)?;
-        let git_directory = checkout.clone();
-        let (remote, branch, head_commit) =
-            tokio::task::spawn_blocking(move || read_checkout(&git_directory)).await??;
-        let payload = super::GraphQuery {
-            query: REPOSITORY_QUERY,
-            variables: RepositoryVariables {
-                owner: &remote.owner,
-                name: &remote.name,
-            },
-        };
-        let response = self
-            .send(
-                ApiRequest::graphql(&remote.hostname, &payload),
-                |response| response.into_json::<super::GraphResponse<CreationData>>(),
-            )
-            .await??;
-        let (repository, repository_node_id) = response
-            .data
-            .and_then(|data| data.repository)
-            .context("creation repository is missing")
-            .and_then(RepositoryNode::into_identity)
-            .with_context(|| format!("resolve GitHub repository for {}", checkout.display()))?;
-        Ok(CreationContext {
-            repository,
-            repository_node_id,
-            branch,
-            head_commit,
-        })
-    }
+pub(super) async fn resolve_checkout(client: &GithubClient, checkout: PathBuf) -> Result<CreationContext> {
+    let git_directory = checkout.clone();
+    let (remote, branch, head_commit) =
+        tokio::task::spawn_blocking(move || read_checkout(&git_directory)).await??;
+    let payload = super::GraphQuery {
+        query: REPOSITORY_QUERY,
+        variables: RepositoryVariables {
+            owner: &remote.owner,
+            name: &remote.name,
+        },
+    };
+    let response = client
+        .send(
+            ApiRequest::graphql(&remote.hostname, &payload),
+            |response| response.into_json::<super::GraphResponse<CreationData>>(),
+        )
+        .await??;
+    let (repository, repository_node_id) = response
+        .data
+        .and_then(|data| data.repository)
+        .context("creation repository is missing")
+        .and_then(RepositoryNode::into_identity)
+        .with_context(|| format!("resolve GitHub repository for {}", checkout.display()))?;
+    Ok(CreationContext {
+        repository,
+        repository_node_id,
+        branch,
+        head_commit,
+    })
 }
 
 fn read_checkout(directory: &Path) -> Result<(RemoteRepository, String, String)> {

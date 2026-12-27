@@ -212,9 +212,31 @@ macro_rules! external_sources {
         })+
     };
 }
-pub(crate) use external_sources;
 
 external_sources!(
+    crate::plan_answer::PlanQuestionAnswerError,
+    crate::settings::ModelSelectionError,
+    crate::session::agents::agent::AgentIdentityError,
+    crate::session::command::CommandDecodeError,
+    crate::session::command::CommandError,
+    crate::session::command::ExecuteCommandError,
+    crate::session::command::SettingsPatchError,
+    crate::session::editor::EditorError,
+    crate::session::input::InputSubmissionError,
+    crate::session::input::ScheduleError,
+    crate::session::PlanVerificationError,
+    crate::session::provider::approval::PolicyDeniedError,
+    crate::session::provider::threads::RegistryError,
+    crate::session::provider::threads::RetainedWorkError,
+    crate::session::provider::threads::RetainedWorkErrors,
+    crate::session::provider_slot::ProviderSlotClosedError,
+    crate::session::QuestionEventError,
+    crate::session::QuestionInputError,
+    crate::session::questions::QuestionReplayError,
+    crate::session::questions::QuestionWaitError,
+    crate::session::rollback::RollbackError,
+    crate::session::tools::TaskReplacedError,
+    crate::session::tools::ToolError,
     forge_history::database::DatabaseError,
     forge_history::writer::HistoryWriteError,
     forge_history::exchange::rollback::UnsettledChildError,
@@ -358,6 +380,12 @@ impl From<forge_transcript::TranscriptError> for HarnessError {
 
 /// Use the boundary error unless the operation has a narrower failure contract.
 pub type Result<T, E = HarnessError> = std::result::Result<T, E>;
+
+impl From<crate::session::ToolRejectedError> for HarnessError {
+    fn from(error: crate::session::ToolRejectedError) -> Self {
+        Self::Rejected(error.to_string())
+    }
+}
 
 impl From<String> for HarnessError {
     fn from(message: String) -> Self {

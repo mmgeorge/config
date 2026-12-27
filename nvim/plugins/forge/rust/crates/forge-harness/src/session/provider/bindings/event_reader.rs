@@ -271,116 +271,32 @@ pub(super) async fn relay_events(
     }
 }
 
-impl Provider {
-    /// Take the thread's only consumer before opening the provider or sending input.
-    pub(crate) async fn session_events(
-        &self,
-        identity: ThreadIdentity,
-    ) -> Result<ThreadEvents, ProviderError> {
-        let _admission = self.provider_shared().await;
-        let _thread_lock = self.lock_thread_shared(&identity).await;
-        if self.closed.load(std::sync::atomic::Ordering::Acquire) {
-            return Err(failure(
-                ProviderOperation::ThreadClose,
-                ProviderErrorKind::Rejected,
-            ));
-        }
-        let thread = self.thread(identity).await;
-        let result = thread.receiver.lock().await.take();
-        result.ok_or_else(|| {
-            ProviderError::from(ProviderOperationError::new(
-                ProviderOperation::ThreadClose,
-                ProviderErrorKind::Rejected,
-            ))
+/// Find the thread that still receives events from this binding's registry.
+pub(super) async fn thread_for_binding(
+    provider: &Provider,
+    binding: &BindingId,
+) -> Result<Arc<ProviderThread>, ProviderError> {
+    let original = provider.binding_collection.registry(binding)?;
+    let threads = provider.threads.lock().await;
+    threads
+        .values()
+        .find(|thread| {
+            thread
+                .open_binding
+                .get()
+                .is_some_and(|bound| &bound.binding.id == binding)
+                && thread
+                    .event_progress
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .ownership()
+                    .is_some_and(|ownership| Arc::ptr_eq(ownership, &original))
         })
-    }
-
-    /// Apply a consumed event's binding metadata and release watermark waiters.
-    pub(crate) async fn event_consumed(
-        &self,
-        source: &NativeEventSource,
-    ) -> Result<(), ProviderError> {
-        let thread = self.thread_for_binding(&source.binding_id).await?;
-        let mut state = thread
-            .event_progress
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !state.consume(source.sequence)? {
-            return Ok(());
-        }
-        drop(state);
-        thread.event_progress.changed.notify_waiters();
-        Ok(())
-    }
-
-    /// Discard a refused event's metadata and unblock waiters for that stream position.
-    pub(crate) async fn event_rejected(
-        &self,
-        source: &NativeEventSource,
-    ) -> Result<(), ProviderError> {
-        let thread = self.thread_for_binding(&source.binding_id).await?;
-        let mut state = thread
-            .event_progress
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !state.reject(source.sequence)? {
-            return Ok(());
-        }
-        drop(state);
-        thread.event_progress.changed.notify_waiters();
-        Ok(())
-    }
-
-    /// Wait for authoritative event consumption through the operation's last event sequence.
-    pub(crate) async fn wait_watermark(
-        &self,
-        identity: &ThreadIdentity,
-        watermark: forge_provider_api::EventSequence,
-    ) -> Result<(), ProviderError> {
-        let thread = self
-            .threads
-            .lock()
-            .await
-            .get(identity)
-            .cloned()
-            .ok_or_else(|| {
-                failure(
-                    ProviderOperation::ThreadClose,
-                    ProviderErrorKind::SessionMissing,
-                )
-            })?;
-        thread.event_progress.wait_for_watermark(watermark).await
-    }
-
-    /// Find the thread that still receives events from this binding's registry.
-    async fn thread_for_binding(
-        &self,
-        binding: &BindingId,
-    ) -> Result<Arc<ProviderThread>, ProviderError> {
-        let original = self.binding_collection.registry(binding)?;
-        let threads = self.threads.lock().await;
-        threads
-            .values()
-            .find(|thread| {
-                thread
-                    .open_binding
-                    .get()
-                    .is_some_and(|bound| &bound.binding.id == binding)
-                    && thread
-                        .event_progress
-                        .state
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .ownership()
-                        .is_some_and(|ownership| Arc::ptr_eq(ownership, &original))
-            })
-            .cloned()
-            .ok_or_else(|| {
-                ProviderError::Execution(
-                    forge_provider_api::lifecycle::ExecutionError::ownership_conflict(),
-                )
-            })
-    }
+        .cloned()
+        .ok_or_else(|| {
+            ProviderError::Execution(
+                forge_provider_api::lifecycle::ExecutionError::ownership_conflict(),
+            )
+        })
 }

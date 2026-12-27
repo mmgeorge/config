@@ -367,7 +367,8 @@ impl EntryDocument {
             validate_entry(&entry)?;
             prepared.push(TranscriptChange::Replace { index, entry });
         }
-        self.apply_changes(prepared, drop)
+        self.apply_changes(prepared)?;
+        Ok(())
     }
 
     /// Publish captured diff subtrees and their enclosing endpoints as one canonical edit.
@@ -512,7 +513,7 @@ impl EntryDocument {
         }
 
         // Commit all source ranges before updating the entry and node indexes.
-        self.document.edit_many(document_edits)?;
+        self.document.apply_source_edits(document_edits)?;
         for change in &changes {
             for id in &change.removed {
                 self.entry_by_block.remove(id);
@@ -566,7 +567,10 @@ impl EntryDocument {
             .zip(entries)
             .map(|(block, entry_id)| (block.id.clone(), entry_id.to_owned()))
             .collect();
-        self.document.edit(offset..offset, blocks)?;
+        self.document.apply_source_edits(vec![SequenceEdit {
+            range: offset..offset,
+            block: blocks,
+        }])?;
         for entry in &position {
             let changes = self.changes_mut();
             changes.entry_order.mark(&entry.id);
@@ -601,7 +605,10 @@ impl EntryDocument {
         } else {
             let (position, block) = prepare_entries(entry)?;
             let entry_by_block = index_block_entries(&position, &block);
-            self.document.edit(0..self.document.block_count(), block)?;
+            self.document.apply_source_edits(vec![SequenceEdit {
+                range: 0..self.document.block_count(),
+                block,
+            }])?;
             let changes = self.changes_mut();
             changes.entry_order = EntryOrderChange::Scope;
             changes.dirty = position.iter().map(|entry| entry.id.clone()).collect();
@@ -637,7 +644,7 @@ impl EntryDocument {
                 && next <= forge_buffer::MAX_COUNTER,
             "transcript event revision gap"
         );
-        self.apply_changes(changes, drop)?;
+        self.apply_changes(changes)?;
         self.source.as_mut().expect("validated source").revision = next;
         Ok(())
     }
@@ -648,13 +655,7 @@ impl EntryDocument {
             self.synchronized,
             "transcript requires a new canonical snapshot"
         );
-        if let Some(previous) = self.document.block(&block.id) {
-            block
-                .metadata
-                .transcript_exchange
-                .clone_from(&previous.metadata.transcript_exchange);
-            block.metadata.exchange_opened_at_ms = previous.metadata.exchange_opened_at_ms;
-        }
+        self.preserve_exchange_metadata(&mut block);
         let id = block.id.clone();
         let patch = self.document.replace_block(block)?;
         self.mark_block_dirty(&id);
@@ -666,7 +667,8 @@ impl EntryDocument {
         &mut self,
         changes: impl IntoIterator<Item = TranscriptChange>,
     ) -> Result<()> {
-        self.apply_changes(changes, drop)
+        self.apply_changes(changes)?;
+        Ok(())
     }
 
     /// Edit visible entries and collect the patches sent to the editor.
@@ -674,23 +676,21 @@ impl EntryDocument {
         &mut self,
         changes: impl IntoIterator<Item = TranscriptChange>,
     ) -> Result<Vec<BufferPatch>> {
-        let mut patches = Vec::new();
-        self.apply_changes(changes, |patch| patches.push(patch))?;
-        Ok(patches)
+        self.apply_changes(changes)
     }
 
     fn apply_changes(
         &mut self,
         changes: impl IntoIterator<Item = TranscriptChange>,
-        mut keep_patch: impl FnMut(BufferPatch),
-    ) -> Result<()> {
+    ) -> Result<Vec<BufferPatch>> {
         ensure!(
             self.synchronized,
             "transcript requires a new canonical snapshot"
         );
+        let mut patches = Vec::new();
         for change in changes {
             match self.apply_change(change) {
-                Ok(Some(patch)) => keep_patch(patch),
+                Ok(Some(patch)) => patches.push(patch),
                 Ok(None) => {}
                 Err(failure) => {
                     self.synchronized = false;
@@ -698,7 +698,7 @@ impl EntryDocument {
                 }
             }
         }
-        Ok(())
+        Ok(patches)
     }
 
     fn apply_change(&mut self, change: TranscriptChange) -> Result<Option<BufferPatch>> {
@@ -772,7 +772,8 @@ impl EntryDocument {
                 let range = start..start + removed;
                 let retired = self.block_ids(range.clone())?;
                 let inserted = block_ids(&block);
-                let patch = self.document.splice(range, block)?;
+                let edits = self.document.splice_edits(range, block)?;
+                let patch = self.commit_edits(edits)?;
                 self.entry[index].blocks = self.entry[index].blocks - removed + inserted.len();
                 self.remove_blocks(&retired);
                 self.index_blocks(&entry_id, &inserted);
@@ -787,7 +788,14 @@ impl EntryDocument {
                 }
                 Ok(patch)
             }
-            TranscriptChange::Block { block } => self.replace_block(*block),
+            TranscriptChange::Block { mut block } => {
+                self.preserve_exchange_metadata(&mut block);
+                let id = block.id.clone();
+                let edits = self.document.replacement_edits(*block)?;
+                let patch = self.commit_edits(edits)?;
+                self.mark_block_dirty(&id);
+                Ok(patch)
+            }
             TranscriptChange::Insert { index, entry } => {
                 validate_entry(&entry)?;
                 ensure!(
@@ -805,7 +813,10 @@ impl EntryDocument {
                     blocks: entry.block.len(),
                 };
                 let ids = block_ids(&entry.block);
-                let patch = self.document.edit(start..start, entry.block)?;
+                let patch = self.commit_edits(vec![SequenceEdit {
+                    range: start..start,
+                    block: entry.block,
+                }])?;
                 self.index_blocks(&position.id, &ids);
                 if let Some(source) = &mut self.source {
                     source.changes.entry_order.mark(&position.id);
@@ -830,13 +841,18 @@ impl EntryDocument {
                     first: entry.block[0].id.clone(),
                     blocks: entry.block.len(),
                 };
-                let patch = self.document.splice(range, entry.block)?;
-                if let Some(patch) = &patch {
-                    self.remove_blocks(&patch.removed_block);
-                    for edit in &patch.block_edit {
-                        self.index_blocks(&position.id, &edit.inserted);
+                let edits = self.document.splice_edits(range.clone(), entry.block)?;
+                let mut retired = Vec::new();
+                let mut inserted = Vec::new();
+                for edit in &edits {
+                    if edit.range.start >= range.start && edit.range.end <= range.end {
+                        retired.extend(self.block_ids(edit.range.clone())?);
+                        inserted.extend(edit.block.iter().map(|block| block.id.clone()));
                     }
                 }
+                let patch = self.commit_edits(edits)?;
+                self.remove_blocks(&retired);
+                self.index_blocks(&position.id, &inserted);
                 if let Some(source) = &mut self.source {
                     source.changes.dirty.insert(position.id.clone());
                 }
@@ -850,7 +866,10 @@ impl EntryDocument {
                 );
                 let range = self.entry_range(index)?;
                 let retired = self.block_ids(range.clone())?;
-                let patch = self.document.edit(range, Vec::new())?;
+                let patch = self.commit_edits(vec![SequenceEdit {
+                    range,
+                    block: Vec::new(),
+                }])?;
                 self.remove_blocks(&retired);
                 if let Some(source) = &mut self.source {
                     source.changes.entry_order.mark(&id);
@@ -862,6 +881,24 @@ impl EntryDocument {
                 Ok(patch)
             }
         }
+    }
+
+    fn preserve_exchange_metadata(&self, block: &mut BufferBlock) {
+        if let Some(previous) = self.document.block(&block.id) {
+            block
+                .metadata
+                .transcript_exchange
+                .clone_from(&previous.metadata.transcript_exchange);
+            block.metadata.exchange_opened_at_ms = previous.metadata.exchange_opened_at_ms;
+        }
+    }
+
+    fn commit_edits(&mut self, edits: Vec<SequenceEdit>) -> Result<Option<BufferPatch>> {
+        if self.source.is_some() {
+            self.document.apply_source_edits(edits)?;
+            return Ok(None);
+        }
+        Ok(self.document.edit_many(edits)?)
     }
 
     fn reindex_suffix(&mut self, start: usize) {
@@ -960,7 +997,7 @@ impl EntryDocument {
             range: anchor_index + 1..anchor_index + 1,
             block,
         });
-        let patch = self.document.edit_many(edits)?;
+        let patch = self.commit_edits(edits)?;
         self.entry[entry_index].blocks += count;
         Ok(patch)
     }
@@ -1056,7 +1093,7 @@ impl EntryDocument {
             range: position..position + 1,
             block,
         });
-        let patch = self.document.edit_many(edits)?;
+        let patch = self.commit_edits(edits)?;
         self.entry[entry_id].blocks += count - 1;
         Ok(patch)
     }

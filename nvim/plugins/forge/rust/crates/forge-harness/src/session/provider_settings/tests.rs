@@ -57,13 +57,13 @@ async fn configuration_keeps_startup_delegation_until_relaunch() -> Result<()> {
             ..Default::default()
         },
     )?;
-    let draft = live.draft_settings(SettingsFields {
+    let draft = super::draft_settings(&live, SettingsFields {
         settings_revision: Some(revision),
         ..Default::default()
     })?;
-    let validated = live.validate_settings(draft, &[])?;
+    let validated = super::validate_settings(&live, draft, &[])?;
     assert!(!validated.resources_changed());
-    live.save_settings(validated)?;
+    super::save_settings(&mut live, validated)?;
     let status = live.snapshot()?.permission_state.subagent_tools;
     assert!(status.running && !status.saved);
     assert!(status.pending_restart.is_some() && status.disabled_reason.is_some());
@@ -145,19 +145,18 @@ async fn settings_change_preserves_ordered_history() -> Result<()> {
     let thread = runtime.open_thread(owner.session_id()).await?;
     live.provider_runtime
         .provider
-        .thread_open(live.provider_request(ProviderInput::from_user_text(""), PromptMode::Chat)?)
+        .thread_open(crate::session::provider_request::provider_request(&live, ProviderInput::from_user_text(""), PromptMode::Chat)?)
         .await?;
     let models = effort_catalog();
-    let draft = live.draft_settings(
+    let draft = super::draft_settings(&live,
         crate::protocol::configuration::ConfigureSession::default()
             .effort("high")?
             .into_patch()?
             .1
             .fields(),
     )?;
-    let mut validated = live.validate_settings(draft, &models)?;
-    let result = live
-        .provider_settings_update(&validated)?
+    let mut validated = super::validate_settings(&live, draft, &models)?;
+    let result = super::provider_settings_update(&live, &validated)?
         .context("effort change has no native reconciliation")?
         .run()
         .await?;
@@ -165,27 +164,26 @@ async fn settings_change_preserves_ordered_history() -> Result<()> {
         live.info.provider_session_id.is_none(),
         "fixture consumed the provider events before settings validation"
     );
-    live.record_provider_settings(&mut validated, result)?;
-    live.save_settings(validated)?;
+    super::record_provider_settings(&live, &mut validated, result)?;
+    super::save_settings(&mut live, validated)?;
     assert_eq!(
         live.info.provider_session_id.as_deref(),
         Some("configured-history-0")
     );
-    let draft = live.draft_settings(
+    let draft = super::draft_settings(&live,
         crate::protocol::configuration::ConfigureSession::default()
             .effort("low")?
             .into_patch()?
             .1
             .fields(),
     )?;
-    let mut validated = live.validate_settings(draft, &models)?;
-    let result = live
-        .provider_settings_update(&validated)?
+    let mut validated = super::validate_settings(&live, draft, &models)?;
+    let result = super::provider_settings_update(&live, &validated)?
         .context("second effort change has no reconciliation")?
         .run()
         .await?;
-    live.record_provider_settings(&mut validated, result)?;
-    live.save_settings(validated)?;
+    super::record_provider_settings(&live, &mut validated, result)?;
+    super::save_settings(&mut live, validated)?;
     assert_eq!(
         live.info.provider_session_id.as_deref(),
         Some("configured-history-1")
@@ -231,7 +229,7 @@ async fn settings_change_preserves_ordered_history() -> Result<()> {
         .find(|event| is_identity(event, &second_identity))
         .context("current identity frame missing")?
         .clone();
-    live.apply_session_event(prior_identity)?;
+    crate::session::provider_events::apply_session_event(&mut live, prior_identity)?;
     assert_eq!(
         live.info.provider_session_id.as_deref(),
         Some("configured-history-1")
@@ -244,14 +242,13 @@ async fn settings_change_preserves_ordered_history() -> Result<()> {
             .as_deref(),
         Some("configured-history-1")
     );
-    live.drain_session_events()?;
+    crate::session::provider_events::drain_session_events(&mut live)?;
     assert_eq!(
         live.info.provider_session_id.as_deref(),
         Some("configured-history-1")
     );
-    live.apply_session_event(current_identity)?;
-    let mut exchange = live
-        .test_open_exchange("Preserve configured identity", 100)
+    crate::session::provider_events::apply_session_event(&mut live, current_identity)?;
+    let mut exchange = crate::session::exchange::open_exchange::test_open_exchange(&mut live, "Preserve configured identity", 100)
         .await?;
     let settlement = Arc::new(crate::session::provider::threads::SettlementCell::default());
     for identity in [
@@ -267,7 +264,7 @@ async fn settings_change_preserves_ordered_history() -> Result<()> {
             },
             ..Default::default()
         };
-        live.apply_turn_result(&mut exchange, report, PromptMode::Chat, None, &settlement)?;
+        crate::session::exchange::turn_report::apply_turn_result(&mut live, &mut exchange, report, PromptMode::Chat, None, &settlement)?;
         assert_eq!(
             live.info.provider_session_id.as_deref(),
             Some("configured-history-1"),
@@ -307,22 +304,21 @@ async fn defaults_write_failure_leaves_the_session_unchanged() -> Result<()> {
         // The writer cannot replace a directory with its lock file.
         std::fs::create_dir(data.path().join("config.toml.lock"))?;
 
-        let draft = live.draft_settings(SettingsFields {
+        let draft = super::draft_settings(&live, SettingsFields {
             approval_mode: Some(crate::session::ApprovalMode::Allow),
             show_context_growth: Some(true),
             effort: provider_written.then(|| "high".to_owned().try_into().unwrap()),
             ..Default::default()
         })?;
-        let mut validated = live.validate_settings(draft, &effort_catalog())?;
+        let mut validated = super::validate_settings(&live, draft, &effort_catalog())?;
         if provider_written {
-            let result = live
-                .provider_settings_update(&validated)?
+            let result = super::provider_settings_update(&live, &validated)?
                 .context("effort change has no native reconciliation")?
                 .run()
                 .await?;
-            live.record_provider_settings(&mut validated, result)?;
+            super::record_provider_settings(&live, &mut validated, result)?;
         }
-        assert!(live.save_settings(validated).is_err());
+        assert!(super::save_settings(&mut live, validated).is_err());
 
         assert_eq!(live.info.approval_mode, approval);
         let saved = live.store.load_session(&live.info.id)?.unwrap();
@@ -362,15 +358,14 @@ async fn settings_retry_applies_only_the_newest_revision() -> Result<()> {
     let refused = SessionConfigurationPatch::application(save_timeline_defaults(true)?);
     let newest = save_timeline_defaults(false)?;
 
-    let retry = live
-        .retry_patch(&refused)?
+    let retry = super::retry_patch(&live, &refused)?
         .context("the newer revision is not applied yet")?;
     assert_eq!(retry.application_revision(), Some(newest));
-    let draft = live.draft_settings(retry.fields())?;
-    let validated = live.validate_settings(draft, &[])?;
-    live.save_settings(validated)?;
+    let draft = super::draft_settings(&live, retry.fields())?;
+    let validated = super::validate_settings(&live, draft, &[])?;
+    super::save_settings(&mut live, validated)?;
     assert!(!live.view.status_thoughts.load(Ordering::Relaxed));
-    assert!(live.retry_patch(&refused)?.is_none());
+    assert!(super::retry_patch(&live, &refused)?.is_none());
     Ok(())
 }
 

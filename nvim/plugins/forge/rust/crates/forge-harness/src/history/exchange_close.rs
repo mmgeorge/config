@@ -2,51 +2,51 @@ use crate::error::Result;
 use forge_exchange::Exchange;
 use rusqlite::Connection;
 
-use super::{ClosingCheckpoint, HistoryStore};
+use super::ClosingCheckpoint;
+#[cfg(test)]
+use super::HistoryStore;
 use super::{
     SettlementPayload,
     checkpoint::{ClosingCapture, capture_final},
 };
 
-impl HistoryStore {
-    /// Write the closing checkpoint and exchange through the caller's transaction.
-    pub(super) fn write_checkpoint_and_exchange(
-        connection: &Connection,
-        session_caches: &crate::history::session_cache::SessionCacheRegistry,
-        objects: &super::objects::ObjectStore,
-        exchange: &Exchange,
-        checkpoint: Option<&ClosingCheckpoint<'_>>,
-        payload: &SettlementPayload<'_>,
-    ) -> Result<()> {
-        if let Some(closing) = checkpoint
-            && matches!(
-                capture_final(
-                    connection,
-                    objects,
-                    exchange,
-                    closing.checkpoint,
-                    closing.previous_before,
-                    closing.previous_after,
-                )?,
-                ClosingCapture::AlreadyCommitted
-            )
-        {
-            return Ok(());
-        }
-        Self::write_exchange(connection, session_caches, objects, exchange, payload)
-    }
-
-    /// Recognize only the manifest write error returned directly by its transaction owner.
-    pub(crate) fn closing_manifest_unavailable(error: &crate::HarnessError) -> bool {
-        use forge_history::StorageError;
-
-        matches!(
-            error,
-            crate::HarnessError::StorageError(error)
-                if matches!(error.as_ref(), StorageError::Backend(source)
-                    if source.is::<forge_history::checkpoint::ClosingManifestError>())
+/// Write the closing checkpoint and exchange through the caller's transaction.
+pub(super) fn write_checkpoint_and_exchange(
+    connection: &Connection,
+    session_caches: &super::session_cache::SessionCacheRegistry,
+    objects: &super::objects::ObjectStore,
+    exchange: &Exchange,
+    checkpoint: Option<&ClosingCheckpoint<'_>>,
+    payload: &SettlementPayload<'_>,
+) -> Result<()> {
+    if let Some(closing) = checkpoint
+        && matches!(
+            capture_final(
+                connection,
+                objects,
+                exchange,
+                closing.checkpoint,
+                closing.previous_before,
+                closing.previous_after,
+            )?,
+            ClosingCapture::AlreadyCommitted
         )
+    {
+        return Ok(());
     }
+    super::exchange::writes::write_exchange(connection, session_caches, objects, exchange, payload)
+}
+
+/// Recognize only the manifest write error returned directly by its transaction owner.
+pub(crate) fn closing_manifest_unavailable(error: &crate::HarnessError) -> bool {
+    use forge_history::StorageError;
+
+    matches!(
+        error,
+        crate::HarnessError::StorageError(error)
+            if matches!(error.as_ref(), StorageError::Backend(source)
+                if source.is::<forge_history::checkpoint::ClosingManifestError>())
+    )
 }
 
 #[cfg(test)]
@@ -80,7 +80,7 @@ mod tests {
         exchange.checkpoint_before = Some(before.id.clone());
         exchange.check_scope_id = Some("check-owner".into());
         exchange.begin_finalization(ExchangeOutcome::Complete, 20)?;
-        store.begin_exchange_close(&exchange, 20)?;
+        crate::history::exchange::writes::begin_exchange_close(&mut store, &exchange, 20)?;
 
         let after = CheckpointRecord {
             id: String::new(),
@@ -88,15 +88,15 @@ mod tests {
             created_at_ms: 21,
             ..before.clone()
         };
-        let after_id = store.checkpoint_identity(&after)?;
+        let after_id = forge_history::artifact::checkpoint_identity(&after)?;
         exchange.checkpoint_after = Some(after_id.clone());
         store.connection().execute_batch(
             "CREATE TRIGGER reject_summary BEFORE UPDATE ON exchange_summary
              BEGIN SELECT RAISE(ABORT, 'summary refused'); END;",
         )?;
         exchange.finish(ExchangeOutcome::Complete, 22)?;
-        let error = store
-            .close_exchange(
+        let error = crate::history::task::close_exchange(
+                &mut store,
                 &exchange,
                 Some(ClosingCheckpoint {
                     checkpoint: &after,
@@ -108,7 +108,7 @@ mod tests {
             )
             .expect_err("summary failure must abort close");
         assert!(format!("{error:#}").contains("summary refused"));
-        assert!(!HistoryStore::closing_manifest_unavailable(&error));
+        assert!(!closing_manifest_unavailable(&error));
         assert!(store.load_checkpoint(&after_id)?.is_none());
         assert!(!store.has_exchange_summary(&exchange.session_id, &exchange.id)?);
         assert!(store.connection().query_row(
@@ -121,7 +121,8 @@ mod tests {
         store
             .connection()
             .execute_batch("DROP TRIGGER reject_summary;")?;
-        store.close_exchange(
+        crate::history::task::close_exchange(
+            &mut store,
             &exchange,
             Some(ClosingCheckpoint {
                 checkpoint: &after,

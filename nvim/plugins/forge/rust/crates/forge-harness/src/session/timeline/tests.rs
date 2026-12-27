@@ -1057,7 +1057,7 @@ fn hiding_a_prompt_before_live_display_invalidates_the_saved_page() -> Result<()
         .context("initial saved page")?
         .read(&store)?;
 
-    store.stop_and_hide_exchange(&mut exchange, 40, &[])?;
+    crate::history::exchange::stop::stop_and_hide_exchange(&mut store, &mut exchange, 40, &[])?;
     timeline.hide_exchange(&exchange, SessionPhase::Idle, false)?;
 
     let fresh = timeline

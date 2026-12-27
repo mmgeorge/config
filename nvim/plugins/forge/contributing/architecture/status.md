@@ -61,7 +61,9 @@ Neovim reads WezTerm panes alongside the Git listing to group active checkouts. 
 
 The pickers share an open PR lookup for local and remote rows. They also batch closed and merged PR queries by local branch name. When no open PR matches, local rows show the newest historical PR with the exact original head commit. This recognizes squash merges without relying on ancestry. Pickers share pending requests and reuse results for 60 seconds. Changing the tip invalidates the historical match immediately.
 
-The picker compares the highlighted checkout path with the source checkout, independent of which WezTerm workspaces are active. Selecting the source closes any preview and leaves the editor visible without opening another Status document. A late reply for a previous selection releases its document without covering the editor.
+The picker compares the highlighted checkout path with the source checkout, independent of which WezTerm workspaces are active. Selecting the source closes any preview and leaves the editor visible.
+
+For another checkout, the picker sends `worktree_preview` through `repository.status.document`. Status reads the repository and includes pending index changes, then releases admission before returning the snapshot. The preview needs no live document, subscription or watcher. Neovim drops a late reply if the selection or host generation changed and requests the current selection. [Worktree preview](../../lua/forge/views/status/worktree_preview.lua)
 
 The optional PR preview uses the repository and PR number from the matching GitHub result. It replaces the Status preview for that row without changing the checkout that the picker opens.
 

@@ -1,3 +1,4 @@
+use crate::history::session::repository as session_history;
 use super::*;
 use crate::history::HistoryStore;
 use crate::session::{Exchange, ExchangeOutcome};
@@ -313,10 +314,9 @@ async fn inspection_lists_and_searches_multiple_turns_under_one_exchange() -> Re
         assert!(value.is_empty());
     }
 
-    let owner = store
-        .acquire_session_settings(&fixture.scope.session.id, "inspection-fixture")?
+    let owner = session_history::acquire_session_settings(&mut store, &fixture.scope.session.id, "inspection-fixture")?
         .session;
-    store.record_rollback(&owner, std::slice::from_ref(&source.id))?;
+    crate::history::rollback::record(&mut store, &owner, std::slice::from_ref(&source.id))?;
     assert_eq!(list()?.len(), 1);
     let direct = fixture.invoke::<Vec<ExchangeDetail>>(
         "harness_session_exchange",

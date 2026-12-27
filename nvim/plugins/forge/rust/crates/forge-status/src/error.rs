@@ -142,6 +142,11 @@ impl StatusError {
         }
         failure
     }
+
+    /// Identify a missing source that still permits whole-file operations.
+    pub(crate) fn source_unavailable(&self) -> bool {
+        matches!(self.kind(), Self::Git(error) if matches!(error.kind(), forge_git::GitError::SourceUnavailableError(_)))
+    }
 }
 
 impl From<forge_git::GitError> for StatusError {
@@ -245,12 +250,5 @@ pub(crate) use rejected;
 impl From<forge_git::content::SourceUnavailableError> for StatusError {
     fn from(source: forge_git::content::SourceUnavailableError) -> Self {
         Self::from(forge_git::GitError::from(source))
-    }
-}
-
-impl StatusError {
-    /// Identify a missing source that still permits whole-file operations.
-    pub(crate) fn source_unavailable(&self) -> bool {
-        matches!(self.kind(), Self::Git(error) if matches!(error.kind(), forge_git::GitError::SourceUnavailableError(_)))
     }
 }

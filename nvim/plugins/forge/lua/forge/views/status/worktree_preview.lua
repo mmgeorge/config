@@ -108,8 +108,7 @@ function M.new(origin, alive)
     end)
   end
 
-  -- Coalesce navigation while the host reads Git. The snapshot is self-contained,
-  -- so release its document and worktree watcher even if selection has moved on.
+  -- Coalesce navigation while the host reads Git.
   local function read_selected()
     if reading or not selected or replica or not alive() then return end
     local entry = selected
@@ -117,16 +116,11 @@ function M.new(origin, alive)
     local document = "worktree-preview:" .. vim.uv.hrtime()
     reading = true
     rpc.repository_status_document({
-      operation = "open", document = document, workspace = entry.checkout.path,
+      operation = "worktree_preview", document = document, workspace = entry.checkout.path,
     }, function(snapshot, failure)
       reading = false
-      if client.host_is_accepting() and generation == client.host_get_generation() then
-        rpc.repository_status_document({ operation = "close", document = document }, function(_, close_error)
-          if close_error then notice(close_error) end
-        end)
-      end
-      if not alive() then return end
-      if selected ~= entry then
+      if not selected or not alive() then return end
+      if selected ~= entry or generation ~= client.host_get_generation() then
         vim.schedule(read_selected)
       elseif failure or not snapshot then
         show_message("Worktree status unavailable")

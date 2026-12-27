@@ -10,44 +10,42 @@ use forge_provider_api::{
 use forge_provider_runtime::error::failure;
 use forge_provider_runtime::operations::without_cleanup;
 
-impl AntigravityProvider {
-    /// Read usage from the profile and metadata of the exact live binding.
-    async fn read_antigravity_usage(
-        &self,
-        context: &OperationContext,
-        binding: &BindingId,
-    ) -> Result<Option<ProviderUsage>, ProviderError> {
-        let operation = ProviderOperation::UsageRead;
-        let thread = self.bindings.get(binding, operation)?;
-        context.check_admission(operation)?;
+/// Read usage from the profile and metadata of the exact live binding.
+async fn read_antigravity_usage(
+    adapter: &AntigravityProvider,
+    context: &OperationContext,
+    binding: &BindingId,
+) -> Result<Option<ProviderUsage>, ProviderError> {
+    let operation = ProviderOperation::UsageRead;
+    let thread = adapter.bindings.get(binding, operation)?;
+    context.check_admission(operation)?;
+    thread.gate().ensure_admission(operation)?;
+    let plan = thread.native.usage_plan();
+    if let Some(launch) = thread.native.cli_launch()
+        && let Some(output) = launch
+            .query(
+                operation,
+                context,
+                thread.gate().admission_closed(),
+                &thread.cleanup,
+            )
+            .await?
+    {
+        let catalog = thread.native.callbacks().catalog().await;
+        let models = crate::models::decode_model_catalog(&catalog, false);
+        let mut selected = models.iter().filter(|model| model.is_default);
+        let model = match (selected.next(), selected.next()) {
+            (Some(model), None) => model.label.as_deref(),
+            _ => None,
+        };
         thread.gate().ensure_admission(operation)?;
-        let plan = thread.native.usage_plan();
-        if let Some(launch) = thread.native.cli_launch()
-            && let Some(output) = launch
-                .query(
-                    operation,
-                    context,
-                    thread.gate().admission_closed(),
-                    &thread.cleanup,
-                )
-                .await?
-        {
-            let catalog = thread.native.callbacks().catalog().await;
-            let models = crate::models::decode_model_catalog(&catalog, false);
-            let mut selected = models.iter().filter(|model| model.is_default);
-            let model = match (selected.next(), selected.next()) {
-                (Some(model), None) => model.label.as_deref(),
-                _ => None,
-            };
-            thread.gate().ensure_admission(operation)?;
-            return decode_antigravity_usage(&output, plan, model).map(Some);
-        }
-        thread.gate().ensure_admission(operation)?;
-        Ok(plan.map(|name| ProviderUsage {
-            plan: Some(name.to_owned()),
-            ..ProviderUsage::default()
-        }))
+        return decode_antigravity_usage(&output, plan, model).map(Some);
     }
+    thread.gate().ensure_admission(operation)?;
+    Ok(plan.map(|name| ProviderUsage {
+        plan: Some(name.to_owned()),
+        ..ProviderUsage::default()
+    }))
 }
 
 #[derive(serde::Deserialize)]
@@ -289,8 +287,7 @@ pub(super) async fn usage_read(
             context,
             operation,
             async move {
-                provider
-                    .read_antigravity_usage(&work_context, &binding)
+                read_antigravity_usage(&provider, &work_context, &binding)
                     .await
             },
             without_cleanup(

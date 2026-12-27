@@ -873,6 +873,7 @@ end
 T["fold_restores_one_prefix_per_source_line"] = function()
   local replica = require("forge.buffer")
   local gutter = require("forge.gutter")
+  local nodes = require("forge.nodes")
   local owner = replica.open("folded-prefix")
   MiniTest.finally(function() pcall(replica.close, owner) end)
   local updated = prefix_metadata({ "tail", "more" }, 6)
@@ -886,9 +887,9 @@ T["fold_restores_one_prefix_per_source_line"] = function()
     { id = "source", text = { "tail", "more" }, metadata = updated },
   } })
   assert(applied.kind == "Applied", vim.inspect(applied))
-  assert(replica.set_expansion(owner, "body", false))
+  assert(nodes.set_open(owner, 0, "body", false))
   assert(owner.row_count == 1)
-  assert(replica.set_expansion(owner, "body", true))
+  assert(nodes.set_open(owner, 0, "body", true))
   assert(owner.row_count == 3 and gutter.bounds(owner, 2).width == 10 and inline_marks(owner)[1] == 1,
     "fold rematerialization lost the shared prefix")
 end

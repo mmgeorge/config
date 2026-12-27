@@ -77,117 +77,115 @@ fn clear_published_submission(
     Ok(())
 }
 
-impl Session {
-    /// Reserve a file callback before touching the exchange.
-    pub(in crate::session) fn reserve_host_file_change(
-        interaction: &Exchange,
-        change: &crate::session::tools::lsp::HostFileChange,
-        id: TurnMutationId,
-        cell: &Arc<SettlementCell>,
-    ) -> Result<Option<TurnMutationGuard>> {
-        let mut guard = match cell.reserve_mutation(id)? {
-            MutationAdmission::Apply(guard) => Some(guard),
-            MutationAdmission::Applied => None,
-        };
-        if change.scope.thread().agent_id().as_str() != interaction.agent_id
-            || change.scope.thread().session_id().as_str() != interaction.session_id
-        {
-            // The write may have committed before the change report reached the wrong interaction.
-            if let Some(guard) = &mut guard {
-                guard.begin_mutation();
-            }
-            crate::error::bail!("file effect does not belong to the active exchange");
+/// Reserve a file callback before touching the exchange.
+pub(in crate::session) fn reserve_host_file_change(
+    interaction: &Exchange,
+    change: &crate::session::tools::lsp::HostFileChange,
+    id: TurnMutationId,
+    cell: &Arc<SettlementCell>,
+) -> Result<Option<TurnMutationGuard>> {
+    let mut guard = match cell.reserve_mutation(id)? {
+        MutationAdmission::Apply(guard) => Some(guard),
+        MutationAdmission::Applied => None,
+    };
+    if change.scope.thread().agent_id().as_str() != interaction.agent_id
+        || change.scope.thread().session_id().as_str() != interaction.session_id
+    {
+        // The write may have committed before the change report reached the wrong interaction.
+        if let Some(guard) = &mut guard {
+            guard.begin_mutation();
         }
-        Ok(guard)
+        crate::error::bail!("file effect does not belong to the active exchange");
+    }
+    Ok(guard)
+}
+
+/// Release the repository reservation only after the callback has a receipt.
+pub(in crate::session) fn commit_host_file_change(
+    session: &mut Session,
+    change: &crate::session::tools::lsp::HostFileChange,
+    guard: Option<TurnMutationGuard>,
+    changed: bool,
+) -> Result<()> {
+    if let Some(mut guard) = guard {
+        if changed {
+            guard.begin_mutation();
+        }
+        guard.record_file_change()?;
+    }
+    crate::session::edits::record_lsp_edit(session, change);
+    change.recorded()?;
+    Ok(())
+}
+
+/// Apply turn metadata and file effects, then retain the IDs of expected host actions.
+pub(in crate::session) fn apply_turn_result(
+    session: &mut Session,
+    interaction: &mut Exchange,
+    mut output: crate::session::provider::TurnReport,
+    mut mode: PromptMode,
+    task: Option<&crate::task::TaskPermit>,
+    settlement: &Arc<SettlementCell>,
+) -> Result<Box<PendingTurnActions>> {
+    let mut batches = settlement.batches()?;
+    discard_rejected_callbacks(&mut output, &mut batches);
+    if matches!(mode, PromptMode::Plan | PromptMode::PlanDiscussion)
+        && let Some(permit) = task
+        && permit.validate(session.tasks.current()?.as_ref()).is_err()
+    {
+        output.plan_submit = None;
+        output.lsp_edit_error = None;
+        mode = PromptMode::Chat;
+    }
+    if let Some(context_usage) = output
+        .context_usage
+        .as_ref()
+        .and_then(crate::session::ContextUsage::from_report)
+    {
+        session.record_context_usage(Some(context_usage))?;
+    }
+    if let Some(identity) = &output.provider_session_id {
+        crate::session::provider_settings::retain_session_identity(session,
+            &crate::session::provider::ThreadIdentity::root(&session.info.id),
+            identity,
+        )?;
+    }
+    session.info.provider_checkpoint_id = output.provider_checkpoint_id.clone();
+    if let Some(checkpoint) = &output.provider_checkpoint_id {
+        interaction.provider_checkpoint_id = Some(checkpoint.clone());
+    }
+    if !output.runtime.provider.is_empty() {
+        session.info.provider_label = output.runtime.provider.clone();
     }
 
-    /// Release the repository reservation only after the callback has a receipt.
-    pub(in crate::session) fn commit_host_file_change(
-        &mut self,
-        change: &crate::session::tools::lsp::HostFileChange,
-        guard: Option<TurnMutationGuard>,
-        changed: bool,
-    ) -> Result<()> {
-        if let Some(mut guard) = guard {
-            if changed {
-                guard.begin_mutation();
-            }
-            guard.record_file_change()?;
-        }
-        self.record_lsp_edit(change);
-        change.recorded()?;
-        Ok(())
-    }
-
-    /// Apply turn metadata and file effects, then retain the IDs of expected host actions.
-    pub(crate) fn apply_turn_result(
-        &mut self,
-        interaction: &mut Exchange,
-        mut output: crate::session::provider::TurnReport,
-        mut mode: PromptMode,
-        task: Option<&crate::task::TaskPermit>,
-        settlement: &Arc<SettlementCell>,
-    ) -> Result<Box<PendingTurnActions>> {
-        let mut batches = settlement.batches()?;
-        discard_rejected_callbacks(&mut output, &mut batches);
-        if matches!(mode, PromptMode::Plan | PromptMode::PlanDiscussion)
-            && let Some(permit) = task
-            && permit.validate(self.tasks.current()?.as_ref()).is_err()
-        {
-            output.plan_submit = None;
-            output.lsp_edit_error = None;
-            mode = PromptMode::Chat;
-        }
-        if let Some(context_usage) = output
-            .context_usage
-            .as_ref()
-            .and_then(crate::session::ContextUsage::from_report)
-        {
-            self.record_context_usage(Some(context_usage))?;
-        }
-        if let Some(identity) = &output.provider_session_id {
-            self.retain_session_identity(
-                &crate::session::provider::ThreadIdentity::root(&self.info.id),
-                identity,
+    for batch in &batches {
+        for (ordinal, change) in batch.report().host_file_changes.iter().enumerate() {
+            let guard = reserve_host_file_change(
+                interaction,
+                change,
+                TurnMutationId {
+                    batch_revision: batch.revision,
+                    kind: TurnMutationKind::FileChange,
+                    ordinal,
+                },
+                settlement,
             )?;
+            let changed = interaction.record_host_file_change(change)?;
+            commit_host_file_change(session, change, guard, changed)?;
         }
-        self.info.provider_checkpoint_id = output.provider_checkpoint_id.clone();
-        if let Some(checkpoint) = &output.provider_checkpoint_id {
-            interaction.provider_checkpoint_id = Some(checkpoint.clone());
-        }
-        if !output.runtime.provider.is_empty() {
-            self.info.provider_label = output.runtime.provider.clone();
-        }
-
-        for batch in &batches {
-            for (ordinal, change) in batch.report().host_file_changes.iter().enumerate() {
-                let guard = Self::reserve_host_file_change(
-                    interaction,
-                    change,
-                    TurnMutationId {
-                        batch_revision: batch.revision,
-                        kind: TurnMutationKind::FileChange,
-                        ordinal,
-                    },
-                    settlement,
-                )?;
-                let changed = interaction.record_host_file_change(change)?;
-                self.commit_host_file_change(change, guard, changed)?;
-            }
-        }
-
-        if let Some(lsp_edit_error) = output.lsp_edit_error.take() {
-            crate::error::bail!(lsp_edit_error);
-        }
-
-        clear_published_submission(&mut output, &batches, settlement)?;
-        let expected_mutations = expected_mutations(&output, &batches)?;
-        Ok(Box::new(PendingTurnActions {
-            output,
-            mode,
-            expected_mutations,
-        }))
     }
+
+    if let Some(lsp_edit_error) = output.lsp_edit_error.take() {
+        crate::error::bail!(lsp_edit_error);
+    }
+
+    clear_published_submission(&mut output, &batches, settlement)?;
+    let expected_mutations = expected_mutations(&output, &batches)?;
+    Ok(Box::new(PendingTurnActions {
+        output,
+        mode,
+        expected_mutations,
+    }))
 }
 
 #[cfg(test)]
@@ -198,7 +196,7 @@ mod receipt_tests {
         live: &mut Session,
         text: &str,
     ) -> Result<(Exchange, crate::session::provider::TurnAddress)> {
-        let mut exchange = live.test_open_exchange(text, 100).await?;
+        let mut exchange = super::open_exchange::test_open_exchange(live, text, 100).await?;
         let address = crate::history::test::allocate_fixture_turn(&live.store, &exchange, 100)?;
         let scope = address.scope.clone();
         let event = crate::session::provider::ProviderEvent::Turn {
@@ -251,7 +249,7 @@ mod receipt_tests {
                 },
             );
             let timeline = std::sync::Arc::clone(&live.view.timeline);
-            let context = live.exchange_event_context(active.record(), &event, None, &[], None)?;
+            let context = crate::session::provider_events::exchange_event_context(&mut live, active.record(), &event, None, &[], None)?;
             let mut timeline = timeline.lock().unwrap();
             assert!(matches!(
                 active.update(&mut timeline, |record| context
@@ -296,7 +294,7 @@ mod receipt_tests {
         // Record the change in memory and release its reservation before exchange close.
         let exchange = active.record_mut();
         let actions =
-            live.apply_turn_result(exchange, output, PromptMode::Chat, None, &settlement)?;
+            apply_turn_result(&mut live, exchange, output, PromptMode::Chat, None, &settlement)?;
         settlement.seal_mutations(&actions.expected_mutations)?;
         assert_eq!(exchange.host_file_changes, vec![change.clone()]);
         assert_eq!(exchange.prompt.as_ptr(), original_prompt);

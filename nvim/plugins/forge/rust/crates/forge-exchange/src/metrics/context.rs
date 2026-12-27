@@ -6,9 +6,6 @@
 //! compacted tokens rather than negative growth. A value that cannot be measured stays absent
 //! instead of falling back to an older reading, so analytics can exclude the turn.
 
-use crate::{Exchange, turn::TurnState};
-use forge_provider_api::{InvocationScope, ThreadId};
-
 /// The context measurements saved with one turn.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct TurnTokenCounts {
@@ -207,70 +204,5 @@ impl TrackedTurn {
                 context.after = None;
             }
         }
-    }
-}
-
-impl Exchange {
-    /// Record a sample for the current running turn and report whether its counts changed.
-    ///
-    /// Ignore a sample from another invocation or thread, or after cancellation or completion.
-    pub fn record_context_sample(
-        &mut self,
-        scope: &InvocationScope,
-        thread: &ThreadId,
-        tracker: &mut ContextGrowth,
-        sample: ContextSample,
-    ) -> bool {
-        let Some((turn, earlier)) = self.turn.split_last() else {
-            return false;
-        };
-        let address = turn.provider();
-        if self.is_finished()
-            || self.cancellation_requested
-            || turn.state() != TurnState::Running
-            || &address.scope != scope
-            || &address.thread_id != thread
-        {
-            return false;
-        }
-        let id = address.turn_id.as_str();
-        let previous = self.metrics.context.turn(id);
-        let current = tracker.record_sample(
-            ContextTurn {
-                exchange_id: self.id.clone(),
-                turn_id: id.to_owned(),
-            },
-            earlier.last().map(|turn| turn.provider().turn_id.as_str()),
-            sample,
-        );
-        if previous == Some(current) {
-            return false;
-        }
-        self.metrics.context.apply(id, current);
-        true
-    }
-
-    /// Read the measurements at the beginning and end of this exchange.
-    pub fn context_endpoints(&self) -> (Option<u64>, Option<u64>) {
-        let context = &self.metrics.context;
-        let before = context
-            .turns()
-            .next()
-            .filter(|(id, _)| {
-                self.turn
-                    .first()
-                    .is_some_and(|turn| turn.provider().turn_id.as_str() == *id)
-            })
-            .and_then(|(_, turn)| turn.before);
-        let after = context
-            .turns()
-            .last()
-            .filter(|(id, _)| {
-                self.turn
-                    .last()
-                    .is_some_and(|turn| turn.provider().turn_id.as_str() == *id)
-            })
-            .and_then(|(_, turn)| turn.after);
-        (before, after)
     }
 }

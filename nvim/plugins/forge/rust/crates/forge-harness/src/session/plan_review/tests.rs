@@ -145,10 +145,10 @@ async fn resolving_execution_with(
     exchange.input_message_id = Some(entry.id.as_str().to_owned());
     live.store
         .save_allocated_exchange_opening(&mut exchange, None, None)?;
-    let mut active = live.new_active_exchange(&exchange)?;
+    let mut active = crate::session::exchange::open_exchange::new_active_exchange(&live, &exchange)?;
     active.attach(Arc::new(exchange));
-    let checkpoint = live.prepare_workspace_capture().run().await;
-    live.save_active_checkpoint(&mut active, checkpoint)?;
+    let checkpoint = crate::session::plan_execution::prepare_workspace_capture(&live).run().await;
+    crate::session::exchange::opening_checkpoint::save_active_checkpoint(&mut live, &mut active, checkpoint)?;
     let exchange = active.record().clone();
     let task = live.tasks.current()?.unwrap();
     accept_task_entry(&mut live, &task, 2)?;
@@ -277,8 +277,7 @@ async fn finish_phase_case(changed: bool) -> Result<()> {
     let address = start_indexed_review_turn(live, &mut fixture.exchange, 3)?;
     let task = live.tasks.current()?.unwrap();
     let execution = live.current_execution()?.unwrap();
-    let evidence = live
-        .plan_tool_job(
+    let evidence = crate::session::plan_execution::plan_tool_job(live,
             &task.permit(),
             PlanToolOperation::Complete {
                 markdown: "Implementation is ready".into(),
@@ -291,7 +290,7 @@ async fn finish_phase_case(changed: bool) -> Result<()> {
     use super::super::plan_execution::PlanToolStage;
 
     let PlanToolStage::FinishRequested(pending) =
-        live.apply_plan_tool(evidence, &mut fixture.exchange)?
+        crate::session::plan_execution::apply_plan_tool(live, evidence, &mut fixture.exchange)?
     else {
         crate::error::bail!("matched completion must capture a report");
     };
@@ -303,7 +302,7 @@ async fn finish_phase_case(changed: bool) -> Result<()> {
     assert_eq!(current.state, PlanExecutionState::Active);
     assert_eq!(current.generation, execution.generation);
     assert!(
-        live.validate_phase_report(&pending, &fixture.exchange)
+        crate::session::plan_execution::validate_phase_report(live, &pending, &fixture.exchange)
             .is_err()
     );
     assert_eq!(
@@ -320,8 +319,8 @@ async fn finish_phase_case(changed: bool) -> Result<()> {
     fixture
         .exchange
         .begin_finalization(crate::session::ExchangeOutcome::Complete, 6)?;
-    live.store.begin_exchange_close(&fixture.exchange, 6)?;
-    let prepared = live.validate_phase_report(&pending, &fixture.exchange);
+    crate::history::exchange::writes::begin_exchange_close(&mut live.store, &fixture.exchange, 6)?;
+    let prepared = crate::session::plan_execution::validate_phase_report(live, &pending, &fixture.exchange);
     if changed {
         assert!(
             prepared
@@ -349,8 +348,7 @@ async fn finish_phase_case(changed: bool) -> Result<()> {
         .exchange
         .finish(crate::session::ExchangeOutcome::Complete, 7)?;
     assert_eq!(
-        live.store
-            .close_exchange(&fixture.exchange, None, &[], |active, workspace_changed| {
+        crate::history::task::close_exchange(&mut live.store, &fixture.exchange, None, &[], |active, workspace_changed| {
                 crate::session::tasks::task_outcome_apply(
                     active,
                     &fixture.exchange,
@@ -370,8 +368,7 @@ async fn finish_phase_case(changed: bool) -> Result<()> {
 
     // Retrying the same close reports that it already committed.
     assert!(
-        live.store
-            .close_exchange(&fixture.exchange, None, &[], |active, workspace_changed| {
+        crate::history::task::close_exchange(&mut live.store, &fixture.exchange, None, &[], |active, workspace_changed| {
                 crate::session::tasks::task_outcome_apply(
                     active,
                     &fixture.exchange,
@@ -418,8 +415,7 @@ async fn submit_execution_revision(
         .plan_file
         .read_working_document(&live.info.id, &plan.id)?;
     let address = start_indexed_review_turn(live, exchange, 4)?;
-    let evidence = live
-        .plan_tool_job(
+    let evidence = crate::session::plan_execution::plan_tool_job(live,
             &task.permit(),
             PlanToolOperation::Submit {
                 baseline: Box::new(baseline),
@@ -433,7 +429,7 @@ async fn submit_execution_revision(
         .run()
         .await?;
     assert!(matches!(
-        live.apply_plan_tool(evidence, exchange)?,
+        crate::session::plan_execution::apply_plan_tool(live, evidence, exchange)?,
         crate::session::plan_execution::PlanToolStage::Amendment(_),
     ));
     Ok(live.store.load_plan(&plan.id)?.unwrap())
@@ -458,7 +454,7 @@ async fn resolve_draft_recaptures_new_baselines_from_the_checkpoint() -> Result<
         "/// Help once.\nfn helper() {}\n/// Run the helper twice.\nfn run() {\n    helper();\n    helper();\n}\n",
     )?;
     let execution = live.current_execution()?.unwrap();
-    let scope = live.amendment_scope(&execution)?;
+    let scope = crate::session::plan_execution::amendment_scope(live, &execution)?;
     scope.prepare_capture("src/extra.rs")?()?;
     let (_, saved) = scope.snapshot()?;
     let design = saved.design;

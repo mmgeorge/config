@@ -1,70 +1,68 @@
 use super::*;
 use forge_github::review_mutation::ReviewerSelection;
 
-impl ReviewDocument {
-    /// Rejects the authenticated user before any field mutation is dispatched.
-    pub(crate) fn validate_reviewers(&self, actor: &str) -> Result<()> {
-        if !self.reviewers_loaded {
-            return Ok(());
-        }
-        let field = self.edits.snapshot(&RegionId("reviewers".into()))?;
-        if !field.dirty {
-            return Ok(());
-        }
-        let owner = self.target.repository.owner();
-        let requested = selection(field.text, owner)?;
-        ensure!(
-            !requested
-                .reviewer
-                .iter()
-                .any(|login| login.eq_ignore_ascii_case(actor)),
-            "You cannot request a review from yourself (@{actor})"
-        );
-        Ok(())
+/// Rejects the authenticated user before any field mutation is dispatched.
+pub(crate) fn validate_reviewers(document: &ReviewDocument, actor: &str) -> Result<()> {
+    if !document.reviewers_loaded {
+        return Ok(());
     }
-
-    /// Refreshes requested reviewers without replacing local edits or an unresolved submission.
-    pub(crate) fn refresh_reviewers(&mut self, detail: &[(String, String)]) -> Result<()> {
-        let text = reviewer_text(detail, self.target.repository.owner());
-        let region = RegionId("reviewers".into());
-        if !self.reviewers_loaded {
-            self.edits.insert(region, RegionRevision(0), text)?;
-            self.reviewers_loaded = true;
-        } else {
-            let field = self.edits.snapshot(&region)?;
-            if !field.dirty
-                && !field.uncertain
-                && field.pending_saves == 0
-                && field.remote.is_none()
-            {
-                self.edits.refresh(&region, field.revision, text)?;
-            }
-        }
-        Ok(())
+    let field = document.edits.snapshot(&RegionId("reviewers".into()))?;
+    if !field.dirty {
+        return Ok(());
     }
-
-    /// Retains submitted spelling when the remote reviewer set matches despite ordering or casing.
-    pub(crate) fn reconcile_reviewer_text(&self, detail: &[(String, String)]) -> Result<String> {
-        let owner = self.target.repository.owner();
-        let remote_text = reviewer_text(detail, owner);
-        if let Some(submitted) = self
-            .pending
+    let owner = document.target.repository.owner();
+    let requested = selection(field.text, owner)?;
+    ensure!(
+        !requested
+            .reviewer
             .iter()
-            .find(|capture| capture.region().0 == "reviewers")
-            && change(submitted.text(), &remote_text, owner)?.is_none()
+            .any(|login| login.eq_ignore_ascii_case(actor)),
+        "You cannot request a review from yourself (@{actor})"
+    );
+    Ok(())
+}
+
+/// Refreshes requested reviewers without replacing local edits or an unresolved submission.
+pub(crate) fn refresh_reviewers(document: &mut ReviewDocument, detail: &[(String, String)]) -> Result<()> {
+    let text = reviewer_text(detail, document.target.repository.owner());
+    let region = RegionId("reviewers".into());
+    if !document.reviewers_loaded {
+        document.edits.insert(region, RegionRevision(0), text)?;
+        document.reviewers_loaded = true;
+    } else {
+        let field = document.edits.snapshot(&region)?;
+        if !field.dirty
+            && !field.uncertain
+            && field.pending_saves == 0
+            && field.remote.is_none()
         {
-            return Ok(submitted.text().to_owned());
+            document.edits.refresh(&region, field.revision, text)?;
         }
-        Ok(remote_text)
     }
+    Ok(())
+}
 
-    /// Returns the exact captured text used to settle each field independently of newer edits.
-    pub(crate) fn submitted_fields(&self) -> BTreeMap<String, String> {
-        self.pending
-            .iter()
-            .map(|capture| (capture.region().0.clone(), capture.text().to_owned()))
-            .collect()
+/// Retains submitted spelling when the remote reviewer set matches despite ordering or casing.
+pub(crate) fn reconcile_reviewer_text(document: &ReviewDocument, detail: &[(String, String)]) -> Result<String> {
+    let owner = document.target.repository.owner();
+    let remote_text = reviewer_text(detail, owner);
+    if let Some(submitted) = document
+        .pending
+        .iter()
+        .find(|capture| capture.region().0 == "reviewers")
+        && change(submitted.text(), &remote_text, owner)?.is_none()
+    {
+        return Ok(submitted.text().to_owned());
     }
+    Ok(remote_text)
+}
+
+/// Returns the exact captured text used to settle each field independently of newer edits.
+pub(crate) fn submitted_fields(document: &ReviewDocument) -> BTreeMap<String, String> {
+    document.pending
+        .iter()
+        .map(|capture| (capture.region().0.clone(), capture.text().to_owned()))
+        .collect()
 }
 
 /// Preserves the distinction between individual users and organization teams in editable text.

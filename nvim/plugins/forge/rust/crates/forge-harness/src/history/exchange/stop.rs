@@ -18,143 +18,141 @@ use crate::history::{
     writer::{HistoryTransaction, HistoryWriter},
 };
 
-impl HistoryStore {
-    /// Retract an output-free exchange and settle its rows in one transaction.
-    ///
-    /// Pass a copy of a live exchange, because a failed write leaves it finished.
-    pub(crate) fn stop_and_hide_exchange(
-        &mut self,
-        exchange: &mut Exchange,
-        now_ms: i64,
-        pending_message_ids: &[String],
-    ) -> Result<()> {
-        self.verify_committed_exchange(exchange)?;
-        let writer = self.writer()?;
-        if exchange.is_finished() {
-            writer.commit_session(&exchange.session_id, |transaction| {
-                remove_stopped_inputs(writer, transaction, exchange, pending_message_ids)?;
-                hide_exchange(transaction, exchange, now_ms)
-            })?;
-        } else {
-            let payload = crate::history::PendingSettlement::payload(
-                self.pending_settlements.get(&exchange.id),
-                &[],
-            );
-            exchange.finish(ExchangeOutcome::Cancelled, now_ms)?;
-            writer.commit_session(&exchange.session_id, |transaction| {
-                remove_stopped_inputs(writer, transaction, exchange, pending_message_ids)?;
-                super::super::settlement::write_settled_exchange_contents(
-                    transaction,
-                    &self.objects,
-                    exchange,
-                    &payload,
-                )
-                .map_err(forge_history::StorageError::from)?;
-                super::super::usage::commit_turn_usage(transaction, exchange)?;
-                settle_stopped_exchange(transaction, &exchange.id, now_ms)?;
-                hide_exchange(transaction, exchange, now_ms)
-            })?;
-        }
-        self.pending_settlements.remove(&exchange.id);
-        self.update_exchange_cache(exchange)
-    }
-
-    /// Remove the check results a collected exchange still owes before a new admission
-    /// supersedes it, as a Stop removes them with its close.
-    pub(crate) fn remove_collected_check_results(
-        &mut self,
-        session_id: &str,
-        exchange_id: &str,
-    ) -> Result<()> {
-        let writer = self.writer()?;
-        writer
-            .commit_session(session_id, |transaction| {
-                if let Some(pending_inputs) = writer.pending(session_id) {
-                    for (row, _) in pending_inputs.check_results(exchange_id) {
-                        transaction.remove_pending(session_id, &row.id)?;
-                    }
-                }
-                Ok(())
-            })
-            .map_err(crate::HarnessError::from)
-    }
-
-    /// Save the stopped exchange's turns, items and child agents before interrupt collection.
-    pub(crate) fn save_stopped_exchange(
-        &mut self,
-        exchange: &Exchange,
-        pending_message_ids: &[String],
-        defer_close: bool,
-        children: &[AgentRecord<'_>],
-    ) -> Result<()> {
-        ensure!(
-            exchange.state() == ExchangeState::Cancelled && exchange.cancellation_requested,
-            "exchange has no committed Stop decision"
-        );
-        let stopped_at = exchange
-            .completed_at_ms()
-            .context("stopped exchange has no completion time")?;
-        self.verify_committed_exchange(exchange)?;
-        let writer = self.writer()?;
-        let payload = crate::history::PendingSettlement::payload(
-            self.pending_settlements.get(&exchange.id),
-            children,
-        );
+/// Retract an output-free exchange and settle its rows in one transaction.
+///
+/// Pass a copy of a live exchange, because a failed write leaves it finished.
+pub(crate) fn stop_and_hide_exchange(
+    store: &mut HistoryStore,
+    exchange: &mut Exchange,
+    now_ms: i64,
+    pending_message_ids: &[String],
+) -> Result<()> {
+    store.verify_committed_exchange(exchange)?;
+    let writer = store.writer()?;
+    if exchange.is_finished() {
         writer.commit_session(&exchange.session_id, |transaction| {
+            remove_stopped_inputs(writer, transaction, exchange, pending_message_ids)?;
+            hide_exchange(transaction, exchange, now_ms)
+        })?;
+    } else {
+        let payload = crate::history::PendingSettlement::payload(
+            store.pending_settlements.get(&exchange.id),
+            &[],
+        );
+        exchange.finish(ExchangeOutcome::Cancelled, now_ms)?;
+        writer.commit_session(&exchange.session_id, |transaction| {
+            remove_stopped_inputs(writer, transaction, exchange, pending_message_ids)?;
             super::super::settlement::write_settled_exchange_contents(
                 transaction,
-                &self.objects,
+                &store.objects,
                 exchange,
                 &payload,
             )
             .map_err(forge_history::StorageError::from)?;
-            settle_stopped_exchange(transaction, &exchange.id, stopped_at)?;
-            let exchange_key = ExchangeKey {
-                session_id: &exchange.session_id,
-                exchange_id: &exchange.id,
-            };
-            remove_stopped_inputs(writer, transaction, exchange, pending_message_ids)?;
-            if defer_close {
-                super::super::usage::commit_turn_usage(transaction, exchange)?;
-                write_close_cause(transaction, exchange_key, InterruptionCause::Stopped)?;
-                write_close_intent(
-                    transaction,
-                    exchange_key,
-                    &ExchangeCloseIntent {
-                        outcome: ExchangeOutcome::Cancelled,
-                        occurred_at_ms: stopped_at,
-                    },
-                )?;
-                save_elapsed_time(transaction, exchange_key, exchange.elapsed(stopped_at))?;
-            } else {
-                Self::finish_exchange(transaction, &self.session_caches, exchange)?;
+            super::super::usage::commit_turn_usage(transaction, exchange)?;
+            settle_stopped_exchange(transaction, &exchange.id, now_ms)?;
+            hide_exchange(transaction, exchange, now_ms)
+        })?;
+    }
+    store.pending_settlements.remove(&exchange.id);
+    crate::history::session_cache::update_exchange_cache(store, exchange)
+}
+
+/// Remove the check results a collected exchange still owes before a new admission
+/// supersedes it, as a Stop removes them with its close.
+pub(crate) fn remove_collected_check_results(
+    store: &mut HistoryStore,
+    session_id: &str,
+    exchange_id: &str,
+) -> Result<()> {
+    let writer = store.writer()?;
+    writer
+        .commit_session(session_id, |transaction| {
+            if let Some(pending_inputs) = writer.pending(session_id) {
+                for (row, _) in pending_inputs.check_results(exchange_id) {
+                    transaction.remove_pending(session_id, &row.id)?;
+                }
             }
             Ok(())
-        })?;
-        self.pending_settlements.remove(&exchange.id);
-        self.update_exchange_cache(exchange)
-    }
+        })
+        .map_err(crate::HarnessError::from)
+}
 
-    /// Record the native rewind checkpoint returned when a stopped turn's interrupt settles.
-    ///
-    /// Used only when Stop closed a non-checkpointed exchange immediately before the provider
-    /// answered `cancel_exchange` with the interrupted turn's native checkpoint boundary.
-    pub(crate) fn save_stopped_turn_boundary(
-        &mut self,
-        session_id: &str,
-        exchange_id: &str,
-        turn_id: &str,
-        checkpoint_id: &forge_provider_api::CheckpointId,
-    ) -> Result<()> {
-        let writer = self.writer()?;
-        let turn_row_id = row_id(turn_id)?;
-        let exchange_row_id = row_id(exchange_id)?;
-        writer
-            .commit_session(session_id, |transaction| {
-                record::save_stop_boundary(transaction, exchange_row_id, turn_row_id, checkpoint_id)
-            })
-            .map_err(crate::HarnessError::from)
-    }
+/// Save the stopped exchange's turns, items and child agents before interrupt collection.
+pub(crate) fn save_stopped_exchange(
+    store: &mut HistoryStore,
+    exchange: &Exchange,
+    pending_message_ids: &[String],
+    defer_close: bool,
+    children: &[AgentRecord<'_>],
+) -> Result<()> {
+    ensure!(
+        exchange.state() == ExchangeState::Cancelled && exchange.cancellation_requested,
+        "exchange has no committed Stop decision"
+    );
+    let stopped_at = exchange
+        .completed_at_ms()
+        .context("stopped exchange has no completion time")?;
+    store.verify_committed_exchange(exchange)?;
+    let writer = store.writer()?;
+    let payload = crate::history::PendingSettlement::payload(
+        store.pending_settlements.get(&exchange.id),
+        children,
+    );
+    writer.commit_session(&exchange.session_id, |transaction| {
+        super::super::settlement::write_settled_exchange_contents(
+            transaction,
+            &store.objects,
+            exchange,
+            &payload,
+        )
+        .map_err(forge_history::StorageError::from)?;
+        settle_stopped_exchange(transaction, &exchange.id, stopped_at)?;
+        let exchange_key = ExchangeKey {
+            session_id: &exchange.session_id,
+            exchange_id: &exchange.id,
+        };
+        remove_stopped_inputs(writer, transaction, exchange, pending_message_ids)?;
+        if defer_close {
+            super::super::usage::commit_turn_usage(transaction, exchange)?;
+            write_close_cause(transaction, exchange_key, InterruptionCause::Stopped)?;
+            write_close_intent(
+                transaction,
+                exchange_key,
+                &ExchangeCloseIntent {
+                    outcome: ExchangeOutcome::Cancelled,
+                    occurred_at_ms: stopped_at,
+                },
+            )?;
+            save_elapsed_time(transaction, exchange_key, exchange.elapsed(stopped_at))?;
+        } else {
+            super::writes::finish_exchange(transaction, &store.session_caches, exchange)?;
+        }
+        Ok(())
+    })?;
+    store.pending_settlements.remove(&exchange.id);
+    crate::history::session_cache::update_exchange_cache(store, exchange)
+}
+
+/// Record the native rewind checkpoint returned when a stopped turn's interrupt settles.
+///
+/// Used only when Stop closed a non-checkpointed exchange immediately before the provider
+/// answered `cancel_exchange` with the interrupted turn's native checkpoint boundary.
+pub(crate) fn save_stopped_turn_boundary(
+    store: &mut HistoryStore,
+    session_id: &str,
+    exchange_id: &str,
+    turn_id: &str,
+    checkpoint_id: &forge_provider_api::CheckpointId,
+) -> Result<()> {
+    let writer = store.writer()?;
+    let turn_row_id = row_id(turn_id)?;
+    let exchange_row_id = row_id(exchange_id)?;
+    writer
+        .commit_session(session_id, |transaction| {
+            record::save_stop_boundary(transaction, exchange_row_id, turn_row_id, checkpoint_id)
+        })
+        .map_err(crate::HarnessError::from)
 }
 
 fn remove_stopped_inputs(

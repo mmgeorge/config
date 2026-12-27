@@ -124,100 +124,7 @@ impl ProviderPermissionContext {
     fn thread(&self) -> ThreadIdentity {
         self.event_sink.scope().thread()
     }
-}
 
-#[async_trait]
-impl ProviderPermissions for ProviderPermissionContext {
-    async fn before_child_tool(
-        &self,
-        parent: &forge_provider_api::InvocationScope,
-        child: &forge_provider_api::TurnAddress,
-    ) -> Result<(), ProviderError> {
-        if !self.live_child(parent, child) {
-            return Err(ProviderError::Cancelled);
-        }
-        self.before_tool(parent).await?;
-        if !self.live_child(parent, child) {
-            return Err(ProviderError::Cancelled);
-        }
-        Ok(())
-    }
-
-    async fn authorize_child_tool(
-        &self,
-        parent: &forge_provider_api::InvocationScope,
-        child: &forge_provider_api::TurnAddress,
-        request: PermissionRequest,
-    ) -> PermissionResponse {
-        if request.target_list.iter().any(|target| {
-            matches!(target,
-                PermissionTarget::HostTool { name } if !self.child_tool(name)
-            )
-        }) {
-            return PermissionResponse::Deny {
-                reason: Some("This tool requires the main agent.".into()),
-            };
-        }
-        if self.before_child_tool(parent, child).await.is_err() {
-            return PermissionResponse::Cancelled;
-        }
-        let response = self
-            .authorize_request(parent, request, PermissionOrigin::Ordinary, Some(child))
-            .await;
-        if !self.live_child(parent, child) {
-            return PermissionResponse::Cancelled;
-        }
-        response
-    }
-
-    async fn before_tool(
-        &self,
-        scope: &forge_provider_api::InvocationScope,
-    ) -> std::result::Result<(), ProviderError> {
-        if !self.matches_scope(scope) {
-            return Err(ProviderError::Cancelled);
-        }
-        if let Some(gate) = &self.checkpoint {
-            let mut cancelled = self.cancellation.subscribe();
-            let result = tokio::select! {
-                biased;
-                _ = cancelled.wait_for(|cancelled| *cancelled) => return Err(ProviderError::Cancelled),
-                result = gate.wait() => result,
-            };
-            result.map_err(|error| {
-                ProviderError::from(forge_provider_api::ProviderOperationError::new(
-                    forge_provider_api::ProviderOperation::TurnStart,
-                    forge_provider_api::ProviderErrorKind::Rejected,
-                ))
-                .with_source(error)
-            })?;
-        }
-        if !self.matches_scope(scope) {
-            return Err(ProviderError::Cancelled);
-        }
-        Ok(())
-    }
-
-    async fn authorize(
-        &self,
-        scope: &forge_provider_api::InvocationScope,
-        request: PermissionRequest,
-    ) -> PermissionResponse {
-        self.authorize_request(scope, request, PermissionOrigin::Ordinary, None)
-            .await
-    }
-
-    async fn authorize_session_storage(
-        &self,
-        scope: &forge_provider_api::InvocationScope,
-        request: PermissionRequest,
-    ) -> PermissionResponse {
-        self.authorize_request(scope, request, PermissionOrigin::SessionStorage, None)
-            .await
-    }
-}
-
-impl ProviderPermissionContext {
     /// Trace the permission decision without retaining the command or file targets.
     #[tracing::instrument(level = "trace", skip_all, fields(
         session_id = %self.thread().session_id(),
@@ -529,6 +436,97 @@ impl ProviderPermissionContext {
             .map_err(|_| HarnessError::Poisoned("permission store lock poisoned"))?
             .refreshed()?;
         Ok(compiled.evaluate(request)?)
+    }
+}
+
+#[async_trait]
+impl ProviderPermissions for ProviderPermissionContext {
+    async fn before_child_tool(
+        &self,
+        parent: &forge_provider_api::InvocationScope,
+        child: &forge_provider_api::TurnAddress,
+    ) -> Result<(), ProviderError> {
+        if !self.live_child(parent, child) {
+            return Err(ProviderError::Cancelled);
+        }
+        self.before_tool(parent).await?;
+        if !self.live_child(parent, child) {
+            return Err(ProviderError::Cancelled);
+        }
+        Ok(())
+    }
+
+    async fn authorize_child_tool(
+        &self,
+        parent: &forge_provider_api::InvocationScope,
+        child: &forge_provider_api::TurnAddress,
+        request: PermissionRequest,
+    ) -> PermissionResponse {
+        if request.target_list.iter().any(|target| {
+            matches!(target,
+                PermissionTarget::HostTool { name } if !self.child_tool(name)
+            )
+        }) {
+            return PermissionResponse::Deny {
+                reason: Some("This tool requires the main agent.".into()),
+            };
+        }
+        if self.before_child_tool(parent, child).await.is_err() {
+            return PermissionResponse::Cancelled;
+        }
+        let response = self
+            .authorize_request(parent, request, PermissionOrigin::Ordinary, Some(child))
+            .await;
+        if !self.live_child(parent, child) {
+            return PermissionResponse::Cancelled;
+        }
+        response
+    }
+
+    async fn before_tool(
+        &self,
+        scope: &forge_provider_api::InvocationScope,
+    ) -> std::result::Result<(), ProviderError> {
+        if !self.matches_scope(scope) {
+            return Err(ProviderError::Cancelled);
+        }
+        if let Some(gate) = &self.checkpoint {
+            let mut cancelled = self.cancellation.subscribe();
+            let result = tokio::select! {
+                biased;
+                _ = cancelled.wait_for(|cancelled| *cancelled) => return Err(ProviderError::Cancelled),
+                result = gate.wait() => result,
+            };
+            result.map_err(|error| {
+                ProviderError::from(forge_provider_api::ProviderOperationError::new(
+                    forge_provider_api::ProviderOperation::TurnStart,
+                    forge_provider_api::ProviderErrorKind::Rejected,
+                ))
+                .with_source(error)
+            })?;
+        }
+        if !self.matches_scope(scope) {
+            return Err(ProviderError::Cancelled);
+        }
+        Ok(())
+    }
+
+    async fn authorize(
+        &self,
+        scope: &forge_provider_api::InvocationScope,
+        request: PermissionRequest,
+    ) -> PermissionResponse {
+        self.authorize_request(scope, request, PermissionOrigin::Ordinary, None)
+            .await
+    }
+
+    async fn authorize_session_storage(
+        &self,
+        scope: &forge_provider_api::InvocationScope,
+        request: PermissionRequest,
+    ) -> PermissionResponse {
+        self.authorize_request(scope, request, PermissionOrigin::SessionStorage, None)
+            .await
     }
 }
 

@@ -37,36 +37,19 @@ function M.create(context, base, metadata, callback)
   local mutation = { operation = "pull_request_create", repository_node_id = context.repository_node_id,
     title = metadata.title, body = metadata.body, base = base, head = context.branch,
     head_commit = context.head_commit, draft = true }
-  local resource = { repository = vim.deepcopy(context.repository), kind = "repository", number = 0 }
-  local repo = resource.repository.owner .. "/" .. resource.repository.name
-  github.review_draft_get({ resource = resource }, function(stored, read_failure)
-    if read_failure then callback(nil, read_failure) return end
-    stored = type(stored) == "table" and stored or {}
-    local previous = type(stored.creation) == "table" and stored.creation.sequence or 0
-    if type(previous) ~= "number" or previous < 0 or previous >= 9007199254740991 or previous % 1 ~= 0 then
-      callback(nil, "PR creation draft sequence is invalid") return
-    end
-    local draft = { repo = repo, number = 0, creation = { sequence = previous + 1, mutation = vim.deepcopy(mutation) } }
-    github.review_draft_save({ resource = resource, draft = draft }, function(_, write_failure)
-      if write_failure then callback(nil, write_failure) return end
-      local function settle() return draft end
-      local function completed(record, failure)
-        if failure then callback(nil, failure, record) return end
-        local phase = record and record.state and record.state.phase
-        if phase == "confirmed" or phase == "user_linked" then callback(record.state.result, nil, record)
-        else callback(nil, "PR creation was resolved without a confirmed new pull request", record) end
-      end
-      github.recovery_inspect({ resource = resource }, function(record, inspection_failure)
-        if inspection_failure then callback(nil, inspection_failure) return end
-        local mutations = require("github.mutation")
-        if type(record) == "table" then
-          mutations.resolve(record, settle, completed)
-          return
-        end
-        mutations.run({ repo = repo, kind = "repository", number = 0,
-          edit_sequence = draft.creation.sequence, draft_target = "pr:create", mutation = mutation, settle = settle }, completed)
-      end)
-    end)
+  local mutations = require("github.mutation")
+  local function completed(record, failure)
+    if failure then return callback(nil, failure, record) end
+    local phase = record.state.phase
+    if phase == "confirmed" or phase == "user_linked" then return callback(record.state.result, nil, record) end
+    callback(nil, "PR creation was resolved without a confirmed new pull request", record)
+  end
+  mutations.run({
+    resource = { repository = context.repository, kind = "repository", number = 0 },
+    mutation = mutation,
+  }, function(record, failure, recovery)
+    if recovery == "previous" then return mutations.resolve(record, completed) end
+    completed(record, failure)
   end)
 end
 

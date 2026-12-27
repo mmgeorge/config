@@ -13,7 +13,7 @@ use forge_transcript::update::{
 use super::change::StatusChange;
 use super::{TimelineChange, TimelineEntry};
 
-mod live_exchange;
+pub(super) mod live_exchange;
 
 /// Edits for the open transcript. Only the resulting change leaves the timeline.
 #[derive(Debug)]
@@ -253,7 +253,11 @@ impl Records {
                 if tool.kind == "file_change" {
                     Some(self.replace_entry(index, EntryChange::Content))
                 } else {
-                    Some(TimelineOperation::ToolOutputReplaced { exchange_id, call })
+                    Some(TimelineOperation::ToolOutputReplaced {
+                        exchange_id,
+                        call,
+                        output: tool.output.clone(),
+                    })
                 }
             }
             ToolEdit::Lifecycle(update)

@@ -24,7 +24,7 @@ use checks::{append_checks, review_checks};
 use visibility::filtered_blocks;
 use walkthrough::{WalkthroughPlacement, attach_walkthrough_documentation, walkthrough_anchor};
 
-pub(super) use file_rows::source_address;
+pub(super) use file_rows::{declaration_highlights, source_address};
 pub(super) use test_rows::{test_inventory, test_source_range};
 pub(super) use walkthrough::{append_walkthrough_targets, walkthrough_block};
 

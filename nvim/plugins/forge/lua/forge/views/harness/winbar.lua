@@ -5,7 +5,6 @@ local diagnostic = require("forge.views.harness.diagnostic")
 local keymap_setup = require("forge.shared.keymap_setup")
 local model_selection = require("forge.views.harness.model_selection")
 local perf = require("forge.infra.perf")
-local transcript_view = require("forge.views.harness.transcript_view")
 local queue_editor = require("forge.views.harness.queue_editor")
 local session = require("forge.session")
 local tabline = require("forge.views.harness.tabline")
@@ -212,7 +211,7 @@ function M.paused_queue_hint(state)
   return key .. (retry_index and " retry" or " resume")
 end
 
-local function status_context(state)
+function M.status_context(state)
   return {
     restore_recovery = state.restore_recovery, recap = state.recap, rename_status = state.rename_status,
     message_notice = diagnostic.get(state, "execution_notice", "warning"),
@@ -229,7 +228,7 @@ function M.render_status_hint(state)
   if state.initial_snapshot_pending then return end
   if state.transcript_view and state.transcript_view.transcript
     and state.transcript_win and vim.api.nvim_win_is_valid(state.transcript_win) then
-    state.transcript_view.status_view:render(status_context(state), state.command_set)
+    state.transcript_view.status_view:render(M.status_context(state), state.command_set)
   end
 end
 
@@ -237,11 +236,7 @@ function M.render(target_state)
   local started = perf.timing_enabled() and perf.now() or nil
   local state = target_state or session.harness
   if state.transcript_buf and state.session then perf.watch_view(state.transcript_buf, state.session.id) end
-  transcript_view.render(state, {
-    refresh_winbar = M.refresh, render_status_hint = M.render_status_hint, write_winbar = write_winbar,
-    status_context = function() return status_context(state), state.command_set end,
-    render = M.render,
-  })
+  M.refresh(state)
   if started then
     local fields = { elapsed_ms = perf.elapsed_ms(started), session_id = state.session and state.session.id }
     if perf.enabled("harness") then perf.event("harness", "ui.render", fields)

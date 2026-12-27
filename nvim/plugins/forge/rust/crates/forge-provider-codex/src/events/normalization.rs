@@ -16,6 +16,7 @@ mod tools;
 mod turn_end;
 mod usage;
 
+pub(crate) use messages::{needs_child_reply, recover_child_reply};
 use tools::finish_tool;
 
 type Result<T> = std::result::Result<T, CodexDecodeError>;

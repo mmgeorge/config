@@ -587,6 +587,36 @@ mod tests {
         }
 
         #[test]
+        fn python() {
+            compile(Some(SyntaxLanguage::Python));
+        }
+
+        #[test]
+        fn java() {
+            compile(Some(SyntaxLanguage::Java));
+        }
+
+        #[test]
+        fn bash() {
+            compile(Some(SyntaxLanguage::Bash));
+        }
+
+        #[test]
+        fn powershell() {
+            compile(Some(SyntaxLanguage::PowerShell));
+        }
+
+        #[test]
+        fn dart() {
+            compile(Some(SyntaxLanguage::Dart));
+        }
+
+        #[test]
+        fn sql() {
+            compile(Some(SyntaxLanguage::Sql));
+        }
+
+        #[test]
         fn other() {
             compile(None);
         }
@@ -601,6 +631,12 @@ mod tests {
                     | SyntaxLanguage::Swift
                     | SyntaxLanguage::Javascript
                     | SyntaxLanguage::Kotlin
+                    | SyntaxLanguage::Python
+                    | SyntaxLanguage::Java
+                    | SyntaxLanguage::Bash
+                    | SyntaxLanguage::PowerShell
+                    | SyntaxLanguage::Dart
+                    | SyntaxLanguage::Sql
                     | SyntaxLanguage::Cpp => Some(language),
                     _ => None,
                 };

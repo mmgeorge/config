@@ -23,7 +23,7 @@ struct NativePrompt {
 ///
 /// The prompt's reply ends the turn unless a steer took it over. Antigravity then answers the
 /// prompt at once and the last steer's reply ends the turn, so settlement waits for every reply.
-pub(super) async fn run_prompt(
+pub(crate) async fn run_prompt(
     thread: &AcpBinding,
     prompt: &SteeredPrompt,
     request: PromptRequest,

@@ -201,8 +201,16 @@ end
 ---@param timeline_key? string
 ---@return integer composer_buf, integer composer_win
 function M.open_composer(transcript_win, timeline_key)
-  local options = config.options.harness
   local composer_buf = M.create_composer_buffer(timeline_key)
+  return composer_buf, M.mount_composer(transcript_win, composer_buf)
+end
+
+---Split an existing live composer below its transcript, preserving its draft.
+---@param transcript_win integer
+---@param composer_buf integer
+---@return integer
+function M.mount_composer(transcript_win, composer_buf)
+  local options = config.options.harness
   local composer_win = vim.api.nvim_open_win(composer_buf, false, {
     split = "below", win = transcript_win, height = options.composer_min_height,
   })
@@ -215,7 +223,7 @@ function M.open_composer(transcript_win, timeline_key)
   vim.api.nvim_set_option_value("smoothscroll", true, { scope = "local", win = composer_win })
   vim.wo[composer_win].winfixheight = true
   input_gutter.apply(composer_win)
-  return composer_buf, composer_win
+  return composer_win
 end
 
 ---@param timeline_key? string

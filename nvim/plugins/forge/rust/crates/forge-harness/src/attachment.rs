@@ -57,7 +57,7 @@ pub(crate) fn prepare(
 /// Resolve attached paths without opening their files.
 pub(crate) fn resolve_selections(
     workspace: &Path,
-    selections: Vec<AttachmentSelection>,
+    selections: &[AttachmentSelection],
 ) -> Result<Vec<InputAttachment>> {
     selections
         .iter()
@@ -70,13 +70,13 @@ pub(crate) fn render_source_references(
     workspace: &Path,
     selections: Vec<AttachmentSelection>,
 ) -> Result<String> {
-    let attachments = resolve_selections(workspace, selections)?;
+    let attachments = resolve_selections(workspace, &selections)?;
     validate_source_references(&attachments)?;
     Ok(format_source_references(&attachments))
 }
 
 /// Verify that each selected path can be opened as a source file.
-pub(crate) fn validate_source_references(attachments: &[InputAttachment]) -> Result<()> {
+fn validate_source_references(attachments: &[InputAttachment]) -> Result<()> {
     for attachment in attachments {
         prepare(attachment, ImageInput::SourcePath)?;
     }
@@ -84,7 +84,7 @@ pub(crate) fn validate_source_references(attachments: &[InputAttachment]) -> Res
 }
 
 /// Format stable source identities without reading their contents.
-pub(crate) fn format_source_references(attachments: &[InputAttachment]) -> String {
+fn format_source_references(attachments: &[InputAttachment]) -> String {
     attachments
         .iter()
         .map(|attachment| {

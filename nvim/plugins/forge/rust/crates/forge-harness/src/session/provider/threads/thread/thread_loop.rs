@@ -5,7 +5,6 @@ use super::*;
 mod admission;
 mod cancellation;
 mod event_trace;
-mod output;
 mod settlement;
 mod submission;
 mod turn_evidence;
@@ -15,35 +14,44 @@ use crate::session::provider::threads::EventQueue;
 use admission::InputAdmission;
 use cancellation::StartAttempt;
 use cleanup::ThreadCleanup;
-use output::{OutputQueue, ThreadOutput, forward_output};
+use forge_provider_bindings::invocations::{InvocationReceipt, NativeInvocation};
 use submission::SubmissionOutcome;
 use turn_evidence::TurnEvidence;
 
 struct Invocation {
-    scope: InvocationScope,
+    native: NativeInvocation,
     start: StartAttempt,
     output: Arc<HarnessEventSink>,
     reply: Option<TurnReply>,
     updates: Arc<TurnUpdates>,
-    terminal: Option<Result<forge_provider_api::CompletedTurn, ProviderError>>,
+    failure: Option<ProviderError>,
     evidence: TurnEvidence,
     callbacks: CallbackCollection,
-    pending_steers: usize,
     revision: u64,
     ticket_nonce: Option<u64>,
     abandoned: Arc<AtomicBool>,
 }
 
 impl Invocation {
-    fn settlement_ready(&self, revision: &SettlementRevision, ledger: &InvocationLedger) -> bool {
+    fn scope(&self) -> &InvocationScope {
+        self.native.scope()
+    }
+
+    fn terminal(&self) -> bool {
+        self.failure.is_some() || self.native.completion().is_some()
+    }
+
+    fn settlement_ready(&self, revision: &SettlementRevision) -> bool {
         self.revision == revision.invocation_revision
             && self.ticket_nonce == Some(revision.nonce)
-            && self.pending_steers == 0
-            && matches!(
-                ledger.settlement_status(&revision.scope),
-                Ok(SettlementStatus::Ready)
-            )
+            && matches!(self.native.settlement_status(), SettlementStatus::Ready)
     }
+}
+
+/// Keep the original native receipt and the nonce, if the host acknowledged this turn.
+struct RetiredInvocation {
+    receipt: InvocationReceipt,
+    nonce: Option<u64>,
 }
 
 /// Keep native settlement separate from host-owned callback and checkpoint collection.
@@ -65,14 +73,12 @@ struct ThreadLoop {
     root_thread_id: forge_provider_api::ThreadId,
     provider: Arc<Provider>,
     trace: Arc<forge_trace::TraceStore>,
-    ledger: InvocationLedger,
     invocation: Option<Invocation>,
     /// Keep the nonce for retries. Continuing a turn retires its ticket without acknowledging it.
-    settled_turns: HashMap<InvocationScope, Option<u64>>,
+    retired: HashMap<TurnId, RetiredInvocation>,
     submissions: JoinSet<SubmissionOutcome>,
-    output_tasks: JoinSet<Result<(), ProviderError>>,
+    controls: JoinSet<Result<(), ProviderError>>,
     events: HarnessEventStream,
-    output: OutputQueue,
     cleanup: ThreadCleanup,
     commands: mpsc::Sender<Command>,
     next_ticket_nonce: u64,
@@ -119,7 +125,7 @@ pub(in crate::session::provider::threads) async fn open(
     let shutting_down = orderly_shutdown.clone();
     let forced_stop = tokio_util::sync::CancellationToken::new();
     let stop_requested = forced_stop.clone();
-    let (mut thread_loop, output_receiver) = ThreadLoop::new(
+    let mut thread_loop = ThreadLoop::new(
         thread.clone(),
         provider.clone(),
         trace,
@@ -130,9 +136,6 @@ pub(in crate::session::provider::threads) async fn open(
     );
     let healthy = thread_loop.healthy.clone();
     let activity = thread_loop.activity.clone();
-    thread_loop
-        .output_tasks
-        .spawn(forward_output(output_receiver, session_events.clone()));
     let task = tokio::spawn(async move {
         tokio::pin!(disposal);
         let mut events_closed = false;
@@ -142,7 +145,7 @@ pub(in crate::session::provider::threads) async fn open(
             if stop_requested.is_cancelled() {
                 break;
             }
-            if disposed && !thread_loop.output.has_pending() {
+            if disposed {
                 // Disposal ends the native producer. Apply the remaining accepted prefix
                 // before releasing an invocation without a terminal result.
                 if let Some(event) = thread_loop.events.try_queued() {
@@ -150,7 +153,7 @@ pub(in crate::session::provider::threads) async fn open(
                         Ok(event) => thread_loop.handle_event(event).await,
                         Err(error) => {
                             tracing::debug!(%error, "discarded stream error during instance disposal");
-                            thread_loop.event_drained();
+                            settlement::event_drained(&mut thread_loop);
                         }
                     }
                     continue;
@@ -164,9 +167,6 @@ pub(in crate::session::provider::threads) async fn open(
             if binding_lost && thread_loop.invocation.is_none() && !thread_loop.cleanup.pending() {
                 break;
             }
-            // Stop native intake at the first blocked frame, but keep control and collection selectable.
-            let output_pending = thread_loop.output.has_pending();
-            let output_sender = output_pending.then(|| thread_loop.output.reserve_sender());
             tokio::select! {
                 _ = stop_requested.cancelled() => break,
                 result = &mut disposal, if !disposed => {
@@ -175,13 +175,6 @@ pub(in crate::session::provider::threads) async fn open(
                     events_closed = false;
                     if let Err(error) = result {
                         tracing::warn!(session_id = %thread_loop.thread.session_id(), %error, "provider instance disposal failed");
-                    }
-                },
-                capacity = async {
-                    output_sender.expect("queued output retains its sender").reserve_owned().await
-                }, if output_pending => {
-                    if let Err(failure) = thread_loop.output.deliver_pending(capacity) {
-                        thread_loop.fail_execution(failure);
                     }
                 },
                 command = receive.recv() => match command {
@@ -208,12 +201,12 @@ pub(in crate::session::provider::threads) async fn open(
                     Some(command) => thread_loop.command(command),
                     None => break,
                 },
-                event = thread_loop.events.recv(), if !events_closed && !output_pending => match event {
+                event = thread_loop.events.recv(), if !events_closed => match event {
                     _ if stop_requested.is_cancelled() => break,
                     Ok(Some(event)) => thread_loop.handle_event(event).await,
                     error if thread_loop.provider.session_lost() => {
                         if error.is_err() {
-                            thread_loop.event_drained();
+                            settlement::event_drained(&mut thread_loop);
                         }
                         events_closed = true;
                     }
@@ -231,10 +224,10 @@ pub(in crate::session::provider::threads) async fn open(
                 },
                 finished = thread_loop.submissions.join_next_with_id(), if !thread_loop.submissions.is_empty() => {
                     if let Some(result) = finished {
-                        thread_loop.apply_submission(result);
+                        submission::apply_submission(&mut thread_loop, result);
                     }
                 },
-                result = thread_loop.output_tasks.join_next(), if !thread_loop.output_tasks.is_empty() => {
+                result = thread_loop.controls.join_next(), if !thread_loop.controls.is_empty() => {
                     match result {
                         Some(Ok(Ok(()))) | None => {},
                         Some(Ok(Err(ProviderError::Execution(failure)))) => thread_loop.fail_execution(failure),
@@ -272,9 +265,9 @@ pub(in crate::session::provider::threads) async fn open(
         thread_loop.submissions.abort_all();
         while let Some(result) = thread_loop.submissions.join_next_with_id().await {
             match result {
-                Ok((id, _)) => thread_loop.start_joined(id),
+                Ok((id, _)) => submission::start_joined(&mut thread_loop, id),
                 Err(error) => {
-                    thread_loop.start_joined(error.id());
+                    submission::start_joined(&mut thread_loop, error.id());
                     if !error.is_cancelled() {
                         thread_loop.retain_collection_failure(
                             forge_provider_api::error::ProviderOperation::TurnStart,
@@ -288,23 +281,7 @@ pub(in crate::session::provider::threads) async fn open(
             .cleanup
             .finish(&thread_loop.thread, &thread_loop.session_events)
             .await;
-        let output = thread_loop.output.take_sender();
-        if let Some(output) = output {
-            while let Some(retained) = thread_loop.output.take_pending() {
-                if let Err(error) = output.send(retained).await {
-                    error.0.fail(
-                        &thread_loop.session_events,
-                        ExecutionError::EventStreamClosed,
-                    );
-                    thread_loop.retain_collection_failure(
-                        forge_provider_api::ProviderOperation::TurnStart,
-                        Arc::new(ProviderError::Execution(ExecutionError::EventStreamClosed)),
-                    );
-                }
-            }
-            drop(output);
-        }
-        while let Some(result) = thread_loop.output_tasks.join_next().await {
+        while let Some(result) = thread_loop.controls.join_next().await {
             match result {
                 Ok(Ok(())) => {}
                 Ok(Err(ProviderError::Cancelled | ProviderError::MutationUnconfirmed))
@@ -371,20 +348,17 @@ impl ThreadLoop {
         commands: mpsc::Sender<Command>,
         events: HarnessEventStream,
         admitted: Arc<AdmittedInvocationMap>,
-    ) -> (Self, mpsc::Receiver<ThreadOutput>) {
-        let (output, receiver) = OutputQueue::new(session_events.clone());
-        let thread_loop = Self {
+    ) -> Self {
+        Self {
             root_thread_id: thread.thread_id(),
-            ledger: InvocationLedger::new(thread.clone()),
             thread,
             provider,
             trace,
             invocation: None,
-            settled_turns: HashMap::new(),
+            retired: HashMap::new(),
             submissions: JoinSet::new(),
-            output_tasks: JoinSet::new(),
+            controls: JoinSet::new(),
             events,
-            output,
             cleanup: ThreadCleanup::default(),
             commands,
             next_ticket_nonce: 0,
@@ -394,12 +368,23 @@ impl ThreadLoop {
             admission: InputAdmission::new(admitted),
             pending_start: None,
             abandoned_exchanges: HashMap::new(),
-        };
-        (thread_loop, receiver)
+        }
     }
 
     fn is_processing_prompt(&self) -> bool {
-        self.invocation.is_some() || self.ledger.active_scope().is_some()
+        self.invocation.is_some()
+    }
+
+    fn retired(&self, scope: &InvocationScope) -> Option<&RetiredInvocation> {
+        self.retired.get(&scope.turn_id).filter(|turn| turn.receipt.scope() == scope)
+    }
+
+    fn retire(&mut self, turn: Invocation, nonce: Option<u64>) {
+        let id = turn.scope().turn_id.clone();
+        self.retired.insert(id, RetiredInvocation {
+            receipt: turn.native.into_receipt(),
+            nonce,
+        });
     }
 
     /// Show the active invocation until its terminal result or a thread failure.
@@ -408,9 +393,8 @@ impl ThreadLoop {
             None
         } else {
             self.invocation.as_ref().and_then(|invocation| {
-                (!matches!(invocation.terminal, Some(Ok(_)))
-                    && self.ledger.is_active(&invocation.scope))
-                .then_some(&invocation.scope)
+                (invocation.native.completion().is_none() && invocation.native.active())
+                    .then_some(invocation.scope())
             })
         };
         if let Ok(mut activity) = self.activity.lock()
@@ -422,7 +406,7 @@ impl ThreadLoop {
 
     /// Drain the provider stream before releasing the thread.
     async fn drain_closing_stream(&mut self, shutdown: &AtomicBool) {
-        while !self.output.has_pending() {
+        loop {
             match self.events.try_recv() {
                 Ok(event) => {
                     self.handle_event(event).await;
@@ -459,7 +443,7 @@ impl ThreadLoop {
 
     async fn handle_event(&mut self, event: QueueItem) {
         self.route_event(event).await;
-        self.event_drained();
+        settlement::event_drained(self);
     }
 
     /// Apply native events before acknowledging their stream position to operation waiters.
@@ -522,12 +506,17 @@ impl ThreadLoop {
                 return;
             }
         }
-        if child.is_none()
-            && let Err(failure) = self.record_turn_event(&event)
-        {
-            self.refuse_native_event(native.as_ref(), failure).await;
-            return;
-        }
+        let replay = if child.is_none() {
+            match self.record_turn_event(&event) {
+                Ok(replay) => replay,
+                Err(failure) => {
+                    self.refuse_native_event(native.as_ref(), failure).await;
+                    return;
+                }
+            }
+        } else {
+            false
+        };
         let identity_first = matches!(&event, HarnessEvent::Native { event, .. }
         if matches!(event.as_ref(), NativeEvent::Thread {
             event: forge_provider_api::ThreadEvent::IdentityResolved(_),
@@ -542,7 +531,9 @@ impl ThreadLoop {
                 thread.apply_root_event(event);
             }
         };
-        let after_consumption = if identity_first {
+        let after_consumption = if replay {
+            None
+        } else if identity_first {
             Some(event)
         } else {
             apply(self, event);
@@ -587,33 +578,33 @@ impl ThreadLoop {
         match command {
             Command::Close => unreachable!("close is handled by the thread loop"),
             Command::ResumeExchange { collection, reply } => {
-                self.resume_exchange(collection, reply)
+                cancellation::resume_exchange(self, collection, reply)
             }
             Command::CancelExchange {
                 scope,
                 progress,
                 reply,
-            } => self.cancel_exchange(scope, progress, reply),
+            } => cancellation::cancel_exchange(self, scope, progress, reply),
             Command::AbandonExchange {
                 exchange,
                 admitted,
                 reply,
-            } => self.abandon_exchange(exchange, admitted, reply),
+            } => cancellation::abandon_exchange(self, exchange, admitted, reply),
             Command::CallbacksCollected { scope, result } => {
-                self.callbacks_collected(scope, result)
+                settlement::callbacks_collected(self, scope, result)
             }
             Command::CancellationFinished {
                 scope,
                 outcome,
                 result,
                 reply,
-            } => self.cancellation_finished(scope, outcome, result, reply),
+            } => cancellation::cancellation_finished(self, scope, outcome, result, reply),
             Command::Steer {
                 scope,
                 submission,
                 send_tracker,
                 reply,
-            } => self.steer(scope, submission, send_tracker, reply),
+            } => submission::send_steering(self, scope, submission, send_tracker, reply),
             Command::StartTurn {
                 prompt,
                 scope,
@@ -621,28 +612,34 @@ impl ThreadLoop {
                 prior_revision,
                 abandoned,
                 reply,
-            } => self.start_turn(prompt, scope, sink, prior_revision, abandoned, reply),
+            } => submission::start_turn(self, prompt, scope, sink, prior_revision, abandoned, reply),
             Command::WaitReady {
                 scope,
                 abandoned,
                 reply,
-            } => self.wait_ready(scope, abandoned, reply),
+            } => settlement::wait_ready(self, scope, abandoned, reply),
             Command::AcknowledgeSettlement { revision, reply } => {
-                self.acknowledge_settlement(revision, reply)
+                settlement::acknowledge_settlement(self, revision, reply)
             }
         }
     }
 
-    /// Check the event against its admitted turn before advancing the provider stream.
-    fn record_turn_event(&mut self, event: &HarnessEvent) -> Result<(), ExecutionError> {
+    /// Validate a native event and identify terminal replays already delivered to the session.
+    fn record_turn_event(&mut self, event: &HarnessEvent) -> Result<bool, ExecutionError> {
         let Some(scope) = event.scope().invocation() else {
-            return Ok(());
+            return Ok(false);
         };
-        if !self.ledger.contains(scope) {
+        let current = self.invocation.as_mut().filter(|turn| turn.scope() == scope);
+        let retired = if current.is_none() {
+            self.retired.get(&scope.turn_id).filter(|turn| turn.receipt.scope() == scope)
+        } else {
+            None
+        };
+        if current.is_none() && retired.is_none() {
             return Err(ExecutionError::ownership_conflict());
         }
         let HarnessEvent::Native { event, .. } = event else {
-            return Ok(());
+            return Ok(false);
         };
         let NativeEvent::Turn {
             thread_id,
@@ -650,27 +647,20 @@ impl ThreadLoop {
             event,
         } = event.as_ref()
         else {
-            return Ok(());
+            return Ok(false);
         };
-        let current = self
-            .invocation
-            .as_ref()
-            .is_some_and(|turn| &turn.scope == scope);
-        match event {
-            TurnEvent::Started(_) if current => self.ledger.started(scope, thread_id, turn_id),
-            TurnEvent::Started(_) => self.ledger.validate_turn(scope, thread_id, turn_id, None),
-            TurnEvent::Completed(completed) if current => {
-                self.ledger
-                    .completed(scope, thread_id, turn_id, completed.clone())
+        match (event, current) {
+            (TurnEvent::Started(_), Some(turn)) => turn.native.started(thread_id, turn_id).map(|()| false),
+            (TurnEvent::Completed(completed), Some(turn)) => {
+                let replay = turn.native.completion().is_some();
+                turn.native.completed(thread_id, turn_id, completed.clone()).map(|()| replay)
             }
-            TurnEvent::Completed(completed) => {
-                self.ledger
-                    .validate_turn(scope, thread_id, turn_id, Some(completed))
-            }
-            _ if !scope.matches_turn(thread_id, turn_id) => {
-                return Err(ExecutionError::ownership_conflict());
-            }
-            _ => Ok(()),
+            (TurnEvent::Started(_), None) => retired.expect("validated scope").receipt
+                .validate_turn(thread_id, turn_id, None).map(|()| false),
+            (TurnEvent::Completed(completed), None) => retired.expect("validated scope").receipt
+                .validate_turn(thread_id, turn_id, Some(completed)).map(|()| true),
+            _ if !scope.matches_turn(thread_id, turn_id) => return Err(ExecutionError::ownership_conflict()),
+            _ => Ok(false),
         }
         .map_err(|error| {
             ExecutionError::InvalidRequiredEvent
@@ -703,7 +693,6 @@ impl ThreadLoop {
                 _ => ExecutionError::ResultUnconfirmed,
             };
             self.idle_event(event);
-            self.ledger.unavailable(execution_error.clone());
             self.fail_execution_with_origin(execution_error, Some(failure));
             return;
         }
@@ -733,7 +722,7 @@ impl ThreadLoop {
         if self
             .invocation
             .as_ref()
-            .is_none_or(|turn| &turn.scope != scope)
+            .is_none_or(|turn| turn.scope() != scope)
         {
             match native_turn {
                 Some(TurnEvent::Started(_)) => {
@@ -751,16 +740,13 @@ impl ThreadLoop {
                 TurnEvent::Started(_) => {
                     invocation.callbacks = CallbackCollection::Pending;
                 }
-                TurnEvent::Completed(completed) => {
-                    if matches!(&invocation.terminal, Some(Ok(previous)) if previous == completed) {
-                        return;
-                    }
+                TurnEvent::Completed(_) => {
                     let Some(revision) = invocation.revision.checked_add(1) else {
                         self.fail_invariant("settlement revision exhausted");
                         return;
                     };
                     invocation.revision = revision;
-                    invocation.terminal = Some(Ok(completed.clone()));
+                    invocation.failure = None;
                 }
                 TurnEvent::ModelResolved(_)
                 | TurnEvent::InstructionRead(_)
@@ -776,11 +762,11 @@ impl ThreadLoop {
         let output = invocation.output.clone();
         // Collect host callbacks before allowing the settlement ticket to escape.
         if matches!(native_turn, Some(TurnEvent::Completed(_))) {
-            self.begin_host_collection(scope);
+            settlement::begin_host_collection(self, scope);
         }
         let turn_id = scope.turn_id.clone();
         if self.queue_event(Some(output), QueueItem::Event(event)) {
-            self.settle(&turn_id);
+            settlement::settle(self, &turn_id);
         }
     }
 
@@ -790,11 +776,19 @@ impl ThreadLoop {
     }
 
     fn queue_event(&mut self, sink: Option<Arc<HarnessEventSink>>, event: QueueItem) -> bool {
-        let queued = self.output.push(ThreadOutput::Event { sink, event });
-        if !queued {
-            self.fail_execution(ExecutionError::EventStreamClosed);
+        let result = match sink {
+            Some(sink) => self.session_events.send_to_turn(&sink, event),
+            None => self.session_events.push_item(event),
+        };
+        if let Err(error) = result {
+            let failure = match &error {
+                ProviderError::Execution(failure) => failure.clone(),
+                _ => ExecutionError::EventStreamClosed,
+            };
+            self.fail_execution_with_origin(failure, Some(error));
+            return false;
         }
-        queued
+        true
     }
 
     fn fail_invariant(&mut self, diagnostic: &'static str) {
@@ -809,11 +803,11 @@ impl ThreadLoop {
         self.healthy.store(false, Ordering::Release);
         self.session_events.mark_binding_lost();
         while let Some(result) = self.submissions.try_join_next_with_id() {
-            self.apply_submission(result);
+            submission::apply_submission(self, result);
         }
         if let Some(turn) = &self.invocation {
-            let scope = turn.scope.clone();
-            self.begin_host_collection(&scope);
+            let scope = turn.scope().clone();
+            settlement::begin_host_collection(self, &scope);
         }
     }
 
@@ -825,22 +819,16 @@ impl ThreadLoop {
         if !matches!(turn.callbacks, CallbackCollection::Settled) {
             return;
         }
-        if turn.terminal.is_some()
-            && matches!(
-                self.ledger.settlement_status(&turn.scope),
-                Ok(SettlementStatus::Ready)
-            )
+        if turn.terminal() && matches!(turn.native.settlement_status(), SettlementStatus::Ready)
         {
             return;
         }
+        let exchange = turn.scope().exchange_id.clone();
         let turn = self.invocation.take().expect("checked current turn");
         if let Some(reply) = turn.reply {
-            self.output.push(ThreadOutput::Reply {
-                reply,
-                result: Box::new(Err(ProviderError::Interrupted)),
-            });
+            let _ = reply.send(Err(ProviderError::Interrupted));
         }
-        self.answer_abandoned(&turn.scope.exchange_id);
+        settlement::answer_abandoned(self, &exchange);
     }
 
     fn fail_with_source<E>(&mut self, diagnostic: &'static str, source: E)
@@ -889,6 +877,11 @@ impl ThreadLoop {
             return;
         }
         self.healthy.store(false, Ordering::Release);
+        if let Some(turn) = &self.invocation
+            && let Some(reply) = self.abandoned_exchanges.get_mut(&turn.scope().exchange_id).and_then(Option::take)
+        {
+            let _ = reply.send(Err(ProviderError::Execution(failure.clone())));
+        }
         tracing::warn!(
             target: "forge::record",
             event_name = "adapter.observation_failure",

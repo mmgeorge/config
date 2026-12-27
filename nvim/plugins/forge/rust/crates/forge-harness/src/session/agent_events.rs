@@ -99,442 +99,438 @@ impl ChildRoutes {
     }
 }
 
-impl Session {
-    /// List destinations for the active bindings directly from their child records.
-    pub(super) fn child_destinations(&self) -> Result<Vec<AgentDestination>> {
-        let origins = &self.child_routes.origins;
-        if origins.is_empty() {
-            return Ok(Vec::new());
-        }
-        let timeline = SessionTimeline::lock(&self.view.timeline)?;
-        Ok(timeline
-            .agent_records()
-            .values()
-            .filter(|agent| origins.contains_key(agent.key()))
-            .map(|agent| agent.destination())
-            .collect())
+/// List destinations for the active bindings directly from their child records.
+pub(super) fn child_destinations(session: &Session) -> Result<Vec<AgentDestination>> {
+    let origins = &session.child_routes.origins;
+    if origins.is_empty() {
+        return Ok(Vec::new());
     }
+    let timeline = SessionTimeline::lock(&session.view.timeline)?;
+    Ok(timeline
+        .agent_records()
+        .values()
+        .filter(|agent| origins.contains_key(agent.key()))
+        .map(|agent| agent.destination())
+        .collect())
+}
 
-    /// Update parent totals from the same child records that settlement will save.
-    pub(super) fn prepare_child_settlement<'a>(
-        &self,
-        parent: &mut Exchange,
-        children: &'a [(Arc<Agent>, ChildSummary)],
-    ) -> Result<Vec<AgentRecord<'a>>> {
-        self.apply_exchange_totals(parent, children)?;
-        self.child_routes.settled_children(children)
+/// Update parent totals from the same child records that settlement will save.
+pub(super) fn prepare_child_settlement<'a>(
+    session: &Session,
+    parent: &mut Exchange,
+    children: &'a [(Arc<Agent>, ChildSummary)],
+) -> Result<Vec<AgentRecord<'a>>> {
+    apply_exchange_totals(parent, children)?;
+    session.child_routes.settled_children(children)
+}
+
+/// Snapshot the exchange's children before measuring their work outside the timeline lock.
+pub(super) fn child_summaries(
+    session: &Session,
+    exchange: &str,
+) -> Result<Vec<(Arc<Agent>, ChildSummary)>> {
+    let children: Vec<_> = SessionTimeline::lock(&session.view.timeline)?
+        .agent_records()
+        .values()
+        .filter(|agent| agent.parent_scope().exchange_id.as_str() == exchange)
+        .cloned()
+        .collect();
+    Ok(children
+        .into_iter()
+        .map(|agent| {
+            let summary = agent.summary();
+            (agent, summary)
+        })
+        .collect())
+}
+
+/// Record child activity on the settling exchange.
+fn apply_exchange_totals(
+    parent: &mut Exchange,
+    children: &[(Arc<Agent>, ChildSummary)],
+) -> Result<()> {
+    if children.is_empty() {
+        return Ok(());
     }
+    // Retired binding activity still counts toward its parent's totals.
+    let (totals, _, closed, incomplete) =
+        aggregate_child_summaries(children.iter().map(|(_, summary)| summary));
+    parent.metrics.agent_totals = Some(Box::new(totals));
+    parent.metrics.agent_closed_count = Some(closed);
+    parent.metrics.agent_incomplete_count = Some(incomplete);
+    parent.metrics.agent_revision = parent.metrics.agent_revision.saturating_add(1);
+    parent.metrics.agent_has_plan_edits =
+        children.iter().any(|(_, summary)| summary.has_plan_edits);
+    Ok(())
+}
 
-    /// Snapshot the exchange's children before measuring their work outside the timeline lock.
-    pub(super) fn child_summaries(
-        &self,
-        exchange: &str,
-    ) -> Result<Vec<(Arc<Agent>, ChildSummary)>> {
-        let children: Vec<_> = SessionTimeline::lock(&self.view.timeline)?
-            .agent_records()
-            .values()
-            .filter(|agent| agent.parent_scope().exchange_id.as_str() == exchange)
-            .cloned()
-            .collect();
-        Ok(children
-            .into_iter()
-            .map(|agent| {
-                let summary = agent.summary();
-                (agent, summary)
-            })
-            .collect())
+/// Freeze live child clocks when the active exchange ends.
+pub(super) fn retire_agents(session: &mut Session, exchange: &str) -> Result<Vec<EditorUpdate>> {
+    let keys = SessionTimeline::lock(&session.view.timeline)?
+        .agent_records()
+        .values()
+        .filter(|record| {
+            record.parent_scope().exchange_id.as_str() == exchange
+                && record.availability() == AgentAvailability::Available
+                && (!matches!(record.state(), AgentState::Finished(_))
+                    || record.exchanges().iter().any(|turn| !turn.is_finished()))
+        })
+        .map(|record| record.key().clone())
+        .collect::<Vec<_>>();
+    let mut events = Vec::new();
+    for key in keys {
+        let updates = retire_child(session, &key)?;
+        events.extend(super::pending_updates::editor_events(session, updates)?);
     }
+    Ok(events)
+}
 
-    /// Record child activity on the settling exchange.
-    pub(super) fn apply_exchange_totals(
-        &self,
-        parent: &mut Exchange,
-        children: &[(Arc<Agent>, ChildSummary)],
-    ) -> Result<()> {
-        if children.is_empty() {
-            return Ok(());
-        }
-        // Retired binding activity still counts toward its parent's totals.
-        let (totals, _, closed, incomplete) =
-            aggregate_child_summaries(children.iter().map(|(_, summary)| summary));
-        parent.metrics.agent_totals = Some(Box::new(totals));
-        parent.metrics.agent_closed_count = Some(closed);
-        parent.metrics.agent_incomplete_count = Some(incomplete);
-        parent.metrics.agent_revision = parent.metrics.agent_revision.saturating_add(1);
-        parent.metrics.agent_has_plan_edits =
-            children.iter().any(|(_, summary)| summary.has_plan_edits);
-        Ok(())
-    }
-
-    /// Freeze live child clocks when the active exchange ends.
-    pub(super) fn retire_agents(&mut self, exchange: &str) -> Result<Vec<EditorUpdate>> {
-        let keys = SessionTimeline::lock(&self.view.timeline)?
-            .agent_records()
-            .values()
-            .filter(|record| {
-                record.parent_scope().exchange_id.as_str() == exchange
-                    && record.availability() == AgentAvailability::Available
-                    && (!matches!(record.state(), AgentState::Finished(_))
-                        || record.exchanges().iter().any(|turn| !turn.is_finished()))
-            })
-            .map(|record| record.key().clone())
-            .collect::<Vec<_>>();
-        let mut events = Vec::new();
-        for key in keys {
-            let updates = self.retire_child(&key)?;
-            events.extend(self.editor_events(updates)?);
-        }
-        Ok(events)
-    }
-
-    /// Apply one child event without mutating the provider turn or task.
-    pub(super) fn apply_child_event(&mut self, event: &HarnessEvent) -> Result<Vec<SessionUpdate>> {
-        ensure!(
-            event.scope().thread().session_id().as_str() == self.info.id,
-            "provider event crosses original session ownership"
-        );
-        let now_ms = event.event_time_ms(self.clock.now_ms());
-        match event {
-            HarnessEvent::Native {
-                source,
-                scope,
-                event: provider_event,
-            } => {
-                if self.child_routes.retired.contains(&source.binding_id)
-                    || self
-                        .child_routes
-                        .private_item(&source.binding_id, provider_event)
-                {
-                    return Ok(Vec::new());
-                }
-                if let ProviderEvent::Provider {
-                    event: connection_event,
-                } = provider_event.as_ref()
-                {
-                    let mut updates = if matches!(
-                        connection_event,
-                        forge_provider_api::ProviderConnectionEvent::Unavailable(_)
-                    ) {
-                        self.retire_child_binding(&source.binding_id)?
-                    } else {
-                        Vec::new()
-                    };
-                    if let Some(update) = SessionUpdate::from_provider_event(event) {
-                        updates.push(update);
-                    }
-                    return Ok(updates);
-                }
-                self.apply_native_child(source, scope, provider_event, now_ms)
-            }
-            HarnessEvent::Host {
-                scope,
-                event: host_event,
-            } => {
-                let Some(update) = SessionUpdate::from_provider_event(event) else {
-                    return Ok(Vec::new());
-                };
-                let Some(invocation) = scope.invocation() else {
-                    return Ok(vec![update]);
-                };
-                let child = self.provider_runtime.provider.child_scope(invocation)?;
-                ensure!(
-                    child.turn() == invocation,
-                    "native host event changed invocation"
-                );
-                let Some(history) = self
+/// Apply one child event without mutating the provider turn or task.
+pub(super) fn apply_child_event(session: &mut Session, event: &HarnessEvent) -> Result<Vec<SessionUpdate>> {
+    ensure!(
+        event.scope().thread().session_id().as_str() == session.info.id,
+        "provider event crosses original session ownership"
+    );
+    let now_ms = event.event_time_ms(session.clock.now_ms());
+    match event {
+        HarnessEvent::Native {
+            source,
+            scope,
+            event: provider_event,
+        } => {
+            if session.child_routes.retired.contains(&source.binding_id)
+                || session
                     .child_routes
-                    .child_key(child.binding_id(), scope.thread_id())
-                    .cloned()
-                else {
-                    return Ok(vec![update]);
-                };
-                let timeline = self.view.timeline.clone();
-                let mut timeline = SessionTimeline::lock(&timeline)?;
-                let Some(record) = timeline.agent_records_mut().get_mut(&history) else {
-                    return Ok(vec![update]);
-                };
-                if !Arc::make_mut(record).record_approval(scope, host_event, now_ms)? {
-                    return Ok(vec![update]);
-                }
-                let mut updates = self.update_child_content(timeline, &history, None)?;
-                updates.insert(0, update);
-                Ok(updates)
+                    .private_item(&source.binding_id, provider_event)
+            {
+                return Ok(Vec::new());
             }
+            if let ProviderEvent::Provider {
+                event: connection_event,
+            } = provider_event.as_ref()
+            {
+                let mut updates = if matches!(
+                    connection_event,
+                    forge_provider_api::ProviderConnectionEvent::Unavailable(_)
+                ) {
+                    retire_child_binding(session, &source.binding_id)?
+                } else {
+                    Vec::new()
+                };
+                if let Some(update) = SessionUpdate::from_provider_event(event) {
+                    updates.push(update);
+                }
+                return Ok(updates);
+            }
+            apply_native_child(session, source, scope, provider_event, now_ms)
+        }
+        HarnessEvent::Host {
+            scope,
+            event: host_event,
+        } => {
+            let Some(update) = SessionUpdate::from_provider_event(event) else {
+                return Ok(Vec::new());
+            };
+            let Some(invocation) = scope.invocation() else {
+                return Ok(vec![update]);
+            };
+            let child = session.provider_runtime.provider.child_scope(invocation)?;
+            ensure!(
+                child.turn() == invocation,
+                "native host event changed invocation"
+            );
+            let Some(history) = session
+                .child_routes
+                .child_key(child.binding_id(), scope.thread_id())
+                .cloned()
+            else {
+                return Ok(vec![update]);
+            };
+            let timeline = session.view.timeline.clone();
+            let mut timeline = SessionTimeline::lock(&timeline)?;
+            let Some(record) = timeline.agent_records_mut().get_mut(&history) else {
+                return Ok(vec![update]);
+            };
+            if !Arc::make_mut(record).record_approval(scope, host_event, now_ms)? {
+                return Ok(vec![update]);
+            }
+            let mut updates = update_child_content(session, timeline, &history, None)?;
+            updates.insert(0, update);
+            Ok(updates)
         }
     }
+}
 
-    /// Record a native child's host file edit in memory for display.
-    pub(super) fn apply_child_file_change(
-        &mut self,
-        binding: &BindingId,
-        scope: &InvocationScope,
-        change: &crate::session::tools::lsp::HostFileChange,
-    ) -> Result<Vec<SessionUpdate>> {
-        ensure!(
-            scope == &change.scope && scope.thread().session_id().as_str() == self.info.id,
-            "native child file change belongs to another session"
-        );
-        let history = self
-            .child_routes
-            .child_key(binding, scope.thread_id())
-            .cloned()
-            .context("native file change has no registered child")?;
-        let timeline = self.view.timeline.clone();
-        let mut timeline = SessionTimeline::lock(&timeline)?;
-        let record = timeline
-            .agent_records_mut()
-            .get_mut(&history)
-            .context("native file change has no registered child")?;
-        Arc::make_mut(record).record_file_change(change)?;
-        let updates = self.update_child_content(timeline, &history, None)?;
-        self.record_lsp_edit(change);
-        change.recorded()?;
-        Ok(updates)
-    }
+/// Record a native child's host file edit in memory for display.
+pub(super) fn apply_child_file_change(
+    session: &mut Session,
+    binding: &BindingId,
+    scope: &InvocationScope,
+    change: &crate::session::tools::lsp::HostFileChange,
+) -> Result<Vec<SessionUpdate>> {
+    ensure!(
+        scope == &change.scope && scope.thread().session_id().as_str() == session.info.id,
+        "native child file change belongs to another session"
+    );
+    let history = session
+        .child_routes
+        .child_key(binding, scope.thread_id())
+        .cloned()
+        .context("native file change has no registered child")?;
+    let timeline = session.view.timeline.clone();
+    let mut timeline = SessionTimeline::lock(&timeline)?;
+    let record = timeline
+        .agent_records_mut()
+        .get_mut(&history)
+        .context("native file change has no registered child")?;
+    Arc::make_mut(record).record_file_change(change)?;
+    let updates = update_child_content(session, timeline, &history, None)?;
+    super::edits::record_lsp_edit(session, change);
+    change.recorded()?;
+    Ok(updates)
+}
 
-    fn apply_native_child(
-        &mut self,
-        source: &crate::session::provider::NativeEventSource,
-        scope: &crate::session::provider::EventScope,
-        event: &ProviderEvent,
-        now_ms: i64,
-    ) -> Result<Vec<SessionUpdate>> {
-        let timeline = self.view.timeline.clone();
-        let mut timeline = SessionTimeline::lock(&timeline)?;
-        let history = match event {
-            ProviderEvent::Agent {
-                event: forge_provider_api::agent::AgentEvent::Interaction(_),
-                ..
-            } => return Ok(Vec::new()),
-            ProviderEvent::Agent {
-                agent_id,
-                event: lifecycle,
-            } => {
-                let key = AgentKey::new(source.binding_id.clone(), agent_id.clone());
-                let history = key.history_key();
-                if let Some(thread) = agent_event_thread_id(lifecycle) {
-                    self.require_child_thread(&source.binding_id, thread, &history)?;
-                }
-                if !timeline.agent_records().contains_key(&history) {
-                    return self
-                        .register_child(timeline, key, history, source, scope, event, now_ms);
-                }
-                history
+fn apply_native_child(
+    session: &mut Session,
+    source: &crate::session::provider::NativeEventSource,
+    scope: &crate::session::provider::EventScope,
+    event: &ProviderEvent,
+    now_ms: i64,
+) -> Result<Vec<SessionUpdate>> {
+    let timeline = session.view.timeline.clone();
+    let mut timeline = SessionTimeline::lock(&timeline)?;
+    let history = match event {
+        ProviderEvent::Agent {
+            event: forge_provider_api::agent::AgentEvent::Interaction(_),
+            ..
+        } => return Ok(Vec::new()),
+        ProviderEvent::Agent {
+            agent_id,
+            event: lifecycle,
+        } => {
+            let key = AgentKey::new(source.binding_id.clone(), agent_id.clone());
+            let history = key.history_key();
+            if let Some(thread) = agent_event_thread_id(lifecycle) {
+                require_child_thread(session, &source.binding_id, thread, &history)?;
             }
-            ProviderEvent::Thread { thread_id, .. }
-            | ProviderEvent::Turn { thread_id, .. }
-            | ProviderEvent::Item { thread_id, .. } => {
-                let Some(history) = self
-                    .child_routes
-                    .child_key(&source.binding_id, thread_id)
-                    .cloned()
-                else {
-                    return Ok(Vec::new());
-                };
-                history
+            if !timeline.agent_records().contains_key(&history) {
+                return register_child(session, timeline, key, history, source, scope, event, now_ms);
             }
-            ProviderEvent::Provider { .. } => unreachable!("provider events handled by caller"),
-        };
-        let Some(record) = timeline.agent_records().get(&history) else {
-            return Ok(Vec::new());
-        };
-        if !has_live_parent(&timeline, record.parent_scope()) {
-            return Ok(Vec::new());
+            history
         }
-        let previous =
-            matches!(event, ProviderEvent::Agent { .. }).then(|| AgentDisplay::of(record));
-        let record = Arc::make_mut(
-            timeline
-                .agent_records_mut()
-                .get_mut(&history)
-                .expect("registered child"),
-        );
-        let change = match record.update(source, scope, event, now_ms) {
-            Ok(Some(change)) => change,
-            Ok(None) => return Ok(Vec::new()),
-            Err(_) => return Ok(child_mismatch_diagnostic(scope)),
-        };
-        if let Some(previous) = previous {
-            self.update_child_routes(timeline, &history, Some(previous), Some(change))
-        } else {
-            self.update_child_content(timeline, &history, Some(&change))
+        ProviderEvent::Thread { thread_id, .. }
+        | ProviderEvent::Turn { thread_id, .. }
+        | ProviderEvent::Item { thread_id, .. } => {
+            let Some(history) = session
+                .child_routes
+                .child_key(&source.binding_id, thread_id)
+                .cloned()
+            else {
+                return Ok(Vec::new());
+            };
+            history
         }
+        ProviderEvent::Provider { .. } => unreachable!("provider events handled by caller"),
+    };
+    let Some(record) = timeline.agent_records().get(&history) else {
+        return Ok(Vec::new());
+    };
+    if !has_live_parent(&timeline, record.parent_scope()) {
+        return Ok(Vec::new());
     }
-
-    #[allow(clippy::too_many_arguments)]
-    fn register_child(
-        &mut self,
-        mut timeline: MutexGuard<'_, SessionTimeline>,
-        key: AgentKey,
-        history: ChildHistoryKey,
-        source: &crate::session::provider::NativeEventSource,
-        scope: &crate::session::provider::EventScope,
-        event: &ProviderEvent,
-        now_ms: i64,
-    ) -> Result<Vec<SessionUpdate>> {
-        let ProviderEvent::Agent {
-            event: agent_event, ..
-        } = event
-        else {
-            return Ok(Vec::new());
-        };
-        let parent = scope
-            .invocation()
-            .context("native agent requires a parent turn")?;
-        if !has_live_parent(&timeline, parent) {
-            return Ok(Vec::new());
-        }
-        let mut agent = Agent::registered(key, parent.clone(), agent_event, now_ms)?;
-        let change = match agent.update(source, scope, event, now_ms) {
-            Ok(Some(change)) => change,
-            Ok(None) => return Ok(Vec::new()),
-            Err(_) => return Ok(child_mismatch_diagnostic(scope)),
-        };
+    let previous =
+        matches!(event, ProviderEvent::Agent { .. }).then(|| AgentDisplay::of(record));
+    let record = Arc::make_mut(
         timeline
             .agent_records_mut()
-            .insert(history.clone(), Arc::new(agent));
-        let result = self.update_child_routes(timeline, &history, None, Some(change));
-        if result.is_err() {
-            SessionTimeline::lock(&self.view.timeline)?
-                .agent_records_mut()
-                .remove(&history);
+            .get_mut(&history)
+            .expect("registered child"),
+    );
+    let change = match record.update(source, scope, event, now_ms) {
+        Ok(Some(change)) => change,
+        Ok(None) => return Ok(Vec::new()),
+        Err(_) => return Ok(child_mismatch_diagnostic(scope)),
+    };
+    if let Some(previous) = previous {
+        update_child_routes(session, timeline, &history, Some(previous), Some(change))
+    } else {
+        update_child_content(session, timeline, &history, Some(&change))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn register_child(
+    session: &mut Session,
+    mut timeline: MutexGuard<'_, SessionTimeline>,
+    key: AgentKey,
+    history: ChildHistoryKey,
+    source: &crate::session::provider::NativeEventSource,
+    scope: &crate::session::provider::EventScope,
+    event: &ProviderEvent,
+    now_ms: i64,
+) -> Result<Vec<SessionUpdate>> {
+    let ProviderEvent::Agent {
+        event: agent_event, ..
+    } = event
+    else {
+        return Ok(Vec::new());
+    };
+    let parent = scope
+        .invocation()
+        .context("native agent requires a parent turn")?;
+    if !has_live_parent(&timeline, parent) {
+        return Ok(Vec::new());
+    }
+    let mut agent = Agent::registered(key, parent.clone(), agent_event, now_ms)?;
+    let change = match agent.update(source, scope, event, now_ms) {
+        Ok(Some(change)) => change,
+        Ok(None) => return Ok(Vec::new()),
+        Err(_) => return Ok(child_mismatch_diagnostic(scope)),
+    };
+    timeline
+        .agent_records_mut()
+        .insert(history.clone(), Arc::new(agent));
+    let result = update_child_routes(session, timeline, &history, None, Some(change));
+    if result.is_err() {
+        SessionTimeline::lock(&session.view.timeline)?
+            .agent_records_mut()
+            .remove(&history);
+    }
+    result
+}
+
+fn retire_child_binding(session: &mut Session, binding: &BindingId) -> Result<Vec<SessionUpdate>> {
+    let keys = SessionTimeline::lock(&session.view.timeline)?
+        .agent_records()
+        .values()
+        .filter(|record| record.key().binding_id() == binding)
+        .map(|record| record.key().clone())
+        .collect::<Vec<_>>();
+    let mut updates = Vec::new();
+    for key in keys {
+        updates.extend(retire_child(session, &key)?);
+    }
+    session.child_routes.retired.insert(binding.clone());
+    session.child_routes.threads.remove(binding);
+    session.child_routes
+        .origins
+        .retain(|key, _| key.binding_id() != binding);
+    session.child_routes
+        .private_items
+        .retain(|(generation, _, _, _)| generation != binding);
+    Ok(updates)
+}
+
+fn retire_child(session: &mut Session, key: &AgentKey) -> Result<Vec<SessionUpdate>> {
+    let timeline = session.view.timeline.clone();
+    let mut timeline = SessionTimeline::lock(&timeline)?;
+    let history = key.history_key();
+    let Some(record) = timeline.agent_records_mut().get_mut(&history) else {
+        return Ok(Vec::new());
+    };
+    let previous = AgentDisplay::of(record);
+    Arc::make_mut(record).retire();
+    update_child_routes(session, timeline, &history, Some(previous), None)
+}
+
+fn require_child_thread(
+    session: &Session,
+    binding: &BindingId,
+    thread: &ThreadId,
+    history: &ChildHistoryKey,
+) -> Result<()> {
+    ensure!(
+        session.child_routes
+            .child_key(binding, thread)
+            .is_none_or(|child| child == history),
+        "native child thread is already bound"
+    );
+    Ok(())
+}
+
+/// Apply a child event received while the session is idle.
+pub(super) fn apply_idle_child_event(
+    session: &mut Session,
+    event: &HarnessEvent,
+) -> Result<Vec<EditorUpdate>> {
+    let updates = apply_child_event(session, event)?;
+    super::pending_updates::editor_events(session, updates)
+}
+
+/// Update the child’s thread mapping and refresh its summary if the displayed details changed.
+fn update_child_routes(
+    session: &mut Session,
+    timeline: MutexGuard<'_, SessionTimeline>,
+    history: &ChildHistoryKey,
+    previous: Option<AgentDisplay>,
+    change: Option<crate::session::ExchangeChange>,
+) -> Result<Vec<SessionUpdate>> {
+    let agent = timeline
+        .agent_records()
+        .get(history)
+        .context("native child record missing")?;
+    let key = agent.key();
+    if let Some(thread) = agent.thread_id() {
+        require_child_thread(session, key.binding_id(), thread, history)?;
+    }
+    let parent = agent
+        .parent_agent_id()
+        .map(|id| AgentKey::new(key.binding_id().clone(), id.clone()));
+    let origin = match parent
+        .as_ref()
+        .and_then(|parent| session.child_routes.origins.get(parent))
+    {
+        Some(origin) => *origin,
+        None => forge_history::identity::row_id(agent.parent_scope().turn_id.as_str())?,
+    };
+    session.child_routes.origins.insert(key.clone(), origin);
+
+    let changed = previous.as_ref().is_none_or(|previous| {
+        previous.state != agent.state()
+            || previous.availability != agent.availability()
+            || previous.label != agent.label()
+    });
+    let thread_unchanged = previous
+        .as_ref()
+        .is_some_and(|previous| previous.thread_id.as_ref() == agent.thread_id());
+    if !thread_unchanged && let Some(thread) = agent.thread_id() {
+        session.child_routes
+            .threads
+            .entry(key.binding_id().clone())
+            .or_default()
+            .insert(thread.clone(), history.clone());
+    }
+    let change = change.as_ref().filter(|_| !changed && thread_unchanged);
+    let mut updates = update_child_content(session, timeline, history, change)?;
+    if changed {
+        let snapshot = session.agent_snapshot()?;
+        updates.insert(0, SessionUpdate::Agent { snapshot });
+    }
+    Ok(updates)
+}
+
+fn update_child_content(
+    session: &mut Session,
+    mut timeline: MutexGuard<'_, SessionTimeline>,
+    history: &ChildHistoryKey,
+    change: Option<&crate::session::ExchangeChange>,
+) -> Result<Vec<SessionUpdate>> {
+    let update = timeline.update_child(history, change)?;
+    if let Some(
+        change
+        @ crate::session::ExchangeChange::Tool(crate::session::ToolEdit::Lifecycle(edit)),
+    ) = change
+    {
+        let agent = Arc::clone(&timeline.agent_records()[history]);
+        drop(timeline);
+        if let Some(exchange) = agent.exchange_for_turn(&edit.call.turn) {
+            super::edits::record_edit(session, exchange, change);
         }
-        result
     }
-
-    fn retire_child_binding(&mut self, binding: &BindingId) -> Result<Vec<SessionUpdate>> {
-        let keys = SessionTimeline::lock(&self.view.timeline)?
-            .agent_records()
-            .values()
-            .filter(|record| record.key().binding_id() == binding)
-            .map(|record| record.key().clone())
-            .collect::<Vec<_>>();
-        let mut updates = Vec::new();
-        for key in keys {
-            updates.extend(self.retire_child(&key)?);
-        }
-        self.child_routes.retired.insert(binding.clone());
-        self.child_routes.threads.remove(binding);
-        self.child_routes
-            .origins
-            .retain(|key, _| key.binding_id() != binding);
-        self.child_routes
-            .private_items
-            .retain(|(generation, _, _, _)| generation != binding);
-        Ok(updates)
-    }
-
-    fn retire_child(&mut self, key: &AgentKey) -> Result<Vec<SessionUpdate>> {
-        let timeline = self.view.timeline.clone();
-        let mut timeline = SessionTimeline::lock(&timeline)?;
-        let history = key.history_key();
-        let Some(record) = timeline.agent_records_mut().get_mut(&history) else {
-            return Ok(Vec::new());
-        };
-        let previous = AgentDisplay::of(record);
-        Arc::make_mut(record).retire();
-        self.update_child_routes(timeline, &history, Some(previous), None)
-    }
-
-    fn require_child_thread(
-        &self,
-        binding: &BindingId,
-        thread: &ThreadId,
-        history: &ChildHistoryKey,
-    ) -> Result<()> {
-        ensure!(
-            self.child_routes
-                .child_key(binding, thread)
-                .is_none_or(|child| child == history),
-            "native child thread is already bound"
-        );
-        Ok(())
-    }
-
-    /// Apply a child event received while the session is idle.
-    pub(super) fn apply_idle_child_event(
-        &mut self,
-        event: &HarnessEvent,
-    ) -> Result<Vec<EditorUpdate>> {
-        let updates = self.apply_child_event(event)?;
-        self.editor_events(updates)
-    }
-
-    /// Update the child’s thread mapping and refresh its summary if the displayed details changed.
-    fn update_child_routes(
-        &mut self,
-        timeline: MutexGuard<'_, SessionTimeline>,
-        history: &ChildHistoryKey,
-        previous: Option<AgentDisplay>,
-        change: Option<crate::session::ExchangeChange>,
-    ) -> Result<Vec<SessionUpdate>> {
-        let agent = timeline
-            .agent_records()
-            .get(history)
-            .context("native child record missing")?;
-        let key = agent.key();
-        if let Some(thread) = agent.thread_id() {
-            self.require_child_thread(key.binding_id(), thread, history)?;
-        }
-        let parent = agent
-            .parent_agent_id()
-            .map(|id| AgentKey::new(key.binding_id().clone(), id.clone()));
-        let origin = match parent
-            .as_ref()
-            .and_then(|parent| self.child_routes.origins.get(parent))
-        {
-            Some(origin) => *origin,
-            None => forge_history::identity::row_id(agent.parent_scope().turn_id.as_str())?,
-        };
-        self.child_routes.origins.insert(key.clone(), origin);
-
-        let changed = previous.as_ref().is_none_or(|previous| {
-            previous.state != agent.state()
-                || previous.availability != agent.availability()
-                || previous.label != agent.label()
-        });
-        let thread_unchanged = previous
-            .as_ref()
-            .is_some_and(|previous| previous.thread_id.as_ref() == agent.thread_id());
-        if !thread_unchanged && let Some(thread) = agent.thread_id() {
-            self.child_routes
-                .threads
-                .entry(key.binding_id().clone())
-                .or_default()
-                .insert(thread.clone(), history.clone());
-        }
-        let change = change.as_ref().filter(|_| !changed && thread_unchanged);
-        let mut updates = self.update_child_content(timeline, history, change)?;
-        if changed {
-            let snapshot = self.agent_snapshot()?;
-            updates.insert(0, SessionUpdate::Agent { snapshot });
-        }
-        Ok(updates)
-    }
-
-    fn update_child_content(
-        &mut self,
-        mut timeline: MutexGuard<'_, SessionTimeline>,
-        history: &ChildHistoryKey,
-        change: Option<&crate::session::ExchangeChange>,
-    ) -> Result<Vec<SessionUpdate>> {
-        let update = timeline.update_child(history, change)?;
-        if let Some(
-            change
-            @ crate::session::ExchangeChange::Tool(crate::session::ToolEdit::Lifecycle(edit)),
-        ) = change
-        {
-            let agent = Arc::clone(&timeline.agent_records()[history]);
-            drop(timeline);
-            if let Some(exchange) = agent.exchange_for_turn(&edit.call.turn) {
-                self.record_edit(exchange, change);
-            }
-        }
-        Ok(update
-            .into_iter()
-            .map(SessionUpdate::DocumentChanged)
-            .collect())
-    }
+    Ok(update
+        .into_iter()
+        .map(SessionUpdate::DocumentChanged)
+        .collect())
 }
 
 fn has_live_parent(timeline: &SessionTimeline, parent: &InvocationScope) -> bool {

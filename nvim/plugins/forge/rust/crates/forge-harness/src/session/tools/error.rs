@@ -29,7 +29,11 @@ pub(crate) enum ToolError {
     },
 }
 
-crate::error::external_sources!(ToolError);
+impl From<super::lsp::mutation_error::MutationError> for ToolError {
+    fn from(error: super::lsp::mutation_error::MutationError) -> Self {
+        Self::Operation(Box::new(error))
+    }
+}
 
 impl fmt::Display for ToolError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -150,12 +154,6 @@ impl From<forge_plan_review::PlanReviewError> for ToolError {
 impl From<forge_exchange::ExchangeError> for ToolError {
     fn from(error: forge_exchange::ExchangeError) -> Self {
         Self::Operation(Box::new(error))
-    }
-}
-
-impl From<super::invocation::TaskReplacedError> for crate::error::HarnessError {
-    fn from(error: super::invocation::TaskReplacedError) -> Self {
-        Self::External(Box::new(error))
     }
 }
 

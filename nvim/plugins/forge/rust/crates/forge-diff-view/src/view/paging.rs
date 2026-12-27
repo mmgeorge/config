@@ -98,9 +98,7 @@ impl ComparisonPager {
             Some((counts.added, counts.deleted)),
         )
     }
-}
 
-impl ComparisonPager {
     /// Emit only the new rows and each hunk heading at its first occurrence.
     pub fn prepare(
         &mut self,

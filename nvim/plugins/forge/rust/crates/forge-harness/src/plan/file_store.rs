@@ -2,6 +2,10 @@ use super::*;
 use crate::codec;
 use crate::error::{Context, Result};
 use implementation_report::ReportStore;
+use capture_store::CaptureStore;
+use review_comments::{ReviewCommentHistory, ReviewCommentSnapshot};
+use review_source::{PlanReviewSource, ReviewAccess, SavedReview, read_rendered, read_source};
+use forge_plan::SemanticProgress;
 use serde::Serialize;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -12,11 +16,12 @@ mod authoring;
 pub(crate) use authoring::PlanAuthoringScope;
 pub(crate) mod capture_store;
 pub(crate) mod comparison;
-mod entry;
+pub(crate) struct PreparedPlan {
+    pub(crate) record: PlanRecord,
+    pub(crate) instruction: forge_provider_api::forge::TurnInput,
+}
 mod file_write;
 pub(crate) use file_write::{PlanFileWrite, PlanRevisionWrite};
-#[cfg(any(test, feature = "test-fixtures"))]
-mod fixture;
 pub(crate) mod implementation_report;
 mod review_annotation;
 pub use review_annotation::ReviewAnnotation;
@@ -237,12 +242,7 @@ impl PlanFileStore {
         expected: PlanDocument,
         document: PlanDocument,
     ) -> Result<PreparedPlanSubmission> {
-        crate::error::ensure!(
-            document.plan_id == expected.plan_id
-                && (document.version == expected.version
-                    || expected.version.checked_add(1) == Some(document.version)),
-            "validated document identity changed before submission"
-        );
+        document.require_draft(&expected)?;
 
         // The workspace and its checks can change after the tool validated the draft.
         let design = &document.design;
@@ -290,18 +290,7 @@ impl PlanFileStore {
         current: &PlanDocument,
         document: PlanDocument,
     ) -> Result<PlanRevisionWrite> {
-        let design = &document.design;
-        design.validate()?;
-        forge_plan::declaration::DeclarationValidationError::ensure_empty(
-            design.authored_diagnostics(&self.workspace)?,
-        )?;
-        design
-            .parsed()?
-            .validation
-            .as_ref()
-            .context("execution revision has no validation evidence")?
-            .ensure_valid()?;
-        document.validate_for_submission()?;
+        document.validate_amendment(&self.workspace)?;
         resolution_deadline::ResolutionDeadline::check()?;
         let rendered = self.render_review(&document)?;
         resolution_deadline::ResolutionDeadline::check()?;
@@ -341,7 +330,7 @@ impl PlanFileStore {
         mut document: PlanDocument,
     ) -> Result<PlanRevisionWrite> {
         let rendered = design_review::render(&document)?;
-        self.authoring_review_prepare(session_id, &mut document)?;
+        authoring::prepare_review(self, session_id, &mut document)?;
         let comments = self.review_comment_snapshot(session_id, &expected.plan_id)?;
         let mut edit = self.prepare_revision(
             session_id,
@@ -471,7 +460,7 @@ impl PlanFileStore {
         let working = self.working_path(session_id, &document.plan_id);
         let submitted = submitted
             .map(|revision| self.submitted_document_path(session_id, &document.plan_id, revision));
-        let mut files = self.authoring_replacements(session_id, draft, document)?;
+        let mut files = authoring::draft_replacements(self, session_id, draft, document)?;
         for (extension, target) in PLAN_FILE_EXTENSIONS.into_iter().zip([
             codec::to_vec_pretty(document)?,
             rendered.markdown.as_bytes().to_vec(),
@@ -618,6 +607,467 @@ impl PlanFileStore {
 
     pub(crate) fn plan_dir(&self, session_id: &str, plan_id: &str) -> PathBuf {
         self.state_root.join("plans").join(session_id).join(plan_id)
+    }
+
+    pub(crate) fn prepare_entry(
+        &self,
+        session_id: &str,
+        request: String,
+        document: Option<PlanDocument>,
+        now_ms: i64,
+    ) -> Result<PreparedPlan> {
+        crate::error::ensure!(!request.trim().is_empty(), "task objective is required");
+        let checks_ready = forge_checks::ConfigSnapshot::load(&self.workspace).is_ok();
+        let seeded = document.is_some();
+        let mut document = match document {
+            Some(document) => document,
+            None => PlanDocument {
+                schema_version: PLAN_SCHEMA_VERSION,
+                version: 1,
+                plan_id: uuid::Uuid::new_v4().to_string(),
+                title: PROVISIONAL_PLAN_TITLE.into(),
+                prompt: request.clone(),
+                design: DeclarationDesign::open_draft(&self.workspace)?,
+            },
+        };
+        // Capture fresh evidence for an explicitly forked or replanned document.
+        if seeded {
+            let design = &mut document.design;
+            let previous_source = design.source_fingerprint()?;
+            let paths = design
+                .baseline
+                .keys()
+                .chain(design.proposed_source.keys())
+                .cloned()
+                .collect::<std::collections::BTreeSet<_>>();
+            let mut baseline = std::collections::BTreeMap::new();
+            for path in paths {
+                if let Some(source) = workspace_source(&self.workspace, &path)? {
+                    let file = design.capture_baseline(&path, &source)?;
+                    baseline.insert(path, file);
+                }
+            }
+            design.baseline = baseline;
+            design.check_configuration = None;
+            design.check_preview.clear();
+            design.check_preview_source.clear();
+            design.authoring_fingerprint = None;
+            if design.source_fingerprint()? != previous_source {
+                design.parsed = None;
+            }
+        }
+        // The task section names the plan and its directory, so the first planning input is the
+        // user's request alone.
+        let instruction = if checks_ready {
+            PlanPrompt::draft(&request)
+        } else {
+            PlanPrompt::checks_setup(&request)
+        };
+        let working_path =
+            self.create_working_document(session_id, &document.plan_id, &document)?;
+        if checks_ready {
+            self.authoring_create(session_id, &document)?;
+        }
+        Ok(PreparedPlan {
+            record: PlanRecord {
+                id: document.plan_id,
+                session_id: session_id.into(),
+                request,
+                title: document.title,
+                state: if checks_ready {
+                    PlanState::Generating
+                } else {
+                    PlanState::ConfiguringChecks
+                },
+                working_path: working_path.to_string_lossy().into_owned(),
+                document_version: document.version,
+                model_revision: 0,
+                submitted_version: None,
+                accepted_revision: None,
+                user_revision: 0,
+                manual_changes: Vec::new(),
+                unplaced_review_comments: Vec::new(),
+                review_digest: None,
+                accepted_digest: None,
+                review: None,
+                generation: Default::default(),
+                created_at_ms: now_ms,
+                updated_at_ms: now_ms,
+            },
+            instruction,
+        })
+    }
+
+    /// Locate the writable report draft for a single execution across its amendments.
+    pub(crate) fn report_directory(&self, session_id: &str, execution_id: &str) -> PathBuf {
+        self.authoring_directory(session_id, "executions")
+            .join(execution_id)
+    }
+
+    /// Get the authoring root, which contains no host-owned metadata or snapshots.
+    pub(crate) fn authoring_directory(&self, session_id: &str, plan_id: &str) -> PathBuf {
+        self.state_root
+            .join(authoring::AUTHORING_ROOT)
+            .join(session_id)
+            .join(plan_id)
+    }
+
+    /// Detect saved design content beyond the files generated for a new plan.
+    pub(crate) fn authoring_has_draft(&self, session_id: &str, plan_id: &str) -> Result<bool> {
+        let directory = self.authoring_directory(session_id, plan_id);
+        if !directory.try_exists()? {
+            return Ok(false);
+        }
+        let contents = authoring::read_directory(&directory, Some(&self.analysis))?;
+        for artifact in [
+            PlanArtifact::Overview,
+            PlanArtifact::Flows,
+            PlanArtifact::Tests,
+            PlanArtifact::Walkthrough,
+        ] {
+            let path = authoring::artifact_file(artifact);
+            if contents.get(&path).is_some_and(|text| {
+                let text = text.trim();
+                !text.is_empty() && (artifact != PlanArtifact::Walkthrough || text != "[]")
+            }) {
+                return Ok(true);
+            }
+        }
+        let baseline = self
+            .captures(session_id, plan_id)
+            .baseline(Some(&self.analysis))?;
+        let changed_proposal = contents.iter().any(|(path, text)| {
+            path.strip_prefix("files/")
+                .is_some_and(|path| baseline.get(path).is_none_or(|file| file.text != *text))
+        });
+        let planned_deletion = baseline
+            .keys()
+            .any(|path| !contents.contains_key(&format!("files/{path}")));
+        Ok(changed_proposal || planned_deletion)
+    }
+
+    /// Create the initial editable tree without replacing an existing draft.
+    pub(crate) fn authoring_create(&self, session_id: &str, document: &PlanDocument) -> Result<()> {
+        let design = &document.design;
+        let destination = self.authoring_directory(session_id, &document.plan_id);
+        crate::error::ensure!(
+            !destination.exists(),
+            "planning directory already exists: {}",
+            destination.display()
+        );
+        let parent = destination
+            .parent()
+            .context("planning directory has no parent")?;
+        fs::create_dir_all(parent)?;
+        let temporary = tempfile::Builder::new()
+            .prefix("creating-")
+            .tempdir_in(parent)?;
+        let directory = temporary.path();
+        fs::create_dir_all(directory.join("docs"))?;
+        fs::create_dir_all(directory.join("files"))?;
+        for artifact in PlanArtifact::AUTHORED {
+            write_text_atomically(
+                &directory.join(authoring::artifact_file(artifact)),
+                &design_artifact_text(artifact, design)?,
+            )?;
+        }
+        for (path, text) in &design.proposed_source {
+            let destination = authoring::checked_destination(&directory.join("files"), path)?;
+            fs::create_dir_all(destination.parent().context("proposal has no parent")?)?;
+            write_text_atomically(&destination, text)?;
+        }
+        self.captures(session_id, &document.plan_id)
+            .seed(&design.baseline)?;
+        fs::rename(directory, destination)?;
+        self.authoring_progress(session_id, document)?;
+        Ok(())
+    }
+
+    /// Observe ordinary file progress once and determine whether review needs resubmission.
+    pub(crate) fn authoring_progress(
+        &self,
+        session_id: &str,
+        document: &PlanDocument,
+    ) -> Result<(bool, bool)> {
+        let directory = self.authoring_directory(session_id, &document.plan_id);
+        if !directory.try_exists()? {
+            crate::error::ensure!(
+                document.design.authoring_fingerprint.is_none(),
+                "submitted planning directory is missing"
+            );
+            return Ok((false, false));
+        }
+        let fingerprint = authoring::observe_draft(self, session_id, &document.plan_id, Some(&self.analysis))?
+            .fingerprint()?;
+        let path = self
+            .plan_dir(session_id, &document.plan_id)
+            .join("draft-observation.json");
+        let previous: Option<String> = match fs::read(&path) {
+            Ok(bytes) => Some(codec::from_slice(&bytes)?),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error).context("read planning progress"),
+        };
+        let changed = previous.as_ref() != Some(&fingerprint);
+        if changed {
+            write_json_atomically(&path, &fingerprint)?;
+        }
+        let dirty = document.design.authoring_fingerprint.as_ref() != Some(&fingerprint);
+        Ok((changed, dirty))
+    }
+
+    /// Read every editable input and bind its raw bytes to a deterministic fingerprint.
+    pub(crate) fn authoring_import(
+        &self,
+        session_id: &str,
+        original: &PlanDocument,
+    ) -> Result<PlanDocument> {
+        authoring::import_draft(self, session_id, original, None)
+    }
+
+    /// Reject acceptance or publication when editable bytes no longer match their snapshot.
+    pub(crate) fn authoring_require_current(
+        &self,
+        session_id: &str,
+        document: &PlanDocument,
+    ) -> Result<()> {
+        if document.design.authoring_fingerprint.is_none() {
+            return Ok(());
+        }
+        authoring::observe_draft(self, session_id, &document.plan_id, None)?
+            .require_matches(document)
+    }
+
+    fn captures(&self, session: &str, plan: &str) -> CaptureStore<'_> {
+        CaptureStore {
+            directory: self.plan_dir(session, plan),
+            objects: &self.objects,
+        }
+    }
+
+    /// Compare the workspace now with the revision an unfinished execution implements.
+    pub(crate) fn compare_execution(
+        &self,
+        execution: &PlanExecutionRecord,
+    ) -> Result<SemanticProgress> {
+        let design = self
+            .read_submitted_document(
+                &execution.session_id,
+                &execution.plan_id,
+                execution.revision,
+            )?
+            .design;
+        let mut progress = self
+            .analysis
+            .clone()
+            .run(|| comparison::scan_progress(&design, &self.workspace))?;
+        if execution.baseline_checkpoint.is_none() {
+            progress.warning.push(comparison::CHECKPOINT_WARNING.into());
+        }
+        Ok(progress)
+    }
+
+    /// Read which comments and edits prompts carried for the current model revision.
+    pub(crate) fn review_comment_history(&self, plan: &PlanRecord) -> Result<ReviewCommentHistory> {
+        let history = review_comments::read_history(&self.plan_dir(&plan.session_id, &plan.id))?;
+        Ok(if history.model_revision == plan.model_revision {
+            history
+        } else {
+            ReviewCommentHistory::default()
+        })
+    }
+
+    /// Record that a prompt to the planner carried every review comment and edit now pending.
+    pub(crate) fn record_sent_review(&self, plan: &PlanRecord) -> Result<()> {
+        let mut history = self.review_comment_history(plan)?;
+        history.record_prompt(
+            plan,
+            self.review_comment_snapshot(&plan.session_id, &plan.id)?
+                .annotation
+                .into_iter()
+                .map(|annotation| annotation.id),
+        );
+        let directory = self.plan_dir(&plan.session_id, &plan.id);
+        write_json_atomically(&directory.join(review_comments::HISTORY_FILE), &history)
+    }
+
+    /// Read the saved review annotations of the current working document and the rendered rows
+    /// they name, before a submission replaces that document.
+    pub(crate) fn review_comment_snapshot(
+        &self,
+        session_id: &str,
+        plan_id: &str,
+    ) -> Result<ReviewCommentSnapshot> {
+        let directory = self.plan_dir(session_id, plan_id);
+        review_comments::read_snapshot(&directory)
+    }
+
+    /// Recreate a review only from the session's committed report, never the live checkout.
+    pub(crate) fn capture_report(
+        &self,
+        report: &implementation_report::ImplementationReport,
+        session: &str,
+        id: &str,
+    ) -> Result<PlanReviewSource> {
+        let document = report.review_document(id)?;
+        let bytes = codec::to_vec(&document)?;
+        let checksum = digest(&bytes);
+        let directory = self
+            .state_root
+            .join("execution-reviews")
+            .join(session)
+            .join(&checksum);
+        let path = directory.join("working.md");
+        let rendered = if path.with_extension("index.json").try_exists()? {
+            read_rendered(&path, &path.with_extension("index.json"))?
+        } else {
+            let rendered = self
+                .analysis
+                .clone()
+                .run(|| design_review::render(&document))?;
+            std::fs::create_dir_all(&directory)?;
+            // Annotation saves verify the source digest against this read-only report.
+            write_bytes_atomically(&path.with_extension("json"), &bytes)?;
+            write_text_atomically(&path, &rendered.markdown)?;
+            // Saved comments name rows of this rendering. Later opens reuse it once the index exists.
+            write_json_atomically(&path.with_extension("index.json"), &rendered.navigation)?;
+            rendered
+        };
+        Ok(PlanReviewSource::new(
+            ReviewAccess::Report,
+            std::sync::Arc::new(SavedReview),
+            self.analysis.declarations.clone(),
+            path,
+            self.workspace.clone(),
+            PlanReviewRevision::from_saved(document, rendered, checksum)?,
+        ))
+    }
+
+    /// Capture a submitted revision independently of the mutable working document.
+    pub(crate) fn capture_revision_source(
+        &self,
+        session_id: &str,
+        plan_id: &str,
+        revision: u32,
+    ) -> Result<PlanReviewSource> {
+        crate::error::ensure!(revision > 0, "plan revision must be positive");
+        let path = self
+            .plan_dir(session_id, plan_id)
+            .join("revisions")
+            .join(format!("submitted-{revision:04}.json"));
+        let submitted = read_source(&path)?;
+        let document: PlanDocument = codec::from_slice(&submitted)?;
+        crate::error::ensure!(
+            document.plan_id == plan_id,
+            "submitted plan identity changed"
+        );
+        let saved = read_rendered(
+            &path.with_extension("md"),
+            &path.with_extension("index.json"),
+        )?;
+        Ok(PlanReviewSource::new(
+            ReviewAccess::Historical,
+            std::sync::Arc::new(SavedReview),
+            self.analysis.declarations.clone(),
+            path.with_extension("md"),
+            self.workspace.clone(),
+            PlanReviewRevision::from_saved(document, saved, digest(&submitted))?,
+        ))
+    }
+
+    /// Capture the checked working review, using a submitted baseline or the current draft when absent.
+    pub(crate) fn capture_review_source(
+        &self,
+        session_id: &str,
+        plan_id: &str,
+        revision: Option<u32>,
+        expected_digest: &str,
+    ) -> Result<PlanReviewSource> {
+        let directory = self.plan_dir(session_id, plan_id);
+        let working = read_source(&directory.join("working.json"))?;
+        let document: PlanDocument = codec::from_slice(&working)?;
+        crate::error::ensure!(
+            document.plan_id == plan_id,
+            "reviewed plan identity changed"
+        );
+        crate::error::ensure!(
+            forge_plan::digest_serialized(&document)? == expected_digest,
+            "the saved plan files do not match the plan record; submit the plan again to replace them"
+        );
+        let physical = directory.join("working.md");
+        let navigation_path = if let Some(revision) = revision {
+            let submitted_path = directory
+                .join("revisions")
+                .join(format!("submitted-{revision:04}.json"));
+            let submitted = read_source(&submitted_path)?;
+            if submitted != working {
+                let submitted: PlanDocument = codec::from_slice(&submitted)?;
+                crate::error::ensure!(
+                    forge_plan::digest_serialized(&submitted)? == expected_digest,
+                    "submitted plan bytes changed after review"
+                );
+            }
+            crate::error::ensure!(
+                read_source(&physical)? == read_source(&submitted_path.with_extension("md"))?,
+                "physical plan review changed after the submitted revision"
+            );
+            submitted_path.with_extension("index.json")
+        } else {
+            directory.join("working.index.json")
+        };
+        let rendered = read_rendered(&physical, &navigation_path)?;
+        Ok(PlanReviewSource::new(
+            ReviewAccess::Working,
+            std::sync::Arc::new(SavedReview),
+            self.analysis.declarations.clone(),
+            physical,
+            self.workspace.clone(),
+            PlanReviewRevision::from_saved(document, rendered, digest(&working))?,
+        ))
+    }
+
+    #[cfg(any(test, feature = "test-fixtures"))]
+    /// Freeze the working document as a submitted revision, supplying the check configuration
+    /// and declaration evidence that `plan_submit` seals into a real submission.
+    pub fn submit_document_revision(
+        &self,
+        session_id: &str,
+        plan_id: &str,
+        revision: u32,
+        expected_version: u64,
+    ) -> Result<(PlanDocument, RenderedPlan, String)> {
+        let revision = self.document_revision(session_id, plan_id, revision, expected_version)?;
+        revision.files.write()?;
+        Ok((revision.document, revision.rendered, revision.digest))
+    }
+
+    #[cfg(any(test, feature = "test-fixtures"))]
+    /// Prepare the submission that [`Self::submit_document_revision`] writes.
+    pub(crate) fn document_revision(
+        &self,
+        session_id: &str,
+        plan_id: &str,
+        revision: u32,
+        expected_version: u64,
+    ) -> Result<PlanRevisionWrite> {
+        let original = self.read_working_document(session_id, plan_id)?;
+        crate::error::ensure!(
+            original.version == expected_version,
+            "fixture plan version changed"
+        );
+        let mut document = original.clone();
+        let design = &mut document.design;
+        design.check_configuration = Some(crate::settings::checks::load_effective(
+            &self.workspace,
+            &self.root,
+        )?);
+        let report =
+            forge_plan::declaration::DeclarationResolver::planned(&self.workspace, design, false)?
+                .validate(design)?;
+        report.ensure_valid()?;
+        design.parsed_mut()?.validation = Some(report);
+        let rendered = self.render_review(&document)?;
+        let review = PlanReviewRevision::new(plan_id, document, rendered)?;
+        self.prepare_revision(session_id, &original, review, Some(revision))
     }
 }
 

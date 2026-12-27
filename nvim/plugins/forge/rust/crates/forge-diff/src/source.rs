@@ -2,8 +2,12 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, LazyLock};
 
+use crate::{
+    comparison::{Comparison, ComparisonInput, DiffOptions, MatchingMode},
+    engine::DiffEngine,
+};
 use forge_syntax::source::{Representation, SourceError, SourceSide, SourceVersion};
-use forge_syntax::syntax::SyntaxLanguage;
+use forge_syntax::syntax::{HighlightedSource, SyntaxLanguage};
 
 static EMPTY: LazyLock<SourceVersion> = LazyLock::new(|| SourceVersion::empty(Representation::Raw));
 
@@ -41,11 +45,16 @@ impl<T> DocumentPair<T> {
     }
 }
 
-use crate::{
-    comparison::{Comparison, DiffOptions, MatchingMode},
-    engine::DiffEngine,
-};
-use forge_syntax::syntax::HighlightedSource;
+impl DocumentPair<&Document> {
+    /// Count the source bytes present in the loaded pair.
+    pub(crate) fn bytes(self) -> usize {
+        [SourceSide::Old, SourceSide::New]
+            .into_iter()
+            .filter_map(|side| self.side(side))
+            .map(|document| document.source.bytes().len())
+            .sum()
+    }
+}
 
 impl DocumentPair<SourceVersion> {
     /// Consume verified sources for exact-only actions with no semantic allocation.
@@ -59,29 +68,18 @@ impl DocumentPair<SourceVersion> {
         engine: &Arc<DiffEngine>,
         syntax: [Option<&HighlightedSource>; 2],
     ) -> Comparison {
-        let id = DocumentId(0);
         let document = |source: SourceVersion, parsed: Option<&HighlightedSource>| {
             let language = parsed
                 .filter(|root| root.source_identity() == source.identity())
                 .map(|root| root.language());
-            (id, Document::from_source(source, language))
+            Document::from_source(source, language)
         };
-        let (before, after, membership) = match self {
-            Self::Both(a, b) => (
-                vec![document(a, syntax[0])],
-                vec![document(b, syntax[1])],
-                DocumentPair::Both(id, id),
-            ),
-            Self::Created(b) => (
-                vec![],
-                vec![document(b, syntax[1])],
-                DocumentPair::Created(id),
-            ),
-            Self::Deleted(a) => (
-                vec![document(a, syntax[0])],
-                vec![],
-                DocumentPair::Deleted(id),
-            ),
+        let pair = match self {
+            Self::Both(old, new) => {
+                DocumentPair::Both(document(old, syntax[0]), document(new, syntax[1]))
+            }
+            Self::Created(new) => DocumentPair::Created(document(new, syntax[1])),
+            Self::Deleted(old) => DocumentPair::Deleted(document(old, syntax[0])),
         };
         let options = DiffOptions {
             mode: if syntax.iter().all(Option::is_none) {
@@ -91,18 +89,9 @@ impl DocumentPair<SourceVersion> {
             },
             ..Default::default()
         };
-        engine
-            .prepare(
-                Snapshot::new(before).expect("one loaded baseline"),
-                Snapshot::new(after).expect("one loaded revision"),
-                vec![(PairId(0), membership)],
-                options,
-            )
-            .expect("pair membership matches the loaded snapshots")
+        Comparison::new(engine, ComparisonInput::Pair(pair), options)
     }
-}
 
-impl DocumentPair<SourceVersion> {
     /// Materialize absent sides only when comparing text.
     pub fn old(&self) -> &SourceVersion {
         self.side(SourceSide::Old).unwrap_or(&EMPTY)
@@ -182,12 +171,5 @@ impl Snapshot {
 
     pub(crate) fn documents(&self) -> &BTreeMap<DocumentId, Document> {
         &self.documents
-    }
-
-    pub(crate) fn load(&self, id: DocumentId) -> Result<SourceVersion, LoadError> {
-        self.documents
-            .get(&id)
-            .map(|document| document.source.clone())
-            .ok_or(LoadError::Invalid)
     }
 }

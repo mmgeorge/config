@@ -18,7 +18,7 @@ async fn stop_before_handoff_finishes_when_the_provider_disconnects() -> crate::
         .invocation
         .as_ref()
         .context("turn was not admitted")?;
-    let scope = turn.scope.clone();
+    let scope = turn.scope().clone();
     let task = turn.start.task.clone();
     let (reply, response) = oneshot::channel();
     thread_loop.command(Command::CancelExchange {
@@ -60,7 +60,7 @@ async fn a_turn_stopped_before_it_arrives_is_never_sent() -> crate::error::Resul
     });
     let collection = collected.await??;
 
-    let (submission, response) = start_turn(&mut thread_loop, scope, directory.path())?;
+    let (submission, response, _) = start_turn(&mut thread_loop, scope, directory.path())?;
     assert!(matches!(response.await?, Err(ProviderError::Cancelled)));
     assert_eq!(
         submission.record()?.send_state,
@@ -78,7 +78,7 @@ async fn stopped_exchange_releases_after_terminal_event_is_queued() -> crate::er
         let directory = tempfile::tempdir()?;
         let TestTurn {
             mut thread_loop,
-            output,
+            events: turn_events,
             ..
         } = TestTurn::new(directory.path())?;
         thread_loop.submissions.abort_all();
@@ -88,21 +88,17 @@ async fn stopped_exchange_releases_after_terminal_event_is_queued() -> crate::er
             .await
             .context("missing start")?;
         assert!(matches!(&start, Err(error) if error.is_cancelled()));
-        thread_loop.apply_submission(start);
+        submission::apply_submission(&mut thread_loop, start);
         let turn = thread_loop
             .invocation
             .as_mut()
             .context("turn was not admitted")?;
-        let scope = turn.scope.clone();
+        let scope = turn.scope().clone();
         let submission = turn.start.input.submission.receipt_id().clone();
         let attempt = turn.start.input.attempt_id.clone();
         turn.callbacks = CallbackCollection::Settled;
-        thread_loop
-            .ledger
-            .record_send(&scope, &submission, &attempt, SendResult::Accepted)?;
-        thread_loop
-            .ledger
-            .started(&scope, &scope.thread_id, &scope.turn_id)?;
+        turn.native.record_send(&submission, &attempt, SendResult::Accepted)?;
+        turn.native.started(&scope.thread_id, &scope.turn_id)?;
         let completed = crate::session::provider::test_support::completed_turn(
             scope.clone(),
             forge_provider_api::TurnResult::new(
@@ -132,19 +128,14 @@ async fn stopped_exchange_releases_after_terminal_event_is_queued() -> crate::er
                 event: TurnEvent::Completed(completed),
             },
         );
-        thread_loop.record_turn_event(&event)?;
-        thread_loop.apply_root_event(event);
-        assert!(matches!(
-            released.try_recv(),
-            Err(oneshot::error::TryRecvError::Empty)
-        ));
-
         let events = Arc::clone(&thread_loop.session_events);
+        drop(turn_events);
         if reject_output {
             events.close();
         }
-        let worker = tokio::spawn(forward_output(output, Arc::clone(&events)));
-        let release = released.await?;
+        thread_loop.record_turn_event(&event)?;
+        thread_loop.apply_root_event(event);
+        let release = released.try_recv().context("missing exchange release")?;
         if reject_output {
             assert!(matches!(release, Err(ProviderError::Execution(_))));
         } else {
@@ -161,8 +152,6 @@ async fn stopped_exchange_releases_after_terminal_event_is_queued() -> crate::er
                 }
             ));
         }
-        drop(thread_loop);
-        assert_eq!(worker.await?.is_err(), reject_output);
     }
     Ok(())
 }
@@ -175,8 +164,8 @@ async fn native_terminal_waits_for_callback_collection_and_acknowledgment()
         let directory = tempfile::tempdir()?;
         let TestTurn {
             mut thread_loop,
-            mut output,
-            response,
+            mut events,
+            mut response,
             callbacks,
             ..
         } = TestTurn::new(directory.path())?;
@@ -188,12 +177,12 @@ async fn native_terminal_waits_for_callback_collection_and_acknowledgment()
             .await
             .context("missing start")?;
         assert!(matches!(&start, Err(error) if error.is_cancelled()));
-        thread_loop.apply_submission(start);
+        submission::apply_submission(&mut thread_loop, start);
         let turn = thread_loop
             .invocation
             .as_mut()
             .context("turn was not admitted")?;
-        let scope = turn.scope.clone();
+        let scope = turn.scope().clone();
         let submission = turn.start.input.submission.receipt_id().clone();
         let attempt = turn.start.input.attempt_id.clone();
         let updates = turn.updates.clone();
@@ -222,19 +211,18 @@ async fn native_terminal_waits_for_callback_collection_and_acknowledgment()
                 )?,
             )?)
         };
-        let ledger = &mut thread_loop.ledger;
-        ledger.record_send(&scope, &submission, &attempt, SendResult::Accepted)?;
-        if let Some(completed) = &completed {
-            ledger.started(&scope, &first.thread_id, &first.turn_id)?;
-            ledger.completed(&scope, &first.thread_id, &first.turn_id, completed.clone())?;
+        turn.native.record_send(&submission, &attempt, SendResult::Accepted)?;
+        if let Some(completed) = completed {
+            turn.native.started(&first.thread_id, &first.turn_id)?;
+            turn.native.completed(&first.thread_id, &first.turn_id, completed)?;
         } else {
-            assert!(ledger.cancel_unstarted(&scope)?);
+            assert!(turn.native.cancel_unstarted());
+            turn.failure = Some(ProviderError::Cancelled);
         }
-        turn.terminal = Some(completed.ok_or(ProviderError::Cancelled));
         turn.revision = 1;
-        thread_loop.settle(&scope.turn_id);
+        settlement::settle(&mut thread_loop, &scope.turn_id);
         assert!(
-            output.try_recv().is_err(),
+            response.try_recv().is_err(),
             "terminal bypassed provider settlement"
         );
         updates.record(TurnReport {
@@ -248,7 +236,7 @@ async fn native_terminal_waits_for_callback_collection_and_acknowledgment()
         })?;
         thread_loop.invocation.as_mut().unwrap().callbacks = CallbackCollection::Collecting;
         assert!(
-            output.try_recv().is_err(),
+            response.try_recv().is_err(),
             "native settlement bypassed host-owned collection"
         );
         let cancellation = cancelled_approval(&scope, "pruning")?;
@@ -260,7 +248,7 @@ async fn native_terminal_waits_for_callback_collection_and_acknowledgment()
             result: Ok(()),
         });
         assert!(
-            output.try_recv().is_err(),
+            response.try_recv().is_err(),
             "the last approval must precede the reply"
         );
 
@@ -274,18 +262,9 @@ async fn native_terminal_waits_for_callback_collection_and_acknowledgment()
             .context("missing queued approval")?;
         thread_loop.handle_event(queued).await;
         assert!(matches!(
-            output.try_recv().context("missing approval event")?,
-            ThreadOutput::Event {
-                sink: Some(_), event: QueueItem::Event(HarnessEvent::Host { event, .. })
-            } if event == cancellation
+            events.try_recv().context("missing approval event")?,
+            QueueItem::Event(HarnessEvent::Host { event, .. }) if event == cancellation
         ));
-        let ThreadOutput::Reply { reply, result } = output
-            .try_recv()
-            .context("collected invocation did not enqueue its terminal result")?
-        else {
-            crate::error::bail!("collection enqueued an unexpected output");
-        };
-        assert!(reply.send(*result).is_ok());
         let PromptReply::Ready {
             report,
             revision,
@@ -433,7 +412,7 @@ struct TestTurn {
     thread_loop: ThreadLoop,
     callbacks: HarnessEventSink,
     commands: mpsc::Receiver<Command>,
-    output: mpsc::Receiver<ThreadOutput>,
+    events: HarnessEventStream,
     response: oneshot::Receiver<Result<PromptReply, ProviderError>>,
 }
 
@@ -460,7 +439,7 @@ impl TestTurn {
         let scope = InvocationScope::new(thread.clone(), "exchange");
         let (callbacks, stream) = crate::session::provider::events::channel(scope.clone());
         let (commands, receive) = mpsc::channel(forge_protocol::MAX_PENDING_FRAMES);
-        let (mut thread_loop, output) = ThreadLoop::new(
+        let mut thread_loop = ThreadLoop::new(
             thread.clone(),
             provider,
             trace,
@@ -469,12 +448,12 @@ impl TestTurn {
             stream,
             Default::default(),
         );
-        let (_, response) = start_turn(&mut thread_loop, scope, directory)?;
+        let (_, response, events) = start_turn(&mut thread_loop, scope, directory)?;
         Ok(Self {
             thread_loop,
             callbacks,
             commands: receive,
-            output,
+            events,
             response,
         })
     }
@@ -488,8 +467,9 @@ fn start_turn(
 ) -> crate::error::Result<(
     Arc<Submission>,
     oneshot::Receiver<Result<PromptReply, ProviderError>>,
+    HarnessEventStream,
 )> {
-    let (sink, _events) = crate::session::provider::events::channel(scope.clone());
+    let (sink, events) = crate::session::provider::events::channel(scope.clone());
     let mut request = request(&scope.thread(), directory);
     let store = crate::session::provider::submission::SubmissionStore::open(directory)?;
     let submission = store.prepare(&request)?;
@@ -509,7 +489,7 @@ fn start_turn(
         abandoned: Arc::default(),
         reply,
     });
-    Ok((submission, response))
+    Ok((submission, response, events))
 }
 
 /// Build the request for a root thread.

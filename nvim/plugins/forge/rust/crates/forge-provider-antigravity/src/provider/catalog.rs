@@ -12,161 +12,158 @@ use forge_provider_api::{
 use forge_provider_runtime::operations::{collect_processes, without_cleanup};
 use std::sync::Arc;
 
-impl AntigravityProvider {
-    async fn list_models(
-        &self,
-        request: forge_provider_api::catalog::QueryContext,
-        cleanup: forge_provider_runtime::resource_cleanup::ResourceCleanup,
-    ) -> Result<Vec<forge_provider_api::ProviderModel>, ProviderError> {
-        let binding = match request {
-            forge_provider_api::catalog::QueryContext::Binding(binding) => binding,
-            forge_provider_api::catalog::QueryContext::Workspace(workspace) => {
-                return self
-                    .model_catalog
-                    .get_or_load(self.workspace_models(&workspace.workspace, &cleanup))
-                    .await;
-            }
-        };
-        let thread = self.bindings.get(&binding, ProviderOperation::ModelList)?;
-        thread
-            .gate()
-            .ensure_admission(ProviderOperation::ModelList)?;
-        Ok(thread.native.models().await)
-    }
-
-    /// Run only the bundled CLI's catalog subcommands. A custom ACP peer need not
-    /// support them, and a binding must never fall back to the host's workspace.
-    async fn catalog_output(
-        &self,
-        context: &OperationContext,
-        query: &QueryContext,
-        operation: ProviderOperation,
-    ) -> Result<Option<String>, ProviderError> {
-        let output = match query {
-            QueryContext::Binding(binding) => {
-                let thread = self.bindings.get(binding, operation)?;
-                thread.gate().ensure_admission(operation)?;
-                let Some(launch) = thread.native.cli_launch() else {
-                    return Ok(None);
-                };
-                let output = launch
-                    .query(
-                        operation,
-                        context,
-                        thread.gate().admission_closed(),
-                        &thread.cleanup,
-                    )
-                    .await?;
-                thread.gate().ensure_admission(operation)?;
-                output
-            }
-            QueryContext::Workspace(workspace) => {
-                if self.connector.is_some() {
-                    return Ok(None);
-                }
-                let command = crate::runtime::resolve(&self.command)
-                    .map_err(|error| runtime_unavailable(operation, error))?;
-                let launch = crate::AcpLaunch {
-                    connector: None,
-                    process_owner: None,
-                    command: &command,
-                    workspace: &workspace.workspace,
-                    profile: None,
-                };
-                let Some(launch) = crate::transport::AcpCliLaunch::from_acp(&launch) else {
-                    return Ok(None);
-                };
-                launch
-                    .query(
-                        operation,
-                        context,
-                        std::future::pending(),
-                        &self.bindings.cleanup,
-                    )
-                    .await?
-            }
-        };
-        output
-            .map(|bytes| {
-                String::from_utf8(bytes)
-                    .map_err(|_| ProviderError::failure(operation, ProviderErrorKind::Protocol))
-            })
-            .transpose()
-    }
-
-    /// The CLI reports configured servers only. Never infer readiness or tools
-    /// from enabled status, or retain the command column, which can contain secrets.
-    async fn list_mcp(
-        &self,
-        context: &OperationContext,
-        query: McpQuery,
-    ) -> Result<Vec<McpDefinition>, ProviderError> {
-        let output = self
-            .catalog_output(context, query.context(), ProviderOperation::McpList)
-            .await?
-            .ok_or(UnsupportedCapabilityError(ProviderFeature::McpCatalog))?;
-        let mut definitions = parse_servers(&output)?;
-        if let McpQuery::Details { name, .. } = query {
-            definitions.retain(|server| server.name == name);
+async fn list_models(
+    adapter: &AntigravityProvider,
+    request: forge_provider_api::catalog::QueryContext,
+    cleanup: forge_provider_runtime::resource_cleanup::ResourceCleanup,
+) -> Result<Vec<forge_provider_api::ProviderModel>, ProviderError> {
+    let binding = match request {
+        forge_provider_api::catalog::QueryContext::Binding(binding) => binding,
+        forge_provider_api::catalog::QueryContext::Workspace(workspace) => {
+            return adapter
+                .model_catalog
+                .get_or_load(workspace_models(adapter, &workspace.workspace, &cleanup))
+                .await;
         }
-        Ok(definitions)
-    }
+    };
+    let thread = adapter.bindings.get(&binding, ProviderOperation::ModelList)?;
+    thread
+        .gate()
+        .ensure_admission(ProviderOperation::ModelList)?;
+    Ok(thread.native.models().await)
+}
 
-    /// Read the model catalog for a workspace that has no live binding.
-    ///
-    /// ACP publishes models only in a session response. Discovery opens a disposable session
-    /// without configuring MCP servers or supplying instructions, and collects its private profile.
-    async fn workspace_models(
-        &self,
-        workspace: &str,
-        cleanup: &forge_provider_runtime::resource_cleanup::ResourceCleanup,
-    ) -> Result<Vec<forge_provider_api::ProviderModel>, ProviderError> {
-        let command = crate::runtime::resolve(&self.command)
-            .map_err(|error| runtime_unavailable(ProviderOperation::ModelList, error))?;
-        let profile = cleanup.retain_profile(crate::profile::discovery(&self.runtime_root)?);
-        let requirement = crate::thread::runtime_requirement(&command);
-        let connection = crate::AcpConnection::launch_retained(
-            crate::AcpLaunch {
-                connector: self.connector.as_deref(),
+/// Run only the bundled CLI's catalog subcommands. A custom ACP peer need not
+/// support them, and a binding must never fall back to the host's workspace.
+async fn catalog_output(
+    adapter: &AntigravityProvider,
+    context: &OperationContext,
+    query: &QueryContext,
+    operation: ProviderOperation,
+) -> Result<Option<String>, ProviderError> {
+    let output = match query {
+        QueryContext::Binding(binding) => {
+            let thread = adapter.bindings.get(binding, operation)?;
+            thread.gate().ensure_admission(operation)?;
+            let Some(launch) = thread.native.cli_launch() else {
+                return Ok(None);
+            };
+            let output = launch
+                .query(
+                    operation,
+                    context,
+                    thread.gate().admission_closed(),
+                    &thread.cleanup,
+                )
+                .await?;
+            thread.gate().ensure_admission(operation)?;
+            output
+        }
+        QueryContext::Workspace(workspace) => {
+            if adapter.connector.is_some() {
+                return Ok(None);
+            }
+            let command = crate::runtime::resolve(&adapter.command)
+                .map_err(|error| runtime_unavailable(operation, error))?;
+            let launch = crate::AcpLaunch {
+                connector: None,
                 process_owner: None,
                 command: &command,
-                workspace,
-                profile: Some(profile.path()),
-            },
-            Arc::new(AcpCallbacks::new(
-                self.bindings.admission.clone(),
-                workspace.to_owned(),
-            )),
-            cleanup,
-        )
-        .await
-        .map_err(|error| {
-            crate::thread::launch_failure(&requirement, ProviderOperation::ModelList, error)
+                workspace: &workspace.workspace,
+                profile: None,
+            };
+            let Some(launch) = crate::transport::AcpCliLaunch::from_acp(&launch) else {
+                return Ok(None);
+            };
+            launch
+                .query(
+                    operation,
+                    context,
+                    std::future::pending(),
+                    &adapter.bindings.cleanup,
+                )
+                .await?
+        }
+    };
+    output
+        .map(|bytes| {
+            String::from_utf8(bytes)
+                .map_err(|_| ProviderError::failure(operation, ProviderErrorKind::Protocol))
+        })
+        .transpose()
+}
+
+/// The CLI reports configured servers only. Never infer readiness or tools
+/// from enabled status, or retain the command column, which can contain secrets.
+async fn list_mcp(
+    adapter: &AntigravityProvider,
+    context: &OperationContext,
+    query: McpQuery,
+) -> Result<Vec<McpDefinition>, ProviderError> {
+    let output = catalog_output(adapter, context, query.context(), ProviderOperation::McpList)
+        .await?
+        .ok_or(UnsupportedCapabilityError(ProviderFeature::McpCatalog))?;
+    let mut definitions = parse_servers(&output)?;
+    if let McpQuery::Details { name, .. } = query {
+        definitions.retain(|server| server.name == name);
+    }
+    Ok(definitions)
+}
+
+/// Read the model catalog for a workspace that has no live binding.
+///
+/// ACP publishes models only in a session response. Discovery opens a disposable session
+/// without configuring MCP servers or supplying instructions, and collects its private profile.
+async fn workspace_models(
+    adapter: &AntigravityProvider,
+    workspace: &str,
+    cleanup: &forge_provider_runtime::resource_cleanup::ResourceCleanup,
+) -> Result<Vec<forge_provider_api::ProviderModel>, ProviderError> {
+    let command = crate::runtime::resolve(&adapter.command)
+        .map_err(|error| runtime_unavailable(ProviderOperation::ModelList, error))?;
+    let profile = cleanup.retain_profile(crate::profile::discovery(&adapter.runtime_root)?);
+    let requirement = crate::thread::runtime_requirement(&command);
+    let connection = crate::AcpConnection::launch_retained(
+        crate::AcpLaunch {
+            connector: adapter.connector.as_deref(),
+            process_owner: None,
+            command: &command,
+            workspace,
+            profile: Some(profile.path()),
+        },
+        Arc::new(AcpCallbacks::new(
+            adapter.bindings.admission.clone(),
+            workspace.to_owned(),
+        )),
+        cleanup,
+    )
+    .await
+    .map_err(|error| {
+        crate::thread::launch_failure(&requirement, ProviderOperation::ModelList, error)
+    })?;
+    let result = async {
+        let initialized =
+            crate::thread::initialize(&connection, &requirement, ProviderOperation::ModelList)
+                .await?;
+        let parameter = acp::NewSessionRequest::new(workspace);
+        let thread = connection
+            .request_decoded("session/new", parameter)
+            .await
+            .map_err(|error| crate::error::acp(error, ProviderOperation::ModelList))?;
+        let vision = initialized.agent_capabilities.prompt_capabilities.image;
+        let thread = thread.map_err(|source| {
+            ProviderError::failure(ProviderOperation::ModelList, ProviderErrorKind::Protocol)
+                .with_source(source)
         })?;
-        let result = async {
-            let initialized =
-                crate::thread::initialize(&connection, &requirement, ProviderOperation::ModelList)
-                    .await?;
-            let parameter = acp::NewSessionRequest::new(workspace);
-            let thread = connection
-                .request_decoded("session/new", parameter)
-                .await
-                .map_err(|error| crate::error::acp(error, ProviderOperation::ModelList))?;
-            let vision = initialized.agent_capabilities.prompt_capabilities.image;
-            let thread = thread.map_err(|source| {
-                ProviderError::failure(ProviderOperation::ModelList, ProviderErrorKind::Protocol)
-                    .with_source(source)
-            })?;
-            Ok(crate::models::decode_model_catalog(&thread, vision))
-        }
-        .await;
-        let collected = cleanup.shutdown().await;
-        match (result, collected) {
-            (Ok(models), Ok(())) => Ok(models),
-            (Err(cause), Ok(())) => Err(cause),
-            (Ok(_), Err(cleanup)) => Err(cleanup),
-            (Err(cause), Err(cleanup)) => Err(cause.with_secondary(cleanup)),
-        }
+        Ok(crate::models::decode_model_catalog(&thread, vision))
+    }
+    .await;
+    let collected = cleanup.shutdown().await;
+    match (result, collected) {
+        (Ok(models), Ok(())) => Ok(models),
+        (Err(cause), Ok(())) => Err(cause),
+        (Ok(_), Err(cleanup)) => Err(cleanup),
+        (Err(cause), Err(cleanup)) => Err(cause.with_secondary(cleanup)),
     }
 }
 
@@ -248,7 +245,7 @@ pub(super) async fn model_list(
         .run(
             context,
             ProviderOperation::ModelList,
-            async move { provider.list_models(query, cleanup).await },
+            async move { list_models(&provider, query, cleanup).await },
             on_interrupt,
         )
         .await
@@ -267,7 +264,7 @@ pub(super) async fn mcp_list(
         .run(
             context,
             ProviderOperation::McpList,
-            async move { provider.list_mcp(&worker, query).await },
+            async move { list_mcp(&provider, &worker, query).await },
             without_cleanup(
                 ProviderOperation::McpList,
                 ProviderPhase::ReadingResult,

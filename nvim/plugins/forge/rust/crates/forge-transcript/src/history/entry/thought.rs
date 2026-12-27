@@ -23,23 +23,23 @@ use crate::{
     },
     rows::activity::instruction_label,
     saved::DocumentTextRole,
+    tool_group::ToolGroupSummary,
 };
 
 use super::super::rows::{self as saved_rows, render_notice};
 use super::compaction::render_compaction;
 use super::text::TextSource;
 
-struct OrderedThoughtRow {
+struct OrderedThoughtRow<'row> {
     position: DisplayOrder,
-    kind: ThoughtRowKind,
+    kind: ThoughtRowKind<'row>,
     rows: Vec<RenderedEntry>,
-    group_notices: Vec<RenderedEntry>,
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum ThoughtRowKind {
+#[derive(Clone, Copy)]
+enum ThoughtRowKind<'row> {
     Steer,
-    Tool,
+    Tool(&'row ActivityRow, &'row ToolCall),
     Commentary,
     Boundary,
     Direct,
@@ -80,84 +80,73 @@ pub(super) fn read(
             position: DisplayOrder(notice.display_at_ms, DisplayKind::Notice, notice.id),
             kind: ThoughtRowKind::Group(ContentGroupKind::InteractedAgents),
             rows: vec![render_notice(width, viewer, Some(exchange_id), notice)?],
-            group_notices: Vec::new(),
         });
     }
     for row in &rows {
-        let blocks = render_row(
-            &exchange.record.opening.session_id,
-            exchange_id,
-            width,
-            row,
-            &mut thought_text,
-        )?;
         let kind = match &row.activity {
-            Activity::Tool(_) => ThoughtRowKind::Tool,
+            Activity::Tool(tool) => ThoughtRowKind::Tool(row, tool),
             Activity::Steer(_) => ThoughtRowKind::Steer,
             Activity::Text(text) => match text.kind {
                 activity::TextKind::Commentary => ThoughtRowKind::Commentary,
                 activity::TextKind::EarlierAnswer => ThoughtRowKind::Boundary,
             },
             Activity::Instruction { .. } => ThoughtRowKind::Group(ContentGroupKind::Instructions),
-            _ => ThoughtRowKind::Direct,
+            Activity::Compaction(_) => ThoughtRowKind::Direct,
         };
-        let group_notices = match &row.activity {
-            Activity::Tool(tool) => row
-                .turn_id
-                .and_then(|turn| approval_timeouts.remove(&(turn, tool.item_id.as_str()))),
-            _ => None,
-        }
-        .into_iter()
-        .flatten()
-        .map(|notice| render_notice(width, viewer, Some(exchange_id), notice))
-        .collect::<Result<Vec<_>>>()?;
+        let blocks = if let Activity::Tool(tool) = &row.activity {
+            row.turn_id
+                .and_then(|turn| approval_timeouts.remove(&(turn, tool.item_id.as_str())))
+                .into_iter()
+                .flatten()
+                .map(|notice| render_notice(width, viewer, Some(exchange_id), notice))
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            render_row(exchange_id, width, row, &mut thought_text)?
+        };
         entries.push(OrderedThoughtRow {
             position: row.display_order(),
             kind,
             rows: blocks,
-            group_notices,
         });
     }
     entries.sort_by_key(|row| row.position);
-    render_activity(width, exchange_id, entries)
+    render_activity(
+        width,
+        &exchange.record.opening.session_id,
+        exchange_id,
+        entries,
+    )
 }
 
-fn render_agent_spawn(
+fn render_agent_spawn<'row>(
     width: &WidthProfile,
     exchange_id: &str,
     child: &ChildSummary,
-) -> Result<OrderedThoughtRow> {
-    let id = BlockId(format!("{exchange_id}:spawn:{}", child.key));
-    let label = crate::agent::summary::spawn_label(child);
+) -> Result<OrderedThoughtRow<'row>> {
+    let (id, label, action) = crate::rows::activity::spawn(exchange_id, child);
     let mut block = blocks::notice_heading(width, id, &label)?;
     block.metadata.transcript_exchange = Some(exchange_id.to_owned());
     let mut row = RenderedEntry::saved_block(block, width, false)?;
-    saved_row_action(
-        &mut row,
-        TranscriptAction::AgentExchange {
-            session_id: child.key.clone(),
-            exchange_id: exchange_id.to_owned(),
-        },
-    );
+    saved_row_action(&mut row, action);
     Ok(OrderedThoughtRow {
         // Keep the query's child order and place spawns before notices with the same timestamp.
         position: DisplayOrder(child.started, DisplayKind::Notice, 0),
         kind: ThoughtRowKind::Group(ContentGroupKind::SpawnedAgents),
         rows: vec![row],
-        group_notices: Vec::new(),
     })
 }
 
 fn render_activity(
     width: &WidthProfile,
+    session_id: &str,
     exchange_id: &str,
-    mut ordered: Vec<OrderedThoughtRow>,
+    mut ordered: Vec<OrderedThoughtRow<'_>>,
 ) -> Result<Vec<RenderedEntry>> {
     if let Some(first) = ordered.iter().position(|row| {
         matches!(
             row.kind,
             ThoughtRowKind::Commentary
-                | ThoughtRowKind::Tool
+                | ThoughtRowKind::Tool(..)
                 | ThoughtRowKind::Group(
                     ContentGroupKind::SpawnedAgents | ContentGroupKind::InteractedAgents
                 )
@@ -165,7 +154,7 @@ fn render_activity(
         )
     }) && matches!(
         ordered[first].kind,
-        ThoughtRowKind::Tool
+        ThoughtRowKind::Tool(..)
             | ThoughtRowKind::Group(
                 ContentGroupKind::SpawnedAgents | ContentGroupKind::InteractedAgents
             )
@@ -184,7 +173,6 @@ fn render_activity(
                 position: ordered[first].position,
                 kind: ThoughtRowKind::Commentary,
                 rows: vec![heading],
-                group_notices: Vec::new(),
             },
         );
     }
@@ -192,7 +180,7 @@ fn render_activity(
         ThoughtRowKind::Commentary => ActivityPart::Commentary {
             has_activity: false,
         },
-        ThoughtRowKind::Tool | ThoughtRowKind::Steer | ThoughtRowKind::Group(_) => {
+        ThoughtRowKind::Tool(..) | ThoughtRowKind::Steer | ThoughtRowKind::Group(_) => {
             ActivityPart::Activity
         }
         ThoughtRowKind::Boundary => ActivityPart::Boundary,
@@ -203,70 +191,81 @@ fn render_activity(
     let mut position = 0;
     for span in spans {
         let before = entries.by_ref().take(*span.start() - position);
-        result.extend(group_activity(width, exchange_id, before)?);
+        result.extend(group_activity(width, session_id, exchange_id, before)?);
         let mut heading = entries
             .next()
             .and_then(|mut row| row.rows.pop())
             .context("missing saved commentary heading")?;
         let children = entries.by_ref().take(span.end() - span.start());
-        heading.retain_rows(group_activity(width, exchange_id, children)?);
+        heading.retain_rows(group_activity(width, session_id, exchange_id, children)?);
         let id = heading.entry.id.clone();
         heading.finish_activity(&id, NodeKind::Thought)?;
         result.push(heading);
         position = *span.end() + 1;
     }
-    result.extend(group_activity(width, exchange_id, entries)?);
+    result.extend(group_activity(width, session_id, exchange_id, entries)?);
     Ok(result)
 }
 
-fn group_activity(
+fn group_activity<'row>(
     width: &WidthProfile,
+    session_id: &str,
     exchange_id: &str,
-    ordered: impl Iterator<Item = OrderedThoughtRow>,
+    ordered: impl Iterator<Item = OrderedThoughtRow<'row>>,
 ) -> Result<Vec<RenderedEntry>> {
     let mut output = Vec::new();
     let mut entries = ordered.peekable();
-    while let Some(OrderedThoughtRow {
-        position,
-        kind,
-        mut rows,
-        mut group_notices,
-        ..
-    }) = entries.next()
-    {
-        if matches!(kind, ThoughtRowKind::Tool) {
-            while let Some(tool) = entries.next_if(|row| matches!(row.kind, ThoughtRowKind::Tool)) {
-                rows.extend(tool.rows);
-                group_notices.extend(tool.group_notices);
+    while let Some(first) = entries.next() {
+        match first.kind {
+            ThoughtRowKind::Tool(..) => {
+                let rest = std::iter::from_fn(|| {
+                    entries.next_if(|row| matches!(row.kind, ThoughtRowKind::Tool(..)))
+                });
+                let calls = std::iter::once(first).chain(rest);
+                output.extend(render_tool_group(width, session_id, exchange_id, calls)?);
             }
-            output.push(RenderedEntry::saved_tool_group(
-                width,
-                exchange_id,
-                position.2,
-                rows,
-            )?);
-            output.extend(group_notices);
-            continue;
-        }
-        let ThoughtRowKind::Group(grouped_kind) = kind else {
-            output.extend(rows);
-            continue;
-        };
-        while let Some(next) = entries.next_if(|row| row.kind == kind) {
-            rows.extend(next.rows);
-        }
-        if rows.len() == 1 {
-            output.extend(rows);
-        } else {
-            output.push(saved_activity_group(
-                width,
-                exchange_id,
-                grouped_kind,
-                rows,
-            )?);
+            ThoughtRowKind::Group(kind) => {
+                let mut rows = first.rows;
+                while let Some(next) = entries.next_if(|row| {
+                    matches!(row.kind, ThoughtRowKind::Group(group) if group == kind)
+                }) {
+                    rows.extend(next.rows);
+                }
+                if rows.len() == 1 {
+                    output.extend(rows);
+                } else {
+                    output.push(saved_activity_group(width, exchange_id, kind, rows)?);
+                }
+            }
+            _ => output.extend(first.rows),
         }
     }
     Ok(output)
+}
+
+fn render_tool_group<'row>(
+    width: &WidthProfile,
+    session_id: &str,
+    exchange_id: &str,
+    mut calls: impl Iterator<Item = OrderedThoughtRow<'row>>,
+) -> Result<Vec<RenderedEntry>> {
+    let first = calls.next().context("missing saved tool")?;
+    let boundary = first.position.2;
+    let mut summary = ToolGroupSummary::default();
+    let mut rows = Vec::new();
+    let mut notices = Vec::new();
+    for entry in std::iter::once(first).chain(calls) {
+        let ThoughtRowKind::Tool(row, tool) = entry.kind else {
+            unreachable!("tool group contains another activity");
+        };
+        let call = display_call(row, tool)?;
+        summary.include(&call);
+        rows.extend(render_tool(session_id, exchange_id, width, row, tool, &call)?);
+        notices.extend(entry.rows);
+    }
+    let group = RenderedEntry::saved_tool_group(width, exchange_id, boundary, &summary, rows)?;
+    notices.insert(0, group);
+    Ok(notices)
 }
 
 fn saved_activity_group(
@@ -275,15 +274,9 @@ fn saved_activity_group(
     kind: ContentGroupKind,
     rows: Vec<RenderedEntry>,
 ) -> Result<RenderedEntry> {
-    let key = kind.key();
     let label = kind.heading(rows.len());
-    let first = rows
-        .first()
-        .context("activity group has no child rows")?
-        .entry
-        .id
-        .clone();
-    let id = BlockId(format!("{exchange_id}:activity-group:{key}:{first}"));
+    let first = rows.first().context("activity group has no child rows")?;
+    let id = BlockId(kind.id(exchange_id, &first.entry.id));
     let mut heading = render::activity_literal(width.into(), id.clone(), &label)?;
     heading.metadata.transcript_exchange = Some(exchange_id.to_owned());
     let mut group = RenderedEntry::saved_block(heading, width, false)?;
@@ -293,14 +286,13 @@ fn saved_activity_group(
 }
 
 fn render_row(
-    session_id: &str,
     exchange_id: &str,
     width: &WidthProfile,
     row: &ActivityRow,
     text_read: &mut TextSource<'_, '_>,
 ) -> Result<Vec<RenderedEntry>> {
     match &row.activity {
-        Activity::Tool(call) => render_tool(session_id, exchange_id, width, row, call),
+        Activity::Tool(_) => unreachable!("tool rows are rendered with their group"),
         Activity::Instruction { path } => {
             let id = BlockId(format!("instruction-read:{}", row.id));
             let heading = instruction_label(path);
@@ -359,13 +351,7 @@ fn render_row(
     }
 }
 
-fn render_tool(
-    session_id: &str,
-    exchange_id: &str,
-    width: &WidthProfile,
-    row: &ActivityRow,
-    tool: &ToolCall,
-) -> Result<Vec<RenderedEntry>> {
+fn display_call(row: &ActivityRow, tool: &ToolCall) -> Result<forge_exchange::turn::ToolCall> {
     let state = match tool.outcome {
         None => ToolState::Interrupted,
         Some(ToolOutcome::Succeeded) => ToolState::Completed,
@@ -392,12 +378,23 @@ fn render_tool(
         finished_at_ms,
     );
     call.command_shell.clone_from(&tool.command_shell);
+    Ok(call)
+}
+
+fn render_tool(
+    session_id: &str,
+    exchange_id: &str,
+    width: &WidthProfile,
+    row: &ActivityRow,
+    tool: &ToolCall,
+    call: &forge_exchange::turn::ToolCall,
+) -> Result<Vec<RenderedEntry>> {
     let call_id = DisplayId::saved(row.id);
     let mut rows = vec![RenderedEntry::saved_tool(
         width,
         exchange_id,
         call_id,
-        &call,
+        call,
         tool.outcome_diagnostic.clone(),
     )?];
     if let Some(changes) = &tool.file_changes

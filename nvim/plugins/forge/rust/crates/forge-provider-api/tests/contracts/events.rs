@@ -191,6 +191,9 @@ async fn saved_result_retains_failure_category_without_live_detail() -> Result<(
     let bytes = serde_json::to_vec(&completed)?;
     assert!(!String::from_utf8_lossy(&bytes).contains("terminal Ω"));
     let saved: forge_provider_api::CompletedTurn = serde_json::from_slice(&bytes)?;
+    let replay = completed.into_replay();
+    assert_eq!(replay, saved);
+    assert_eq!(replay.result().failure_message(), None);
     assert_eq!(saved.result().failure_message(), None);
     assert_eq!(
         saved.result().failure_error().unwrap().primary_failure(),
@@ -276,6 +279,9 @@ async fn turn_result_keeps_native_wait_intervals() -> Result<(), TestError> {
         serde_json::from_slice(&serde_json::to_vec(&completed)?)?;
     assert_eq!(stored, completed);
     assert_eq!(stored.result().native_tool_waits(), None);
+    let replay = completed.into_replay();
+    assert_eq!(replay, stored);
+    assert_eq!(replay.result().native_tool_waits(), None);
     Ok(())
 }
 

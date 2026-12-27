@@ -1,25 +1,13 @@
 //! Operate on disposable history through fixture-owned failure and seeding boundaries.
-use crate::SessionFixture;
 use forge_harness::error::{Context, Result};
 use forge_harness::history::{objects, state};
-use forge_harness::plan::PlanState;
 use forge_harness::session::checks::CheckRun;
 use forge_history::{
     check::runtime::{admit_check, finish_check},
     database::HistoryConnection,
-    state_code::StateCode,
 };
 use rusqlite::{Connection, params};
 use std::path::Path;
-
-pub mod seed;
-
-impl SessionFixture {
-    /// Refuse matching writes until the fixture restores the writer or falls out of scope.
-    pub fn reject_write(&self, failure: WriteFailure) -> Result<RejectedWrite> {
-        failure.install(self.state.path().join("data"))
-    }
-}
 
 /// Reject a specific statement on the host's real transaction without taking a lock.
 pub enum WriteFailure {
@@ -97,7 +85,7 @@ impl Drop for RejectedWrite {
     clippy::disallowed_methods,
     reason = "seed a disposable existing database outside the live writer's transaction"
 )]
-fn archive(data: &Path) -> Result<Connection> {
+pub(crate) fn archive(data: &Path) -> Result<Connection> {
     Ok(Connection::open(state::database(data))?)
 }
 
@@ -138,64 +126,6 @@ pub fn seed_malformed_pending_receipt(data: &Path, session: &str) -> Result<()> 
     Ok(())
 }
 
-impl SessionFixture {
-    /// An unreadable neighboring body detects accidental eager hydration.
-    pub fn seed_paged_notice(&self, source: &str) -> Result<()> {
-        let connection = archive(&self.state.path().join("data"))?;
-        connection.execute(
-            "INSERT INTO notice (id, session_id, display_at_ms, kind, heading, path,
-                 body_stream_id, body_end_byte, body_text)
-             VALUES (2, ?1, 11, 9, 'Deferred notice', '/other',
-                 'deferred-notice', 1, CAST(X'FF' AS TEXT));",
-            [&self.session],
-        )?;
-        connection.execute(
-            "INSERT INTO notice (id, session_id, display_at_ms, kind, heading, path,
-                 body_stream_id, body_end_byte, body_text)
-             VALUES (1, ?3, 10, 9, 'Paged notice', '/paged', 'paged-notice', ?1, ?2)",
-            params![i64::try_from(source.len())?, source, self.session],
-        )?;
-        Ok(())
-    }
-
-    /// Give listing a fork, a recall-only session, a background session, and mixed plan states.
-    pub fn seed_session_catalog(&self) -> Result<()> {
-        let mut database = archive(&self.state.path().join("data"))?;
-        let transaction = database.transaction()?;
-        for (id, kind, created, updated, parent) in [
-            ("older", 0, 10, 90, None),
-            ("newer", 0, 20, 30, None),
-            ("background", 2, 40, 50, None),
-            ("inherited", 5, 25, 25, Some("older")),
-        ] {
-            transaction.execute("INSERT INTO session (id, workspace_path, name, session_type, parent_id, provider, settings, deleted, created_at_ms, updated_at_ms)
-                 SELECT ?1, workspace_path, ?1, ?2, ?3, provider, settings, 0, ?4, ?5 FROM session WHERE id=?6",
-                 params![id,kind,parent,created,updated,self.session])?;
-        }
-        transaction.execute_batch(
-            "SAVEPOINT fixture_exchange;
-             INSERT INTO exchange (id, session_id, state, opened_at_ms, closed_at_ms, opening_kind, workspace_path)
-             VALUES (1, 'older', 3, 10, 50, 0, '/workspace'), (2, 'older', 1, 60, NULL, 0, '/workspace');
-             INSERT INTO exchange_summary (exchange_id) VALUES (1), (2);
-             RELEASE fixture_exchange;
-             INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms, finished_at_ms, provider_boundary_id)
-             VALUES (1, 2, 'mock', 4, 60, 70, NULL), (2, 1, 'mock', 2, 10, 50, 'fork-checkpoint');
-             UPDATE session SET source_turn_id = 2, provider_thread_id = 'inherited-native' WHERE id = 'inherited';
-             INSERT INTO prompt (id, session_id, recall_eligible) VALUES (1, 'newer', 1);",
-        )?;
-        for (id, state) in [
-            ("accepted", PlanState::Accepted),
-            ("review", PlanState::AwaitingReview),
-            ("cancelled", PlanState::Cancelled),
-            ("draft", PlanState::Generating),
-        ] {
-            transaction.execute("INSERT INTO plan (id, session_id, title, state, draft_revision) VALUES (?1,'older',?1,?2,1)",params![id,StateCode(state)])?;
-        }
-        transaction.commit()?;
-        Ok(())
-    }
-}
-
 /// Include both incomplete child usage and usage outside the selected tree.
 pub fn seed_token_history(data: &Path, session: &str) -> Result<()> {
     let mut connection = archive(data)?;
@@ -230,5 +160,18 @@ pub fn seed_token_history(data: &Path, session: &str) -> Result<()> {
             VALUES (?1,?3,'mock',4,1,2,3,?2,?4)",params![id,serde_json::to_string(&breakdown)?,if child {1}else{id},child.then_some(owner)])?;
     }
     transaction.commit()?;
+    Ok(())
+}
+
+/// Prepare a damaged schema only inside a fresh disposable service root.
+pub fn incomplete_history(root: &tempfile::TempDir) -> Result<()> {
+    let data = root.path().join("data");
+    std::fs::create_dir(&data)?;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "create a disposable incomplete schema before service initialization"
+    )]
+    let database = forge_history::database::HistoryConnection::open(&data)?;
+    database.execute_batch("DROP TABLE command_receipt")?;
     Ok(())
 }

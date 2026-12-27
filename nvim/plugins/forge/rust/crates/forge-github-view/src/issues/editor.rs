@@ -1,12 +1,13 @@
 use crate::ViewShutdown;
 use crate::error::{Context, GithubViewError, Result, ensure};
-use crate::issues::document::{IssueDocument, IssueFieldState};
+use crate::issues::document::{IssueBrowserRequest, IssueDocument, IssueFieldState, refresh, view};
 use crate::jobs::JobOwner;
 use forge_buffer::{
     admission::{DocumentAdmission, DocumentAdmissionStore},
     edit::{EditBudget, RegionEdit, SaveOutcome},
-    identity::{DocumentId, RegionId},
-    patch::BufferSnapshot,
+    identity::{DocumentId, RegionId, ViewId},
+    input::DocumentInput,
+    patch::{BufferPatch, BufferSnapshot},
     width::WidthProfile,
 };
 use forge_github::{
@@ -651,7 +652,7 @@ impl IssueDocumentService {
             let capture = {
                 let mut document = owner.document.lock().await;
                 owner.admission.check()?;
-                document.capture_refresh(&detail)?
+                refresh::capture_refresh(&mut document, &detail)?
             };
             let revision = capture.revision;
             let (detail, rows, width) = service
@@ -663,7 +664,7 @@ impl IssueDocumentService {
                 .await?;
             let mut document = owner.document.lock().await;
             owner.admission.check()?;
-            let mut prepared = document.prepare_refresh(revision, width, detail, rows)?;
+            let mut prepared = refresh::prepare_refresh(&mut document, revision, width, detail, rows)?;
             service
                 .github
                 .review_draft_write(owner.resource.clone(), prepared.take_draft())
@@ -892,6 +893,61 @@ impl IssueDocumentService {
             })
             .await
     }
+
+    pub async fn view(
+        &self,
+        id: &DocumentId,
+        view: ViewId,
+        width: WidthProfile,
+    ) -> Result<Option<BufferPatch>> {
+        let owner = self.get(id)?;
+        let _layout = owner.layout.lock().await;
+        let capture = {
+            let mut document = owner.document.lock().await;
+            owner.admission.check()?;
+            view::prepare_view(&mut document, view, width)?
+        };
+        self.render_view(&owner, capture).await
+    }
+
+    pub async fn close_view(&self, id: &DocumentId, view: &ViewId) -> Result<Option<BufferPatch>> {
+        let owner = self.get(id)?;
+        let _layout = owner.layout.lock().await;
+        let capture = {
+            let mut document = owner.document.lock().await;
+            owner.admission.check()?;
+            view::prepare_close_view(&mut document, view)?
+        };
+        self.render_view(&owner, capture).await
+    }
+
+    pub async fn act(&self, input: DocumentInput) -> Result<IssueBrowserRequest> {
+        let owner = self.get(&input.document)?;
+        let mut document = owner.document.lock().await;
+        owner.admission.check()?;
+        view::act(&mut document, input)
+    }
+
+    async fn render_view(
+        &self,
+        owner: &IssueOwner,
+        capture: Option<crate::issues::document::view::IssueViewCapture>,
+    ) -> Result<Option<BufferPatch>> {
+        let Some(capture) = capture else {
+            return Ok(None);
+        };
+        let (capture, rows) = self
+            .analyze(Some(owner.admission.clone()), move || {
+                let mut capture = capture;
+                let fields = std::mem::take(&mut capture.fields);
+                let rows = crate::issues::render::render(&capture.detail, fields, &capture.width)?;
+                Ok((capture, rows))
+            })
+            .await?;
+        let mut document = owner.document.lock().await;
+        owner.admission.check()?;
+        view::adopt_view(&mut document, capture, rows)
+    }
 }
 fn terminal_outcome(phase: &RecoveryPhase) -> Option<SaveOutcome> {
     match phase {
@@ -904,5 +960,3 @@ fn terminal_outcome(phase: &RecoveryPhase) -> Option<SaveOutcome> {
         _ => None,
     }
 }
-
-mod view;

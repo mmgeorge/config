@@ -1,11 +1,14 @@
-//! Apply review decisions and start execution from the approved plan.
+//! Start tasks, apply review decisions and prepare execution from an approved plan.
 
 pub(super) mod approval;
 pub(super) mod implementation_review;
 
 use super::*;
+use crate::session::command::{TaskCommand, TaskCommandError};
+use crate::session::tasks::ReviewedPlan;
+use crate::task::{Task, WorkflowSnapshot};
 use crate::history::session_cache::SessionCache;
-use crate::plan::{PlanDocument, WorkspaceDesign, removed_test_edits};
+use crate::plan::{WorkspaceDesign, removed_test_edits};
 use crate::session::tasks::command::PlanReviewRequest;
 use forge_provider_api::forge::PlanEdit;
 
@@ -58,7 +61,7 @@ pub(crate) enum PlanExecutionDecision {
 }
 
 /// Select how to settle a captured plan review.
-pub(super) enum ReviewDecision {
+enum ReviewDecision {
     /// Return the plan for changes with reviewer feedback.
     Revise(PlanReviewRequest),
     /// Reject the proposed revision or cancel the draft.
@@ -86,9 +89,9 @@ struct ExecutionFeedback {
 
 /// Borrow the files and identifiers required by plan operations.
 pub(crate) struct SessionPlans<'session> {
-    pub(super) session_id: &'session str,
-    pub(super) data_root: &'session Path,
-    pub(super) plan_file: &'session PlanFileStore,
+    session_id: &'session str,
+    data_root: &'session Path,
+    plan_file: &'session PlanFileStore,
 }
 
 impl<'session> SessionPlans<'session> {
@@ -103,6 +106,219 @@ impl<'session> SessionPlans<'session> {
             data_root,
             plan_file,
         }
+    }
+
+    /// Build the next task and check any saved plan selected by its command.
+    pub(crate) fn new_task(
+        &self,
+        request: &TaskCommand,
+        goal_max_turns: u32,
+        now_ms: i64,
+    ) -> std::result::Result<(Task, Option<crate::session::command::PlanSelection>), TaskCommandError>
+    {
+        let source = request.plan_source().cloned();
+        if let Some(source) = &source {
+            let store = crate::history::ReadStore::current(self.data_root)
+                .map_err(|_| TaskCommandError::StateUnavailable)?;
+            crate::history::plan::validate_plan_source(&store, self.session_id, source)?;
+        }
+        let task = match request {
+            TaskCommand::StartGoal(goal) => {
+                Self::new_goal(goal.objective(), goal_max_turns, now_ms)
+            }
+            _ => self.task_from_plan_command(request, goal_max_turns, now_ms),
+        };
+        let task = task.map_err(|error| TaskCommandError::rejected_with_cause(&error))?;
+        if task.status().terminal() {
+            return Err(TaskCommandError::CommandUnavailable);
+        }
+        if !task.status().can_request_turn() || task.pending_entry().is_none() {
+            let plan = task
+                .plan_awaiting_decision()
+                .ok_or(TaskCommandError::CommandUnavailable)?;
+            crate::session::command::PlanId::new(plan.id.clone())
+                .map_err(|_| TaskCommandError::InvalidPlanSelection)?;
+        }
+        Ok((task, source))
+    }
+
+    fn task_from_plan_command(
+        &self,
+        request: &TaskCommand,
+        goal_max_turns: u32,
+        now_ms: i64,
+    ) -> Result<Task> {
+        let mut task = match request {
+            TaskCommand::StartPlan(plan) => self.new_plan(plan.objective().to_owned(), now_ms)?,
+            TaskCommand::AttachPlan(source) => {
+                self.open_saved_plan(source.id().as_str(), now_ms)?
+            }
+            TaskCommand::ForkPlan(source) => self.prepare_fork(source.id().as_str(), now_ms)?,
+            TaskCommand::StartGoal(_)
+            | TaskCommand::ExecutePlan(_)
+            | TaskCommand::Resume(_)
+            | TaskCommand::EditPlan(_)
+            | TaskCommand::RequestPlanChanges(_)
+            | TaskCommand::CancelPlan(_)
+            | TaskCommand::Pause(_)
+            | TaskCommand::Clear(_)
+            | TaskCommand::SetAutoAccept(_) => {
+                return Err(TaskCommandError::CommandUnavailable.into());
+            }
+        };
+        task.edit(|draft| {
+            let WorkflowSnapshot::Plan { plan } = &mut draft.workflow else {
+                unreachable!("plan preparation produces a plan task")
+            };
+            plan.artifact.generation.budget = crate::task::TurnBudget::new(goal_max_turns, 5);
+            Ok(())
+        })?;
+        Ok(task)
+    }
+
+    fn new_goal(objective: &str, goal_max_turns: u32, now_ms: i64) -> Result<Task> {
+        let mut task = Task::goal(
+            objective.to_owned(),
+            crate::task::TurnBudget::new(goal_max_turns, 5),
+            now_ms,
+        );
+        task.request_entry(
+            crate::plan::task_step(forge_provider_api::forge::TaskStep::GoalStart),
+            now_ms,
+        )?;
+        Ok(task)
+    }
+
+    fn new_plan(&self, objective: String, now_ms: i64) -> Result<Task> {
+        let mut task = self.prepare_plan_task(objective, None, now_ms)?;
+        // The provider thread still holds the abandoned plan's turns, so the first
+        // planning turn says that plan is not to be continued.
+        let store = crate::history::ReadStore::current(self.data_root)?;
+        // Cancelling a plan in review deletes its plan record and keeps its lifecycle,
+        // so the session's latest plan was cancelled when its record is gone or ended
+        // cancelled.
+        let starting = match &task.workflow {
+            WorkflowSnapshot::Plan { plan } => Some(plan.artifact.id.clone()),
+            _ => None,
+        };
+        let latest = store
+            .list_plan_lifecycle(self.session_id)?
+            .into_iter()
+            .filter(|event| Some(&event.plan_id) != starting.as_ref())
+            .max_by_key(|event| event.created_at_ms);
+        let abandoned = match latest {
+            Some(event) => match store.load_plan(&event.plan_id)? {
+                None => Some(event.title),
+                Some(plan) if plan.state == PlanState::Cancelled => Some(plan.title),
+                Some(_) => None,
+            },
+            None => None,
+        };
+        if let Some(title) = abandoned {
+            task.edit(|draft| {
+                if let Some(entry) = draft.entry.as_mut() {
+                    entry.instruction.push_notice(
+                        forge_provider_api::forge::Notice::PlanAbandoned {
+                            title: title.clone(),
+                        },
+                    );
+                }
+                Ok(())
+            })?;
+        }
+        Ok(task)
+    }
+
+    fn open_saved_plan(&self, plan_id: &str, now_ms: i64) -> Result<Task> {
+        let store = crate::history::ReadStore::current(self.data_root)?;
+        let record = store
+            .load_plan(plan_id)?
+            .context("selected plan is missing")?;
+        crate::error::ensure!(
+            record.session_id == self.session_id,
+            "plan belongs to another conversation"
+        );
+        crate::error::ensure!(
+            record.accepted_revision.is_none(),
+            "accepted plan must be forked before editing"
+        );
+        let mut task = crate::task::TaskSnapshot::plan(record, now_ms);
+        if let crate::task::WorkflowSnapshot::Plan { plan } = &mut task.workflow
+            && !matches!(plan.artifact.state, PlanState::AwaitingReview)
+        {
+            if plan.artifact.state == PlanState::Failed {
+                PlanStateMachine::apply(&mut plan.artifact, PlanEvent::RetryRequested, now_ms)?;
+                plan.artifact.generation.budget.reset();
+            }
+            let instruction = if plan.artifact.state == PlanState::ConfiguringChecks {
+                PlanPrompt::checks_setup(&plan.artifact.request)
+            } else {
+                PlanPrompt::draft(&plan.artifact.request)
+            };
+            task.request_entry(instruction, now_ms)?;
+        }
+        Task::try_from(task)
+    }
+
+    fn prepare_fork(&self, plan_id: &str, now_ms: i64) -> Result<Task> {
+        let store = crate::history::ReadStore::current(self.data_root)?;
+        let source = store
+            .load_plan(plan_id)?
+            .context("source plan is missing")?;
+        crate::error::ensure!(
+            source.session_id == self.session_id,
+            "source plan belongs to another conversation"
+        );
+        let reopening = source.state == PlanState::Cancelled;
+        crate::error::ensure!(
+            !reopening
+                || source.model_revision > 0
+                || self
+                    .plan_file
+                    .authoring_has_draft(self.session_id, plan_id)?,
+            "the cancelled plan has no saved draft or submitted revision"
+        );
+        let mut document = self
+            .plan_file
+            .read_working_document(self.session_id, plan_id)?;
+        if self
+            .plan_file
+            .authoring_directory(self.session_id, plan_id)
+            .try_exists()?
+        {
+            document = self
+                .plan_file
+                .authoring_import(self.session_id, &document)?;
+        }
+        document.plan_id = Uuid::new_v4().to_string();
+        document.version = 1;
+        let objective = if reopening {
+            format!(
+                "Reopen {}. Continue the saved planning draft and reconcile it with the current repository. Original objective: {}",
+                source.title, source.request
+            )
+        } else {
+            format!(
+                "Fork {}. Assess this saved design against the current repository and create a new plan. Original objective: {}",
+                source.title, source.request
+            )
+        };
+        document.prompt = objective.clone();
+        self.prepare_plan_task(objective, Some(document), now_ms)
+    }
+
+    fn prepare_plan_task(
+        &self,
+        objective: String,
+        document: Option<forge_plan::PlanDocument>,
+        now_ms: i64,
+    ) -> Result<Task> {
+        let prepared =
+            self.plan_file
+                .prepare_entry(self.session_id, objective, document, now_ms)?;
+        let mut task = crate::task::TaskSnapshot::plan(prepared.record, now_ms);
+        task.request_entry(prepared.instruction, now_ms)?;
+        Task::try_from(task)
     }
 
     /// Capture the named review or report at the expected digest.
@@ -141,13 +357,7 @@ impl<'session> SessionPlans<'session> {
         self.plan_file.capture_review_source(
             self.session_id,
             &plan.id,
-            (plan.submitted_version == Some(plan.document_version)).then_some(
-                if plan.state == PlanState::Accepted {
-                    plan.accepted_revision.unwrap_or(plan.model_revision)
-                } else {
-                    plan.model_revision
-                },
-            ),
+            plan.reviewed_revision(),
             expected_digest,
         )
     }
@@ -185,7 +395,7 @@ impl<'session> SessionPlans<'session> {
         crate::session::tasks::ReviewedPlan,
         crate::session::command::TaskCommandError,
     > {
-        use crate::session::command::{PlanEditChange, TaskCommandError};
+        use crate::session::command::PlanEditChange;
         edit.validate_target(current)?;
         let store = crate::history::ReadStore::current(self.data_root)
             .map_err(|_| TaskCommandError::StateUnavailable)?;
@@ -297,15 +507,44 @@ impl<'session> SessionPlans<'session> {
         })
     }
 
+    /// Prepare a captured task mutation with its review evidence intact.
+    pub(crate) fn prepare_plan_review(
+        &self,
+        request: &TaskCommand,
+        current: Option<&Task>,
+        now_ms: i64,
+    ) -> Result<ReviewedPlan> {
+        let decision = match request {
+            TaskCommand::RequestPlanChanges(request) => {
+                ReviewDecision::Revise(request.normalized_request())
+            }
+            TaskCommand::CancelPlan(request) => {
+                ReviewDecision::Cancel(request.normalized_request())
+            }
+            TaskCommand::StartGoal(_)
+            | TaskCommand::StartPlan(_)
+            | TaskCommand::AttachPlan(_)
+            | TaskCommand::ForkPlan(_)
+            | TaskCommand::ExecutePlan(_)
+            | TaskCommand::EditPlan(_)
+            | TaskCommand::Resume(_)
+            | TaskCommand::Pause(_)
+            | TaskCommand::Clear(_)
+            | TaskCommand::SetAutoAccept(_) => {
+                unreachable!("only plan revision and cancellation use blocking review")
+            }
+        };
+        self.prepare_review_change(decision, current, now_ms)
+    }
+
     /// Prepare the task and history changes for a review decision.
-    pub(super) fn prepare_review_change(
+    fn prepare_review_change(
         &self,
         decision: ReviewDecision,
         current: Option<&crate::task::Task>,
         now_ms: i64,
     ) -> Result<crate::session::tasks::ReviewedPlan> {
         use crate::session::tasks::ReviewTask;
-        use crate::task::{Task, WorkflowSnapshot};
         let review = match &decision {
             ReviewDecision::Revise(review) | ReviewDecision::Cancel(review) => review,
         };
@@ -318,13 +557,13 @@ impl<'session> SessionPlans<'session> {
         let mut plan = store
             .load_plan(plan_id)?
             .context("plan record is missing")?;
-        crate::error::ensure!(
-            plan.session_id == self.session_id,
-            "plan belongs to another session"
-        );
-        if let Some(digest) = &review.digest {
+        if matches!(decision, ReviewDecision::Cancel(_)) {
             crate::error::ensure!(
-                plan.review_digest.as_ref() == Some(digest),
+                plan.session_id == self.session_id,
+                "plan belongs to another session"
+            );
+            crate::error::ensure!(
+                review.digest.as_ref().is_none_or(|digest| plan.review_digest.as_ref() == Some(digest)),
                 "plan changed after the review action began"
             );
         }
@@ -334,8 +573,7 @@ impl<'session> SessionPlans<'session> {
         let anchor = latest.as_ref().map(crate::plan::ExchangeAnchor::capture);
         let implementation = current.filter(|task| {
             matches!(&task.workflow, WorkflowSnapshot::Implement { execution }
-                if execution.record.plan_id == plan.id
-                    && execution.record.pending_revision_reason.is_some())
+                if execution.record.reviewing_amendment(&plan.id))
         });
         let proposed = if matches!(decision, ReviewDecision::Cancel(_)) {
             if let Some(implementation) = implementation {
@@ -360,36 +598,28 @@ impl<'session> SessionPlans<'session> {
                     &plan.id,
                     execution.record.revision,
                 )?;
-                plan.state = PlanState::Accepted;
-                plan.document_version = accepted.version;
-                plan.title = accepted.title;
-                plan.review_digest = plan.accepted_digest.clone();
-                plan.review = None;
+                plan.restore_accepted(accepted);
                 records.plan_files = Some(self.plan_file.restore_revision(
                     self.session_id,
                     execution.record.revision,
                     &source,
                 )?);
-                execution
-                    .record
-                    .revision_history
-                    .push(forge_plan::ExecutionRevision {
-                        revision: plan.model_revision,
-                        reason: execution.record.pending_revision_reason.take().unwrap(),
-                        approval: "rejected".into(),
-                        recorded_at_ms: now_ms,
-                    });
-                execution.record.findings.push(
-                    "The user rejected the proposed revision. Match the current accepted design."
-                        .into(),
-                );
-                self.finish_review_execution(
-                    &mut task,
-                    crate::plan::task_step(forge_provider_api::forge::TaskStep::ExecuteContinue),
-                    anchor,
-                    "Plan revision rejected",
-                    now_ms,
-                )?;
+                let resume = execution.record.reject_amendment(plan.model_revision, now_ms)?;
+                if let Some(anchor) = anchor {
+                    execution.record.append_lifecycle(
+                        anchor,
+                        now_ms,
+                        PlanExecutionLifecycleEvent::Review {
+                            title: "Plan revision rejected".into(),
+                            revision: execution.record.revision,
+                            state: execution.record.state,
+                        },
+                    );
+                }
+                if resume {
+                    let instruction = crate::plan::task_step(forge_provider_api::forge::TaskStep::ExecuteContinue);
+                    task.request_resume_entry(instruction, now_ms)?;
+                }
                 task
             } else {
                 PlanStateMachine::apply(&mut plan, PlanEvent::Cancelled, now_ms)?;
@@ -426,14 +656,11 @@ impl<'session> SessionPlans<'session> {
             }
         } else {
             drop(latest);
-            crate::error::ensure!(
-                matches!(plan.state, PlanState::AwaitingReview | PlanState::Accepted),
-                "plan does not await review"
-            );
-            let digest = plan
-                .review_digest
-                .as_ref()
-                .context("submitted plan digest is missing")?;
+            let digest = plan.require_review(
+                self.session_id,
+                review.digest.as_deref(),
+                "plan changed after the review action began",
+            )?;
             let reviewed = self.capture_plan_review(&plan.id, digest)?;
             if let Some(expected) = &review.saved_source_digest {
                 crate::error::ensure!(
@@ -459,7 +686,7 @@ impl<'session> SessionPlans<'session> {
             )?;
             let mut feedback =
                 forge_plan_review::feedback::render(&reviewed.document, &annotation)?;
-            self.stage_manual_review_revision(&mut plan, &reviewed, anchor, &mut records, now_ms)?;
+            self.stage_review_revision(&mut plan, &reviewed, anchor, &mut records, now_ms)?;
             plan.user_revision += 1;
             if !stale_paths.is_empty() {
                 if !feedback.trim().is_empty() {
@@ -487,16 +714,7 @@ impl<'session> SessionPlans<'session> {
                 let WorkflowSnapshot::Implement { execution } = &mut revised.workflow else {
                     unreachable!()
                 };
-                execution.record.findings.push(format!(
-                    "Revise the pending design using this review feedback: {}\n{feedback}",
-                    comment.as_deref().unwrap_or_default()
-                ));
-                execution.record.pending_revision_reason = None;
-                if execution.record.resume_after_review {
-                    execution.record.state = PlanExecutionState::Active;
-                }
-                execution.record.resume_after_review = false;
-                execution.record.generation += 1;
+                execution.record.revise_amendment(comment.as_deref(), &feedback);
                 plan.state = PlanState::Revising;
                 revised
             } else {
@@ -538,8 +756,7 @@ impl<'session> SessionPlans<'session> {
         })
     }
 
-    /// Stage a changed revision with its files, or return the retained document when review edits
-    /// leave its work equivalent.
+    /// Stage changed work and get the digest of the frozen implementation contract.
     fn stage_review_revision(
         &self,
         plan: &mut PlanRecord,
@@ -547,82 +764,34 @@ impl<'session> SessionPlans<'session> {
         anchor: Option<crate::plan::ExchangeAnchor>,
         records: &mut crate::history::TaskRecords,
         now_ms: i64,
-    ) -> Result<(Option<PlanLifecycleRecord>, Option<PlanDocument>)> {
-        if plan.submitted_version == Some(reviewed.document.version) {
-            return Ok((None, None));
-        }
-        if plan.model_revision != 0 {
-            let submitted = self.plan_file.read_submitted_document(
+    ) -> Result<String> {
+        let previous = if plan.model_revision != 0 && plan.submitted_version != Some(reviewed.document.version) {
+            Some(self.plan_file.read_submitted_document(
                 self.session_id,
                 &plan.id,
                 plan.model_revision,
-            )?;
-            // Reverting a review edit can leave the work unchanged at a later document version.
-            if submitted.plans_same_work(&reviewed.document)? {
-                return Ok((None, Some(submitted)));
-            }
+            )?)
+        } else {
+            None
+        };
+        if let Some(digest) = plan.freeze_review(&reviewed.document, previous.as_ref())? {
+            return Ok(digest);
         }
-        crate::error::ensure!(
-            plan.document_version == reviewed.document.version,
-            "plan version changed before review decision"
-        );
-        plan.model_revision = plan
-            .model_revision
-            .checked_add(1)
-            .context("plan revision exhausted")?;
         records.plan_files = Some(self.plan_file.submit_reviewed_revision(
             self.session_id,
             plan.model_revision,
             reviewed,
         )?);
-        plan.submitted_version = Some(reviewed.document.version);
-        let created = self.review_lifecycle(
+        plan.updated_at_ms = now_ms;
+        records.lifecycle.push(self.review_lifecycle(
             plan,
             anchor,
             PlanLifecycleKind::RevisionCreated,
             Some(edit_summary(&plan.manual_changes)),
             Vec::new(),
             now_ms,
-        );
-        Ok((Some(created), None))
-    }
-
-    fn stage_manual_review_revision(
-        &self,
-        plan: &mut PlanRecord,
-        reviewed: &crate::plan::review_source::PlanReviewSource,
-        anchor: Option<crate::plan::ExchangeAnchor>,
-        records: &mut crate::history::TaskRecords,
-        now_ms: i64,
-    ) -> Result<Option<PlanDocument>> {
-        let (created, retained) =
-            self.stage_review_revision(plan, reviewed, anchor, records, now_ms)?;
-        if let Some(created) = created {
-            plan.updated_at_ms = now_ms;
-            records.lifecycle.push(created);
-        }
-        Ok(retained)
-    }
-
-    /// Bind execution to the retained submission when a review edit leaves the work unchanged.
-    fn execution_digest(
-        &self,
-        plan: &PlanRecord,
-        review_digest: String,
-        retained: Option<PlanDocument>,
-    ) -> Result<String> {
-        if plan.submitted_version == Some(plan.document_version) {
-            return Ok(review_digest);
-        }
-        let submitted = match retained {
-            Some(submitted) => submitted,
-            None => self.plan_file.read_submitted_document(
-                self.session_id,
-                &plan.id,
-                plan.model_revision,
-            )?,
-        };
-        Ok(forge_plan::digest_serialized(&submitted)?)
+        ));
+        plan.review_digest.clone().context("submitted plan digest is missing")
     }
 
     fn review_lifecycle(
@@ -647,40 +816,6 @@ impl<'session> SessionPlans<'session> {
             annotation,
             created_at_ms: now_ms,
         }
-    }
-
-    fn finish_review_execution(
-        &self,
-        task: &mut crate::task::TaskSnapshot,
-        instruction: forge_provider_api::forge::TurnInput,
-        anchor: Option<crate::plan::ExchangeAnchor>,
-        title: &str,
-        now_ms: i64,
-    ) -> Result<()> {
-        let crate::task::WorkflowSnapshot::Implement { execution } = &mut task.workflow else {
-            crate::error::bail!("review no longer owns an execution task")
-        };
-        let resume = execution.record.resume_after_review;
-        execution.record.resume_after_review = false;
-        if resume {
-            execution.record.state = PlanExecutionState::Active;
-        }
-        execution.record.generation += 1;
-        if let Some(anchor) = anchor {
-            execution.record.append_lifecycle(
-                anchor,
-                now_ms,
-                PlanExecutionLifecycleEvent::Review {
-                    title: title.into(),
-                    revision: execution.record.revision,
-                    state: execution.record.state,
-                },
-            );
-        }
-        if resume {
-            task.request_resume_entry(instruction, now_ms)?;
-        }
-        Ok(())
     }
 
     /// Inspect a specific working review against the sources its design applies to.
@@ -713,12 +848,7 @@ impl<'session> SessionPlans<'session> {
             .active_task
             .as_ref()
             .and_then(|task| match &task.workflow {
-                crate::task::WorkflowSnapshot::Implement { execution }
-                    if execution.record.plan_id == plan_id
-                        && execution.record.pending_revision_reason.is_some() =>
-                {
-                    execution.record.baseline_checkpoint.as_deref()
-                }
+                crate::task::WorkflowSnapshot::Implement { execution } => execution.record.review_checkpoint(plan_id),
                 _ => None,
             }) {
             Some(id) => Some(
@@ -757,7 +887,7 @@ impl<'session> SessionPlans<'session> {
         selection.source().validate(&capture.plan)?;
         let store = crate::history::ReadStore::current(self.data_root)
             .map_err(|_| crate::session::command::TaskCommandError::StateUnavailable)?;
-        store.validate_plan_source(self.session_id, selection.source())?;
+        crate::history::plan::validate_plan_source(&store, self.session_id, selection.source())?;
         let mut request = request;
         request.saved_source_digest = Some(capture.reviewed.saved_digest.clone());
         request.plan_executor = Some(choices.execution.executor);
@@ -776,7 +906,6 @@ impl<'session> SessionPlans<'session> {
         cache: &SessionCache,
         approval_modes: Vec<ApprovalMode>,
     ) -> std::result::Result<PlanExecutionDecision, crate::session::command::TaskCommandError> {
-        use crate::session::command::TaskCommandError;
         let mut validated = self.validate_plan_execution(selection, cache, approval_modes)?;
         let mut plan = validated.capture.plan.clone();
         let runtime = cache
@@ -821,8 +950,7 @@ impl<'session> SessionPlans<'session> {
         if validated.request.approval_mode.is_none()
             && let Some(recorded) = current.and_then(|task| match &task.workflow {
                 crate::task::WorkflowSnapshot::Implement { execution }
-                    if execution.record.plan_id == plan.id
-                        && execution.record.pending_revision_reason.is_some() =>
+                    if execution.record.reviewing_amendment(&plan.id) =>
                 {
                     task.plan_execution.as_ref().map(|choice| &choice.execution)
                 }
@@ -908,25 +1036,12 @@ impl<'session> SessionPlans<'session> {
                 .find(|plan| plan.model_revision > 0),
         }
         .context("plan is missing")?;
-        crate::error::ensure!(
-            plan.session_id == session.id,
-            "plan belongs to another session"
-        );
-        crate::error::ensure!(
-            matches!(plan.state, PlanState::AwaitingReview | PlanState::Accepted),
-            "plan does not await review"
-        );
-        let digest = plan
-            .review_digest
-            .clone()
-            .context("submitted plan digest is missing")?;
-        if let Some(expected) = selection.digest.as_deref() {
-            crate::error::ensure!(
-                expected == digest,
-                "plan changed after the accept action began"
-            );
-        }
-        let reviewed = self.capture_plan_review(&plan.id, &digest)?;
+        let digest = plan.require_review(
+            &session.id,
+            selection.digest.as_deref(),
+            "plan changed after the accept action began",
+        )?;
+        let reviewed = self.capture_plan_review(&plan.id, digest)?;
         if let Some(expected) = selection.saved_source_digest.as_deref() {
             crate::error::ensure!(
                 expected == reviewed.saved_digest,
@@ -1026,7 +1141,7 @@ impl<'session> SessionPlans<'session> {
         } else {
             // Comments saved in the review reach acceptance through no request field: the
             // editor saves them beside the working document before it submits the decision.
-            let saved = self.plan_file.saved_review_comments(reviewed)?;
+            let saved = crate::plan::saved_review_comments(reviewed)?;
             (!saved.is_empty()).then(|| ExecutionFeedback {
                 annotations: saved,
                 comment: selection.comment.clone(),
@@ -1093,14 +1208,14 @@ impl<'session> SessionPlans<'session> {
         if feedback.is_none()
             && let Some(current) = session.active_task.as_ref()
             && matches!(&current.workflow, crate::task::WorkflowSnapshot::Implement { execution }
-                if execution.record.plan_id == plan.id && execution.record.pending_revision_reason.is_some())
+                if execution.record.reviewing_amendment(&plan.id))
         {
             let mut records = crate::history::TaskRecords::default();
             let anchor = store
                 .latest_exchange(&session.id)?
                 .as_ref()
                 .map(crate::plan::ExchangeAnchor::capture);
-            let retained = self.stage_manual_review_revision(
+            let digest = self.stage_review_revision(
                 &mut plan,
                 reviewed,
                 anchor.clone(),
@@ -1108,7 +1223,6 @@ impl<'session> SessionPlans<'session> {
                 now_ms,
             )?;
             let mut task = current.draft();
-            let digest = self.execution_digest(&plan, digest, retained)?;
             let manual_verification = reviewed.document.design.document.manual_checks();
             task.accept_execution_revision(
                 &mut plan,
@@ -1167,14 +1281,9 @@ impl<'session> SessionPlans<'session> {
             .as_ref()
             .map(crate::plan::ExchangeAnchor::capture);
         let mut records = crate::history::TaskRecords::default();
-        let (created, retained) =
-            self.stage_review_revision(&mut plan, reviewed, anchor.clone(), &mut records, now_ms)?;
         plan.user_revision += 1;
-        if let Some(mut created) = created {
-            created.user_revision = plan.user_revision;
-            records.lifecycle.push(created);
-        }
-        let digest = self.execution_digest(&plan, digest, retained)?;
+        let digest =
+            self.stage_review_revision(&mut plan, reviewed, anchor.clone(), &mut records, now_ms)?;
         plan.accept(digest, now_ms)?;
         let comment = prepared_comment
             .as_deref()
@@ -1212,27 +1321,14 @@ impl<'session> SessionPlans<'session> {
         goal_max_turns: u32,
         now_ms: i64,
     ) -> Result<crate::task::Task> {
-        let execution = PlanExecutionRecord {
-            id: Uuid::new_v4().to_string(),
-            session_id: session.id.clone(),
-            plan_id: plan.id.clone(),
-            baseline_checkpoint: None,
-            state: PlanExecutionState::Active,
-            implementation_report: None,
-            original_revision: plan.model_revision,
-            revision: plan.model_revision,
-            generation: 0,
-            manual_verification: document.design.document.manual_checks(),
-            lifecycle: Vec::new(),
-            findings: Vec::new(),
-            progress: Default::default(),
-            revision_history: Vec::new(),
-            approval_comments: comment.into_iter().collect(),
-            pending_revision_reason: None,
-            resume_after_review: false,
-            created_at_ms: now_ms,
-            completed_at_ms: None,
-        };
+        let execution = PlanExecutionRecord::start(
+            Uuid::new_v4().to_string(),
+            session.id.clone(),
+            plan.model_revision,
+            document,
+            comment,
+            now_ms,
+        );
         // Accepting the plan is the review decision that reports the user's edits.
         let instruction = PlanPrompt::accepted(plan.model_revision, plan.manual_changes.clone());
         let mut task = crate::task::TaskSnapshot::execute(

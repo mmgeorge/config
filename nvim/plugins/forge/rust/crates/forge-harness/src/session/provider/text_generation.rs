@@ -119,7 +119,7 @@ pub(crate) fn indexed_recap(
     store: &crate::history::HistoryStore,
     session_id: &str,
 ) -> Result<String> {
-    let parts = store.indexed_recap_lines(session_id)?;
+    let parts = crate::history::transcript::indexed_recap_lines(&store, session_id)?;
     ensure!(
         !parts.is_empty(),
         "There is no conversation to summarize yet"

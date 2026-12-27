@@ -36,6 +36,7 @@ function M.submit_composer(state, draft, sent_text, completed)
     if completed then completed(send_failure) end
     winbar.refresh(state)
   end, restore, sent_text)
+  if context.is_current() then state.transcript_view.sync() end
 end
 
 ---Submit a draft to a session and restore it if the host rejects it.

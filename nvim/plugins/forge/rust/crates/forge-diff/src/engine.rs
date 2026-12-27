@@ -1,9 +1,10 @@
 //! Shared comparisons retain admission until native work exits, independently of waiting callers.
 
 use crate::comparison::{
-    CachePolicy, Comparison, ComparisonError, Diff, DiffOptions, Input, MatchingMode, pipeline,
+    CachePolicy, Comparison, ComparisonError, ComparisonInput, Diff, DiffOptions, Input,
+    MatchingMode, pipeline,
     state::ComparisonContext,
-    store::{self, ComparisonKey},
+    store::ComparisonKey,
 };
 use crate::source::{DocumentId, DocumentPair, LoadError, PairId, Snapshot};
 use forge_syntax::profile::{Outcome, Profile};
@@ -14,17 +15,11 @@ use std::time::Duration;
 use crate::cache::{AnalysisHandle, AnalysisStore};
 use crate::raw::compute_anchored_hunks;
 use forge_syntax::source::{Representation, SourceError, SourceVersion};
-use forge_syntax::syntax::{LanguageCapability, ParsedSource, SyntaxError};
+use forge_syntax::syntax::{LanguageCapability, ParsedSource, SyntaxError, SyntaxLanguage};
 use forge_syntax::workers::{
     Admission, AnalysisPool, JobError, JobRequest, PoolError, PoolUsage, SharedJobs, WorkBudget,
     WorkPriority, WorkStop,
 };
-
-#[derive(Clone)]
-pub(crate) enum DiffRequest {
-    Local(DocumentPair<SourceVersion>),
-    Overlay(Arc<[Arc<Diff>]>),
-}
 
 /// Select line matching or declare the syntax snapshots used to partition it.
 #[derive(Clone)]
@@ -103,13 +98,6 @@ pub struct EngineShutdown {
     pub unfinished_workers: usize,
 }
 
-pub struct DiffEngine {
-    syntax: Arc<forge_syntax::syntax::SourceAnalysis>,
-    cache: Arc<AnalysisStore>,
-    jobs: Arc<SharedJobs<Arc<ComparisonKey>, Arc<Diff>, EngineError>>,
-    pool: Arc<AnalysisPool>,
-}
-
 impl From<JobError> for EngineError {
     fn from(error: JobError) -> Self {
         match error {
@@ -137,6 +125,13 @@ impl From<ComparisonError> for EngineError {
     }
 }
 
+pub struct DiffEngine {
+    syntax: Arc<forge_syntax::syntax::SourceAnalysis>,
+    cache: Arc<AnalysisStore>,
+    jobs: Arc<SharedJobs<Arc<ComparisonKey>, Arc<Diff>, EngineError>>,
+    pool: Arc<AnalysisPool>,
+}
+
 impl DiffEngine {
     pub fn new(
         cache: Arc<AnalysisStore>,
@@ -149,6 +144,11 @@ impl DiffEngine {
             syntax,
             pool,
         })
+    }
+
+    /// A declaration anchor already proves identity. Only the proposed text is visible.
+    pub fn paired_emphasis(old: &str, new: &str) -> Result<Vec<std::ops::Range<usize>>, crate::intraline::FallbackReason> {
+        crate::intraline::proposed_emphasis(Default::default(), old, new)
     }
 
     pub fn prepare(
@@ -174,14 +174,39 @@ impl DiffEngine {
                 return Err(LoadError::Invalid);
             }
         }
-        Ok(Comparison {
-            engine: self.clone(),
-            before,
-            after,
-            pairs: Arc::new(members),
+        Ok(Comparison::new(
+            self,
+            ComparisonInput::Snapshots {
+                before,
+                after,
+                pairs: Arc::new(members),
+            },
             options,
-            retention: CachePolicy::Retain,
-        })
+        ))
+    }
+
+    /// Schedule exact edits on the shared pool without interpreting their contents.
+    pub async fn exact(
+        self: &Arc<Self>,
+        source: DocumentPair<SourceVersion>,
+        priority: WorkPriority,
+    ) -> Result<AnalysisHandle, EngineError> {
+        self.check_open()?;
+        let profile = self.profile();
+        let diff = self
+            .schedule(
+                ComparisonKey::exact(&source),
+                priority,
+                CachePolicy::Retain,
+                &profile,
+                move |engine, budget| exact(Some(engine), source.as_ref(), budget),
+            )
+            .await?;
+        let mut handle = diff.handle(PairId(0)).ok_or(EngineError::WorkerFailed)?;
+        if profile.enabled() {
+            handle.observe(profile);
+        }
+        Ok(handle)
     }
 
     /// Inline callers already hold worker admission. Never wait on the same pool.
@@ -192,18 +217,7 @@ impl DiffEngine {
             ..Default::default()
         };
         let mut result = match input {
-            Input::Exact(pair) => {
-                let raw = pipeline::exact(pair, DiffMatcher::Lines, budget)?;
-                let membership = pair.map(|_| DocumentId(0));
-                Diff {
-                    files: Arc::new(BTreeMap::from([(
-                        PairId(0),
-                        AnalysisHandle::owned(raw, None),
-                    )])),
-                    membership: Arc::new(BTreeMap::from([(PairId(0), membership)])),
-                    ..Diff::default()
-                }
-            }
+            Input::Exact(pair) => exact(None, pair, budget)?,
             Input::Anchored(pair, anchors) => {
                 let raw = compute_anchored_hunks(pair.map(Clone::clone), anchors)
                     .map_err(EngineError::Partition)?;
@@ -267,12 +281,13 @@ impl DiffEngine {
     /// Reuse a cached comparison, or share one worker job with callers of the same key.
     pub(crate) async fn schedule(
         self: &Arc<Self>,
-        key: Arc<ComparisonKey>,
-        request: DiffRequest,
+        key: ComparisonKey,
         priority: WorkPriority,
         retention: CachePolicy,
         profile: &Profile,
+        compare: impl FnOnce(&Self, &WorkBudget) -> Result<Diff, EngineError> + Clone + Send + 'static,
     ) -> Result<Arc<Diff>, EngineError> {
+        let key = Arc::new(key);
         let lookup = profile.measure("comparison.cache");
         let mut budget = WorkBudget::new(None);
         budget.profile = profile.child();
@@ -282,8 +297,15 @@ impl DiffEngine {
             budget,
         };
         let work = {
-            let (engine, key) = (Arc::clone(self), Arc::clone(&key));
-            move |budget: &WorkBudget| engine.compare(&key, request, budget)
+            let engine = Arc::clone(self);
+            let overlay = key.is_overlay();
+            move |budget: &WorkBudget| {
+                budget.check().map_err(engine_stop)?;
+                let mut diff = compare(&engine, budget)?;
+                budget.check().map_err(engine_stop)?;
+                diff.attach(Some(&engine.cache), overlay);
+                Ok(Arc::new(diff))
+            }
         };
         let publish = {
             let (cache, key) = (Arc::clone(&self.cache), Arc::clone(&key));
@@ -315,30 +337,19 @@ impl DiffEngine {
         result
     }
 
-    fn compare(
+    /// Analyze one source pair on its admitted worker.
+    pub(crate) fn compare_local(
         &self,
-        key: &ComparisonKey,
-        request: DiffRequest,
+        source: DocumentPair<SourceVersion>,
+        languages: [Option<SyntaxLanguage>; 2],
+        mode: MatchingMode,
         budget: &WorkBudget,
-    ) -> Result<Arc<Diff>, EngineError> {
-        budget.check().map_err(engine_stop)?;
-        let mut diff = match request {
-            DiffRequest::Local(source) => analyze_local(
-                Some(self),
-                source,
-                &key.languages,
-                key.options,
-                budget,
-                None,
-            )?,
-            DiffRequest::Overlay(locals) => store::assemble(key, &locals, budget)?,
+    ) -> Result<Diff, EngineError> {
+        let options = DiffOptions {
+            mode,
+            ..Default::default()
         };
-        budget.check().map_err(engine_stop)?;
-        let overlay = key.members.len() > 1
-            || key.members[0].0 != PairId(0)
-            || key.members[0].1 != key.members[0].1.map(|_| DocumentId(0));
-        diff.attach(Some(&self.cache), overlay);
-        Ok(Arc::new(diff))
+        analyze_local(Some(self), source, &languages, options, budget, None)
     }
 
     /// Closes new admission. Accepted native work remains owned until it actually exits.
@@ -377,16 +388,7 @@ pub fn embedded(
 ) -> Result<Arc<Diff>, EngineError> {
     let languages = [Some(language); 2];
     let options = DiffOptions::default();
-    let key = ComparisonKey {
-        options,
-        members: vec![(
-            PairId(0),
-            source.as_ref().map(|_| DocumentId(0)),
-            Some(source.old().identity()),
-            Some(source.new_side().identity()),
-        )],
-        languages: languages.to_vec(),
-    };
+    let key = ComparisonKey::local(&source, languages, options.mode);
     // Documentation gives unlabeled fences a default language, unlike standalone Markdown.
     let reusable = parent
         .engine
@@ -412,10 +414,26 @@ pub fn embedded(
     Ok(diff)
 }
 
+fn exact(
+    engine: Option<&DiffEngine>,
+    source: DocumentPair<&SourceVersion>,
+    budget: &WorkBudget,
+) -> Result<Diff, EngineError> {
+    let raw = pipeline::exact(source, DiffMatcher::Lines, budget)?;
+    let charge = engine.map(|engine| engine.cache.charge_raw(&raw));
+    let handle = AnalysisHandle::owned(raw, charge);
+    let membership = source.map(|_| DocumentId(0));
+    Ok(Diff {
+        files: Arc::new(BTreeMap::from([(PairId(0), handle)])),
+        membership: Arc::new(BTreeMap::from([(PairId(0), membership)])),
+        ..Diff::default()
+    })
+}
+
 fn analyze_local(
     engine: Option<&DiffEngine>,
     source: DocumentPair<SourceVersion>,
-    languages: &[Option<forge_syntax::syntax::SyntaxLanguage>],
+    languages: &[Option<SyntaxLanguage>; 2],
     options: DiffOptions,
     budget: &WorkBudget,
     container: Option<forge_syntax::syntax::normalized::Text>,

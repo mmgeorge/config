@@ -28,18 +28,29 @@ impl<'document> IntoIterator for &'document BufferDocument {
 
 pub struct PreparedDocumentEdit<'document> {
     document: &'document mut BufferDocument,
+    changes: ValidatedEdits,
+    patch: BufferPatch,
+}
+
+impl PreparedDocumentEdit<'_> {
+    pub fn commit(self) -> BufferPatch {
+        self.changes.commit(self.document, self.patch.next);
+        self.patch
+    }
+}
+
+struct ValidatedEdits {
     edits: Vec<SequenceEdit>,
     next_rows: usize,
     next_bytes: usize,
-    patch: BufferPatch,
 }
-impl PreparedDocumentEdit<'_> {
-    pub fn commit(self) -> BufferPatch {
-        self.document
+
+impl ValidatedEdits {
+    fn commit(self, document: &mut BufferDocument, revision: DocumentRevision) {
+        document
             .sequence
             .apply_validated_edits(self.edits, self.next_rows, self.next_bytes);
-        self.document.revision = self.patch.next;
-        self.patch
+        document.revision = revision;
     }
 }
 
@@ -83,6 +94,12 @@ impl BufferDocument {
         &mut self,
         block: BufferBlock,
     ) -> Result<Option<BufferPatch>, ContractError> {
+        let edits = self.replacement_edits(block)?;
+        self.edit_many(edits)
+    }
+
+    /// Prepare a stable block replacement and its enclosing fold edits for one transaction.
+    pub fn replacement_edits(&self, block: BufferBlock) -> Result<Vec<SequenceEdit>, ContractError> {
         let previous = self
             .block(&block.id)
             .ok_or(ContractError("replacement block is missing"))?;
@@ -105,7 +122,7 @@ impl BufferDocument {
             range: index..index + 1,
             block: vec![block],
         });
-        self.edit_many(edits)
+        Ok(edits)
     }
 
     /// Replaces a materialized subtree and rebases enclosing fold endpoints atomically.
@@ -115,6 +132,16 @@ impl BufferDocument {
         range: Range<usize>,
         block: Vec<BufferBlock>,
     ) -> Result<Option<BufferPatch>, ContractError> {
+        let edits = self.splice_edits(range, block)?;
+        self.edit_many(edits)
+    }
+
+    /// Prepare a subtree splice and its enclosing fold edits against the current sequence.
+    pub fn splice_edits(
+        &self,
+        range: Range<usize>,
+        block: Vec<BufferBlock>,
+    ) -> Result<Vec<SequenceEdit>, ContractError> {
         let incoming: HashMap<_, _> = block.iter().map(|block| (&block.id, block)).collect();
         let last = block.last().or_else(|| {
             let previous = range.start.checked_sub(1)?;
@@ -208,7 +235,7 @@ impl BufferDocument {
             consumed = incoming.end;
             SequenceEdit { range, block }
         }));
-        self.edit_many(edits)
+        Ok(edits)
     }
 
     pub fn blocks(
@@ -280,14 +307,33 @@ impl BufferDocument {
         Ok(self.prepare_edits(edits)?.map(PreparedDocumentEdit::commit))
     }
 
+    /// Commit canonical source edits without materializing an editor patch.
+    /// Advance the revision only when the validated block sequence changes.
+    pub fn apply_source_edits(&mut self, edits: Vec<SequenceEdit>) -> Result<bool, ContractError> {
+        let changes = self.validate_edits(edits)?;
+        let mut changed = false;
+        for edit in &changes.edits {
+            if !self.sequence.range(edit.range.clone())?.eq(&edit.block) {
+                changed = true;
+                break;
+            }
+        }
+        if !changed {
+            return Ok(false);
+        }
+        let next = self.revision.next()?;
+        changes.commit(self, next);
+        Ok(true)
+    }
+
     pub fn prepare_edits(
         &mut self,
-        mut edits: Vec<SequenceEdit>,
+        edits: Vec<SequenceEdit>,
     ) -> Result<Option<PreparedDocumentEdit<'_>>, ContractError> {
-        edits.sort_by_key(|edit| std::cmp::Reverse(edit.range.start));
-        let (next_rows, next_bytes) = self.sequence.validate_edits(&edits)?;
+        let changes = self.validate_edits(edits)?;
+        let edits = &changes.edits;
         let mut result: Option<BufferPatch> = None;
-        for edit in &edits {
+        for edit in edits {
             let Some(mut patch) = self.prepare_edit(edit.range.clone(), &edit.block)? else {
                 continue;
             };
@@ -375,11 +421,28 @@ impl BufferDocument {
         patch.validate()?;
         Ok(Some(PreparedDocumentEdit {
             document: self,
+            changes,
+            patch,
+        }))
+    }
+
+    fn validate_edits(&self, mut edits: Vec<SequenceEdit>) -> Result<ValidatedEdits, ContractError> {
+        edits.sort_by_key(|edit| std::cmp::Reverse(edit.range.start));
+        let (next_rows, next_bytes) = self.sequence.validate_edits(&edits)?;
+        let removed: usize = edits.iter().map(|edit| edit.range.len()).sum();
+        let inserted: usize = edits.iter().map(|edit| edit.block.len()).sum();
+        let next_blocks = self.sequence.len() - removed + inserted;
+        if [self.sequence.row_count(), self.sequence.len(), next_rows, next_blocks]
+            .into_iter()
+            .any(|count| count > crate::MAX_COUNTER as usize)
+        {
+            return Err(ContractError("patch count exceeds Lua's exact integer range"));
+        }
+        Ok(ValidatedEdits {
             edits,
             next_rows,
             next_bytes,
-            patch,
-        }))
+        })
     }
 
     /// Replace the rows between the common leading and trailing rows of one contiguous span.

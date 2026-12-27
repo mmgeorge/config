@@ -73,18 +73,6 @@ pub(crate) struct Server {
     status: StatusSubscription,
 }
 
-/// Own the editor transport through both request intake and shutdown.
-struct Connection<Input> {
-    reader: JsonLineReader<BufReader<Input>>,
-    reader_open: bool,
-    credit: Arc<ReceiveCredit>,
-    /// Retain rejections so shutdown can answer them after output capacity returns.
-    rejections: RejectionQueue,
-    sink: Option<MessageSender>,
-    writer: Option<JoinHandle<Result<()>>>,
-    writer_stop: Option<oneshot::Sender<()>>,
-}
-
 impl Server {
     fn new(services: Arc<Services>) -> Self {
         Self {
@@ -112,7 +100,7 @@ impl Server {
             bytes: handshake,
             trace: initialize_trace,
             exit_log,
-        } = match self.initialize(&mut input, &mut output).await {
+        } = match handshake::initialize(self, &mut input, &mut output).await {
             Ok(Some(handshake)) => handshake,
             Ok(None) => return self.finish_startup(Ok(())).await,
             Err(error) => return self.finish_startup(Err(error)).await,
@@ -198,7 +186,7 @@ impl Server {
             }
             return Ok(());
         }
-        self.shutdown(&mut connection, ending).await
+        shutdown::shutdown(self, &mut connection, ending).await
     }
 
     async fn finish_startup(&self, result: Result<()>) -> Result<()> {
@@ -310,7 +298,7 @@ impl Server {
             if envelope.request.method == "host.shutdown" {
                 return Ok(Some(request));
             }
-            let operation = match self.services.admit(envelope) {
+            let operation = match crate::router::admit(&self.services, envelope) {
                 Ok(operation) => operation,
                 Err(error) => {
                     connection.rejections.deliver(
@@ -331,7 +319,7 @@ impl Server {
             self.requests.spawn(request.clone(), async move {
                 let _permit = permit;
                 let request_id = request.request_id;
-                let route = services.route(operation, &sink, &event_sink);
+                let route = crate::router::route(&services, operation, &sink, &event_sink);
                 let outcome = match ticket {
                     Some(ticket) => ticket.run(route).await,
                     None => route.await,
@@ -359,6 +347,18 @@ impl Server {
             });
         }
     }
+}
+
+/// Own the editor transport through both request intake and shutdown.
+struct Connection<Input> {
+    reader: JsonLineReader<BufReader<Input>>,
+    reader_open: bool,
+    credit: Arc<ReceiveCredit>,
+    /// Retain rejections so shutdown can answer them after output capacity returns.
+    rejections: RejectionQueue,
+    sink: Option<MessageSender>,
+    writer: Option<JoinHandle<Result<()>>>,
+    writer_stop: Option<oneshot::Sender<()>>,
 }
 
 /// Serve one editor connection over standard input and output.
@@ -538,7 +538,7 @@ mod tests {
         let services = Services::new()?;
         let mut session_order = SessionOrder::default();
         let mut ticket = |id, session: &str, method| -> Result<_> {
-            let operation = services.admit(IncomingRequest {
+            let operation = crate::router::admit(&services, IncomingRequest {
                 session_id: Some(session.to_owned()),
                 request: forge_protocol::message::Request::new(id, method, ())?,
             })?;

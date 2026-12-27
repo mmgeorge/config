@@ -1,3 +1,4 @@
+use crate::history::session::repository as session_history;
 use std::sync::Arc;
 
 use crate::error::{HarnessError, Result};
@@ -151,137 +152,136 @@ impl ProviderSettingsUpdate {
     }
 }
 
-impl Session {
-    /// Capture provider work when the validated change affects the native binding.
-    pub(crate) fn provider_settings_update(
-        &self,
-        validated: &ValidatedSettings,
-    ) -> Result<Option<ProviderSettingsUpdate>> {
-        validated.baseline.validate(self)?;
-        let SettingsActivation::Provider(_) = validated.activation else {
-            return Ok(None);
-        };
-        crate::error::ensure!(
-            self.info.provider_session_id == validated.baseline.session.provider_session_id,
-            "native configuration binding changed during provider work"
-        );
-        let configured = validated.configured.as_ref();
-        let selection = match &validated.defaults {
-            Some(selection) => selection.clone(),
-            None => {
-                SettingsStore::open(&self.view.data_root)?
-                    .get(&configured.workspace, &configured.id, &configured.provider)?
-                    .desired
-            }
-        };
-        self.view.session_cache.ensure_configuration_certain()?;
-        Ok(Some(ProviderSettingsUpdate {
-            deadline: None,
-            configuration: configured.into(),
-            selection,
-            baseline: Arc::clone(&validated.baseline),
-            runtime: Arc::clone(&self.provider_runtime),
-            thread: ThreadIdentity::root(&self.info.id),
-            session_cache: Arc::clone(&self.view.session_cache),
-        }))
-    }
+/// Capture provider work when the validated change affects the native binding.
+pub(crate) fn provider_settings_update(
+    session: &Session,
+    validated: &ValidatedSettings,
+) -> Result<Option<ProviderSettingsUpdate>> {
+    validated.baseline.validate(session)?;
+    let SettingsActivation::Provider(_) = validated.activation else {
+        return Ok(None);
+    };
+    crate::error::ensure!(
+        session.info.provider_session_id == validated.baseline.session.provider_session_id,
+        "native configuration binding changed during provider work"
+    );
+    let configured = validated.configured.as_ref();
+    let selection = match &validated.defaults {
+        Some(selection) => selection.clone(),
+        None => {
+            SettingsStore::open(&session.view.data_root)?
+                .get(&configured.workspace, &configured.id, &configured.provider)?
+                .desired
+        }
+    };
+    session.view.session_cache.ensure_configuration_certain()?;
+    Ok(Some(ProviderSettingsUpdate {
+        deadline: None,
+        configuration: configured.into(),
+        selection,
+        baseline: Arc::clone(&validated.baseline),
+        runtime: Arc::clone(&session.provider_runtime),
+        thread: ThreadIdentity::root(&session.info.id),
+        session_cache: Arc::clone(&session.view.session_cache),
+    }))
+}
 
-    /// Hold a successful provider write fenced until the corresponding host commit succeeds.
-    pub(crate) fn record_provider_settings(
-        &self,
-        validated: &mut ValidatedSettings,
-        result: ProviderSettingsWrite,
-    ) -> Result<()> {
-        crate::error::ensure!(
-            Arc::ptr_eq(&result.baseline, &validated.baseline),
-            "provider result belongs to a different settings change"
-        );
-        validated
-            .baseline
-            .validate(self)
-            .and_then(|()| self.validate_thread_settings(&validated.baseline, &result.settings))
-            .map_err(|error| {
-                error.context(crate::session::provider::ProviderError::MutationUnconfirmed)
-            })?;
-        validated.provider_write = Some(result);
-        Ok(())
-    }
+/// Hold a successful provider write fenced until the corresponding host commit succeeds.
+pub(crate) fn record_provider_settings(
+    session: &Session,
+    validated: &mut ValidatedSettings,
+    result: ProviderSettingsWrite,
+) -> Result<()> {
+    crate::error::ensure!(
+        Arc::ptr_eq(&result.baseline, &validated.baseline),
+        "provider result belongs to a different settings change"
+    );
+    validated
+        .baseline
+        .validate(session)
+        .and_then(|()| validate_thread_settings(session, &validated.baseline, &result.settings))
+        .map_err(|error| {
+            error.context(crate::session::provider::ProviderError::MutationUnconfirmed)
+        })?;
+    validated.provider_write = Some(result);
+    Ok(())
+}
 
-    /// Reject provider session changes outside this write's ordered event stream.
-    pub(super) fn validate_thread_settings(
-        &self,
-        baseline: &SettingsBaseline,
-        settings: &ThreadSettings,
-    ) -> Result<()> {
-        let ThreadSettings::Applied(change) = settings else {
-            crate::error::ensure!(
-                self.info.provider_session_id == baseline.session.provider_session_id,
-                "provider session changed before the thread opened"
-            );
-            return Ok(());
-        };
-        change.validate(&crate::session::provider::ThreadIdentity::root(
-            &self.info.id,
-        ))?;
-        let before = change.before_history().map(|id| id.as_str());
-        let after = change.after_history().map(|id| id.as_str());
-        let captured = baseline.session.provider_session_id.as_deref();
-        let current = self.info.provider_session_id.as_deref();
+/// Reject provider session changes outside this write's ordered event stream.
+pub(super) fn validate_thread_settings(
+    session: &Session,
+    baseline: &SettingsBaseline,
+    settings: &ThreadSettings,
+) -> Result<()> {
+    let ThreadSettings::Applied(change) = settings else {
         crate::error::ensure!(
-            captured.is_none() || captured == before,
-            "settings change belongs to another provider session"
+            session.info.provider_session_id == baseline.session.provider_session_id,
+            "provider session changed before the thread opened"
         );
-        crate::error::ensure!(
-            current == captured || current == after || captured.is_none() && current == before,
-            "provider session changed outside this settings change"
-        );
-        Ok(())
-    }
+        return Ok(());
+    };
+    change.validate(&crate::session::provider::ThreadIdentity::root(
+        &session.info.id,
+    ))?;
+    let before = change.before_history().map(|id| id.as_str());
+    let after = change.after_history().map(|id| id.as_str());
+    let captured = baseline.session.provider_session_id.as_deref();
+    let current = session.info.provider_session_id.as_deref();
+    crate::error::ensure!(
+        captured.is_none() || captured == before,
+        "settings change belongs to another provider session"
+    );
+    crate::error::ensure!(
+        current == captured || current == after || captured.is_none() && current == before,
+        "provider session changed outside this settings change"
+    );
+    Ok(())
+}
 
-    /// Ignore older identities reported before the latest settings change.
-    pub(in crate::session) fn retain_session_identity(
-        &mut self,
-        thread: &crate::session::provider::ThreadIdentity,
-        identity: &forge_provider_api::ProviderSessionId,
-    ) -> Result<()> {
-        crate::error::ensure!(
-            thread == &crate::session::provider::ThreadIdentity::root(&self.info.id),
-            "provider session identity must come from this session's root thread"
-        );
-        if let Some(change) = &self.last_settings_change {
-            match change.current_history(thread) {
-                Ok(current) if current.as_ref() != Some(identity) => return Ok(()),
-                Ok(_) => {}
-                Err(_) => self.last_settings_change = None,
-            }
+/// Ignore older identities reported before the latest settings change.
+pub(in crate::session) fn retain_session_identity(
+    session: &mut Session,
+    thread: &crate::session::provider::ThreadIdentity,
+    identity: &forge_provider_api::ProviderSessionId,
+) -> Result<()> {
+    crate::error::ensure!(
+        thread == &crate::session::provider::ThreadIdentity::root(&session.info.id),
+        "provider session identity must come from this session's root thread"
+    );
+    if let Some(change) = &session.last_settings_change {
+        match change.current_history(thread) {
+            Ok(current) if current.as_ref() != Some(identity) => return Ok(()),
+            Ok(_) => {}
+            Err(_) => session.last_settings_change = None,
         }
-        if self.is_provisional() {
-            self.info.provider_session_id = Some(identity.as_str().to_owned());
-            return Ok(());
-        }
-        let previous = self.info.provider_session_id.as_deref();
-        if previous == Some(identity.as_str()) {
-            return Ok(());
-        }
-        let now_ms = self.clock.now_ms();
-        if previous.is_some() {
-            // A provisional identity can change only until the first native turn establishes it.
-            let mut updated = self.info.clone();
-            updated.provider_session_id = Some(identity.as_str().to_owned());
-            updated.updated_at_ms = now_ms;
-            self.store.save_leased_session(&updated, &self.client_id)?;
-        } else {
-            self.store.bind_initial_native_session(
-                &self.info.id,
-                &self.client_id,
-                identity,
-                now_ms,
-            )?;
-        }
-        self.info.provider_session_id = Some(identity.as_str().to_owned());
-        self.info.updated_at_ms = now_ms;
-        Ok(())
     }
+    if session.is_provisional() {
+        session.info.provider_session_id = Some(identity.as_str().to_owned());
+        return Ok(());
+    }
+    let previous = session.info.provider_session_id.as_deref();
+    if previous == Some(identity.as_str()) {
+        return Ok(());
+    }
+    let now_ms = session.clock.now_ms();
+    if previous.is_some() {
+        // A provisional identity can change only until the first native turn establishes it.
+        let mut updated = session.info.clone();
+        updated.provider_session_id = Some(identity.as_str().to_owned());
+        updated.updated_at_ms = now_ms;
+        session_history::save_leased_session(&mut session.store, &updated, &session.client_id)?;
+    } else {
+        session_history::bind_initial_native_session(
+            &session.store,
+            &session.info.id,
+            &session.client_id,
+            identity,
+            now_ms,
+        )?;
+    }
+    session.info.provider_session_id = Some(identity.as_str().to_owned());
+    session.info.updated_at_ms = now_ms;
+    Ok(())
 }
 
 fn retain_settings_fence(

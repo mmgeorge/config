@@ -1,27 +1,25 @@
 use super::*;
 
-impl Session {
-    /// Preserve the mode, input and exchange selected by the local command.
-    pub(in crate::session) fn begin_local_turn(
-        &mut self,
-        text: String,
-        mode: PromptMode,
-        display: Option<ExchangeAdmission>,
-        input: ProviderInput,
-        sink: updates::SessionUpdateSink,
-    ) -> Result<InputRequest> {
-        let mut input_state = Input::new(Default::default(), sink);
-        let mut draft = ExchangeDraft::new(self, text)?;
-        draft.local_interaction = Some((mode, display, input));
-        if matches!(mode, PromptMode::Plan | PromptMode::PlanDiscussion) {
-            let task = self
-                .tasks
-                .current()?
-                .context("planning requires an active task")?;
-            input_state.planning = self.planning_context(&task, mode)?;
-        }
-        Ok(InputRequest::new(input_state, draft))
+/// Preserve the mode, input and exchange selected by the local command.
+pub(in crate::session::exchange) fn begin_local_turn(
+    session: &mut Session,
+    text: String,
+    mode: PromptMode,
+    display: Option<ExchangeAdmission>,
+    input: ProviderInput,
+    sink: updates::SessionUpdateSink,
+) -> Result<InputRequest> {
+    let mut input_state = Input::new(Default::default(), sink);
+    let mut draft = ExchangeDraft::new(session, text)?;
+    draft.local_interaction = Some((mode, display, input));
+    if matches!(mode, PromptMode::Plan | PromptMode::PlanDiscussion) {
+        let task = session
+            .tasks
+            .current()?
+            .context("planning requires an active task")?;
+        input_state.planning = super::task::planning_context(session, &task, mode)?;
     }
+    Ok(InputRequest::new(input_state, draft))
 }
 
 /// Recover an admitted opening when its owner exits before requesting the native turn.
@@ -68,7 +66,7 @@ async fn indexed_opening_before_turn_request_stays_unchanged_on_restore() -> Res
         .context("claimed input")?
         .message;
     let request =
-        live.input_submission_request(ProviderInput::from_message(&message), PromptMode::Chat)?;
+        crate::session::provider_request::input_submission_request(&live, ProviderInput::from_message(&message), PromptMode::Chat)?;
     let submission = live
         .submission_store
         .prepare_input_request(&request, SubmissionPolicy::Editable(input.clone()))?;
@@ -81,10 +79,9 @@ async fn indexed_opening_before_turn_request_stays_unchanged_on_restore() -> Res
 
     let (sink, updates) = updates::channel();
     let mut input_request =
-        live.begin_queued_turn(message, submission.clone(), Vec::new(), sink, None)?;
+        super::begin_queued_turn(&mut live, message, submission.clone(), Vec::new(), sink, None)?;
     let mut jobs = super::super::jobs::ExchangeJobs::new(updates, None);
-    let mut waiting = None;
-    jobs.accepts_changes = true;
+    jobs.can_advance = true;
     while input_request.prepared_submission().is_none() {
         jobs.start(true);
         let super::super::jobs::ExchangeWake::Event(event) =
@@ -92,8 +89,8 @@ async fn indexed_opening_before_turn_request_stays_unchanged_on_restore() -> Res
         else {
             continue;
         };
-        let action = live.update_exchange(&mut input_request, &mut waiting, *event)?;
-        jobs.schedule(action)?;
+        let action = crate::session::exchange::update_exchange(&mut live, &mut input_request, *event)?;
+        jobs.schedule(action);
     }
     assert!(
         input_request.running().is_none(),

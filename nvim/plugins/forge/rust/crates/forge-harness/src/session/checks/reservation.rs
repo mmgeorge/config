@@ -29,6 +29,12 @@ impl MutationReservation {
     }
 }
 
+impl forge_exchange::FileChangeReservation for MutationReservation {
+    fn recorded(&self) -> forge_exchange::error::Result<()> {
+        self.recorded().map_err(Into::into)
+    }
+}
+
 /// Retain a check's source access through process collection and result publication.
 #[derive(Debug)]
 pub(crate) struct CheckReservation {

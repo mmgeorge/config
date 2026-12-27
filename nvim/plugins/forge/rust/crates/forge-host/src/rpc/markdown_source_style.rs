@@ -24,6 +24,12 @@ pub struct SourceStyleRequest {
     pub source: String,
 }
 
+impl forge_protocol::HostRequest for SourceStyleRequest {
+    fn method(&self) -> &'static str {
+        "markdown.source_style"
+    }
+}
+
 /// Rendered-mode marks for one source generation.
 ///
 /// The block's text is the source split into rows, unchanged, so the editor can

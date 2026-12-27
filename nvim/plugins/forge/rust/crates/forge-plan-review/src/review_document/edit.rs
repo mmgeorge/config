@@ -156,7 +156,6 @@ pub(super) fn update(
     }
     if !tests_only {
         document.reference = Default::default();
-        document.reference_context = Default::default();
     }
     document.target = target;
     document.annotation = annotation;

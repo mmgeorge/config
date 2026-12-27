@@ -1,5 +1,6 @@
 //! Finish the work an ended input leaves behind.
 use super::*;
+use super::cleanup::StoppedTurn;
 use crate::session::provider::ProviderError;
 use crate::session::provider::lifecycle_error::classify;
 use crate::session::turn_interrupt::{InterruptFailure, TurnInterrupt};
@@ -8,7 +9,7 @@ use forge_provider_api::ProviderOperation;
 /// How the input ended, which decides what still has to stop.
 pub(super) enum InputEnd {
     /// The exchange closed itself and already finished its tools and provider work.
-    Closed(FailureAction),
+    Closed(RecoveryAction),
     /// An error escaped the exchange, so its turn can still be running.
     Unhandled(Result<Option<TurnInterrupt>, InterruptFailure>),
     /// The user pressed Stop, and history already records it.
@@ -26,7 +27,6 @@ pub(super) async fn finish_ended_input(
     session_id: String,
 ) -> EndedInput {
     if let Some(input) = input.as_mut() {
-        input.waiting_change = None;
         if let Some(request) = &mut input.request {
             request.reject_callbacks();
         }
@@ -52,31 +52,34 @@ pub(super) async fn finish_ended_input(
         Ok(Ok(action)) => (action, None),
         Ok(Err(failure)) => (failure.action, Some(failure)),
         Err(_) => (
-            FailureAction::ReplaceSession,
+            RecoveryAction::ReplaceSession,
             Some(InterruptFailure::new(
-                FailureAction::ReplaceSession,
+                RecoveryAction::ReplaceSession,
                 ProviderError::MutationUnconfirmed,
             )),
         ),
     };
-    let (retired, stop_failure) = match failure {
-        Some(failure) => {
-            errors.extend(failure.error);
-            let reported = failure.reported.map(|report| (report.code, report.message));
-            (failure.retired, reported)
+    let mut stop = stopped.then_some(StoppedTurn {
+        closing_capture: None,
+        retired: false,
+        failure: None,
+    });
+    if let Some(failure) = failure {
+        errors.extend(failure.error);
+        if let Some(stop) = &mut stop {
+            stop.retired = failure.retired;
+            stop.failure = failure.reported.map(|report| (report.code, report.message));
         }
-        None => (false, None),
-    };
+    }
     if let Err(error) = approvals {
         errors.push(error);
         if stopped {
             action = block_host(action);
         }
     }
-    let mut catalog = None;
     let mut updates = Vec::new();
     if let Some(input) = input.as_mut() {
-        let failures = collect_jobs(input, tools_finished, &mut catalog, &mut updates).await;
+        let failures = collect_jobs(input, tools_finished, &mut updates).await;
         if !failures.is_empty() && !tools_finished {
             action = block_host(action);
         }
@@ -91,32 +94,28 @@ pub(super) async fn finish_ended_input(
         input,
         original,
         cleanup: forge_provider_api::error::combine_errors(errors),
-        catalog,
         updates,
-        stopped,
-        closing_capture: None,
-        retired,
-        stop_failure,
+        stop,
     }
 }
 
 async fn end_provider_work(
     end: InputEnd,
     original: &crate::HarnessError,
-) -> Result<FailureAction, InterruptFailure> {
+) -> Result<RecoveryAction, InterruptFailure> {
     match end {
         InputEnd::Closed(action) => Ok(action),
         InputEnd::Unhandled(interrupt) => {
             if let Some(interrupt) = interrupt? {
                 interrupt.run(None).await?;
             }
-            Ok(FailureAction::unsettled(original))
+            Ok(RecoveryAction::unsettled(original))
         }
         InputEnd::Stopped(interrupt) => {
             if let Some(interrupt) = interrupt? {
                 interrupt.abandon().await?;
             }
-            Ok(FailureAction::Interrupt)
+            Ok(RecoveryAction::Interrupt)
         }
     }
 }
@@ -125,7 +124,6 @@ async fn end_provider_work(
 async fn collect_jobs(
     input: &mut RunningInput,
     tools_finished: bool,
-    catalog: &mut Option<Box<crate::session::provider::ProviderSessionSettings>>,
     updates: &mut Vec<crate::session::updates::SessionUpdate>,
 ) -> Vec<crate::HarnessError> {
     let mut failures = Vec::new();
@@ -138,15 +136,7 @@ async fn collect_jobs(
     input
         .jobs
         .drain(|wake| match wake {
-            Ok(ExchangeWake::Update(update)) => {
-                if let crate::session::updates::SessionUpdate::Configuration {
-                    catalog: next, ..
-                } = &*update
-                {
-                    *catalog = Some(next.clone());
-                }
-                updates.push(*update);
-            }
+            Ok(ExchangeWake::Update(update)) => updates.push(*update),
             Ok(ExchangeWake::Event(event)) => input.unapplied.push(*event),
             Err(error) => failures.push(error),
         })
@@ -160,10 +150,10 @@ async fn collect_jobs(
 }
 
 /// Forge's own state is uncertain, so a new provider thread alone cannot fix it.
-fn block_host(action: FailureAction) -> FailureAction {
+fn block_host(action: RecoveryAction) -> RecoveryAction {
     match action {
-        FailureAction::Block(BlockReason::Storage) => action,
-        _ => FailureAction::Block(BlockReason::Host),
+        RecoveryAction::Block(BlockReason::Storage) => action,
+        _ => RecoveryAction::Block(BlockReason::Host),
     }
 }
 

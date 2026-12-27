@@ -35,208 +35,6 @@ struct ExecutionGroup {
 pub struct RustNextestAdapter;
 
 impl RustNextestAdapter {
-    /// Verify the executable before listing a compiled test selection.
-    async fn installed_version(
-        &self,
-        context: &AdapterContext<'_>,
-    ) -> Result<NextestVersion, AdapterError> {
-        let command = nextest_command("--version");
-        let (stdout, output) = capture(context, &command).await?;
-        if !output.exit.success {
-            return Err(command_failure(
-                format!(
-                    "{}; install nextest with `cargo install cargo-nextest --locked`",
-                    command.join(" ")
-                ),
-                &output,
-            ));
-        }
-        NextestVersion::parse(&stdout)
-    }
-
-    /// Load workspace roots without compiling code or retrying offline failures online.
-    async fn workspace(
-        &self,
-        context: &AdapterContext<'_>,
-    ) -> Result<WorkspaceModel, AdapterError> {
-        let args = [
-            "cargo",
-            "metadata",
-            "--format-version",
-            "1",
-            "--no-deps",
-            "--offline",
-            "--locked",
-        ]
-        .map(String::from);
-        let (output, result) = capture(context, &args).await?;
-        if !result.exit.success {
-            return Err(command_failure("offline cargo metadata".into(), &result));
-        }
-        WorkspaceModel::parse(&output)
-    }
-
-    /// Decode one bounded native list document after its process and output are collected.
-    async fn list(
-        &self,
-        context: &AdapterContext<'_>,
-        version: &NextestVersion,
-        expression: &str,
-        scope: &CargoScope,
-        workspace: &WorkspaceModel,
-        mut events: Option<&mut TestEventSink>,
-    ) -> Result<nextest_metadata::TestListSummary, AdapterError> {
-        let mut args = arguments("list", expression, scope);
-        args.extend(["--message-format".into(), "json".into()]);
-        let reader = build::BuildReader {
-            workspace,
-            repository: context.workspace,
-            directory: context.directory,
-            next_phase: TestPhase::Discover,
-        };
-        let (output, result) = capture_filtered(context, &args, |line| {
-            reader.consume(line, events.as_deref_mut())
-        })
-        .await?;
-        if !result.exit.success {
-            return Err(command_failure(version.operation("list"), &result));
-        }
-        nextest_metadata::TestListSummary::parse_json(&output)
-            .map_err(|error| AdapterError::protocol_source("invalid nextest test list", error))
-    }
-
-    /// Resolve case selections before compressing execution filters against their exact inventories.
-    async fn exact(
-        &self,
-        context: &AdapterContext<'_>,
-        version: &NextestVersion,
-        workspace: &WorkspaceModel,
-        filters: &filter::DiscoveryFilters,
-        mut events: Option<&mut TestEventSink>,
-    ) -> Result<ExactPlan, AdapterError> {
-        // Resolve every requested case without exceeding a native command's filter bound.
-        let mut selected = BTreeMap::<String, BTreeSet<String>>::new();
-        let mut suites = BTreeMap::new();
-        for (expression, cases) in filters.queries()? {
-            for (binary, suite) in self
-                .list(
-                    context,
-                    version,
-                    &expression,
-                    &filters.scope,
-                    workspace,
-                    events.as_deref_mut(),
-                )
-                .await?
-                .rust_suites
-            {
-                let mut matches = BTreeSet::new();
-                for (name, case) in &suite.test_cases {
-                    if case.filter_match.is_match() && cases.matches(binary.as_str(), name.as_str())
-                    {
-                        matches.insert(name.as_str().to_owned());
-                    }
-                }
-                if matches.is_empty() {
-                    continue;
-                }
-                selected
-                    .entry(binary.as_str().to_owned())
-                    .or_default()
-                    .extend(matches);
-                suites.insert(binary, suite);
-            }
-        }
-        filters.verify_matches(&selected)?;
-        let locations = static_locations(workspace, |binary| selected.contains_key(binary))?;
-        let binaries = selected
-            .keys()
-            .map(|binary| filter::binary_expression(binary))
-            .collect::<Vec<_>>()
-            .join(" | ");
-        let mut cases = Vec::new();
-        let mut groups = Vec::new();
-        let mut wire_names = BTreeSet::new();
-        let mut collides = false;
-        for (binary, suite) in suites {
-            let Some(selected_cases) = selected.remove(binary.as_str()) else {
-                continue;
-            };
-            let available = suite
-                .test_cases
-                .iter()
-                .filter(|(_, case)| case.filter_match.is_match())
-                .map(|(name, _)| name.as_str().to_owned())
-                .collect();
-            let expression = filter::compress(binary.as_str(), &selected_cases, &available)?;
-            let mut names = BTreeMap::new();
-            let mut ignored = BTreeSet::new();
-            for (name, case) in suite.test_cases {
-                let wire = format!(
-                    "{}::{}${}",
-                    suite.package_name,
-                    suite.binary.binary_name,
-                    name.as_str()
-                );
-                collides |= !wire_names.insert(wire.clone());
-                if !case.filter_match.is_match() || !selected_cases.contains(name.as_str()) {
-                    if case.ignored {
-                        ignored.insert(wire);
-                    }
-                    continue;
-                }
-                let id = workspace::item_id(format!("{} {}", binary.as_str(), name.as_str()))?;
-                names.insert(wire, id);
-                let location =
-                    locations.get(&(binary.as_str().to_owned(), name.as_str().to_owned()));
-                let path = location
-                    .and_then(|location| workspace::relative(&location.path, context.workspace));
-                let line = path.as_ref().and(location.map(|location| location.line));
-                cases.push(Case {
-                    package: suite.binary.package_id.clone(),
-                    binary: binary.as_str().to_owned(),
-                    label: suite.binary.binary_name.clone(),
-                    name: name.as_str().to_owned(),
-                    path,
-                    line,
-                });
-            }
-            groups.push(ExecutionGroup {
-                expression,
-                plan: translate::PlanIndex::new(names, ignored),
-            });
-        }
-        if let Some(binary) = selected.keys().next() {
-            return Err(AdapterError::Selection(format!(
-                "nextest binary disappeared while resolving selection: {binary}"
-            )));
-        }
-        // Bound the entire selection even when native-name collisions require separate runs.
-        let expression = filter::combine(groups.iter().map(|group| group.expression.as_str()))?;
-        // Native names omit target kind; split collisions before launching their processes.
-        if !collides {
-            let mut names = BTreeMap::new();
-            let mut ignored = BTreeSet::new();
-            for group in groups {
-                names.extend(group.plan.names);
-                ignored.extend(group.plan.ignored);
-            }
-            groups = vec![ExecutionGroup {
-                expression,
-                plan: translate::PlanIndex::new(names, ignored),
-            }];
-        } else {
-            groups.retain(|group| !group.plan.names.is_empty());
-        }
-        Ok(ExactPlan {
-            items: workspace.tree(cases)?,
-            binaries,
-            groups,
-        })
-    }
-}
-
-impl RustNextestAdapter {
     /// Validate explicit selectors against compiled inventory before executing any group.
     pub async fn run_selected(
         &self,
@@ -500,6 +298,206 @@ impl RustNextestAdapter {
         }
         events.accept(TestEvent::Complete)?;
         Ok(result)
+    }
+
+    /// Verify the executable before listing a compiled test selection.
+    async fn installed_version(
+        &self,
+        context: &AdapterContext<'_>,
+    ) -> Result<NextestVersion, AdapterError> {
+        let command = nextest_command("--version");
+        let (stdout, output) = capture(context, &command).await?;
+        if !output.exit.success {
+            return Err(command_failure(
+                format!(
+                    "{}; install nextest with `cargo install cargo-nextest --locked`",
+                    command.join(" ")
+                ),
+                &output,
+            ));
+        }
+        NextestVersion::parse(&stdout)
+    }
+
+    /// Load workspace roots without compiling code or retrying offline failures online.
+    async fn workspace(
+        &self,
+        context: &AdapterContext<'_>,
+    ) -> Result<WorkspaceModel, AdapterError> {
+        let args = [
+            "cargo",
+            "metadata",
+            "--format-version",
+            "1",
+            "--no-deps",
+            "--offline",
+            "--locked",
+        ]
+        .map(String::from);
+        let (output, result) = capture(context, &args).await?;
+        if !result.exit.success {
+            return Err(command_failure("offline cargo metadata".into(), &result));
+        }
+        WorkspaceModel::parse(&output)
+    }
+
+    /// Decode one bounded native list document after its process and output are collected.
+    async fn list(
+        &self,
+        context: &AdapterContext<'_>,
+        version: &NextestVersion,
+        expression: &str,
+        scope: &CargoScope,
+        workspace: &WorkspaceModel,
+        mut events: Option<&mut TestEventSink>,
+    ) -> Result<nextest_metadata::TestListSummary, AdapterError> {
+        let mut args = arguments("list", expression, scope);
+        args.extend(["--message-format".into(), "json".into()]);
+        let reader = build::BuildReader {
+            workspace,
+            repository: context.workspace,
+            directory: context.directory,
+            next_phase: TestPhase::Discover,
+        };
+        let (output, result) = capture_filtered(context, &args, |line| {
+            reader.consume(line, events.as_deref_mut())
+        })
+        .await?;
+        if !result.exit.success {
+            return Err(command_failure(version.operation("list"), &result));
+        }
+        nextest_metadata::TestListSummary::parse_json(&output)
+            .map_err(|error| AdapterError::protocol_source("invalid nextest test list", error))
+    }
+
+    /// Resolve case selections before compressing execution filters against their exact inventories.
+    async fn exact(
+        &self,
+        context: &AdapterContext<'_>,
+        version: &NextestVersion,
+        workspace: &WorkspaceModel,
+        filters: &filter::DiscoveryFilters,
+        mut events: Option<&mut TestEventSink>,
+    ) -> Result<ExactPlan, AdapterError> {
+        // Resolve every requested case without exceeding a native command's filter bound.
+        let mut selected = BTreeMap::<String, BTreeSet<String>>::new();
+        let mut suites = BTreeMap::new();
+        for (expression, cases) in filters.queries()? {
+            for (binary, suite) in self
+                .list(
+                    context,
+                    version,
+                    &expression,
+                    &filters.scope,
+                    workspace,
+                    events.as_deref_mut(),
+                )
+                .await?
+                .rust_suites
+            {
+                let mut matches = BTreeSet::new();
+                for (name, case) in &suite.test_cases {
+                    if case.filter_match.is_match() && cases.matches(binary.as_str(), name.as_str())
+                    {
+                        matches.insert(name.as_str().to_owned());
+                    }
+                }
+                if matches.is_empty() {
+                    continue;
+                }
+                selected
+                    .entry(binary.as_str().to_owned())
+                    .or_default()
+                    .extend(matches);
+                suites.insert(binary, suite);
+            }
+        }
+        filters.verify_matches(&selected)?;
+        let locations = static_locations(workspace, |binary| selected.contains_key(binary))?;
+        let binaries = selected
+            .keys()
+            .map(|binary| filter::binary_expression(binary))
+            .collect::<Vec<_>>()
+            .join(" | ");
+        let mut cases = Vec::new();
+        let mut groups = Vec::new();
+        let mut wire_names = BTreeSet::new();
+        let mut collides = false;
+        for (binary, suite) in suites {
+            let Some(selected_cases) = selected.remove(binary.as_str()) else {
+                continue;
+            };
+            let available = suite
+                .test_cases
+                .iter()
+                .filter(|(_, case)| case.filter_match.is_match())
+                .map(|(name, _)| name.as_str().to_owned())
+                .collect();
+            let expression = filter::compress(binary.as_str(), &selected_cases, &available)?;
+            let mut names = BTreeMap::new();
+            let mut ignored = BTreeSet::new();
+            for (name, case) in suite.test_cases {
+                let wire = format!(
+                    "{}::{}${}",
+                    suite.package_name,
+                    suite.binary.binary_name,
+                    name.as_str()
+                );
+                collides |= !wire_names.insert(wire.clone());
+                if !case.filter_match.is_match() || !selected_cases.contains(name.as_str()) {
+                    if case.ignored {
+                        ignored.insert(wire);
+                    }
+                    continue;
+                }
+                let id = workspace::item_id(format!("{} {}", binary.as_str(), name.as_str()))?;
+                names.insert(wire, id);
+                let location =
+                    locations.get(&(binary.as_str().to_owned(), name.as_str().to_owned()));
+                let path = location
+                    .and_then(|location| workspace::relative(&location.path, context.workspace));
+                let line = path.as_ref().and(location.map(|location| location.line));
+                cases.push(Case {
+                    package: suite.binary.package_id.clone(),
+                    binary: binary.as_str().to_owned(),
+                    label: suite.binary.binary_name.clone(),
+                    name: name.as_str().to_owned(),
+                    path,
+                    line,
+                });
+            }
+            groups.push(ExecutionGroup {
+                expression,
+                plan: translate::PlanIndex::new(names, ignored),
+            });
+        }
+        if let Some(binary) = selected.keys().next() {
+            return Err(AdapterError::Selection(format!(
+                "nextest binary disappeared while resolving selection: {binary}"
+            )));
+        }
+        // Bound the entire selection even when native-name collisions require separate runs.
+        let expression = filter::combine(groups.iter().map(|group| group.expression.as_str()))?;
+        // Native names omit target kind; split collisions before launching their processes.
+        if !collides {
+            let mut names = BTreeMap::new();
+            let mut ignored = BTreeSet::new();
+            for group in groups {
+                names.extend(group.plan.names);
+                ignored.extend(group.plan.ignored);
+            }
+            groups = vec![ExecutionGroup {
+                expression,
+                plan: translate::PlanIndex::new(names, ignored),
+            }];
+        } else {
+            groups.retain(|group| !group.plan.names.is_empty());
+        }
+        Ok(ExactPlan {
+            items: workspace.tree(cases)?,
+            binaries,
+            groups,
+        })
     }
 }
 

@@ -1,4 +1,5 @@
 local M = {}
+local buffer_edits = require("forge.buffer_edits")
 
 local MAX_COUNTER = 9007199254740991
 
@@ -201,7 +202,7 @@ local function reject_edit(state, message, start, finish)
       vim.bo[native.buffer].modifiable = true
       vim.api.nvim_buf_call(native.buffer, function() pcall(vim.api.nvim_cmd, { cmd = "undojoin" }, {}) end)
       if state.policy then
-        require("forge.buffer").apply_text_edits(native.buffer, { { start_row = 0,
+        buffer_edits.apply(native.buffer, { { start_row = 0,
           removed_rows = vim.api.nvim_buf_line_count(native.buffer), text = native.shadow:text() } }, false, true)
       else
         vim.api.nvim_buf_set_lines(native.buffer, 0, -1, false, native.shadow:text())

@@ -1,3 +1,4 @@
+use crate::history::session::repository as session_history;
 use super::*;
 use crate::session::{ProvisionalFork, SessionOpening};
 
@@ -36,10 +37,10 @@ pub(super) async fn start_session_fork(
     let data_root = Path::new(&registry.initialize.data_root);
     let live_source = source
         .as_ref()
-        .and_then(|source| source.session.try_lock().ok()?.live_fork_source());
+        .and_then(|source| crate::session::fork::live_fork_source(&*source.session.try_lock().ok()?));
     let pending = {
         let store = crate::history::writer::HistoryWriter::lease_for(data_root)?;
-        Session::select_fork(
+        crate::session::fork::select_fork(
             &store,
             &registry.runtime.settings_cache,
             &descriptor,
@@ -88,7 +89,7 @@ pub(super) async fn start_session_fork(
         // A discussion with no native source can commit its standalone reservation immediately.
         let child_id = {
             let mut store = crate::history::writer::HistoryWriter::lease_for(data_root)?;
-            store.commit_session_fork(pending.record, pending.creation, None)?
+            session_history::commit_session_fork(&mut store, pending.record, pending.creation, None)?
         };
         registry
             .resolve(&child_id)
@@ -111,15 +112,15 @@ pub(super) async fn start_session_fork(
     if let Some(response_id) = response_id {
         let event_cursor = handle.services.editor.event_cursor();
         let snapshot = handle.attachment_snapshot()?;
-        handle
-            .send_attached(
-                response_id,
-                event_cursor,
-                snapshot,
-                attachment,
-                message_sink,
-            )
-            .await?;
+        attachment::send_attached(
+            &handle,
+            response_id,
+            event_cursor,
+            snapshot,
+            attachment,
+            message_sink,
+        )
+        .await?;
     }
     if !native_fork && !attached {
         handle.start_provider(message_sink).await;

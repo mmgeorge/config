@@ -1,22 +1,17 @@
 //! Measure occupied time and refresh headings for retained groups of calls.
 
 use crate::blocks;
-use std::collections::HashMap;
 
 use crate::error::Result;
 use forge_buffer::{
     block::{BufferBlock, LiveClock},
-    identity::FoldId,
-    node::NodeKind,
     width::WidthProfile,
 };
 
-use crate::{
-    heading::{heading_width, tool_tally_label},
-    tool_output::ToolOutputView,
-};
+use crate::heading::{heading_width, tool_tally_label};
 
 /// Retain the tally and occupied time for one visible Tools group.
+#[derive(Default)]
 pub struct ToolGroupSummary {
     counter: forge_exchange::ToolCounter,
     intervals: forge_exchange::tool_duration::ToolDurationIndex,
@@ -26,31 +21,22 @@ pub struct ToolGroupSummary {
 
 impl ToolGroupSummary {
     pub fn new(group: &forge_exchange::ThoughtGroup<'_>) -> Self {
-        Self::of_calls(
-            group.call.iter().map(|call| call.tool),
-            group.current,
-            group.live,
-        )
+        let mut summary = Self {
+            current: group.current,
+            live: group.live,
+            ..Self::default()
+        };
+        for call in &group.call {
+            summary.include(call.tool);
+        }
+        summary
     }
 
-    fn of_calls<'tool>(
-        calls: impl IntoIterator<Item = &'tool forge_exchange::turn::ToolCall>,
-        current: bool,
-        live: bool,
-    ) -> Self {
-        use forge_exchange::tool_duration::ToolInterval;
-        let mut intervals = forge_exchange::tool_duration::ToolDurationIndex::default();
-        let mut counter = forge_exchange::ToolCounter::default();
-        for call in calls {
-            counter.add(forge_exchange::ToolCounter::contribution(call));
-            intervals.replace(None, ToolInterval::of(call));
-        }
-        Self {
-            counter,
-            intervals,
-            current,
-            live,
-        }
+    /// Accumulate one call's outcome and occupied time.
+    pub(crate) fn include(&mut self, call: &forge_exchange::turn::ToolCall) {
+        use forge_exchange::{ToolCounter, tool_duration::ToolInterval};
+        self.counter.add(ToolCounter::contribution(call));
+        self.intervals.replace(None, ToolInterval::of(call));
     }
 
     /// Keep the group in its existing place while its own or its parent fold stays live.
@@ -82,10 +68,8 @@ impl ToolGroupSummary {
 
     /// Admit one call into the current live group.
     pub fn append(&mut self, tool: &forge_exchange::turn::ToolCall) {
-        use forge_exchange::{ToolCounter, tool_duration::ToolInterval};
         debug_assert!(self.accepts_append());
-        self.counter.add(ToolCounter::contribution(tool));
-        self.intervals.replace(None, ToolInterval::of(tool));
+        self.include(tool);
     }
 
     /// Measure the union of active tool intervals at the supplied clock reading.
@@ -165,53 +149,6 @@ pub(crate) fn attach_group_clock(block: &mut BufferBlock, clock: Option<(i64, u6
             capture: "ForgeText".into(),
         });
     }
-}
-
-/// Refresh Tools headings from the materialized calls under their original fold.
-pub(crate) fn refresh_saved_tool_labels<'tool>(
-    blocks: &mut [BufferBlock],
-    width: &WidthProfile,
-    output: impl Fn(crate::identity::DisplayId) -> Option<&'tool ToolOutputView>,
-) -> Result<()> {
-    let mut calls = HashMap::<FoldId, Vec<&forge_exchange::turn::ToolCall>>::new();
-    for block in blocks.iter() {
-        let Some(node) = block
-            .metadata
-            .node
-            .as_ref()
-            .filter(|node| node.kind == NodeKind::Tool)
-        else {
-            continue;
-        };
-        if let Some(group) = &node.parent
-            && let Some((call, _)) = crate::identity::DisplayId::from_node(&node.id.0)
-                .and_then(&output)
-                .and_then(ToolOutputView::header)
-        {
-            calls.entry(group.clone()).or_default().push(call);
-        }
-    }
-    for block in blocks {
-        let Some(node) = block
-            .metadata
-            .node
-            .as_ref()
-            .filter(|node| node.kind == NodeKind::ToolGroup)
-        else {
-            continue;
-        };
-        let Some(group) = calls.remove(&node.id) else {
-            continue;
-        };
-        let summary = ToolGroupSummary::of_calls(group, false, false);
-        let mut replacement =
-            summary.refresh(block, width, forge_exchange::turn::ToolInstant::wall(0))?;
-        if let Some(fold) = replacement.metadata.fold.first_mut() {
-            fold.start.row = replacement.text.row_count();
-        }
-        *block = replacement;
-    }
-    Ok(())
 }
 
 /// Replace a group label at its original position and extend decorations to its new height.

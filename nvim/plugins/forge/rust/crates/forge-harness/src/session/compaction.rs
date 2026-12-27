@@ -1,94 +1,74 @@
-//! Compact the provider's context for a command or queued input.
+//! Compact a provider context and keep its result until the session records it.
 
+use std::pin::Pin;
 use std::time::Duration;
 
+use futures_util::future::{MaybeDone, maybe_done};
+use tokio::task::JoinHandle;
+
 use super::command::{CommandError, ContextCompactionError, ContextCompactionId};
-use super::failure::{OperationError, StopError};
+use super::error::{OperationError, StopError};
 use super::provider::{ExchangeId, ProviderError, lifecycle_error};
-use super::turn_stop::{StopScope, StopSteps};
+use super::updates::SessionUpdate;
+use super::{CompactionResult, Session};
 
-const LIMIT: Duration = Duration::from_secs(120);
+pub(super) const LIMIT: Duration = Duration::from_secs(120);
 
-/// Reject compaction before stopping the turn if the provider can't do it.
-pub(super) fn check_compaction(scope: &mut StopScope<'_>) -> Result<(), OperationError> {
-    let checked = scope.live.check_manual_compaction();
-    checked.map_err(|failure| StopError::Rejected(CommandError::Compaction(failure)).into())
+/// Check support before interrupting the running turn.
+pub(super) fn check_compaction(live: &Session) -> Result<(), OperationError> {
+    super::compaction_history::manual::check_manual_compaction(live)
+        .map_err(|failure| StopError::Rejected(CommandError::Compaction(failure)).into())
 }
 
-/// Compact the context and save the result, even if the caller gives up first.
-///
-/// `interrupted` is the exchange that paused for this compaction and records it. A provider that
-/// answers without compacting gives an inner error, which leaves the session usable.
-pub(super) async fn compact_context(
-    steps: &StopSteps,
-    interrupted: Option<ExchangeId>,
-) -> Result<Result<ContextCompactionId, FailedCompaction>, OperationError> {
-    let compaction = steps.apply(move |scope| {
-        let (compaction, started) = scope
-            .live
-            .begin_manual_compaction(interrupted.as_ref())
-            .map_err(OperationError::Domain)?;
-        scope.limit_work(LIMIT, timed_out);
-        scope.send_updates(started.into_updates());
-        Ok(compaction)
-    });
-    let compaction = compaction.await?;
-    let id = ContextCompactionId::new(compaction.id()).expect("host compaction IDs are nonempty");
-    // A panic in the provider must still be recorded as an unknown result.
-    let result = match tokio::spawn(compaction.run()).await {
-        Ok(result) => result,
-        Err(error) => {
-            let _ = steps
-                .record(
-                    move |live, _| {
-                        let updates = live.mark_compaction_unconfirmed(id.as_str())?;
-                        Ok(((), updates.into_updates()))
-                    },
-                    |()| None,
-                )
-                .await;
-            return Err(OperationError::WorkerFailed(error));
-        }
-    };
-    let failure = steps.record(
-        move |live, _| {
-            let (updates, failure) = live.save_manual_compaction_result(&result)?;
-            Ok((failure, updates.into_updates()))
-        },
-        |_| None,
-    );
-    Ok(match failure.await? {
-        None => Ok(id),
-        Some(error) => {
-            let failure = FailedCompaction {
-                failure: ContextCompactionError::from_error(&error),
-                cause: lifecycle_error::classify(
-                    forge_provider_api::ProviderOperation::ThreadCompact,
-                    error,
-                ),
-            };
-            tracing::warn!(?id, cause = %failure.cause, "compaction failed");
-            Err(failure)
-        }
-    })
+pub(super) struct Compaction {
+    id: ContextCompactionId,
+    work: MaybeDone<JoinHandle<Box<CompactionResult>>>,
 }
 
-/// Why the provider answered without compacting.
-pub(super) struct FailedCompaction {
-    pub(super) failure: ContextCompactionError,
-    pub(super) cause: ProviderError,
-}
+impl Compaction {
+    /// Record the attempt against the paused exchange or the session itself.
+    pub(super) fn start(
+        live: &mut Session,
+        interrupted: Option<&ExchangeId>,
+    ) -> crate::error::Result<(Self, Vec<SessionUpdate>)> {
+        let (job, started) = super::compaction_history::manual::begin_manual_compaction(live, interrupted)?;
+        let id = ContextCompactionId::new(job.id()).expect("host compaction IDs are nonempty");
+        let work = maybe_done(tokio::spawn(async move { Box::new(job.run().await) }));
+        Ok((Self { id, work }, started.into_updates()))
+    }
 
-impl From<FailedCompaction> for OperationError {
-    fn from(error: FailedCompaction) -> Self {
-        Self::Compaction {
-            failure: error.failure,
-            cause: error.cause,
-        }
+    pub(super) async fn ready(&mut self) {
+        (&mut self.work).await;
+    }
+
+    /// Keep the result on a storage error so cleanup can save it after the caller leaves.
+    pub(super) fn save(
+        &mut self,
+        live: &mut Session,
+    ) -> crate::error::Result<(Vec<SessionUpdate>, Result<ContextCompactionId, OperationError>)> {
+        let mut work = Pin::new(&mut self.work);
+        let Ok(result) = work.as_mut().output_mut().expect("compaction is ready") else {
+            let updates = super::compaction_history::mark_compaction_unconfirmed(live, self.id.as_str())?;
+            let Some(Err(error)) = work.take_output() else { unreachable!() };
+            return Ok((updates.into_updates(), Err(OperationError::WorkerFailed(error))));
+        };
+        let (updates, failure) = super::compaction_history::manual::save_manual_compaction_result(live, result)?;
+        let outcome = match failure {
+            None => Ok(self.id.clone()),
+            Some(error) => {
+                let failure = ContextCompactionError::from_error(&error);
+                let cause = lifecycle_error::classify(
+                    forge_provider_api::ProviderOperation::ThreadCompact, error,
+                );
+                tracing::warn!(id = ?self.id, %cause, "compaction failed");
+                Err(OperationError::Compaction { failure, cause })
+            }
+        };
+        Ok((updates.into_updates(), outcome))
     }
 }
 
-fn timed_out() -> OperationError {
+pub(super) fn timed_out() -> OperationError {
     OperationError::Compaction {
         failure: ContextCompactionError::TimedOut,
         cause: ProviderError::MutationUnconfirmed,

@@ -29,244 +29,214 @@ impl ProviderStartup {
     }
 }
 
-impl SessionHandle {
-    /// Create a provider restart callback without keeping the session handle alive.
-    pub(super) fn reopen_thread(handle: std::sync::Weak<Self>) -> OpenProviderThread {
-        Box::new(move |provider| {
-            let handle = handle.clone();
-            Box::pin(async move {
-                let handle = handle
-                    .upgrade()
-                    .ok_or(ProviderLifecycleError::SessionClosed)?;
-                handle.open_provider_thread(provider).await
-            })
+/// Create a provider restart callback without keeping the session handle alive.
+pub(super) fn reopen_thread(handle: std::sync::Weak<SessionHandle>) -> OpenProviderThread {
+    Box::new(move |provider| {
+        let handle = handle.clone();
+        Box::pin(async move {
+            let handle = handle
+                .upgrade()
+                .ok_or(ProviderLifecycleError::SessionClosed)?;
+            open_provider_thread(&handle, provider).await
         })
-    }
+    })
+}
 
-    /// Open the root thread, copying a pending fork first.
-    async fn open_provider_thread(
-        self: &Arc<Self>,
-        provider: Arc<crate::session::provider::Provider>,
-    ) -> std::result::Result<ProviderInitialization, ProviderLifecycleError> {
-        if self.input_stopping.load(Ordering::Acquire) {
-            return Err(ProviderLifecycleError::SessionClosed);
-        }
-        let revision = self.services.provider.revision.load(Ordering::Acquire);
-        let session_id = self.services.view.session_id();
-        let thread = crate::session::provider::ThreadIdentity::root(session_id);
-        provider
-            .check_startup_resources(&thread)
-            .map_err(|error| ProviderLifecycleError::SessionUnavailable(error.to_string()))?;
-        let (request, registry, pending_fork) = {
-            let live = self.session.lock().await;
-            if !Arc::ptr_eq(&provider, &live.provider_handle()) {
-                return Err(ProviderLifecycleError::ProviderChanged);
-            }
-            let request = live.interactive_open_request().map_err(|error| {
-                lifecycle_failure(
-                    forge_provider_api::ProviderOperation::ThreadOpen,
-                    forge_provider_api::ProviderErrorKind::Persistence,
-                    forge_provider_api::ProviderPhase::TransportSetup,
-                    forge_provider_api::FailureDisposition::Unchanged,
-                    error,
-                )
-            })?;
-            let pending_fork = request
-                .as_ref()
-                .and_then(|target| live.pending_native_fork(target));
-            let registry = live.provider_threads();
-            (request, registry, pending_fork)
-        };
-        let Some(mut request) = request else {
-            return Ok(ProviderInitialization {
-                provider,
-                identity: None,
-            });
-        };
-        registry
-            .open_thread(thread.session_id())
-            .await
-            .map_err(|error| {
-                lifecycle_failure(
-                    forge_provider_api::ProviderOperation::ThreadOpen,
-                    forge_provider_api::ProviderErrorKind::Persistence,
-                    forge_provider_api::ProviderPhase::TransportSetup,
-                    forge_provider_api::FailureDisposition::Unchanged,
-                    error,
-                )
-            })?;
-        if let Some((source, fork)) = pending_fork {
-            let fork_thread = fork.target.clone();
-            let copied = match source.thread_fork(fork).await {
-                Ok(copied) => copied,
-                Err(error) => {
-                    let cleanup = source.close_thread(&fork_thread).await;
-                    return Err(ProviderLifecycleError::Provider(match cleanup {
-                        Ok(_) => error,
-                        Err(secondary) => crate::session::provider::ProviderError::Combined {
-                            primary: Box::new(error),
-                            secondary: vec![secondary],
-                        },
-                    }));
-                }
-            };
-            request.provider_session_id = Some(copied.clone());
-            self.session
-                .lock()
-                .await
-                .retain_native_fork_identity(copied)
-                .map_err(|error| ProviderLifecycleError::SessionUnavailable(error.to_string()))?;
-        }
-        let identity = provider.thread_open(request).await?;
-        provider
-            .check_startup_resources(&thread)
-            .map_err(|error| ProviderLifecycleError::SessionUnavailable(error.to_string()))?;
-        if self.input_stopping.load(Ordering::Acquire) {
-            return Err(ProviderLifecycleError::SessionClosed);
-        }
-        if revision != self.services.provider.revision.load(Ordering::Acquire)
-            || !Arc::ptr_eq(&provider, &self.provider_handle())
-        {
+/// Open the root thread, copying a pending fork first.
+async fn open_provider_thread(
+    session_handle: &Arc<SessionHandle>,
+    provider: Arc<crate::session::provider::Provider>,
+) -> std::result::Result<ProviderInitialization, ProviderLifecycleError> {
+    if session_handle.input_stopping.load(Ordering::Acquire) {
+        return Err(ProviderLifecycleError::SessionClosed);
+    }
+    let revision = session_handle.services.provider.revision.load(Ordering::Acquire);
+    let session_id = session_handle.services.view.session_id();
+    let thread = crate::session::provider::ThreadIdentity::root(session_id);
+    provider
+        .check_startup_resources(&thread)
+        .map_err(|error| ProviderLifecycleError::SessionUnavailable(error.to_string()))?;
+    let (request, registry, pending_fork) = {
+        let live = session_handle.session.lock().await;
+        if !Arc::ptr_eq(&provider, &live.provider_handle()) {
             return Err(ProviderLifecycleError::ProviderChanged);
         }
-        Ok(ProviderInitialization { provider, identity })
-    }
-
-    /// Start the provider and let the session record its native thread ID.
-    pub(super) async fn start_provider(self: &Arc<Self>, sink: &MessageSender) {
-        if let Err(error) = self.attach_editor(sink) {
-            tracing::warn!(%error, session_id = self.services.view.session_id(), "could not attach editor output");
-            return;
-        }
-        let _ = self.provider_startup_outcome().await;
-    }
-
-    /// A caller without an editor attachment needs the committed fork in its reply.
-    pub(super) async fn wait_for_provider(self: &Arc<Self>, sink: &MessageSender) -> Result<()> {
-        self.attach_editor(sink)?;
-        let mut outcome = self
-            .provider_startup_outcome()
-            .await
-            .context("provider startup requires a ready conversation")?;
-        outcome
-            .wait_for(Option::is_some)
-            .await
-            .context("provider startup worker ended before reporting an outcome")?
-            .clone()
-            .expect("startup outcome was published")
-            .map_err(crate::error::HarnessError::from)
-    }
-
-    pub(super) async fn provider_startup_outcome(
-        self: &Arc<Self>,
-    ) -> Option<watch::Receiver<StartupOutcome>> {
-        let mut startup = self.provider_startup.lock().await;
-        if self.input_stopping.load(Ordering::Acquire) {
-            return None;
-        }
-        if let Some(previous) = startup.as_ref() {
-            let startup_succeeded = previous.succeeded()
-                && self
-                    .provider_startup_error
-                    .lock()
-                    .expect("provider startup state poisoned")
-                    .is_none();
-            if !previous.task.is_finished() || startup_succeeded {
-                return Some(previous.outcome.clone());
-            }
-            startup.take();
-        }
-        let previous_failure = self
-            .provider_startup_error
-            .lock()
-            .expect("provider startup state poisoned")
-            .clone();
-        let handle = Arc::downgrade(self);
-        let provider = self.provider_handle();
-        let (complete, outcome) = watch::channel(None);
-        let task = tokio::spawn(async move {
-            let Some(handle) = handle.upgrade() else {
-                return;
-            };
-            let session_id = handle.services.view.session_id();
-            let inherited_model_catalog = handle
-                .session
-                .lock()
-                .await
-                .inherited_model_catalog()
-                .transpose();
-            let initialized = handle.open_provider_thread(provider.clone()).await;
-            let mut result = handle.sender.initialize_provider(initialized).await;
-            let thread = crate::session::provider::ThreadIdentity::root(session_id);
-            if result.is_ok() {
-                result = provider
-                    .check_startup_resources(&thread)
-                    .map_err(|error| ProviderLifecycleError::SessionUnavailable(error.to_string()));
-            }
-            if result.is_ok() && handle.services.view.input.is_provisional() {
-                result = handle
-                    .commit_provisional_input(&provider)
-                    .map_err(|error| ProviderLifecycleError::SessionUnavailable(error.to_string()));
-            }
-            if result.is_ok() {
-                provider.clear_startup_resources(&thread);
-            }
-            // Prefer the opened conversation's catalog. A failed open can still use
-            // workspace discovery to correct inherited settings for a later attempt.
-            if let Some(catalog) = inherited_model_catalog
-                && !matches!(
-                    &result,
-                    Err(ProviderLifecycleError::ProviderChanged
-                        | ProviderLifecycleError::SessionClosed)
-                )
-            {
-                handle.resolve_inherited_model_settings(catalog);
-            }
-            if let Err(error) = result {
-                let error = previous_failure.clone().map_or(error.clone(), |previous| {
-                    combine_lifecycle_failures(previous, error.into())
-                });
-                if matches!(
-                    error,
-                    ProviderLifecycleError::ProviderChanged | ProviderLifecycleError::SessionClosed
-                ) {
-                    complete.send_replace(Some(Err(error)));
-                    return;
-                }
-                let message = format!("Provider initialization failed: {error}");
-                *handle
-                    .provider_startup_error
-                    .lock()
-                    .expect("provider startup state poisoned") = Some(error.clone());
-                let session_id = handle.services.view.session_id();
-                // Keep startup collection independent of a disconnected or saturated UI.
-                let reported_error = match handle
-                    .services
-                    .editor
-                    .send(provider_error(session_id, &message, None))
-                {
+        let request = live.interactive_open_request().map_err(|error| {
+            lifecycle_failure(
+                forge_provider_api::ProviderOperation::ThreadOpen,
+                forge_provider_api::ProviderErrorKind::Persistence,
+                forge_provider_api::ProviderPhase::TransportSetup,
+                forge_provider_api::FailureDisposition::Unchanged,
+                error,
+            )
+        })?;
+        let pending_fork = request
+            .as_ref()
+            .and_then(|target| live.pending_native_fork(target));
+        let registry = live.provider_threads();
+        (request, registry, pending_fork)
+    };
+    let Some(mut request) = request else {
+        return Ok(ProviderInitialization {
+            provider,
+            identity: None,
+        });
+    };
+    registry
+        .open_thread(thread.session_id())
+        .await
+        .map_err(|error| {
+            lifecycle_failure(
+                forge_provider_api::ProviderOperation::ThreadOpen,
+                forge_provider_api::ProviderErrorKind::Persistence,
+                forge_provider_api::ProviderPhase::TransportSetup,
+                forge_provider_api::FailureDisposition::Unchanged,
+                error,
+            )
+        })?;
+    if let Some((source, fork)) = pending_fork {
+        let fork_thread = fork.target.clone();
+        let copied = match source.thread_fork(fork).await {
+            Ok(copied) => copied,
+            Err(error) => {
+                let cleanup = source.close_thread(&fork_thread).await;
+                return Err(ProviderLifecycleError::Provider(match cleanup {
                     Ok(_) => error,
-                    Err(secondary) => combine_lifecycle_failures(error, secondary.into()),
-                };
-                *handle
-                    .provider_startup_error
-                    .lock()
-                    .expect("provider startup state poisoned") = Some(reported_error.clone());
-                complete.send_replace(Some(Err(reported_error)));
-            } else {
-                *handle
-                    .provider_startup_error
-                    .lock()
-                    .expect("provider startup state poisoned") = None;
-                complete.send_replace(Some(Ok(())));
+                    Err(secondary) => crate::session::provider::ProviderError::Combined {
+                        primary: Box::new(error),
+                        secondary: vec![secondary],
+                    },
+                }));
             }
-        });
-        *startup = Some(ProviderStartup {
-            task,
-            outcome: outcome.clone(),
-        });
-        Some(outcome)
+        };
+        request.provider_session_id = Some(copied.clone());
+        session_handle.session
+            .lock()
+            .await
+            .retain_native_fork_identity(copied)
+            .map_err(|error| ProviderLifecycleError::SessionUnavailable(error.to_string()))?;
     }
+    let identity = provider.thread_open(request).await?;
+    provider
+        .check_startup_resources(&thread)
+        .map_err(|error| ProviderLifecycleError::SessionUnavailable(error.to_string()))?;
+    if session_handle.input_stopping.load(Ordering::Acquire) {
+        return Err(ProviderLifecycleError::SessionClosed);
+    }
+    if revision != session_handle.services.provider.revision.load(Ordering::Acquire)
+        || !Arc::ptr_eq(&provider, &session_handle.provider_handle())
+    {
+        return Err(ProviderLifecycleError::ProviderChanged);
+    }
+    Ok(ProviderInitialization { provider, identity })
+}
+
+pub(super) async fn startup(
+    session_handle: &Arc<SessionHandle>,
+) -> Option<watch::Receiver<StartupOutcome>> {
+    let mut startup = session_handle.provider_startup.lock().await;
+    if session_handle.input_stopping.load(Ordering::Acquire) {
+        return None;
+    }
+    if let Some(previous) = startup.as_ref() {
+        let startup_succeeded = previous.succeeded()
+            && session_handle
+                .provider_startup_error
+                .lock()
+                .expect("provider startup state poisoned")
+                .is_none();
+        if !previous.task.is_finished() || startup_succeeded {
+            return Some(previous.outcome.clone());
+        }
+        startup.take();
+    }
+    let previous_failure = session_handle
+        .provider_startup_error
+        .lock()
+        .expect("provider startup state poisoned")
+        .clone();
+    let handle = Arc::downgrade(session_handle);
+    let provider = session_handle.provider_handle();
+    let (complete, outcome) = watch::channel(None);
+    let task = tokio::spawn(async move {
+        let Some(handle) = handle.upgrade() else {
+            return;
+        };
+        let session_id = handle.services.view.session_id();
+        let inherited_model_catalog =
+            crate::session::provider_settings::inherited_model_catalog(&*handle.session.lock().await)
+                .transpose();
+        let initialized = open_provider_thread(&handle, provider.clone()).await;
+        let mut result = handle.sender.initialize_provider(initialized).await;
+        let thread = crate::session::provider::ThreadIdentity::root(session_id);
+        if result.is_ok() {
+            result = provider
+                .check_startup_resources(&thread)
+                .map_err(|error| ProviderLifecycleError::SessionUnavailable(error.to_string()));
+        }
+        if result.is_ok() && handle.services.view.input.is_provisional() {
+            result = handle
+                .commit_provisional_input(&provider)
+                .map_err(|error| ProviderLifecycleError::SessionUnavailable(error.to_string()));
+        }
+        if result.is_ok() {
+            provider.clear_startup_resources(&thread);
+        }
+        // Prefer the opened conversation's catalog. A failed open can still use
+        // workspace discovery to correct inherited settings for a later attempt.
+        if let Some(catalog) = inherited_model_catalog
+            && !matches!(
+                &result,
+                Err(ProviderLifecycleError::ProviderChanged
+                    | ProviderLifecycleError::SessionClosed)
+            )
+        {
+            handle.resolve_inherited_model_settings(catalog);
+        }
+        if let Err(error) = result {
+            let error = previous_failure.clone().map_or(error.clone(), |previous| {
+                combine_lifecycle_failures(previous, error.into())
+            });
+            if matches!(
+                error,
+                ProviderLifecycleError::ProviderChanged | ProviderLifecycleError::SessionClosed
+            ) {
+                complete.send_replace(Some(Err(error)));
+                return;
+            }
+            let message = format!("Provider initialization failed: {error}");
+            *handle
+                .provider_startup_error
+                .lock()
+                .expect("provider startup state poisoned") = Some(error.clone());
+            let session_id = handle.services.view.session_id();
+            // Keep startup collection independent of a disconnected or saturated UI.
+            let reported_error = match handle
+                .services
+                .editor
+                .send(provider_error(session_id, &message, None))
+            {
+                Ok(_) => error,
+                Err(secondary) => combine_lifecycle_failures(error, secondary.into()),
+            };
+            *handle
+                .provider_startup_error
+                .lock()
+                .expect("provider startup state poisoned") = Some(reported_error.clone());
+            complete.send_replace(Some(Err(reported_error)));
+        } else {
+            *handle
+                .provider_startup_error
+                .lock()
+                .expect("provider startup state poisoned") = None;
+            complete.send_replace(Some(Ok(())));
+        }
+    });
+    *startup = Some(ProviderStartup {
+        task,
+        outcome: outcome.clone(),
+    });
+    Some(outcome)
 }
 
 fn lifecycle_failure(

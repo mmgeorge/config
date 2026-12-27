@@ -6,7 +6,9 @@ use forge_github::metadata::MetadataRequest;
 use forge_github::model::GithubRepositoryId;
 use forge_github::recovery::RecoveryResource;
 use forge_github::remote::GithubRemote;
-use forge_github::review_mutation::{RecoveryResolution, ReviewMutationRequest};
+use forge_github::review_mutation::{
+    RecoveryResolution, ReviewCreationRequest, ReviewMutationRequest,
+};
 use forge_github_view::draft::DraftFields;
 use forge_protocol::message::Response;
 use serde::Deserialize;
@@ -54,10 +56,12 @@ struct ActorParams {
     repository: GithubRepositoryId,
 }
 
+/// Require a distinct field for new intent. An incomplete capture must fail decoding.
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ReviewMutateParams {
-    request: ReviewMutationRequest,
+#[serde(untagged, deny_unknown_fields)]
+enum ReviewMutateParams {
+    Captured { request: ReviewMutationRequest },
+    Creation { creation: ReviewCreationRequest },
 }
 
 #[derive(Deserialize)]
@@ -67,11 +71,31 @@ struct RecoveryInspectParams {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RecoveryResolveParams {
-    resource: RecoveryResource,
-    operation_id: String,
-    resolution: RecoveryResolution,
+#[serde(untagged, deny_unknown_fields)]
+enum RecoveryResolveParams {
+    Captured {
+        resource: RecoveryResource,
+        operation_id: String,
+        resolution: RecoveryResolution,
+    },
+    Creation {
+        resource: RecoveryResource,
+        operation_id: String,
+        decision: CreationDecision,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum CreationDecision {
+    Resolve(RecoveryResolution),
+    Retry { resolution: SettlementAction },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum SettlementAction {
+    RetrySettlement,
 }
 
 #[derive(Deserialize)]
@@ -162,10 +186,17 @@ pub(super) async fn route(
         GithubRoute::ReviewMutate => {
             let params: ReviewMutateParams = request.decode_params()?;
             let remote = std::sync::Arc::clone(remote);
-            Response::success(
-                request.id,
-                github.review_mutation(remote, params.request).await?,
-            )?
+            match params {
+                ReviewMutateParams::Captured { request: capture } => {
+                    Response::success(request.id, github.review_mutation(remote, capture).await?)?
+                }
+                ReviewMutateParams::Creation { creation } => Response::success(
+                    request.id,
+                    github
+                        .create_review_item::<forge_github_view::review::ReviewFields>(remote, creation)
+                        .await?,
+                )?,
+            }
         }
         GithubRoute::RecoveryInspect => {
             let params: RecoveryInspectParams = request.decode_params()?;
@@ -174,17 +205,23 @@ pub(super) async fn route(
         GithubRoute::RecoveryResolve => {
             let params: RecoveryResolveParams = request.decode_params()?;
             let remote = std::sync::Arc::clone(remote);
-            Response::success(
-                request.id,
-                github
-                    .recovery_resolve(
-                        remote,
-                        params.resource,
-                        params.operation_id,
-                        params.resolution,
-                    )
-                    .await?,
-            )?
+            let record = match params {
+                RecoveryResolveParams::Captured { resource, operation_id, resolution } => {
+                    github.recovery_resolve(remote, resource, operation_id, resolution).await?
+                }
+                RecoveryResolveParams::Creation { resource, operation_id, decision } => {
+                    let resolution = match decision {
+                        CreationDecision::Resolve(resolution) => Some(resolution),
+                        CreationDecision::Retry { resolution: SettlementAction::RetrySettlement } => None,
+                    };
+                    github
+                        .recover_review_creation::<forge_github_view::review::ReviewFields>(
+                            remote, resource, operation_id, resolution,
+                        )
+                        .await?
+                }
+            };
+            Response::success(request.id, record)?
         }
         GithubRoute::RecoveryAcknowledge => {
             let params: RecoveryAcknowledgeParams = request.decode_params()?;

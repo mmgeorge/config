@@ -129,7 +129,12 @@ impl Remove {
         }
 
         let status = StatusReader::worktree_paths(&target.repository, check)?;
-        let summary = target.push_summary(target.bases(check)?, &self.checkout.commit, check)?;
+        let summary = super::delete::push_summary(
+            &target,
+            target.bases(check)?,
+            &self.checkout.commit,
+            check,
+        )?;
         let mut changes = Vec::new();
         let mut digest = gix::hash::hasher(gix::hash::Kind::Sha256);
         digest.update(self.checkout.path.as_os_str().as_encoded_bytes());

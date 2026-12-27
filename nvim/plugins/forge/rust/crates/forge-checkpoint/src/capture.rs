@@ -232,12 +232,6 @@ impl GitCheckpoint {
         }
     }
 
-    fn file_path(&self, relative: &str) -> Result<PathBuf> {
-        super::restore::checked_path(&self.workspace, relative)
-    }
-}
-
-impl GitCheckpoint {
     /// Capture changed non-LFS files from Git's status sources under shared repository admission.
     /// Concurrent workspace edits do not require a globally consistent snapshot or a retry.
     ///
@@ -581,6 +575,10 @@ impl GitCheckpoint {
             .map_err(|_| crate::CheckpointError::CachePoisoned)? = Some(Arc::new(cached));
         Ok(record)
     }
+
+    fn file_path(&self, relative: &str) -> Result<PathBuf> {
+        super::restore::checked_path(&self.workspace, relative)
+    }
 }
 
 /// Stop the Git operation on a failed checkpoint check and retain both error types.
@@ -669,9 +667,8 @@ pub async fn checkpoint_diff(
                 continue;
             }
         };
-        let diff = pair
-            .prepare(&engine, [None, None])
-            .analyze_one(WorkPriority::Foreground)
+        let diff = engine
+            .exact(pair, WorkPriority::Foreground)
             .await
             .map_err(|error| {
                 crate::CheckpointError::external("compare checkpoint sources", error)

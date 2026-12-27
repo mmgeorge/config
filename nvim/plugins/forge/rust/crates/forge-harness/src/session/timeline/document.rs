@@ -1,5 +1,5 @@
 //! Handle editor requests against the session's open transcript.
-use super::pages::exclude_live_exchanges;
+use crate::history::saved_timeline;
 use super::*;
 use serde::{Deserialize, Serialize};
 
@@ -53,7 +53,8 @@ pub struct TranscriptState {
 }
 
 impl TranscriptState {
-    fn read(open: &Transcript, records: &Records, steering: Option<&SteeringAvailability>) -> Self {
+    /// Collect the editor state associated with one transcript revision.
+    pub(super) fn read(open: &Transcript, records: &Records, steering: Option<&SteeringAvailability>) -> Self {
         Self {
             can_interrupt_steering: SessionTimeline::can_interrupt_steering(
                 records, steering, open,
@@ -263,392 +264,202 @@ impl ViewRequest {
     }
 }
 
-impl SessionTimeline {
-    pub(crate) fn apply_request(
-        timeline_lock: &std::sync::Mutex<Self>,
-        request: ViewRequest,
-    ) -> Result<ViewReply> {
-        let mut guard = match &request {
-            ViewRequest::HistoryBefore { document, .. } => {
-                Self::lock_for_older(timeline_lock, document)?
-            }
-            _ => Self::lock(timeline_lock)?,
-        };
-        let session = &mut *guard;
-        if !matches!(
-            &request,
-            ViewRequest::Sync { .. } | ViewRequest::Close { .. }
-        ) {
-            session.flush_document()?;
+/// Apply a request to the current document, releasing the lock for saved reads.
+pub(super) fn apply<'a>(
+    timeline_lock: &'a Mutex<SessionTimeline>,
+    mut guard: MutexGuard<'a, SessionTimeline>,
+    request: ViewRequest,
+) -> Result<ViewReply> {
+    let session = &mut *guard;
+    let now_ms = session.clock.now_ms();
+    match request {
+        ViewRequest::SuggestionRefresh {
+            document,
+            path,
+            source,
+            applied,
+        } => {
+            let open = Transcript::document_mut(&mut session.open, &document)?;
+            open.refresh_suggestions(&path, source, applied.as_ref());
+            Ok(ViewReply::Empty {})
         }
-        let now_ms = session.clock.now_ms();
-        match request {
-            ViewRequest::SuggestionRefresh {
-                document,
-                path,
-                source,
-                applied,
-            } => {
-                let open = Transcript::document_mut(&mut session.open, &document)?;
-                open.refresh_suggestions(&path, source, applied.as_ref());
-                Ok(ViewReply::Empty {})
+        ViewRequest::DiffInput { .. } => {
+            crate::error::bail!("timeline diff controls require the asynchronous service owner")
+        }
+        ViewRequest::Node { request } => {
+            pages::update_node(timeline_lock, guard, request)?;
+            Ok(ViewReply::Empty {})
+        }
+        ViewRequest::Highlight { .. } => {
+            crate::error::bail!("syntax requires the asynchronous service owner")
+        }
+        ViewRequest::PlanOpen { .. }
+        | ViewRequest::PlanBody { .. }
+        | ViewRequest::PlanAction { .. }
+        | ViewRequest::PlanDefinition { .. }
+        | ViewRequest::PlanSaveAnnotations { .. }
+        | ViewRequest::PlanView { .. }
+        | ViewRequest::PlanClose { .. } => {
+            crate::error::bail!("plan review requires the physical storage owner")
+        }
+        ViewRequest::OpenView {
+            document,
+            view,
+            width,
+        } => {
+            let open = Transcript::document_mut(&mut session.open, &document)?;
+            if open.open_view(view, width)? {
+                reflow(
+                    open,
+                    &session.records,
+                    &session.todos,
+                    now_ms,
+                    session.heading_display,
+                )?;
             }
-            ViewRequest::DiffInput { .. } => {
-                crate::error::bail!("timeline diff controls require the asynchronous service owner")
-            }
-            ViewRequest::Node { request } => {
-                Self::update_node(timeline_lock, guard, request)?;
-                Ok(ViewReply::Empty {})
-            }
-            ViewRequest::Highlight { .. } => {
-                crate::error::bail!("syntax requires the asynchronous service owner")
-            }
-            ViewRequest::PlanOpen { .. }
-            | ViewRequest::PlanBody { .. }
-            | ViewRequest::PlanAction { .. }
-            | ViewRequest::PlanDefinition { .. }
-            | ViewRequest::PlanSaveAnnotations { .. }
-            | ViewRequest::PlanView { .. }
-            | ViewRequest::PlanClose { .. } => {
-                crate::error::bail!("plan review requires the physical storage owner")
-            }
-            ViewRequest::OpenView {
-                document,
-                view,
-                width,
-            } => {
-                let open = Transcript::document_mut(&mut session.open, &document)?;
-                if open.open_view(view, width)? {
-                    reflow(
-                        open,
-                        &session.records,
-                        &session.todos,
-                        now_ms,
-                        session.heading_display,
-                    )?;
-                }
-                Ok(ViewReply::Empty {})
-            }
-            ViewRequest::SelectAgent {
+            Ok(ViewReply::Empty {})
+        }
+        ViewRequest::SelectAgent {
+            document,
+            sequence,
+            run_id,
+            exchange_id,
+        } => {
+            pages::select_agent(
+                timeline_lock,
+                guard,
                 document,
                 sequence,
                 run_id,
                 exchange_id,
-            } => {
-                Self::select_agent(
-                    timeline_lock,
-                    guard,
-                    document,
-                    sequence,
-                    run_id,
-                    exchange_id,
-                )?;
-                Ok(ViewReply::Empty {})
-            }
-            ViewRequest::NavigatePrompt { input, previous } => {
-                let open = session.validate_input(&input)?;
-                let navigation = open.navigate_prompt(input, previous)?;
-                Ok(ViewReply::Navigation(Box::new(navigation)))
-            }
-            ViewRequest::ToolOpen { input, document } => {
-                document.validate()?;
-                let TranscriptAction::Tool { call_id } = session.action(input)? else {
-                    crate::error::bail!("transcript target is not a tool output");
-                };
-                let open = session
-                    .open
-                    .as_mut()
-                    .context("session presentation is not open")?;
-                let snapshot = open.open_tool_output(document, call_id)?;
-                Ok(ViewReply::ToolOutput {
-                    snapshot: Box::new(snapshot),
-                    more: true,
-                    title: format!("Tool output {call_id}"),
-                })
-            }
-            ViewRequest::ToolDemand { document, revision } => {
-                let open = session
-                    .open
-                    .as_mut()
-                    .context("session presentation is not open")?;
-                Ok(ViewReply::Demand(Box::new(
-                    open.demand_tool_output(&document, revision)?,
-                )))
-            }
-            ViewRequest::ToolExport { .. } => {
-                crate::error::bail!("tool export requires the initialized session service")
-            }
-            ViewRequest::BackgroundTerminals
-            | ViewRequest::TerminateTerminal { .. }
-            | ViewRequest::Recap { .. }
-            | ViewRequest::SessionName { .. } => {
-                crate::error::bail!("provider operation requires the provider owner")
-            }
-            ViewRequest::Open {
-                document,
-                view,
-                width,
-            } => Ok(ViewReply::Open(Box::new(
-                session.open(document, view, width)?,
-            ))),
-            ViewRequest::Sync { document, revision }
-            | ViewRequest::HistoryBefore { document, revision } => Ok(ViewReply::Sync(Box::new(
-                session.sync(&document, revision)?,
-            ))),
-            ViewRequest::Snapshot { document } => {
-                let snapshot = Box::new(session.snapshot(&document)?);
-                let diff_view = session
-                    .open
-                    .as_ref()
-                    .filter(|open| open.id() == &document)
-                    .map(|open| open.diff.view.committed());
-                Ok(ViewReply::Snapshot {
-                    snapshot,
-                    diff_view,
-                })
-            }
-            ViewRequest::Input { input } => match session.action(input)? {
-                TranscriptAction::Diff { .. } => Ok(ViewReply::Diff {
-                    kind: DiffTarget::Diff,
-                }),
-                TranscriptAction::SavedQuestion {
-                    exchange_id,
-                    question_set_id,
-                } => {
-                    let root = session
-                        .open
-                        .as_ref()
-                        .and_then(|open| open.history.as_ref())
-                        .context("question target has no saved history")?
-                        .root
-                        .clone();
-                    let session_id = session.records.session_id.clone();
-                    drop(guard);
-                    let store = crate::history::ReadStore::current(&root)?;
-                    let questions =
-                        store.saved_question_set(&session_id, exchange_id, &question_set_id)?;
-                    Ok(ViewReply::Action(Box::new(
-                        TranscriptAction::HistoricalQuestions {
-                            question_set_id,
-                            questions,
-                        },
-                    )))
-                }
-                action => Ok(ViewReply::Action(Box::new(action))),
-            },
-            ViewRequest::Close { document } => {
-                session.close(&document)?;
-                Ok(ViewReply::Empty {})
-            }
-            ViewRequest::Resize {
-                document,
-                view,
-                width,
-            } => {
-                let open = Transcript::document_mut(&mut session.open, &document)?;
-                if open.resize_view(&view, width)? {
-                    reflow(
-                        open,
-                        &session.records,
-                        &session.todos,
-                        now_ms,
-                        session.heading_display,
-                    )?;
-                }
-                Ok(ViewReply::Empty {})
-            }
-            ViewRequest::CloseView { document, view } => {
-                let open = Transcript::document_mut(&mut session.open, &document)?;
-                if open.close_view(&view) {
-                    reflow(
-                        open,
-                        &session.records,
-                        &session.todos,
-                        now_ms,
-                        session.heading_display,
-                    )?;
-                }
-                Ok(ViewReply::Empty {})
-            }
+            )?;
+            Ok(ViewReply::Empty {})
         }
-    }
-
-    pub fn open(
-        &mut self,
-        document: DocumentId,
-        view: ViewId,
-        width: WidthProfile,
-    ) -> Result<OpenedTranscript> {
-        self.open_transcript(document, view, width, None, 0)
-    }
-
-    pub(super) fn open_transcript(
-        &mut self,
-        document: DocumentId,
-        view: ViewId,
-        width: WidthProfile,
-        saved: Option<DocumentPage>,
-        history_page_rows: usize,
-    ) -> Result<OpenedTranscript> {
-        self.flush_document()?;
-        let now_ms = self.clock.now_ms();
-        document.validate()?;
-        if let Some(open) = self.open.as_mut() {
-            ensure!(
-                open.id() == &document,
-                "session presentation is already owned by another document lifetime"
-            );
-            if open.open_view(view, width)? {
-                reflow(
-                    open,
-                    &self.records,
-                    &self.todos,
-                    now_ms,
-                    self.heading_display,
-                )?;
-                flush_open_document(open, &self.records, now_ms, self.heading_display)?;
-            }
-            return opened(
-                open,
-                &self.records,
-                self.steering_availability.as_ref(),
-                false,
-            );
+        ViewRequest::NavigatePrompt { input, previous } => {
+            let open = session.validate_input(&input)?;
+            let navigation = open.navigate_prompt(input, previous)?;
+            Ok(ViewReply::Navigation(Box::new(navigation)))
         }
-
-        let mut page = saved;
-        if let Some(page) = &mut page {
-            exclude_live_exchanges(&self.records, page);
+        ViewRequest::ToolOpen { input, document } => {
+            document.validate()?;
+            let TranscriptAction::Tool { call_id } = session.action(input)? else {
+                crate::error::bail!("transcript target is not a tool output");
+            };
+            let open = session
+                .open
+                .as_mut()
+                .context("session presentation is not open")?;
+            let snapshot = open.open_tool_output(document, call_id)?;
+            Ok(ViewReply::ToolOutput {
+                snapshot: Box::new(snapshot),
+                more: true,
+                title: format!("Tool output {call_id}"),
+            })
         }
-        let timeline = self.records.view(self.heading_display, now_ms);
-        let mut open = Transcript::open(
+        ViewRequest::ToolDemand { document, revision } => {
+            let open = session
+                .open
+                .as_mut()
+                .context("session presentation is not open")?;
+            Ok(ViewReply::Demand(Box::new(
+                open.demand_tool_output(&document, revision)?,
+            )))
+        }
+        ViewRequest::ToolExport { .. } => {
+            crate::error::bail!("tool export requires the initialized session service")
+        }
+        ViewRequest::BackgroundTerminals
+        | ViewRequest::TerminateTerminal { .. }
+        | ViewRequest::Recap { .. }
+        | ViewRequest::SessionName { .. } => {
+            crate::error::bail!("provider operation requires the provider owner")
+        }
+        ViewRequest::Open {
             document,
             view,
             width,
-            &timeline,
-            page,
-            self.records.recent_response_exchanges(),
-        )?;
-        if let Some(history) = &mut open.history {
-            history.page_rows = history_page_rows;
+        } => Ok(ViewReply::Open(Box::new(
+            session.open(document, view, width)?,
+        ))),
+        ViewRequest::Sync { document, revision }
+        | ViewRequest::HistoryBefore { document, revision } => Ok(ViewReply::Sync(Box::new(
+            session.sync(&document, revision)?,
+        ))),
+        ViewRequest::Snapshot { document } => {
+            let snapshot = Box::new(session.snapshot(&document)?);
+            let diff_view = session
+                .open
+                .as_ref()
+                .filter(|open| open.id() == &document)
+                .map(|open| open.diff.view.committed());
+            Ok(ViewReply::Snapshot {
+                snapshot,
+                diff_view,
+            })
         }
-        open.status.set_todos(&self.todos)?;
-        open.status_refresh_pending = true;
-        let now = Instant::now().into_std();
-        if let Some(pending) = self.pending_input.take() {
-            open.replace_pending_inputs(&timeline, now, Some(pending))?;
-        } else {
-            open.refresh_pending_inputs(&timeline, now)?;
+        ViewRequest::Input { input } => match session.action(input)? {
+            TranscriptAction::Diff { .. } => Ok(ViewReply::Diff {
+                kind: DiffTarget::Diff,
+            }),
+            TranscriptAction::SavedQuestion {
+                exchange_id,
+                question_set_id,
+            } => {
+                let root = session
+                    .open
+                    .as_ref()
+                    .and_then(|open| open.history.as_ref())
+                    .context("question target has no saved history")?
+                    .root
+                    .clone();
+                let session_id = session.records.session_id.clone();
+                drop(guard);
+                let store = crate::history::ReadStore::current(&root)?;
+                let questions =
+                    saved_timeline::question_set(&store, &session_id, exchange_id, &question_set_id)?;
+                Ok(ViewReply::Action(Box::new(
+                    TranscriptAction::HistoricalQuestions {
+                        question_set_id,
+                        questions,
+                    },
+                )))
+            }
+            action => Ok(ViewReply::Action(Box::new(action))),
+        },
+        ViewRequest::Close { document } => {
+            session.close(&document)?;
+            Ok(ViewReply::Empty {})
         }
-        flush_open_document(&mut open, &self.records, now_ms, self.heading_display)?;
-        let reply = opened(
-            &mut open,
-            &self.records,
-            self.steering_availability.as_ref(),
-            true,
-        )?;
-        self.document_lifetime = Arc::default();
-        self.open = Some(open);
-        Ok(reply)
-    }
-
-    /// Get the retained patch chain or a replacement transcript when its revision is missing.
-    pub fn sync(
-        &mut self,
-        document: &DocumentId,
-        revision: DocumentRevision,
-    ) -> Result<TranscriptSync> {
-        if let Some(failure) = self.document(document)?.failure() {
-            return Err(
-                forge_transcript::TranscriptError::RequiresReopen(failure.to_owned()).into(),
-            );
+        ViewRequest::Resize {
+            document,
+            view,
+            width,
+        } => {
+            let open = Transcript::document_mut(&mut session.open, &document)?;
+            if open.resize_view(&view, width)? {
+                reflow(
+                    open,
+                    &session.records,
+                    &session.todos,
+                    now_ms,
+                    session.heading_display,
+                )?;
+            }
+            Ok(ViewReply::Empty {})
         }
-        self.flush_document()?;
-        let open = Transcript::document_mut(&mut self.open, document)?;
-        let state = TranscriptState::read(open, &self.records, self.steering_availability.as_ref());
-        let (patch, snapshot, status) = open.sync(revision)?;
-        Ok(TranscriptSync {
-            state,
-            status,
-            patch: patch.into_iter().cloned().collect(),
-            snapshot,
-        })
-    }
-
-    pub fn snapshot(&self, document: &DocumentId) -> Result<BufferSnapshot> {
-        let open = self
-            .open
-            .as_ref()
-            .context("session presentation is not open")?;
-        if let Some(snapshot) = open.tool_output_snapshot(document) {
-            Ok(snapshot)
-        } else if open.status.id() == document {
-            Ok(open.status.snapshot())
-        } else {
-            self.document(document)?
-                .sections
-                .document
-                .snapshot()
-                .map_err(crate::HarnessError::from)
+        ViewRequest::CloseView { document, view } => {
+            let open = Transcript::document_mut(&mut session.open, &document)?;
+            if open.close_view(&view) {
+                reflow(
+                    open,
+                    &session.records,
+                    &session.todos,
+                    now_ms,
+                    session.heading_display,
+                )?;
+            }
+            Ok(ViewReply::Empty {})
         }
-    }
-
-    pub(crate) fn action(&mut self, input: DocumentInput) -> Result<TranscriptAction> {
-        Ok(self.flush_for_input(&input)?.activate(&input)?)
-    }
-
-    pub(super) fn validate_input(&mut self, input: &DocumentInput) -> Result<&mut Transcript> {
-        let open = self.flush_for_input(input)?;
-        open.validate_input(input)?;
-        Ok(open)
-    }
-
-    fn flush_for_input(&mut self, input: &DocumentInput) -> Result<&mut Transcript> {
-        self.flush_document()?;
-        input.validate()?;
-        self.open
-            .as_mut()
-            .context("session presentation is not open")
-    }
-
-    pub(crate) fn close(&mut self, document: &DocumentId) -> Result<()> {
-        if let Some(open) = self.open.as_mut()
-            && open.close_tool_output(document)?
-        {
-            return Ok(());
-        }
-        let open = Transcript::document_mut(&mut self.open, document)?;
-        open.close_tool_outputs()?;
-        self.open = None;
-        self.records.saved_child = None;
-        Ok(())
-    }
-
-    pub(crate) fn close_all(&mut self) -> Result<()> {
-        if let Some(open) = &self.open {
-            self.close(&open.id().clone())?;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn export_tool(&mut self, document: &DocumentId) -> Result<std::path::PathBuf> {
-        self.open
-            .as_mut()
-            .context("session presentation is not open")?
-            .export_tool_output(document)
-            .map_err(crate::HarnessError::from)
-    }
-
-    pub(crate) fn document(&self, document: &DocumentId) -> Result<&Transcript> {
-        let open = self
-            .open
-            .as_ref()
-            .context("session presentation is not open")?;
-        ensure!(
-            open.id() == document,
-            "transcript document identity changed"
-        );
-        Ok(open)
     }
 }
 
@@ -670,7 +481,8 @@ fn timeline_speed(open: &Transcript, timeline: &Records) -> Option<String> {
     forge_transcript::render::exchange_speed(exchange)
 }
 
-fn opened(
+/// Capture the transcript and status for the same document lifetime.
+pub(super) fn opened(
     open: &mut Transcript,
     records: &Records,
     steering: Option<&SteeringAvailability>,

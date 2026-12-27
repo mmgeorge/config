@@ -3,20 +3,6 @@
 use crate::session::input::{InputKind, InputKindExt, InputMessage, InputSnapshot, InputStatus};
 use crate::session::questions::SessionQuestions;
 
-/// Tell the scheduler which change can unblock its next run.
-#[derive(Clone, Copy)]
-pub(crate) enum ScheduleResult {
-    /// The session started work and may have more to schedule.
-    Started,
-    /// An occupied execution-admission permit can wake the scheduler when released.
-    /// A free permit alone never proves that a retained native invocation is idle.
-    WaitForTurn,
-    /// The queue has no eligible task, question, or composer message. Consider deferred checks.
-    QueueEmpty,
-    /// Another command, gate, ordering permit, or revision prevents admission.
-    Waiting,
-}
-
 /// Report why a session could not process its next message.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ScheduleError {
@@ -63,101 +49,99 @@ impl InputReadiness {
     }
 }
 
-impl crate::session::services::SessionServices {
-    /// Recheck replies and task inputs that could have changed while waiting to send.
-    pub(in crate::session) fn can_send(
-        &self,
-        message: &InputMessage,
-        direct: bool,
-    ) -> crate::error::Result<bool> {
-        use crate::session::questions::{ReplyAction, ReplyContext};
-        use crate::task::{TaskInputStatus, TaskStatus};
+/// Recheck replies and task inputs that could have changed while waiting to send.
+pub(in crate::session) fn can_send(
+    view: &crate::session::SessionView,
+    message: &InputMessage,
+    direct: bool,
+) -> crate::error::Result<bool> {
+    use crate::session::questions::{ReplyAction, ReplyContext};
+    use crate::task::{TaskInputStatus, TaskStatus};
 
-        let view = &self.view;
-        let pending = direct && view.input.pending.contains(message.id.as_str());
-        match &message.kind {
-            InputKind::Question {
-                question_id,
-                content_revision,
-                task_id,
-                reply,
-                additional_replies,
-                ..
-            } => {
-                if direct && !pending {
-                    return Ok(view
-                        .questions
-                        .pending_replies()?
-                        .iter()
-                        .any(|reply| reply.id == message.id.as_str()));
-                }
-                if pending
-                    && view
-                        .input
-                        .pending
-                        .awaits_tool_confirmation(message.id.as_str())
-                {
-                    return Ok(false);
-                }
-                if !direct
-                    && (question_id.as_str() != reply.question_id
-                        || content_revision.is_some_and(|revision| revision != reply.revision))
-                {
-                    return Ok(false);
-                }
-                let task = self.tasks.current()?;
-                let (context, required) = if pending {
-                    (
-                        ReplyContext::Claimed {
-                            task: task.as_ref(),
-                        },
-                        ReplyAction::IncludeWithTurn,
-                    )
-                } else {
-                    (
-                        ReplyContext::Direct {
-                            task: task.as_ref(),
-                            active_exchange: None,
-                        },
-                        ReplyAction::StartTurn,
-                    )
-                };
-                let replies = std::iter::once(reply).chain(additional_replies);
-                Ok(view
+    let pending = direct && view.input.pending.contains(message.id.as_str());
+    match &message.kind {
+        InputKind::Question {
+            question_id,
+            content_revision,
+            task_id,
+            reply,
+            additional_replies,
+            ..
+        } => {
+            if direct && !pending {
+                return Ok(view
                     .questions
-                    .reply_disposition(task_id.as_deref(), replies, context)?
-                    == required)
+                    .pending_replies()?
+                    .iter()
+                    .any(|reply| reply.id == message.id.as_str()));
             }
-            _ if pending => Ok(true),
-            InputKind::User | InputKind::Compact => Ok(true),
-            // Only the pending list can supply a check result.
-            InputKind::CheckResult { .. } => Ok(false),
-            InputKind::Clarification { target } => {
-                crate::session::input_target::is_current(&view.data_root, view.session_id(), target)
+            if pending
+                && view
+                    .input
+                    .pending
+                    .awaits_tool_confirmation(message.id.as_str())
+            {
+                return Ok(false);
             }
-            InputKind::GoalChanged { revision } | InputKind::TaskEntry { revision, .. } => {
-                Ok(self.tasks.current()?.is_some_and(|task| {
-                    &task.revision == revision
-                        && matches!(task.status(), TaskStatus::Running | TaskStatus::Waiting)
-                }))
+            if !direct
+                && (question_id.as_str() != reply.question_id
+                    || content_revision.is_some_and(|revision| revision != reply.revision))
+            {
+                return Ok(false);
             }
-            InputKind::TaskFollowUp {
-                revision,
-                id,
-                completed_turn_id,
-                ..
-            } => Ok(self.tasks.current()?.is_some_and(|task| {
-                &task.revision == revision
-                    && task.status() == TaskStatus::Running
-                    && task.entry_accepted()
-                    && task.turn.as_ref().is_some_and(|turn| {
-                        &turn.id == completed_turn_id
-                            && turn.follow_up.as_ref().is_some_and(|input| {
-                                &input.id == id && input.status != TaskInputStatus::Cancelled
-                            })
-                    })
-            })),
+            let runtime = view.session_cache.runtime()?;
+            let task = runtime.active_task.as_ref();
+            let (context, required) = if pending {
+                (
+                    ReplyContext::Claimed {
+                        task,
+                    },
+                    ReplyAction::IncludeWithTurn,
+                )
+            } else {
+                (
+                    ReplyContext::Direct {
+                        task,
+                        active_exchange: None,
+                    },
+                    ReplyAction::StartTurn,
+                )
+            };
+            let replies = std::iter::once(reply).chain(additional_replies);
+            Ok(view
+                .questions
+                .reply_disposition(task_id.as_deref(), replies, context)?
+                == required)
         }
+        _ if pending => Ok(true),
+        InputKind::User | InputKind::Compact => Ok(true),
+        // Only the pending list can supply a check result.
+        InputKind::CheckResult { .. } => Ok(false),
+        InputKind::Clarification { target } => {
+            crate::session::input_target::is_current(&view.data_root, view.session_id(), target)
+        }
+        InputKind::GoalChanged { revision } | InputKind::TaskEntry { revision, .. } => {
+            Ok(view.session_cache.runtime()?.active_task.as_ref().is_some_and(|task| {
+                &task.revision == revision
+                    && matches!(task.status(), TaskStatus::Running | TaskStatus::Waiting)
+            }))
+        }
+        InputKind::TaskFollowUp {
+            revision,
+            id,
+            completed_turn_id,
+            ..
+        } => Ok(view.session_cache.runtime()?.active_task.as_ref().is_some_and(|task| {
+            &task.revision == revision
+                && task.status() == TaskStatus::Running
+                && task.entry_accepted()
+                && task.turn.as_ref().is_some_and(|turn| {
+                    &turn.id == completed_turn_id
+                        && turn.follow_up.as_ref().is_some_and(|input| {
+                            &input.id == id && input.status != TaskInputStatus::Cancelled
+                        })
+                })
+        })),
     }
 }
 

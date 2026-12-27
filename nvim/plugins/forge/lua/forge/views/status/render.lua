@@ -5,12 +5,12 @@ local Sequence = require("forge.block_sequence")
 local nodes = require("forge.nodes")
 local decorations = require("forge.decorations")
 local history = require("forge.status_history")
+local inventory = require("forge.status_inventory")
 local cooperative = require("forge.cooperative")
 local empty_metadata = { target = {}, decoration = {}, editable_region = {} }
 local empty_map = {}
 local closing_actions = { viewed = true, unviewed = true, ignore = true, stage = true, unstage = true }
 local maximum = 9007199254740991
-local section_order = { "unstaged", "staged", "conflicted", "ignored" }
 local section_label = { unstaged = "Unstaged changes", staged = "Staged changes", conflicted = "Conflicted files", ignored = "Ignored changes" }
 
 ---@class ForgeStatusFileRecord
@@ -939,42 +939,6 @@ function M.apply_snapshot(session, snapshot, callback, candidates, origin)
   return resume()
 end
 
----@param inventory table
----@param delta table
----@return table
-local function delta_snapshot(inventory, delta)
-    assert(delta.document == inventory.document and delta.base == inventory.revision and delta.next == delta.base + 1, "status delta revision differs")
-    local snapshot = vim.tbl_extend("force", inventory, { revision = counter(delta.next) })
-    local file = {}
-    for _, value in ipairs(inventory.file) do file[value.id] = value end
-    delta = require("forge.status_inventory").expand_moves(delta, function(id) return file[id] end)
-    for _, id in ipairs(delta.removed) do file[id] = nil end
-    for _, value in ipairs(delta.file) do file[value.id] = value end
-    local section = {}
-    for _, value in ipairs(inventory.section) do section[value.kind] = value end
-    for i = #(delta.section_edit or {}), 1, -1 do
-      local edit = delta.section_edit[i]
-      local ids = vim.list_slice(section[edit.kind] and section[edit.kind].file or {})
-      assert(edit.start + edit.removed <= #ids, "invalid section splice")
-      for _ = 1, edit.removed do table.remove(ids, edit.start + 1) end
-      for j = #edit.file, 1, -1 do table.insert(ids, edit.start+1, edit.file[j]) end
-      section[edit.kind] = { kind = edit.kind, file = ids }
-    end
-    snapshot.file, snapshot.section = {}, {}
-    for _, kind in ipairs(section_order) do
-      local value = section[kind]
-      if value and #value.file > 0 then
-        snapshot.section[#snapshot.section + 1] = value
-        for _, id in ipairs(value.file) do snapshot.file[#snapshot.file + 1] = assert(file[id], "delta section has missing file") end
-      end
-    end
-    snapshot.context = delta.context or snapshot.context
-    snapshot.head = delta.head or snapshot.head
-    snapshot.pending = delta.pending or {}
-    snapshot.diff_view = delta.diff_view or snapshot.diff_view
-    return snapshot
-end
-
 ---@param session ForgeStatusReplica
 ---@param update table
 ---@return table
@@ -1010,7 +974,6 @@ end
 ---@param updates table[] One update with optional bodies or a batch of heading changes.
 ---@return table
 local function apply_live_updates(session, updates)
-  local inventory = require("forge.status_inventory")
   local update, delta, validated = updates[1]
   if #updates == 1 then
     close_moved_headings(session, update)
@@ -1058,12 +1021,11 @@ local function prepare_comparisons(session, updates)
     local owner = history.owner(session, update.document)
     local base = owner and (snapshots[owner] or owner.snapshot)
     if base and update.delta.next > base.revision then
-      local snapshot, record = delta_snapshot(base, update.delta), {}
-      for _, value in ipairs(snapshot.file) do record[history.file_key(owner, value.id)] = value end
+      local snapshot, record = inventory.apply_delta(base, update.delta)
       for _, received in ipairs(update.body) do
         local body_page = history.namespace_body(session, received)
         local key = body_page.file
-        candidates[key] = M.candidate(session, body_page, assert(record[key], "body without comparison file"),
+        candidates[key] = M.candidate(session, body_page, assert(record[received.file], "body without comparison file"),
           candidates[key] or session.file[key])
       end
       snapshots[owner] = snapshot
@@ -1126,13 +1088,12 @@ end
 
 local function rebuild(session, updates)
   local snapshots, candidates = prepare_comparisons(session, updates)
-  local inventory = session.inventory
+  local snapshot = session.inventory
   for _, update in ipairs(updates) do
-    if update.document == session.document and update.delta.next > inventory.revision then
+    if update.document == session.document and update.delta.next > snapshot.revision then
+      local record
+      snapshot, record = inventory.apply_delta(snapshot, update.delta)
       close_moved_headings(session, update)
-      inventory = delta_snapshot(inventory, update.delta)
-      local record = {}
-      for _, value in ipairs(inventory.file) do record[value.id] = value end
       for _, body_page in ipairs(update.body) do
         local id = body_page.file
         candidates[id] = M.candidate(session, body_page, assert(record[id], "status update body has no file"),
@@ -1140,9 +1101,9 @@ local function rebuild(session, updates)
       end
     end
   end
-  if inventory == session.inventory and not next(snapshots) then return { kind = "Discarded" } end
+  if snapshot == session.inventory and not next(snapshots) then return { kind = "Discarded" } end
   for owner, snapshot in pairs(snapshots) do owner.snapshot = snapshot end
-  local result = adopt(session, prepare(session, inventory, nil, nil, next(candidates) and candidates or nil))
+  local result = adopt(session, prepare(session, snapshot, nil, nil, next(candidates) and candidates or nil))
   if result.kind == "Applied" then
     trace(session, "status.optimistic.applied", { updates = #updates, buffer_us = result.buffer_us })
   end
@@ -1203,12 +1164,12 @@ local function apply_body(session, body_page, expanded)
     if file_local(session) then
       local applied = publish_file(session, body_page.file, model, expanded, nil, body_page.patch)
       if record and model.ordinal and rawget(session.inventory, "file") then
-        session.inventory.file[require("forge.status_inventory").rank(session, record.id)] = record
+        session.inventory.file[inventory.rank(session, record.id)] = record
       end
       return applied
     end
     session.file[body_page.file] = model
-    if record and model.ordinal then session.inventory.file[require("forge.status_inventory").rank(session, record.id)] = record end
+    if record and model.ordinal then session.inventory.file[inventory.rank(session, record.id)] = record end
     local prepared = prepare(session, session.inventory)
     if expanded ~= nil and session.block_view then
       return require("forge.shared.diff_view").publish({

@@ -1,5 +1,4 @@
 use std::ops::Range;
-use std::sync::Arc;
 
 use super::ParsedSource;
 use tree_sitter::{Node, QueryCursor, StreamingIterator};
@@ -39,145 +38,136 @@ pub struct SourceScope {
     pub closing: Option<usize>,
 }
 
-impl ParsedSource {
-    /// Locate declaration and import rows without language-specific rendering rules.
-    /// Malformed declarations retain ordinary diff rows without disabling valid siblings.
-    pub fn outline(&self) -> Arc<SourceOutline> {
-        self.outline
-            .get_or_init(|| Arc::new(self.build_outline()))
-            .clone()
-    }
-
-    fn build_outline(&self) -> SourceOutline {
-        let mut outline = SourceOutline::default();
-        let tree = &self.tree;
-        let source = self.source().text();
-        let source_lines: Vec<_> = source.lines().collect();
-        self.collect_filter_ranges(&mut outline, &source_lines);
-        let mut pending = vec![tree.root_node()];
-        while let Some(node) = pending.pop() {
-            let kind = node.kind();
-            if let Some(body) = node.child_by_field_name("body")
-                && let Some((declaration_node, name)) = declaration(node, source)
-            {
-                let prefix = declaration_prefix(declaration_node, source);
-                let extent = prefix.start_position().row..extent(declaration_node).end;
-                let mut signature_byte_end = body.start_byte();
-                let mut cursor = node.walk();
-                let children: Vec<_> = node.children(&mut cursor).collect();
-                for child in children.into_iter().rev() {
-                    if child.start_byte() >= body.start_byte() {
-                        continue;
-                    }
-                    if child.kind().contains("comment") {
-                        signature_byte_end = child.start_byte();
-                    } else {
-                        break;
-                    }
-                }
-                if source.as_bytes().get(body.start_byte()) == Some(&b'{') {
-                    signature_byte_end = body.start_byte() + 1;
-                }
-                let header = source[prefix.start_byte()..signature_byte_end].trim_end();
-                let signature_end =
-                    extent.start + header.bytes().filter(|byte| *byte == b'\n').count() + 1;
-                let last = extent.end - 1;
-                let closing = source_lines.get(last).and_then(|line| {
-                    (line.trim() == "end"
-                        || (source.as_bytes().get(body.start_byte()) == Some(&b'{')
-                            && matches!(line.trim(), "}" | "};" | ");" | "];")))
-                    .then_some(last)
-                });
-                outline.scope.push(SourceScope {
-                    identity: lexical_identity(declaration_node, kind, name, source),
-                    signature: extent.start..signature_end.max(extent.start + 1),
-                    signature_end_column: source[..prefix.start_byte() + header.len()]
-                        .rsplit('\n')
-                        .next()
-                        .unwrap_or_default()
-                        .len(),
-                    is_callable: node.child_by_field_name("parameters").is_some()
-                        || node.child_by_field_name("parameter").is_some()
-                        || matches!(kind, "lambda" | "lambda_expression" | "function_definition"),
-                    extent,
-                    closing,
-                });
-            }
+/// Collect declaration scopes and filter ranges from a parsed snapshot.
+pub(super) fn build_outline(parsed: &ParsedSource) -> SourceOutline {
+    let mut outline = SourceOutline::default();
+    let tree = &parsed.tree;
+    let source = parsed.source().text();
+    let source_lines: Vec<_> = source.lines().collect();
+    collect_filter_ranges(parsed, &mut outline, &source_lines);
+    let mut pending = vec![tree.root_node()];
+    while let Some(node) = pending.pop() {
+        let kind = node.kind();
+        if let Some(body) = node.child_by_field_name("body")
+            && let Some((declaration_node, name)) = declaration(node, source)
+        {
+            let prefix = declaration_prefix(declaration_node, source);
+            let extent = prefix.start_position().row..extent(declaration_node).end;
+            let mut signature_byte_end = body.start_byte();
             let mut cursor = node.walk();
-            let children: Vec<_> = node.named_children(&mut cursor).collect();
-            pending.extend(children.into_iter().rev());
-        }
-        outline
-    }
-
-    fn collect_filter_ranges(&self, outline: &mut SourceOutline, lines: &[&str]) {
-        use super::language::{LanguageCapability, LanguageQueries};
-        let Some(query) = LanguageQueries::of(self.language()).get(LanguageCapability::Filters)
-        else {
-            return;
-        };
-        let source = self.source().text();
-        let mut cursor = QueryCursor::new();
-        let mut matches = cursor.matches(&query.query, self.root_node(), source.as_bytes());
-        while let Some(found) = matches.next() {
-            for capture in found.captures() {
-                let node = capture.node;
-                let import = match query.query.capture_names()[capture.index as usize] {
-                    "diff.policy" => {
-                        for property in query.query.property_settings(found.pattern_index) {
-                            match property.key.as_ref() {
-                                "diff.indentation.trivia" => outline.indentation_trivia = true,
-                                "diff.signature.suffix" => {
-                                    outline.signature_suffix = property.value.clone()
-                                }
-                                _ => {}
-                            }
-                        }
-                        continue;
-                    }
-                    "diff.movable_method" => {
-                        outline.movable_methods.insert(node.id());
-                        continue;
-                    }
-                    "filter.type" => {
-                        let start = declaration_prefix(declaration_owner(node), source)
-                            .start_position()
-                            .row;
-                        if let Some(last) = outline.type_declarations.last_mut()
-                            && last.end > start
-                        {
-                            last.end = last.end.max(extent(node).end);
-                        } else {
-                            outline.type_declarations.push(start..extent(node).end);
-                        }
-                        continue;
-                    }
-                    "filter.import" => node,
-                    _ => continue,
-                };
-                if import.has_error() || !complete_lines(import, source) {
+            let children: Vec<_> = node.children(&mut cursor).collect();
+            for child in children.into_iter().rev() {
+                if child.start_byte() >= body.start_byte() {
                     continue;
                 }
-                let rows = extent(import);
-                if outline
-                    .import
-                    .last()
-                    .is_some_and(|outer| outer.end > rows.start)
-                {
-                    continue;
-                }
-                let start = self.leading_comments(import).start;
-                if let Some(group) = outline.import_groups.last_mut()
-                    && lines
-                        .get(group.end..start)
-                        .is_some_and(|gap| gap.iter().all(|line| line.trim().is_empty()))
-                {
-                    group.end = rows.end;
+                if child.kind().contains("comment") {
+                    signature_byte_end = child.start_byte();
                 } else {
-                    outline.import_groups.push(start..rows.end);
+                    break;
                 }
-                outline.import.push(rows);
             }
+            if source.as_bytes().get(body.start_byte()) == Some(&b'{') {
+                signature_byte_end = body.start_byte() + 1;
+            }
+            let header = source[prefix.start_byte()..signature_byte_end].trim_end();
+            let signature_end =
+                extent.start + header.bytes().filter(|byte| *byte == b'\n').count() + 1;
+            let last = extent.end - 1;
+            let closing = source_lines.get(last).and_then(|line| {
+                (line.trim() == "end"
+                    || (source.as_bytes().get(body.start_byte()) == Some(&b'{')
+                        && matches!(line.trim(), "}" | "};" | ");" | "];")))
+                .then_some(last)
+            });
+            outline.scope.push(SourceScope {
+                identity: lexical_identity(declaration_node, kind, name, source),
+                signature: extent.start..signature_end.max(extent.start + 1),
+                signature_end_column: source[..prefix.start_byte() + header.len()]
+                    .rsplit('\n')
+                    .next()
+                    .unwrap_or_default()
+                    .len(),
+                is_callable: node.child_by_field_name("parameters").is_some()
+                    || node.child_by_field_name("parameter").is_some()
+                    || matches!(kind, "lambda" | "lambda_expression" | "function_definition"),
+                extent,
+                closing,
+            });
+        }
+        let mut cursor = node.walk();
+        let children: Vec<_> = node.named_children(&mut cursor).collect();
+        pending.extend(children.into_iter().rev());
+    }
+    outline
+}
+
+fn collect_filter_ranges(parsed: &ParsedSource, outline: &mut SourceOutline, lines: &[&str]) {
+    use super::language::{LanguageCapability, LanguageQueries};
+    let Some(query) = LanguageQueries::of(parsed.language()).get(LanguageCapability::Filters)
+    else {
+        return;
+    };
+    let source = parsed.source().text();
+    let mut cursor = QueryCursor::new();
+    let mut matches = cursor.matches(&query.query, parsed.root_node(), source.as_bytes());
+    while let Some(found) = matches.next() {
+        for capture in found.captures() {
+            let node = capture.node;
+            let import = match query.query.capture_names()[capture.index as usize] {
+                "diff.policy" => {
+                    for property in query.query.property_settings(found.pattern_index) {
+                        match property.key.as_ref() {
+                            "diff.indentation.trivia" => outline.indentation_trivia = true,
+                            "diff.signature.suffix" => {
+                                outline.signature_suffix = property.value.clone()
+                            }
+                            _ => {}
+                        }
+                    }
+                    continue;
+                }
+                "diff.movable_method" => {
+                    outline.movable_methods.insert(node.id());
+                    continue;
+                }
+                "filter.type" => {
+                    let start = declaration_prefix(declaration_owner(node), source)
+                        .start_position()
+                        .row;
+                    if let Some(last) = outline.type_declarations.last_mut()
+                        && last.end > start
+                    {
+                        last.end = last.end.max(extent(node).end);
+                    } else {
+                        outline.type_declarations.push(start..extent(node).end);
+                    }
+                    continue;
+                }
+                "filter.import" => node,
+                _ => continue,
+            };
+            if import.has_error() || !complete_lines(import, source) {
+                continue;
+            }
+            let rows = extent(import);
+            if outline
+                .import
+                .last()
+                .is_some_and(|outer| outer.end > rows.start)
+            {
+                continue;
+            }
+            let start = parsed.leading_comments(import).start;
+            if let Some(group) = outline.import_groups.last_mut()
+                && lines
+                    .get(group.end..start)
+                    .is_some_and(|gap| gap.iter().all(|line| line.trim().is_empty()))
+            {
+                group.end = rows.end;
+            } else {
+                outline.import_groups.push(start..rows.end);
+            }
+            outline.import.push(rows);
         }
     }
 }

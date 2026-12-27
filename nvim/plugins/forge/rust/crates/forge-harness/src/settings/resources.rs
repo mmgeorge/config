@@ -1,6 +1,6 @@
 //! Resolve the native skills, MCP servers and agents a session changes from provider defaults.
 
-use super::{PortableSettings, SettingsStore, WorkspaceSettings};
+use super::{PortableSettings, SettingsStore};
 use crate::error::Result;
 use crate::session::provider::ResourceCatalogScope;
 use forge_provider_api::ProviderDescriptor;
@@ -23,40 +23,6 @@ pub(crate) fn load_resource_overrides(
         Some(scope.session_id),
     )?;
     Ok(saved.resource_overrides(descriptor, selection.unwrap_or(&saved.settings.desired)))
-}
-
-impl WorkspaceSettings {
-    /// Combine this workspace's agent preferences with one session's skill and server choices.
-    pub(crate) fn resource_overrides(
-        &self,
-        descriptor: &ProviderDescriptor,
-        settings: &PortableSettings,
-    ) -> ResourceOverrides {
-        let prefix = format!("native:{}:", descriptor.kind.as_str());
-        let choices = |saved: &BTreeMap<String, bool>| {
-            saved
-                .iter()
-                .filter_map(|(key, enabled)| {
-                    key.strip_prefix(&prefix)
-                        .map(|name| (name.to_owned(), *enabled))
-                })
-                .collect()
-        };
-        // Tool isolation is reported independently of the delegation toggle.
-        let native_agents = descriptor.capability.integration.native_delegation
-            && settings.subagent_tools.unwrap_or(true);
-        ResourceOverrides {
-            native_agents,
-            agent_overrides: if native_agents {
-                self.agent_overrides.clone()
-            } else {
-                BTreeMap::new()
-            },
-            skill_overrides: choices(&settings.skill),
-            mcp_overrides: choices(&settings.mcp),
-            copilot_instruction_exclusions: self.copilot_instruction_exclusions.clone(),
-        }
-    }
 }
 
 /// Get the capabilities that changed MCP choices need.

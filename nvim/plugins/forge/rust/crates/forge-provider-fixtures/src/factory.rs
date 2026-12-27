@@ -1,9 +1,9 @@
 //! Resolve launches within one host, independently of workspace paths.
 use forge_provider_api::{
-    ProviderError, ProviderId, ProviderLaunch,
+    PromptRequest, ProviderError, ProviderId, ProviderLaunch,
     provider::Provider,
     registration::ProviderInstance,
-    registry::{ProviderPurpose, ProviderSource},
+    registry::{ProviderPurpose, ProviderResolutionError, ProviderSource},
     testing::ProviderTestControl,
 };
 use std::{
@@ -47,6 +47,20 @@ pub fn scripted(
 }
 
 impl MockProvider {
+    /// Complete each turn normally and report the actual request the named peer received.
+    pub fn record_turns(
+        &self,
+        provider: &str,
+        model: &str,
+    ) -> Result<mpsc::UnboundedReceiver<PromptRequest>, ProviderResolutionError> {
+        let catalog = super::catalog();
+        let id = catalog.select(provider)?;
+        let (peer, received) = crate::recording_provider(catalog.descriptor(&id)?);
+        peer.with_models(vec![crate::model(model)]);
+        self.named(id, peer);
+        Ok(received)
+    }
+
     /// Observe the scripted controls for each newly opened session in launch order.
     pub fn session_controls(&self) -> mpsc::UnboundedReceiver<Arc<dyn ProviderTestControl>> {
         let (sender, receiver) = mpsc::unbounded_channel();

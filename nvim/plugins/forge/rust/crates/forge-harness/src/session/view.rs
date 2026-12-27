@@ -136,7 +136,7 @@ impl SessionView {
     /// An idle event here would close the status split and reveal the prior exchange.
     /// The next turn publishes its own clock, including any time the exchange already ran.
     /// A session that cannot run another turn must be allowed to become idle.
-    pub(crate) fn hand_off_phase(
+    fn hand_off_phase(
         &self,
         task: Option<&crate::task::Task>,
         status: crate::session::phase::SessionPhase,
@@ -293,7 +293,7 @@ impl SessionView {
         let plans = store.list_plan(&session.id)?;
         let exchange_status =
             ExchangeStatus::retained(&self.timeline, runtime.active_plan(), &exchanges)?;
-        let status = self.session_phase(exchange_status, &runtime, &metadata, &questions)?;
+        let status = self.session_phase(exchange_status, &runtime, metadata.compaction_started_at_ms, questions.required_question())?;
         let notices = self
             .session_cache
             .task_notices(exchanges.iter().map(|exchange| exchange.id.as_str()))?;
@@ -435,7 +435,7 @@ impl SessionView {
                 ExchangeStatus::root(&self.timeline, store, plan, root.as_deref())?
             }
         };
-        let status = self.session_phase(exchange_status, &runtime, metadata, &questions)?;
+        let status = self.session_phase(exchange_status, &runtime, metadata.compaction_started_at_ms, questions.required_question())?;
         let approval = self.snapshot_approvals(store, &session.id, root.as_deref(), source)?;
         // The session fills in child destinations for opening and live snapshots.
         let children = if source.uses_opening_settings() {
@@ -521,21 +521,28 @@ impl SessionView {
         })
     }
 
+    /// Resolve an exchange update without reading unrelated questions or compaction metadata.
+    pub(in crate::session) fn exchange_status(&self, exchange: Option<&Exchange>) -> Result<phase::SessionPhase> {
+        let runtime = self.session_cache.runtime()?;
+        let status = ExchangeStatus::of(runtime.active_plan(), exchange);
+        self.session_phase(status, &runtime, None, None)
+    }
+
     /// Combine the sampled exchange with task, check, compaction and question state.
     fn session_phase(
         &self,
         exchange: ExchangeStatus,
         runtime: &crate::history::session_cache::RuntimeSnapshot,
-        metadata: &SessionMetadata,
-        questions: &questions::QuestionSnapshot,
+        compaction_started_at_ms: Option<i64>,
+        required: Option<&questions::QuestionRecord>,
     ) -> Result<phase::SessionPhase> {
         let task = runtime.active_task.as_ref();
         let phase = exchange.phase(
             &self.check_runner,
             task,
-            metadata.compaction_started_at_ms,
+            compaction_started_at_ms,
             runtime.active_plan(),
-            questions,
+            required,
         )?;
         Ok(self.hand_off_phase(task, phase)?.blocked_by(task))
     }

@@ -61,8 +61,20 @@ pub struct ToolOutputAppend {
     pub call: ToolAddress,
     /// Byte length before the append.
     pub offset: usize,
-    /// New output bytes in original UTF-8.
-    pub delta: String,
+    /// Committed output through this append, shared with the exchange.
+    pub(crate) output: crate::turn::ToolOutputText,
+}
+
+impl ToolOutputAppend {
+    /// Borrow the committed stream at the end of this append.
+    pub fn output(&self) -> &crate::turn::ToolOutputText {
+        &self.output
+    }
+
+    /// Borrow the new UTF-8 bytes, rejecting an offset outside the committed tail.
+    pub fn delta(&self) -> Option<&str> {
+        self.output.tail_from(self.offset)
+    }
 }
 
 /// A synchronous edit restricted to one invocation of this exchange.

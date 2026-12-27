@@ -1,4 +1,5 @@
 local M = {}
+local buffer_position = require("forge.buffer_position")
 
 ---@class ForgeMarkdownPosition
 ---@field row integer
@@ -115,9 +116,8 @@ function M.yank_cell(session, event)
   local first = vim.api.nvim_buf_get_mark(buffer, "[")
   local last = vim.api.nvim_buf_get_mark(buffer, "]")
   if first[1] == 0 or first[1] >= last[1] then return end
-  local replica = require("forge.buffer")
-  local start = replica.locate(session, first[1] - 1, first[2])
-  local finish = replica.locate(session, last[1] - 1, last[2])
+  local start = buffer_position.locate(session, first[1] - 1, first[2])
+  local finish = buffer_position.locate(session, last[1] - 1, last[2])
   if not start or not finish or start.block ~= finish.block then return end
   local segments = session.block[start.block].metadata.markdown_segment
   if not segments then return end

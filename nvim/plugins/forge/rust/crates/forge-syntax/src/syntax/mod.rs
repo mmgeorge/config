@@ -14,7 +14,6 @@ pub use algorithm_diff::{
 };
 mod cache;
 mod configuration;
-mod context;
 mod diff;
 pub mod normalized;
 mod rename;
@@ -63,8 +62,7 @@ pub use outline::{SourceOutline, SourceScope};
 pub use structure::{SourceDeclaration, SourceSymbol, resolve_symbol};
 
 pub use assets::SyntaxLanguage;
-pub use context::HunkContext;
-pub use highlight::{HighlightedSource, SyntaxCapture, SyntaxFamily, SyntaxPoint, SyntaxRange};
+pub use highlight::{HunkContext, HighlightedSource, SyntaxCapture, SyntaxFamily, SyntaxPoint, SyntaxRange};
 pub use service::{ParseRequest, SourceAnalysis, SyntaxUsage};
 pub use tree::{INPUTS, ParsedSource, SourceProvider};
 
@@ -78,6 +76,19 @@ pub enum SyntaxError {
     Language(String),
     Source(crate::source::SourceError),
     Pool(crate::workers::PoolError),
+}
+
+use crate::workers::JobError;
+
+impl From<JobError> for SyntaxError {
+    fn from(error: JobError) -> Self {
+        match error {
+            JobError::Closed => Self::Closed,
+            JobError::Stopped(reason) => service::stop_error(reason),
+            JobError::WorkerFailed => Self::WorkerFailed,
+            JobError::Pool(error) => Self::Pool(error),
+        }
+    }
 }
 
 impl From<crate::source::SourceError> for SyntaxError {

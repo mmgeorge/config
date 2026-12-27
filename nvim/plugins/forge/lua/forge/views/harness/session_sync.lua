@@ -19,6 +19,7 @@ local rpc = require("forge.rpc")
 local session = require("forge.session")
 local session_open = require("forge.views.harness.session_open")
 local snapshot = require("forge.views.harness.snapshot")
+local transcript_view = require("forge.views.harness.transcript_view")
 local turn_control = require("forge.views.harness.turn_control")
 local winbar = require("forge.views.harness.winbar")
 
@@ -137,7 +138,11 @@ function M.synchronize_state(callback, target_state)
     end
     diagnostic.set(state, "sync_error", nil)
     state.state_sync_retry = nil
+    local previous_revision, previous_epoch = state.timeline_revision, state.runtime_epoch
     snapshot.apply(state, result)
+    if state.timeline_revision ~= previous_revision or state.runtime_epoch ~= previous_epoch then
+      transcript_view.synchronize(state)
+    end
     if state.input and (state.input.runtime_epoch ~= state.runtime_epoch
       or state.input.host_generation ~= client.host_get_generation()) then input_state.refresh(state) end
     if result.live_publication then client.adopt_event_cursor(result) end
@@ -182,6 +187,7 @@ local function on_event(state, event, payload)
   -- comparison already rejects a snapshot older than the patch. Counting it would discard and
   -- reissue every read that overlaps a streamed patch.
   if event == "input_received" then
+    transcript_view.synchronize(state)
     winbar.schedule_render(state)
     return
   end
@@ -257,6 +263,7 @@ local function on_event(state, event, payload)
     -- not hold reads it.
     if state.status.kind == "awaiting_input" and not plan_questions.has_pending_decision(state) then M.synchronize_state(nil, state) end
     if state.active_elicitation then vim.schedule(function() M.maybe_open_plan_question(state) end) end
+    transcript_view.synchronize(state)
     winbar.schedule_render(state)
   elseif event == "provider_event" then
     if require("forge.event_contract").route("provider", payload.kind) == "ignore" then return end
@@ -367,18 +374,24 @@ local function on_event(state, event, payload)
     vim.schedule(function() M.maybe_open_plan_question(state) end)
     winbar.schedule_render(state)
   elseif event == "context_compacted" then
-    if snapshot.apply(state, payload) then winbar.refresh(state) winbar.schedule_render(state) end
+    if snapshot.apply(state, payload) then
+      transcript_view.synchronize(state)
+      winbar.refresh(state)
+    end
   elseif event == "session_configured" or event == "session_changed" then
     if snapshot.apply(state, payload.snapshot) then
       if state.input and state.input.runtime_epoch ~= state.runtime_epoch then input_state.refresh(state) end
       if state.model_catalog_bound and state.model_list_provisional then
         require("forge.views.harness.provider_catalog").models(false, function() end)
       end
+      transcript_view.synchronize(state)
       winbar.refresh(state)
-      winbar.schedule_render(state)
     end
   elseif event == "state_invalidated" then
-    if payload.live_gap then input_state.refresh(state) end
+    if payload.live_gap then
+      input_state.refresh(state)
+      transcript_view.synchronize(state)
+    end
     M.synchronize_state(nil, state)
   else
     error("Unhandled Harness session event: " .. tostring(event))
@@ -438,19 +451,18 @@ end
 
 ---@param result table
 ---@param options? {present_questions?: boolean, on_provider_opened?: fun(ready: boolean, failure?: string)}
-function M.activate_snapshot(result, options, target_state)
+---@param bind? fun(state: ForgeHarnessViewState)
+function M.activate_snapshot(result, options, target_state, bind)
   local state = target_state or session.harness
   local previous_session = state.session and state.session.id
   local previous_epoch = state.runtime_epoch
+  local prepared = type(result.attachment) == "table" and result.attachment.request and result.attachment or nil
   if not snapshot.apply(state, result) then
+    if prepared then session_open.release_attachment(result, prepared.request) end
     state.initial_snapshot_pending = nil
     winbar.render(state)
     return
   end
-  local prepared = type(result.attachment) == "table" and result.attachment.request and result.attachment or nil
-  state.startup_attachment = prepared
-  state.input_baseline = prepared and prepared.input
-  state.startup_event_cursor = prepared and prepared.publication
   state.attachment_request_id = prepared and prepared.request_id
   state.provider_ready = prepared == nil or prepared.execution_ready == true
   local previous = state.on_provider_opened
@@ -467,6 +479,17 @@ function M.activate_snapshot(result, options, target_state)
   approval.reconcile(state, M.forget_held_popup)
   if previous_epoch ~= state.runtime_epoch or previous_session ~= state.session.id then
     require("forge.views.harness.plan_question").close(state)
+  end
+  if bind then M.attach(state, bind, prepared and prepared.input) end
+  if state.transcript_win and vim.api.nvim_win_is_valid(state.transcript_win) then
+    transcript_view.synchronize(state, prepared)
+  elseif prepared then
+    session_open.release_attachment(result, prepared.request)
+  end
+  -- Adopting the cursor can synchronously replay a gap or a wake. Install both documents first.
+  if prepared and prepared.publication then
+    client.adopt_event_cursor({ session = state.session, live_publication = prepared.publication,
+      timeline_revision = state.timeline_revision })
   end
   winbar.render(state)
   -- A proven owner change in a retained view can leave uncertain offers to reconcile.
@@ -490,11 +513,6 @@ local function subscribe(state)
       pcall(winbar.refresh, state)
     end
   end)
-  if state.startup_event_cursor then
-    client.adopt_event_cursor({ session = state.session, live_publication = state.startup_event_cursor,
-      timeline_revision = state.timeline_revision })
-    state.startup_event_cursor = nil
-  end
 end
 
 local held_popup_order = { approval = 1, plan_question = 2, questions = 3 }
@@ -632,9 +650,8 @@ end
 ---Attach a live view to its input queue, mappings and host events.
 ---@param state ForgeHarnessViewState Live view with mounted transcript and composer buffers.
 ---@param bind fun(state: ForgeHarnessViewState)
-function M.attach(state, bind)
-  local baseline = state.input_baseline
-  state.input_baseline = nil
+---@param baseline? ForgeInputSnapshot
+function M.attach(state, bind, baseline)
   local adopting_baseline = baseline ~= nil
   input_state.attach(state, function()
     if not adopting_baseline then winbar.schedule_render(state) end

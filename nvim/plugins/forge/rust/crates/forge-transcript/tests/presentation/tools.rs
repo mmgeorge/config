@@ -81,13 +81,46 @@ impl TranscriptCase {
     }
 
     fn apply(&mut self, event: NativeEvent, now_ms: i64) -> Result<()> {
+        self.apply_batch([event], now_ms)
+    }
+
+    fn apply_batch(
+        &mut self,
+        events: impl IntoIterator<Item = NativeEvent>,
+        now_ms: i64,
+    ) -> Result<()> {
+        let operations = events
+            .into_iter()
+            .map(|event| self.operation(event, now_ms))
+            .collect::<Result<Vec<_>>>()?;
+        let base = self.revision;
+        self.revision += 1;
+        self.transcript.update(
+            &timeline(&self.entries, &self.positions, self.revision, now_ms),
+            base,
+            operations.iter(),
+            None,
+        )
+    }
+
+    fn operation(&mut self, event: NativeEvent, now_ms: i64) -> Result<TimelineOperation> {
         let exchange = self.entries[0].exchange_mut().expect("fixture exchange");
         let exchange_id = exchange.id.as_str().into();
-        let operation = match exchange.update(&event.scope, &event.event, now_ms, Vec::new())? {
+        Ok(match exchange.update(&event.scope, &event.event, now_ms, Vec::new())? {
             ExchangeChange::Tool(ToolEdit::Append(output)) => TimelineOperation::ToolOutput {
                 exchange_id,
                 output,
             },
+            ExchangeChange::Tool(ToolEdit::Replace(call)) => {
+                let (_, tool, _) = exchange
+                    .tool_history_record(&call)
+                    .context("replaced tool")?;
+                TimelineOperation::ToolOutputReplaced {
+                    exchange_id,
+                    call,
+                    output: tool.output.clone(),
+                }
+            }
             ExchangeChange::Tool(ToolEdit::FileChanges(call)) => {
                 TimelineOperation::ToolLifecycle { exchange_id, call }
             }
@@ -100,15 +133,7 @@ impl TranscriptCase {
                 paused: false,
             },
             change => panic!("fixture event did not change the transcript: {change:?}"),
-        };
-        let base = self.revision;
-        self.revision += 1;
-        self.transcript.update(
-            &timeline(&self.entries, &self.positions, self.revision, now_ms),
-            base,
-            std::iter::once(&operation),
-            None,
-        )
+        })
     }
 
     fn snapshot(&mut self) -> Result<BufferSnapshot> {
@@ -362,6 +387,69 @@ fn append_preserves_fragmented_ansi_partial_rows_and_trailing_blanks() -> Result
         ["└  λ", "   ", "   tail continued", "   ", "   last"]
     );
     Ok(())
+}
+
+#[test]
+fn viewer_keeps_committed_bytes_across_appends_and_replacement() -> Result<()> {
+    let (mut case, turn) = fruit_tool()?;
+    let frame = case.snapshot()?;
+    let heading = node(named_tool(&frame, "Weigh fruit")?)?;
+    let call = DisplayId::from_node(&heading.id.0).context("fruit output")?;
+    let first = "plum\u{1b}[3";
+    case.apply(item_event(&turn, "fruit", tool_output(first)), 130)?;
+    let document = DocumentId("harvest-before".into());
+    let opened = case.transcript.open_tool_output(document.clone(), call)?;
+    case.set_expansion(heading, true, 140)?;
+    case.apply(item_event(&turn, "fruit", tool_output("1mλ\n")), 150)?;
+    assert!(displayed_rows(&case.snapshot()?).contains("plumλ"));
+    let replacement = ItemEvent::Tool {
+        event: ToolItemEvent::Output(TextUpdate::Replace("pear\n".into())),
+    };
+    case.apply_batch(
+        [
+            item_event(&turn, "fruit", replacement),
+            item_event(&turn, "fruit", tool_output("fig")),
+        ],
+        160,
+    )?;
+    let rows = displayed_rows(&case.snapshot()?);
+    assert!(rows.contains("pear") && rows.contains("fig") && !rows.contains("plum"));
+    let page = case.transcript.demand_tool_output(&document, opened.revision)?;
+    assert!(!page.more);
+    let captured = case.transcript.tool_output_snapshot(&document).context("captured output")?;
+    assert_eq!(displayed_rows(&captured), "plum");
+    let path = case.transcript.export_tool_output(&document)?;
+    assert_eq!(std::fs::read_to_string(path)?, first);
+    case.transcript.close_tool_output(&document)?;
+    Ok(())
+}
+
+#[test]
+fn skipped_output_append_rejects_a_discontinuous_byte_offset() -> Result<()> {
+    let (mut case, turn) = fruit_tool()?;
+    case.operation(item_event(&turn, "fruit", tool_output("λ")), 130)?;
+    let error = case
+        .apply(item_event(&turn, "fruit", tool_output("fig")), 140)
+        .expect_err("the transcript missed the first append");
+    assert!(error.to_string().contains("discontinuous byte offset"));
+    Ok(())
+}
+
+fn fruit_tool() -> Result<(TranscriptCase, TurnAddress)> {
+    let mut exchange = running_exchange("orchard");
+    let turn = address(&exchange, "harvest");
+    exchange.start_turn(turn.clone(), 100)?;
+    tool(
+        &mut exchange,
+        &turn,
+        "fruit",
+        command("Weigh fruit"),
+        [started_tool()],
+        110,
+    )?;
+    let mut case = TranscriptCase::open(exchange, WidthProfile::default(), 120)?;
+    expand_tool_groups(&mut case, 120)?;
+    Ok((case, turn))
 }
 
 #[test]

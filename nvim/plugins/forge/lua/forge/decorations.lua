@@ -1,4 +1,7 @@
 local M = {}
+local buffer_position = require("forge.buffer_position")
+local content_layout = require("forge.content_layout")
+local decoration_span = require("forge.decoration_span")
 local gutter = require("forge.gutter")
 local width = require("forge.width")
 local sessions = setmetatable({}, { __mode = "v" })
@@ -7,28 +10,6 @@ local code_info = {}
 local visual_window, visual_first, visual_last
 local win_mode, win_mode_lower, win_breakindent, win_breakindent_max
 local win_conceallevel, win_concealcursor, win_cursor_row, win_is_current
-local buffer_mod, content_layout_mod, nodes_mod
-
-function M.span_fields(span, capture_table)
-  if type(span[1]) == "number" then
-    return span[1], span[2], span[3], span[4], capture_table[span[5] + 1], span[6]
-  end
-  local range = span.range
-  return range.start.row, range.start.column, range["end"].row, range["end"].column, span.capture, span.priority
-end
-
-local function span_start_row(span)
-  if type(span[1]) == "number" then return span[1] end
-  return span.range.start.row
-end
-
-local function span_end_row(span)
-  if type(span[1]) == "number" then
-    return span[3] - (span[4] == 0 and 1 or 0)
-  end
-  local finish = span.range["end"]
-  return finish.row - (finish.column == 0 and 1 or 0)
-end
 
 ---Identify background captures that fill the display row beyond its text.
 ---@param capture string
@@ -115,7 +96,7 @@ end
 ---@return ForgeRowMark? # Nil when the source row does not intersect the span or clipping removes it.
 ---@return ForgeRowMark? padding
 function M.build_row_mark(decoration, relative, row, length, prefix, fragment, capture_table)
-  local start_row, start_col, end_row, end_col, capture, priority = M.span_fields(decoration, capture_table)
+  local start_row, start_col, end_row, end_col, capture, priority = decoration_span.fields(decoration, capture_table)
   if relative < start_row or relative > end_row or (relative == end_row and end_col == 0) then return nil end
   local column = relative == start_row and start_col or 0
   prefix = prefix or 0
@@ -171,7 +152,7 @@ local function build(values, first, last)
   local middle = math.floor((first + last) / 2)
   local span = values[middle]
   local left, right = build(values, first, middle - 1), build(values, middle + 1, last)
-  local end_row = span_end_row(span)
+  local end_row = decoration_span.end_row(span)
   return { span = span, left = left, right = right,
     finish = math.max(end_row, left and left.finish or -1, right and right.finish or -1) }
 end
@@ -180,7 +161,7 @@ local function emit(tree, buffer, row, relative, prefix, indent, continuation, v
   if not tree or tree.finish < relative then return end
   emit(tree.left, buffer, row, relative, prefix, indent, continuation, visual_start, capture_table)
   local span = tree.span
-  if span_start_row(span) > relative then return end
+  if decoration_span.start_row(span) > relative then return end
   local mark = M.build_row_mark(span, relative, row, nil, prefix, nil, capture_table)
   if mark then
     mark.options.ephemeral = true
@@ -239,16 +220,13 @@ vim.api.nvim_set_decoration_provider(namespace, {
     end
     win_conceallevel = wo.conceallevel
     win_concealcursor = wo.concealcursor
-    buffer_mod = buffer_mod or require("forge.buffer")
-    content_layout_mod = content_layout_mod or require("forge.content_layout")
-    nodes_mod = nodes_mod or require("forge.nodes")
     return true
   end,
   on_line = function(_, window, buffer, row)
     local session = sessions[buffer]
     if not session or session.status ~= "Applied" or session.applying then return end
     if session.draw_header and session.draw_header(row, namespace) then return end
-    local location = buffer_mod.display_location(session, row, 0)
+    local location = buffer_position.display_location(session, row, 0)
     local node = location and session.sequence.node[location.block]
     if not location and session.gutter_selection and session.preview_gutter then
       local preview = session.preview_gutter(row)
@@ -311,8 +289,7 @@ vim.api.nvim_set_decoration_provider(namespace, {
       end
     end
     if relative == 0 then
-      content_layout_mod.draw_fold(window, buffer, namespace, row,
-        node.entry.metadata.layout, nodes_mod.display(node.entry))
+      content_layout.draw_fold(buffer, namespace, row, node.entry)
     end
     if indent > 0 then
       emit(node.entry.row_background, buffer, row, relative, prefix, indent, continuation, visual_start)
@@ -368,9 +345,9 @@ local function sort_and_build(raw)
   if count == 0 then return nil end
   if count == 1 then return build(raw, 1, 1) end
   local ordered = true
-  local previous = span_start_row(raw[1])
+  local previous = decoration_span.start_row(raw[1])
   for index = 2, count do
-    local row = span_start_row(raw[index])
+    local row = decoration_span.start_row(raw[index])
     if row < previous then ordered = false break end
     previous = row
   end
@@ -379,7 +356,7 @@ local function sort_and_build(raw)
   local order = {}
   for index, span in ipairs(values) do order[span] = index end
   table.sort(values, function(left, right)
-    local lr, rr = span_start_row(left), span_start_row(right)
+    local lr, rr = decoration_span.start_row(left), decoration_span.start_row(right)
     if lr ~= rr then return lr < rr end
     return order[left] < order[right]
   end)
@@ -396,7 +373,7 @@ function M.prepare_structure(entry)
   end
   local capture_table = entry.metadata.capture_table
   for _, span in ipairs(entry.metadata.visible_decoration or {}) do
-    local row, _, _, _, capture = M.span_fields(span, capture_table)
+    local row, _, _, _, capture = decoration_span.fields(span, capture_table)
     if capture == "ForgeHunkBoundary" then
       entry.hunk_gap = entry.hunk_gap or {}
       entry.hunk_gap[row] = true
@@ -416,7 +393,7 @@ end
 ---@param read_row? fun(row: integer): string
 function M.prepare_display(entry, read_row)
   if entry.source_overlay_row then return end
-  require("forge.content_layout").prepare(entry, read_row)
+  content_layout.prepare(entry, read_row)
   local background = {}
   for _, span in ipairs(entry.metadata.decoration or {}) do
     if M.full_width(span.capture) then background[#background + 1] = span end

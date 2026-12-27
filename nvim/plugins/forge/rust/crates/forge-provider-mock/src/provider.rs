@@ -95,7 +95,7 @@ impl MockProvider {
     ) -> Result<Output, ProviderError> {
         let provider = self.clone();
         let binding = binding.clone();
-        let cleanup = async move { provider.close_binding(&binding).await };
+        let cleanup = async move { close::close_binding(&provider, &binding).await };
         self.operations
             .run_change(context, operation, work, cleanup)
             .await
@@ -154,10 +154,10 @@ impl Provider for MockProvider {
         let owner = request.thread_id.clone();
         let on_interrupt = running.clone().on_interrupt(async move {
             worker.finished().await;
-            provider.close_bound_thread(&owner).await
+            open::close_bound_thread(&provider, &owner).await
         });
         let provider = self.clone();
-        let work = running.run(async move { provider.open(request).await });
+        let work = running.run(async move { open::open(&provider, request).await });
         self.operations.open(context, work, on_interrupt).await
     }
 
@@ -173,7 +173,7 @@ impl Provider for MockProvider {
             context,
             ProviderOperation::ThreadConfigure,
             binding,
-            async move { provider.configure(&target, configuration).await },
+            async move { configure::configure(&provider, &target, configuration).await },
         )
         .await
     }
@@ -186,7 +186,7 @@ impl Provider for MockProvider {
         let running = RunningOperation::new(context.clone(), ProviderOperation::ThreadFork);
         let on_interrupt = running.clone().on_interrupt(std::future::ready(Ok(())));
         let provider = self.clone();
-        let work = running.run(async move { provider.fork(request).await });
+        let work = running.run(async move { fork::fork(&provider, request).await });
         self.operations.fork(context, work, on_interrupt).await
     }
 
@@ -203,7 +203,7 @@ impl Provider for MockProvider {
             context,
             ProviderOperation::ThreadCompact,
             binding,
-            async move { provider.compact(worker_context, &target, request).await },
+            async move { compact::compact(&provider, worker_context, &target, request).await },
         )
         .await
     }
@@ -217,14 +217,14 @@ impl Provider for MockProvider {
         let provider = self.clone();
         self.operations
             .run_native(context, ProviderOperation::ThreadClose, async move {
-                provider.close_binding(&binding).await
+                close::close_binding(&provider, &binding).await
             })
             .await
     }
 
     async fn terminate(&self, context: OperationContext) -> Result<(), ProviderError> {
         context.check_admission(ProviderOperation::Shutdown)?;
-        self.terminate_instance().await
+        close::terminate_instance(self).await
     }
 
     async fn turn_interrupt(
@@ -237,7 +237,7 @@ impl Provider for MockProvider {
         let provider = self.clone();
         self.operations
             .run_native(context, ProviderOperation::TurnInterrupt, async move {
-                provider.interrupt(&binding, request).await
+                interrupt::interrupt(&provider, &binding, request).await
             })
             .await
     }
@@ -254,10 +254,10 @@ impl Provider for MockProvider {
         let provider = self.clone();
         let target = binding.clone();
         let scope = request.scope.clone();
-        let cleanup = async move { provider.interrupt_exact(&target, &scope).await };
+        let cleanup = async move { interrupt::interrupt_exact(&provider, &target, &scope).await };
         let provider = self.clone();
         let binding = binding.clone();
-        let work = async move { provider.submit(&binding, request, &pending).await };
+        let work = async move { prompt::submit(&provider, &binding, request, &pending).await };
         self.operations
             .run_change(context, ProviderOperation::TurnStart, work, cleanup)
             .await
@@ -273,7 +273,7 @@ impl Provider for MockProvider {
         let provider = self.clone();
         self.operations
             .run_native(context, ProviderOperation::TurnSteer, async move {
-                provider.steer(&binding, request).await
+                steer::steer(&provider, &binding, request).await
             })
             .await
     }
@@ -290,7 +290,7 @@ impl Provider for MockProvider {
             context,
             ProviderOperation::ThreadRewind,
             binding,
-            async move { provider.rewind(&target, request).await },
+            async move { history::rewind(&provider, &target, request).await },
         )
         .await
     }
@@ -299,7 +299,7 @@ impl Provider for MockProvider {
         let provider = self.clone();
         self.operations
             .run_native(context, ProviderOperation::Shutdown, async move {
-                provider.shut_down().await
+                close::shut_down(&provider).await
             })
             .await
     }
@@ -312,7 +312,7 @@ impl Provider for MockProvider {
         let provider = self.clone();
         self.operations
             .run_native(context, ProviderOperation::ModelList, async move {
-                provider.list_models(query).await
+                catalog::list_models(&provider, query).await
             })
             .await
     }
@@ -325,7 +325,7 @@ impl Provider for MockProvider {
         let provider = self.clone();
         self.operations
             .run_native(context, ProviderOperation::SkillList, async move {
-                provider.list_skills(query).await
+                catalog::list_skills(&provider, query).await
             })
             .await
     }
@@ -338,7 +338,7 @@ impl Provider for MockProvider {
         let provider = self.clone();
         self.operations
             .run_native(context, ProviderOperation::McpList, async move {
-                provider.list_mcp_servers(query).await
+                catalog::list_mcp_servers(&provider, query).await
             })
             .await
     }
@@ -348,7 +348,7 @@ impl Provider for MockProvider {
         context: OperationContext,
         binding: &BindingId,
     ) -> Result<Vec<forge_provider_api::Todo>, ProviderError> {
-        self.todos(context, binding).await
+        todos::todos(self, context, binding).await
     }
 }
 

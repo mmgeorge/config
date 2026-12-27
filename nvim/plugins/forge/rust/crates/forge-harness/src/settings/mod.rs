@@ -1,6 +1,7 @@
 mod ask_model;
 pub mod checks;
 mod model_selection;
+pub(crate) use model_selection::ModelSelectionError;
 mod provider_features;
 mod resolution;
 mod resources;

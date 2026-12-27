@@ -667,16 +667,26 @@ local M = {}
 ---@field state ForgeGithubRecoveryPhase
 ---@field confirmed_steps ForgeGithubMutationReceipt[]
 
----@class ForgeGithubReviewMutateParams
----@field request ForgeGithubReviewMutationRequest
+---@class ForgeGithubReviewCreationRequest
+---@field resource ForgeGithubRecoveryResource
+---@field parent_node_id? string
+---@field mutation ForgeGithubReviewMutation
+
+---@alias ForgeGithubReviewCreationResult
+---| { outcome: 'submitted', record: ForgeGithubRecoveryRecord }
+---| { outcome: 'recovery_required', record: ForgeGithubRecoveryRecord }
+---| { outcome: 'settlement_failed', record: ForgeGithubRecoveryRecord, diagnostic: string }
+
+---@alias ForgeGithubReviewMutateParams
+---| { request: ForgeGithubReviewMutationRequest }
+---| { creation: ForgeGithubReviewCreationRequest }
 
 ---@class ForgeGithubRecoveryInspectParams
 ---@field resource ForgeGithubRecoveryResource
 
----@class ForgeGithubRecoveryResolveParams
----@field resource ForgeGithubRecoveryResource
----@field operation_id string
----@field resolution ForgeGithubRecoveryResolution
+---@alias ForgeGithubRecoveryResolveParams
+---| { resource: ForgeGithubRecoveryResource, operation_id: string, resolution: ForgeGithubRecoveryResolution }
+---| { resource: ForgeGithubRecoveryResource, operation_id: string, decision: ForgeGithubRecoveryResolution|{ resolution: 'retry_settlement' } }
 
 ---@class ForgeGithubRecoveryAcknowledgeParams
 ---@field resource ForgeGithubRecoveryResource
@@ -1055,7 +1065,7 @@ M.pull_request_creation_context = bind('github.pull_request.creation.context')
 ---@type fun(params:ForgeGithubCreationPrepareParams, callback:fun(result:ForgeGithubPrepared?, failure:string?, detail:ForgeRpcError?), progress?:function)
 M.pull_request_creation_prepare = bind('github.pull_request.creation.prepare')
 
----@type fun(params:ForgeGithubReviewMutateParams, callback:fun(result:ForgeGithubRecoveryRecord?, failure:string?, detail:ForgeRpcError?), progress?:function)
+---@type fun(params:ForgeGithubReviewMutateParams, callback:fun(result:ForgeGithubReviewCreationResult|ForgeGithubRecoveryRecord|nil, failure:string?, detail:ForgeRpcError?), progress?:function)
 M.review_mutate = bind('github.review.mutate')
 
 ---@type fun(params:ForgeGithubRecoveryInspectParams, callback:fun(result:ForgeGithubRecoveryRecord?, failure:string?, detail:ForgeRpcError?), progress?:function)

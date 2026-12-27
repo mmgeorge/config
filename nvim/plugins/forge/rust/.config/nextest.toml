@@ -31,7 +31,7 @@ session-storage = { max-threads = 2 }
 # the worker pool so their subprocesses do not starve concurrent checkpoints.
 [[profile.default.overrides]]
 platform = 'cfg(windows)'
-filter = """(package(=forge-git) & binary(=writer) & test(=directory_replacement_round_trips_through_selected_and_section_writes)) | \
+filter = """(package(=forge-git) & binary(=writer) & test(directory_replacement_with_)) | \
     (package(=forge-status) & binary(=status) & (test(=mixed_lfs_section_unstages_and_stages_whole_files) | \
         test(=displayed_group_selects_the_same_edits_from_each_row)))"""
 threads-required = "num-test-threads"

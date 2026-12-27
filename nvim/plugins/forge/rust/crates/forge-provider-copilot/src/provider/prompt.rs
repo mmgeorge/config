@@ -30,125 +30,121 @@ use tokio::sync::Mutex;
 
 const OPERATION: ProviderOperation = ProviderOperation::TurnStart;
 
-impl CopilotProvider {
-    /// Start a turn on an idle binding and wait until Copilot accepts and starts it.
-    pub(super) async fn submit(
-        &self,
-        id: &BindingId,
-        request: PromptRequest,
-        pending: &PendingInput,
-    ) -> Result<(), ProviderError> {
-        let binding = self.binding(id, OPERATION)?;
-        pending.check_admission(OPERATION)?;
-        running_operation::check()
-            .map_err(|cause| ProviderError::InputNotConsumed(Some(Box::new(cause))))?;
-        let turn = Arc::downgrade(&binding.turn);
-        let scope = request.scope.clone();
-        running_operation::set_fence(move || {
-            if let Some(turn) = turn.upgrade() {
-                let _ = turn.request_stop_for(&scope);
-            }
-        });
-        let admission = pending.lock_prompt(&binding.admission).await?;
-        pending.check_admission(OPERATION)?;
-        binding.require_open(OPERATION)?;
-        self.validate_prompt(&binding, &request)?;
-        binding.require_idle(OPERATION)?;
-        let thread = binding.thread(OPERATION)?;
-        let delegation = self
-            .configure_prompt(&binding, &thread, &request, pending)
-            .await?;
-        let agent_sink = if delegation {
-            Some(binding.sink.invocation_sink(&request.scope)?)
-        } else {
-            None
-        };
-        let generation = binding
-            .callbacks
-            .install(InvocationCallbacks {
-                agent_sink,
-                scope: request.scope.clone(),
-                generation: 0,
-                permissions: request.permissions.clone(),
-                tools: request.provider_tools.clone(),
-                guard: request.turn_guard.clone(),
-                allowed_tools: request
-                    .tools
-                    .iter()
-                    .map(|tool| tool.name.to_string())
-                    .collect(),
-                _resource_lease: request.resource_lease.clone(),
-                session_directory: crate::session_directory::SessionDirectory::from_session(
-                    &thread,
-                ),
-            })
-            .await?;
-        let started = pending
-            .check_admission(OPERATION)
-            .and_then(|()| CopilotTurn::start(&binding, thread, request, delegation, generation));
-        match started {
-            Ok((prompt, turn)) => prompt.accept(pending, &turn, admission).await,
-            Err(error) => {
-                binding.callbacks.retire_all().await;
-                Err(error)
-            }
+/// Start a turn on an idle binding and wait until Copilot accepts and starts it.
+pub(super) async fn submit(
+    adapter: &CopilotProvider,
+    id: &BindingId,
+    request: PromptRequest,
+    pending: &PendingInput,
+) -> Result<(), ProviderError> {
+    let binding = adapter.binding(id, OPERATION)?;
+    pending.check_admission(OPERATION)?;
+    running_operation::check()
+        .map_err(|cause| ProviderError::InputNotConsumed(Some(Box::new(cause))))?;
+    let turn = Arc::downgrade(&binding.turn);
+    let scope = request.scope.clone();
+    running_operation::set_fence(move || {
+        if let Some(turn) = turn.upgrade() {
+            let _ = turn.request_stop_for(&scope);
+        }
+    });
+    let admission = pending.lock_prompt(&binding.admission).await?;
+    pending.check_admission(OPERATION)?;
+    binding.require_open(OPERATION)?;
+    validate_prompt(adapter, &binding, &request)?;
+    binding.require_idle(OPERATION)?;
+    let thread = binding.thread(OPERATION)?;
+    let delegation = configure_prompt(adapter, &binding, &thread, &request, pending)
+        .await?;
+    let agent_sink = if delegation {
+        Some(binding.sink.invocation_sink(&request.scope)?)
+    } else {
+        None
+    };
+    let generation = binding
+        .callbacks
+        .install(InvocationCallbacks {
+            agent_sink,
+            scope: request.scope.clone(),
+            generation: 0,
+            permissions: request.permissions.clone(),
+            tools: request.provider_tools.clone(),
+            guard: request.turn_guard.clone(),
+            allowed_tools: request
+                .tools
+                .iter()
+                .map(|tool| tool.name.to_string())
+                .collect(),
+            _resource_lease: request.resource_lease.clone(),
+            session_directory: crate::session_directory::SessionDirectory::from_session(
+                &thread,
+            ),
+        })
+        .await?;
+    let started = pending
+        .check_admission(OPERATION)
+        .and_then(|()| CopilotTurn::start(&binding, thread, request, delegation, generation));
+    match started {
+        Ok((prompt, turn)) => prompt.accept(pending, &turn, admission).await,
+        Err(error) => {
+            binding.callbacks.retire_all().await;
+            Err(error)
         }
     }
+}
 
-    fn validate_prompt(
-        &self,
-        binding: &CopilotBinding,
-        request: &PromptRequest,
-    ) -> Result<(), ProviderError> {
-        validate_binding(request, &binding.id, &binding.owner)?;
-        let isolated = matches!(
-            binding.request.lock_unpoisoned().history,
-            SessionHistory::Temporary
-        );
-        if isolated && (!request.tools.is_empty() || request.tool_endpoint.is_some()) {
-            return Err(failure(OPERATION, ProviderErrorKind::Policy));
-        }
-        self.descriptor()
-            .capability
-            .validate_access(&request.configuration.access)
-            .map_err(|_| failure(OPERATION, ProviderErrorKind::Rejected))
+fn validate_prompt(
+    adapter: &CopilotProvider,
+    binding: &CopilotBinding,
+    request: &PromptRequest,
+) -> Result<(), ProviderError> {
+    validate_binding(request, &binding.id, &binding.owner)?;
+    let isolated = matches!(
+        binding.request.lock_unpoisoned().history,
+        SessionHistory::Temporary
+    );
+    if isolated && (!request.tools.is_empty() || request.tool_endpoint.is_some()) {
+        return Err(failure(OPERATION, ProviderErrorKind::Policy));
     }
+    adapter.descriptor()
+        .capability
+        .validate_access(&request.configuration.access)
+        .map_err(|_| failure(OPERATION, ProviderErrorKind::Rejected))
+}
 
-    /// Apply the prompt's model and agents, and report whether it may start child agents.
-    async fn configure_prompt(
-        &self,
-        binding: &CopilotBinding,
-        thread: &CopilotThread,
-        request: &PromptRequest,
-        pending: &PendingInput,
-    ) -> Result<bool, ProviderError> {
-        let delegation = super::profile::delegation_enabled(&binding.request.lock_unpoisoned());
-        let workspace = binding.workspace();
-        let selection = &request.configuration.model;
-        let (_, (model, reasoning)) = tokio::select! {
-            biased;
-            _ = pending.cancelled() => {
-                pending.check_admission(OPERATION)?;
-                unreachable!("pending cancellation is sticky");
-            }
-            resolved = self.resolve_model(&workspace, selection) => resolved?,
-        };
-        pending.check_admission(OPERATION)?;
-        thread
-            .set_model(
-                model.as_deref().unwrap_or("auto"),
-                reasoning,
-                selection.context_window.as_deref(),
-            )
-            .await?;
-        pending.check_admission(OPERATION)?;
-        if delegation {
-            thread
-                .apply_agents(&request.configuration.agent_overrides, OPERATION)
-                .await?;
+/// Apply the prompt's model and agents, and report whether it may start child agents.
+async fn configure_prompt(
+    adapter: &CopilotProvider,
+    binding: &CopilotBinding,
+    thread: &CopilotThread,
+    request: &PromptRequest,
+    pending: &PendingInput,
+) -> Result<bool, ProviderError> {
+    let delegation = super::profile::delegation_enabled(&binding.request.lock_unpoisoned());
+    let workspace = binding.workspace();
+    let selection = &request.configuration.model;
+    let (_, (model, reasoning)) = tokio::select! {
+        biased;
+        _ = pending.cancelled() => {
+            pending.check_admission(OPERATION)?;
+            unreachable!("pending cancellation is sticky");
         }
-        Ok(delegation)
+        resolved = super::open::resolve_model(adapter, &workspace, selection) => resolved?,
+    };
+    pending.check_admission(OPERATION)?;
+    thread
+        .set_model(
+            model.as_deref().unwrap_or("auto"),
+            reasoning,
+            selection.context_window.as_deref(),
+        )
+        .await?;
+    pending.check_admission(OPERATION)?;
+    if delegation {
+        crate::agent_settings::apply_agents(thread, &request.configuration.agent_overrides, OPERATION)
+            .await?;
     }
+    Ok(delegation)
 }
 
 /// Send one admitted prompt and read native events until its turn ends.

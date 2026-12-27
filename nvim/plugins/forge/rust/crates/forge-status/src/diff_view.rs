@@ -84,432 +84,372 @@ pub(crate) enum SourceViewChange {
     },
 }
 
-impl StatusService {
-    /// Commit linked inline comparisons with their owning status view in one native transaction.
-    pub async fn change_diff_views(
-        &self,
-        input: StatusInput,
-        related: Vec<DocumentId>,
-    ) -> Result<Vec<StatusUpdate>> {
-        let parent = self.get(&input.document)?;
-        let mut selected = Vec::new();
-        for id in related {
-            if id != input.document && !selected.iter().any(|(previous, _)| previous == &id) {
-                selected.push((id.clone(), self.get(&id)?));
+/// Prepare linked comparisons and publish their updates together.
+pub(crate) async fn change_views(
+    service: &StatusService,
+    input: StatusInput,
+    parent: Arc<tokio::sync::Mutex<StatusDocument>>,
+    selected: Vec<(DocumentId, Arc<tokio::sync::Mutex<StatusDocument>>)>,
+) -> Result<Vec<StatusUpdate>> {
+    let (request, repository) = {
+        let mut document = parent.lock().await;
+        crate::selection::resolve_position(&document, &input)?;
+        let view = &mut document.diff_view;
+        let request = match input.action.as_str() {
+            "toggle_tree_sitter_diff" => {
+                let mut options = view.requested().options;
+                options.tree_sitter_diff = !options.tree_sitter_diff;
+                view.request_options(options)
             }
-        }
-        let repository = parent.lock().await.repository.identity.worktree.clone();
-        for (_, document_handle) in &selected {
-            let related = document_handle.lock().await;
-            ensure!(
-                related.repository.identity.worktree == repository,
-                "linked diff belongs to another worktree"
-            );
-            ensure!(
-                related.comparison.is_some(),
-                "linked diff is not a read-only comparison"
-            );
-        }
-        let request = {
-            let mut document = parent.lock().await;
-            crate::selection::resolve_position(&document, &input)?;
-            let view = &mut document.diff_view;
-            let request = match input.action.as_str() {
-                "toggle_tree_sitter_diff" => {
-                    let mut options = view.requested().options;
-                    options.tree_sitter_diff = !options.tree_sitter_diff;
-                    view.request_options(options)
-                }
-                "toggle_rename_references" => {
-                    let mut options = view.requested().options;
-                    options.hide_rename_references = !options.hide_rename_references;
-                    view.request_options(options)
-                }
-                command => view.request(
-                    DiffViewAction::from_command(command).context("unknown diff control")?,
-                ),
+            "toggle_rename_references" => {
+                let mut options = view.requested().options;
+                options.hide_rename_references = !options.hide_rename_references;
+                view.request_options(options)
             }
-            .map_err(|error| crate::StatusError::external("apply diff controls", error))?;
-            document.input.insert(input.view.clone(), input.sequence);
-            request
+            command => view.request(
+                DiffViewAction::from_command(command).context("unknown diff control")?,
+            ),
+        }
+        .map_err(|error| crate::StatusError::external("apply diff controls", error))?;
+        document.input.insert(input.view.clone(), input.sequence);
+        (request, document.repository.identity.worktree.clone())
+    };
+    let mut requests = vec![DocumentDiffRequest {
+        id: input.document.clone(),
+        document: parent,
+        request,
+    }];
+    for (id, related) in selected {
+        let result = {
+            let mut document = related.lock().await;
+            if document.repository.identity.worktree != repository {
+                Err(crate::error::rejected!(
+                    "linked diff belongs to another worktree"
+                ))
+            } else {
+                document
+                    .diff_view
+                    .request_options(request.options)
+                    .map_err(|error| {
+                        crate::StatusError::external("apply linked diff controls", error)
+                    })
+            }
         };
-        let mut requests = vec![DocumentDiffRequest {
-            id: input.document.clone(),
-            document: parent,
-            request,
-        }];
-        for (id, related) in selected {
-            let result = {
-                let mut document = related.lock().await;
-                if document.repository.identity.worktree != repository {
-                    Err(crate::error::rejected!(
-                        "linked diff belongs to another worktree"
-                    ))
-                } else {
-                    document
-                        .diff_view
-                        .request_options(request.options)
-                        .map_err(|error| {
-                            crate::StatusError::external("apply linked diff controls", error)
-                        })
-                }
-            };
-            match result {
-                Ok(request) => requests.push(DocumentDiffRequest {
-                    id,
-                    document: related,
-                    request,
-                }),
-                Err(error) => {
-                    for entry in requests {
-                        entry.document.lock().await.diff_view.fail(entry.request);
-                    }
-                    return Err(error);
-                }
-            }
-        }
-        requests.sort_by(|left, right| left.id.0.cmp(&right.id.0));
-        let service = self.clone();
-        let (sender, receiver) = tokio::sync::oneshot::channel();
-        tokio::spawn(async move {
-            let started = Instant::now();
-            let result = async {
-                loop {
-                    let mut revision = Vec::with_capacity(requests.len());
-                    let mut prepared = Vec::with_capacity(requests.len());
-                    for entry in &requests {
-                        let (current, work) = {
-                            let document = entry.document.lock().await;
-                            document._admission.check()?;
-                            if document.diff_view.requested() != entry.request {
-                                return Ok(Vec::new());
-                            }
-                            let work = document
-                                .file
-                                .iter()
-                                .filter(|(_, file)| file.source_state.analysis().is_some())
-                                .map(|(target, file)| {
-                                    SourcePageInput::capture(&document, target.clone(), file)
-                                })
-                                .collect::<Result<Vec<_>>>()?;
-                            (document.revision, work)
-                        };
-                        revision.push(current);
-                        let mut source = Vec::with_capacity(work.len());
-                        for work in work {
-                            source.push(
-                                service
-                                    .prepare_source_view(
-                                        &entry.id,
-                                        work,
-                                        SourceViewChange::Options(entry.request.options),
-                                    )
-                                    .await?,
-                            );
-                        }
-                        prepared.push(source);
-                    }
-                    let mut document = Vec::with_capacity(requests.len());
-                    for entry in &requests {
-                        document.push(entry.document.lock().await);
-                    }
-                    for (index, current) in document.iter().enumerate() {
-                        current._admission.check()?;
-                        if current.diff_view.requested() != requests[index].request {
-                            return Ok(Vec::new());
-                        }
-                    }
-                    if document.iter().enumerate().any(|(index, current)| {
-                        current.revision != revision[index]
-                            || prepared[index]
-                                .iter()
-                                .any(|source| !source.current(current))
-                    }) {
-                        continue;
-                    }
-                    let next = document
-                        .iter()
-                        .map(|document| document.revision.next())
-                        .collect::<Result<Vec<_>, _>>()?;
-                    let mut update = Vec::with_capacity(document.len());
-                    for (index, (current, source)) in document.iter_mut().zip(prepared).enumerate()
-                    {
-                        let before = current.diff_view.committed();
-                        let version = SelectionVersion::capture(current);
-                        let body = source
-                            .into_iter()
-                            .map(|source| source.adopt(current))
-                            .collect();
-                        assert!(
-                            current.diff_view.commit(requests[index].request),
-                            "validated diff request"
-                        );
-                        // Body adoption leaves the inventory and its semantic file rows intact.
-                        let mut delta = current.empty_delta();
-                        delta.next = next[index];
-                        let options = current.diff_view.committed();
-                        delta.diff_view = (before != options).then_some(options);
-                        current.revision = next[index];
-                        remember(current, version);
-                        update.push(StatusUpdate {
-                            origin: None,
-                            document: current.id.clone(),
-                            published_at: Instant::now(),
-                            delta,
-                            body,
-                            operation_id: 0,
-                            phase: "diff",
-                            diagnostic: Vec::new(),
-                            elapsed_us: started.elapsed().as_micros(),
-                            resync: false,
-                        });
-                    }
-                    return Ok(update);
-                }
-            }
-            .await;
-            if result.is_err() {
-                for entry in &requests {
+        match result {
+            Ok(request) => requests.push(DocumentDiffRequest {
+                id,
+                document: related,
+                request,
+            }),
+            Err(error) => {
+                for entry in requests {
                     entry.document.lock().await.diff_view.fail(entry.request);
                 }
+                return Err(error);
             }
-            let _ = sender.send(result);
-        });
-        receiver.await.context("status diff control task ended")?
-    }
-
-    /// Expand a control in the addressed body without resolving a Git action.
-    pub async fn expand_gap(
-        &self,
-        input: StatusInput,
-        gap: GapExpansion,
-    ) -> Result<FileBodyUpdate> {
-        let crate::StatusLocation::Body {
-            file,
-            block,
-            position,
-            ..
-        } = &input.location
-        else {
-            crate::error::bail!("expected a source gap in a file body");
-        };
-        let document_handle = self.get(&input.document)?;
-        let work = {
-            let mut document = document_handle.lock().await;
-            ensure!(
-                input.action == "expand_gap"
-                    && crate::selection::resolve_position(&document, &input)?.is_none(),
-                "expected a source gap without a Git target"
-            );
-            let target = crate::protocol::file_target(*file);
-            let file = document
-                .file
-                .get(&target)
-                .context("source file disappeared")?;
-            let row = file
-                .body
-                .as_ref()
-                .and_then(|body| body.block(block))
-                .context("source gap disappeared")?;
-            ensure!(
-                row.metadata.gaps.iter().any(|control| {
-                    control.row == position.row
-                        && control.id == gap.id
-                        && control.remaining == gap.remaining
-                }),
-                "source gap changed"
-            );
-            let work = SourcePageInput::capture(&document, target, file)?;
-            ensure!(
-                work.source_view.is_some(),
-                "source diff for this gap expired"
-            );
-            document.input.insert(input.view, input.sequence);
-            work
-        };
-        let prepared = self
-            .prepare_source_view(&input.document, work, SourceViewChange::Gap(gap))
-            .await?;
-        let mut document = document_handle.lock().await;
-        document._admission.check()?;
-        ensure!(
-            document.revision == input.revision && prepared.current(&document),
-            "source gap expansion was superseded"
-        );
-        Ok(prepared.adopt(&mut document))
-    }
-
-    /// Resolve expansion from the captured native declaration target.
-    pub async fn source_section(&self, input: StatusInput) -> Result<FileBodyUpdate> {
-        if matches!(
-            input.action.as_str(),
-            "toggle_extraction" | "toggle_replacement"
-        ) {
-            let crate::StatusLocation::Body { file, block, .. } = &input.location else {
-                crate::error::bail!("expected a source row in a file body");
-            };
-            let document_handle = self.get(&input.document)?;
-            let (work, change) = {
-                let mut document = document_handle.lock().await;
-                crate::selection::resolve_position(&document, &input)?
-                    .context("source row target is missing")?;
-                let target = crate::protocol::file_target(*file);
-                let file = document
-                    .file
-                    .get(&target)
-                    .context("source file disappeared")?;
-                let row = file
-                    .body
-                    .as_ref()
-                    .and_then(|body| body.block(block))
-                    .context("source row disappeared")?;
-                let line = row
-                    .metadata
-                    .source_anchor
-                    .as_ref()
-                    .and_then(|anchor| anchor.after.as_ref())
-                    .context("missing new source line")?
-                    .start;
-                let change = if input.action == "toggle_replacement" {
-                    ensure!(
-                        row.metadata.replacement_target.as_ref() == Some(block),
-                        "expected a combined row"
-                    );
-                    SourceViewChange::Replacement(line)
-                } else {
-                    ensure!(
-                        row.metadata.extraction_target.is_some(),
-                        "expected an extracted call"
-                    );
-                    SourceViewChange::Extraction(line)
-                };
-                let work = SourcePageInput::capture(&document, target, file)?;
-                document.input.insert(input.view, input.sequence);
-                (work, change)
-            };
-            let prepared = self
-                .prepare_source_view(&input.document, work, change)
-                .await?;
-            let mut document = document_handle.lock().await;
-            document._admission.check()?;
-            ensure!(
-                document.revision == input.revision && prepared.current(&document),
-                "source row toggle was superseded"
-            );
-            return Ok(prepared.adopt(&mut document));
         }
-        let expanded = match input.action.as_str() {
-            "source_expand" => true,
-            "source_collapse" => false,
-            _ => crate::error::bail!("unknown source section action"),
-        };
-        let document_handle = self.get(&input.document)?;
-        let (target, identity) = {
-            let mut document = document_handle.lock().await;
-            let target = crate::selection::resolve_position(&document, &input)?
-                .context("source section target is missing")?;
-            let target = document
-                .hunk
-                .get(&target)
-                .context("source section expired")?;
-            let identity = target
-                .declaration
-                .clone()
-                .context("target is not a semantic declaration")?;
-            let target = target.file.clone();
-            document.input.insert(input.view.clone(), input.sequence);
-            (target, identity)
-        };
-        self.demand_source_view(
-            &input.document,
-            &target,
-            SourceViewChange::Declaration { identity, expanded },
-        )
-        .await
     }
+    requests.sort_by(|left, right| left.id.0.cmp(&right.id.0));
+    let service = service.clone();
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let started = Instant::now();
+        let result = async {
+            loop {
+                let mut revision = Vec::with_capacity(requests.len());
+                let mut prepared = Vec::with_capacity(requests.len());
+                for entry in &requests {
+                    let (current, work) = {
+                        let document = entry.document.lock().await;
+                        document._admission.check()?;
+                        if document.diff_view.requested() != entry.request {
+                            return Ok(Vec::new());
+                        }
+                        let work = document
+                            .file
+                            .iter()
+                            .filter(|(_, file)| file.source_state.analysis().is_some())
+                            .map(|(target, file)| {
+                                SourcePageInput::capture(&document, target.clone(), file)
+                            })
+                            .collect::<Result<Vec<_>>>()?;
+                        (document.revision, work)
+                    };
+                    revision.push(current);
+                    let mut source = Vec::with_capacity(work.len());
+                    for work in work {
+                        source.push(
+                            prepare_source_view(
+                                    &service,
+                                    &entry.id,
+                                    work,
+                                    SourceViewChange::Options(entry.request.options),
+                                )
+                                .await?,
+                        );
+                    }
+                    prepared.push(source);
+                }
+                let mut document = Vec::with_capacity(requests.len());
+                for entry in &requests {
+                    document.push(entry.document.lock().await);
+                }
+                for (index, current) in document.iter().enumerate() {
+                    current._admission.check()?;
+                    if current.diff_view.requested() != requests[index].request {
+                        return Ok(Vec::new());
+                    }
+                }
+                if document.iter().enumerate().any(|(index, current)| {
+                    current.revision != revision[index]
+                        || prepared[index]
+                            .iter()
+                            .any(|source| !source.current(current))
+                }) {
+                    continue;
+                }
+                let next = document
+                    .iter()
+                    .map(|document| document.revision.next())
+                    .collect::<Result<Vec<_>, _>>()?;
+                let mut update = Vec::with_capacity(document.len());
+                for (index, (current, source)) in document.iter_mut().zip(prepared).enumerate()
+                {
+                    let before = current.diff_view.committed();
+                    let version = SelectionVersion::capture(current);
+                    let body = source
+                        .into_iter()
+                        .map(|source| source.adopt(current))
+                        .collect();
+                    assert!(
+                        current.diff_view.commit(requests[index].request),
+                        "validated diff request"
+                    );
+                    // Body adoption leaves the inventory and its semantic file rows intact.
+                    let mut delta = current.empty_delta();
+                    delta.next = next[index];
+                    let options = current.diff_view.committed();
+                    delta.diff_view = (before != options).then_some(options);
+                    current.revision = next[index];
+                    remember(current, version);
+                    update.push(StatusUpdate {
+                        origin: None,
+                        document: current.id.clone(),
+                        published_at: Instant::now(),
+                        delta,
+                        body,
+                        operation_id: 0,
+                        phase: "diff",
+                        diagnostic: Vec::new(),
+                        elapsed_us: started.elapsed().as_micros(),
+                        resync: false,
+                    });
+                }
+                return Ok(update);
+            }
+        }
+        .await;
+        if result.is_err() {
+            for entry in &requests {
+                entry.document.lock().await.diff_view.fail(entry.request);
+            }
+        }
+        let _ = sender.send(result);
+    });
+    receiver.await.context("status diff control task ended")?
+}
 
-    pub(crate) async fn render_source_file(
-        &self,
-        document: &mut StatusDocument,
-        target: &TargetId,
-        file: &mut FileTarget,
-        rows: usize,
-    ) -> Result<FileBodyUpdate> {
-        ensure!(
-            file.body.is_none(),
-            "source restoration requires a reset body"
-        );
-        let work = SourcePageInput::capture(document, target.clone(), file)?;
-        let prepared = self
-            .prepare_source_view(
-                &document.id,
-                work,
-                SourceViewChange::Restore {
-                    options: document.diff_view.committed(),
-                    rows,
-                },
-            )
-            .await?;
-        Ok(prepared.adopt_file(document, file))
-    }
-
-    pub(crate) async fn demand_source_view(
-        &self,
-        document_id: &DocumentId,
-        target: &TargetId,
-        change: SourceViewChange,
-    ) -> Result<FileBodyUpdate> {
-        let document_handle = self.get(document_id)?;
-        let (revision, options, work) = {
-            let document = document_handle.lock().await;
-            let file = document
-                .file
-                .get(target)
-                .context("source file disappeared")?;
-            (
-                document.revision,
-                document.diff_view.committed(),
-                SourcePageInput::capture(&document, target.clone(), file)?,
-            )
-        };
-        // Apply the committed options before a missing or outdated view can page or expand.
-        let change = if work
-            .source_view
-            .as_ref()
-            .is_none_or(|source_view| source_view.options() != options)
-        {
-            SourceViewChange::Options(options)
-        } else {
-            change
-        };
-        let prepared = self.prepare_source_view(document_id, work, change).await?;
+/// Validate the gap against the captured row before preparing its expansion.
+pub(crate) async fn expand_gap(
+    service: &StatusService,
+    input: &StatusInput,
+    gap: GapExpansion,
+    target: TargetId,
+    block: &BlockId,
+    row_index: usize,
+) -> Result<FileBodyUpdate> {
+    let document_handle = service.get(&input.document)?;
+    let work = {
         let mut document = document_handle.lock().await;
-        document._admission.check()?;
         ensure!(
-            document.revision == revision && prepared.current(&document),
-            "source demand was superseded"
+            input.action == "expand_gap"
+                && crate::selection::resolve_position(&document, input)?.is_none(),
+            "expected a source gap without a Git target"
         );
-        Ok(prepared.adopt(&mut document))
-    }
+        let file = document
+            .file
+            .get(&target)
+            .context("source file disappeared")?;
+        let row = file
+            .body
+            .as_ref()
+            .and_then(|body| body.block(block))
+            .context("source gap disappeared")?;
+        ensure!(
+            row.metadata.gaps.iter().any(|control| {
+                control.row == row_index
+                    && control.id == gap.id
+                    && control.remaining == gap.remaining
+            }),
+            "source gap changed"
+        );
+        let work = SourcePageInput::capture(&document, target, file)?;
+        ensure!(
+            work.source_view.is_some(),
+            "source diff for this gap expired"
+        );
+        document.input.insert(input.view.clone(), input.sequence);
+        work
+    };
+    let prepared = prepare_source_view(service, &input.document, work, SourceViewChange::Gap(gap))
+        .await?;
+    let mut document = document_handle.lock().await;
+    document._admission.check()?;
+    ensure!(
+        document.revision == input.revision && prepared.current(&document),
+        "source gap expansion was superseded"
+    );
+    Ok(prepared.adopt(&mut document))
+}
 
-    async fn prepare_source_view(
-        &self,
-        document: &DocumentId,
-        work: SourcePageInput,
-        change: SourceViewChange,
-    ) -> Result<SourcePage> {
-        let document = document.clone();
-        self.syntax
-            .pool()
-            .run(WorkPriority::Visible, move || {
-                work.prepare(document, change)
-            })
-            .await
-            .map_err(|error| {
-                crate::StatusError::external("admit Status source presentation", error)
-            })?
-            .context("status source presentation worker ended")?
-    }
+/// Toggle one extraction or replacement row in the selected source.
+pub(crate) async fn toggle_row(service: &StatusService, input: StatusInput) -> Result<FileBodyUpdate> {
+    let crate::StatusLocation::Body { file, block, .. } = &input.location else {
+        crate::error::bail!("expected a source row in a file body");
+    };
+    let document_handle = service.get(&input.document)?;
+    let (work, change) = {
+        let mut document = document_handle.lock().await;
+        crate::selection::resolve_position(&document, &input)?
+            .context("source row target is missing")?;
+        let target = crate::protocol::file_target(*file);
+        let file = document
+            .file
+            .get(&target)
+            .context("source file disappeared")?;
+        let row = file
+            .body
+            .as_ref()
+            .and_then(|body| body.block(block))
+            .context("source row disappeared")?;
+        let line = row
+            .metadata
+            .source_anchor
+            .as_ref()
+            .and_then(|anchor| anchor.after.as_ref())
+            .context("missing new source line")?
+            .start;
+        let change = if input.action == "toggle_replacement" {
+            ensure!(
+                row.metadata.replacement_target.as_ref() == Some(block),
+                "expected a combined row"
+            );
+            SourceViewChange::Replacement(line)
+        } else {
+            ensure!(
+                row.metadata.extraction_target.is_some(),
+                "expected an extracted call"
+            );
+            SourceViewChange::Extraction(line)
+        };
+        let work = SourcePageInput::capture(&document, target, file)?;
+        document.input.insert(input.view, input.sequence);
+        (work, change)
+    };
+    let prepared = prepare_source_view(service, &input.document, work, change)
+        .await?;
+    let mut document = document_handle.lock().await;
+    document._admission.check()?;
+    ensure!(
+        document.revision == input.revision && prepared.current(&document),
+        "source row toggle was superseded"
+    );
+    Ok(prepared.adopt(&mut document))
+}
+
+/// Restore the visible source rows after replacing a file's analysis.
+pub(crate) async fn render_source_file(
+    service: &StatusService,
+    document: &mut StatusDocument,
+    target: &TargetId,
+    file: &mut FileTarget,
+    rows: usize,
+) -> Result<FileBodyUpdate> {
+    ensure!(
+        file.body.is_none(),
+        "source restoration requires a reset body"
+    );
+    let work = SourcePageInput::capture(document, target.clone(), file)?;
+    let prepared = prepare_source_view(
+            service,
+            &document.id,
+            work,
+            SourceViewChange::Restore {
+                options: document.diff_view.committed(),
+                rows,
+            },
+        )
+        .await?;
+    Ok(prepared.adopt_file(document, file))
+}
+
+/// Prepare source rows and publish them if the captured revision is still current.
+pub(crate) async fn demand_source_view(
+    service: &StatusService,
+    document_id: &DocumentId,
+    target: &TargetId,
+    change: SourceViewChange,
+) -> Result<FileBodyUpdate> {
+    let document_handle = service.get(document_id)?;
+    let (revision, options, work) = {
+        let document = document_handle.lock().await;
+        let file = document
+            .file
+            .get(target)
+            .context("source file disappeared")?;
+        (
+            document.revision,
+            document.diff_view.committed(),
+            SourcePageInput::capture(&document, target.clone(), file)?,
+        )
+    };
+    // Apply the committed options before a missing or outdated view can page or expand.
+    let change = if work
+        .source_view
+        .as_ref()
+        .is_none_or(|source_view| source_view.options() != options)
+    {
+        SourceViewChange::Options(options)
+    } else {
+        change
+    };
+    let prepared = prepare_source_view(service, document_id, work, change).await?;
+    let mut document = document_handle.lock().await;
+    document._admission.check()?;
+    ensure!(
+        document.revision == revision && prepared.current(&document),
+        "source demand was superseded"
+    );
+    Ok(prepared.adopt(&mut document))
+}
+
+async fn prepare_source_view(
+    service: &StatusService,
+    document: &DocumentId,
+    work: SourcePageInput,
+    change: SourceViewChange,
+) -> Result<SourcePage> {
+    let document = document.clone();
+    service.syntax
+        .pool()
+        .run(WorkPriority::Visible, move || {
+            work.prepare(document, change)
+        })
+        .await
+        .map_err(|error| {
+            crate::StatusError::external("admit Status source presentation", error)
+        })?
+        .context("status source presentation worker ended")?
 }
 
 impl SourcePageInput {

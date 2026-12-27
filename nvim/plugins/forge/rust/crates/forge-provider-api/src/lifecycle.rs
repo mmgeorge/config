@@ -146,6 +146,7 @@ struct ExecutionErrorCause {
     source: Arc<dyn std::error::Error + Send + Sync>,
 }
 
+#[allow(non_upper_case_globals)]
 impl ExecutionError {
     /// Create a classified observation failure without an attached source.
     pub const fn new(kind: ExecutionErrorKind) -> Self {
@@ -217,10 +218,7 @@ impl ExecutionError {
     pub fn ownership_conflict() -> Self {
         Self::new(ExecutionErrorKind::ExecutionOwnershipConflict)
     }
-}
 
-#[allow(non_upper_case_globals)]
-impl ExecutionError {
     /// Classify unavailable native lifecycle observation.
     pub const ResultUnconfirmed: Self = Self::new(ExecutionErrorKind::ResultUnconfirmed);
     /// Classify bounded observation overflow.

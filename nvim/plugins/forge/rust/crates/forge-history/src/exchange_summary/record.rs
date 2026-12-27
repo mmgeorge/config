@@ -1,6 +1,8 @@
 //! Scalar display facts published with a settled exchange.
 
 use crate::Result;
+use crate::{checkpoint::EditsSummary, identity::row_id};
+use forge_exchange::{Exchange, ToolCounter, checks::heading::CheckRunHeading, node::ExchangeNode, question::QuestionCounts};
 use crate::ensure;
 use rusqlite::{Connection, Row, named_params};
 use serde::{Deserialize, Serialize};
@@ -420,5 +422,146 @@ impl CompletedExchangeSummary {
             ensure!(moved == 1, "selected response lost its owning message body");
         }
         Ok(())
+    }
+
+    pub(super) fn measure(&mut self, exchange: &Exchange) -> Result<()> {
+        ensure!(
+            row_id(&exchange.id)? == self.exchange_id,
+            "summary measurements belong to a different exchange"
+        );
+        let ToolCounter {
+            total,
+            completed,
+            running: _,
+            failed: _,
+            denied,
+        } = exchange.tool_counter;
+        let display_at_ms = exchange.completed_at_ms().unwrap_or(exchange.created_at_ms);
+        let elapsed_ms = exchange.elapsed(display_at_ms);
+        let usage = exchange.heading_usage();
+
+        self.exchange_elapsed_ms = Some(elapsed_ms);
+        self.tool_count = total.try_into()?;
+        self.tool_success_count = completed.try_into()?;
+        self.tool_denial_count = denied.try_into()?;
+        self.tool_duration_ms = exchange.tool_duration(display_at_ms);
+        self.token_input_count = usage.input;
+        self.token_cached_input_count = usage.cached_input;
+        self.token_output_count = usage.output;
+        Ok(())
+    }
+
+    pub(super) fn count_questions(
+        &mut self,
+        connection: &Connection,
+        questions: Option<QuestionCounts>,
+    ) -> Result<()> {
+        let questions = match questions {
+            Some(questions) => questions,
+            None => crate::question::display::counts(connection, self.exchange_id)?,
+        };
+        self.question_pending_count = questions.pending;
+        self.question_answered_count = questions.answered;
+        self.question_withdrawn_count = questions.withdrawn;
+        self.question_moved_count = questions.moved;
+        Ok(())
+    }
+
+    pub(super) fn record_edits(&mut self, exchange: &Exchange, edits: Option<EditsSummary>) -> Result<()> {
+        if let Some(edits) = exchange.metrics.edit_view() {
+            use forge_exchange::change::replay::EditComparison;
+
+            self.edit_file_count = Some(edits.stats.file_count.try_into()?);
+            self.edit_added_line_count = Some(edits.stats.additions.try_into()?);
+            self.edit_deleted_line_count = Some(edits.stats.deletions.try_into()?);
+            self.edit_object_id.clone_from(&edits.object_id);
+            let comparison = match edits.comparison {
+                EditComparison::Matches => "matches",
+                EditComparison::Differs => "differs",
+                EditComparison::Incomplete | EditComparison::Pending => "incomplete",
+            };
+            self.edit_comparison = Some(comparison.to_owned());
+        }
+        self.has_plan_edits = exchange.metrics.agent_has_plan_edits
+            || forge_exchange::change::has_authoring_changes(exchange);
+        let Some(edits) = edits else {
+            return Ok(());
+        };
+        match edits {
+            EditsSummary::Compared {
+                files,
+                additions,
+                deletions,
+            } => {
+                self.file_changed_count = Some(files.try_into()?);
+                self.file_added_line_count = Some(additions.try_into()?);
+                self.file_deleted_line_count = Some(deletions.try_into()?);
+            }
+            EditsSummary::Unavailable { kind, reason } => {
+                self.file_edits_unavailable_reason = Some(kind);
+                self.file_edits_diagnostic = Some(reason);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn record_model_usage(&mut self, exchange: &Exchange) {
+        if let Some(totals) = &exchange.metrics.agent_totals {
+            self.agent_totals.clone_from(totals);
+        }
+        self.agent_closed_count = exchange.metrics.agent_closed_count;
+        self.agent_incomplete_count = exchange.metrics.agent_incomplete_count;
+        self.agent_revision = exchange.metrics.agent_revision;
+        (self.context_before, self.context_after) = exchange.context_endpoints();
+        let (tokens, duration) = exchange.model_throughput_measurement();
+        self.response_token_output_count = tokens;
+        self.estimated_model_active_ms = duration;
+    }
+
+    pub(super) fn record_messages(&mut self, exchange: &Exchange) -> Result<()> {
+        self.opening_access_label = exchange.opening_access_label.clone();
+        self.opening_text_end_byte = Some(exchange.prompt.len().try_into()?);
+        if let Some((body, displayed_at)) = crate::message::response_range(exchange) {
+            self.response_stream_id = Some(body.stream_id);
+            self.response_text_end_byte = Some(body.end_byte.try_into()?);
+            self.response_at_ms = Some(displayed_at);
+        }
+        let response_id = exchange.response().map(|(node, message)| {
+            if self.response_stream_id.is_some() {
+                self.response_text = Some(message.text().to_owned());
+            }
+            node.id()
+        });
+        self.thinking_has_detail = exchange.tools().next().is_some()
+            || exchange.node_list.iter().any(|node| {
+                matches!(
+                    node,
+                    ExchangeNode::InstructionRead { .. }
+                        | ExchangeNode::AgentInteraction { .. }
+                        | ExchangeNode::ExchangeInput { .. }
+                        | ExchangeNode::Compaction { .. }
+                ) || (response_id != Some(node.id())
+                    && exchange.displays_node(node)
+                    && exchange.message_for_node(node).is_some_and(|message| {
+                        message.kind().is_assistant_prose() && message.has_visible_text
+                    }))
+            });
+        Ok(())
+    }
+
+    pub(super) fn record_checks(&mut self, headings: &[CheckRunHeading]) {
+        let Some(group) = CheckRunHeading::settled(headings) else {
+            return;
+        };
+        self.check_latest_state = Some(group.state);
+        self.check_latest_diagnostic = group.diagnostic;
+        self.check_has_detail = group.has_details;
+        self.check_duration_ms = Some(group.duration_ms);
+        self.check_run_count = group.run_count;
+        (
+            self.check_definition_passed_count,
+            self.check_definition_count,
+        ) = group.definitions;
+        (self.check_case_passed_count, self.check_case_count) = group.cases;
     }
 }

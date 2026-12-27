@@ -16,15 +16,14 @@ mod catalog;
 mod configure;
 mod fork;
 mod open;
-mod prompt;
-mod session;
-mod steer;
+pub(super) mod prompt;
+pub(super) mod steer;
 mod usage;
 
 #[cfg(test)]
 mod tests;
 
-type AcpBinding = DedicatedBinding<AcpThread>;
+pub(crate) type AcpBinding = DedicatedBinding<AcpThread>;
 
 /// Own Antigravity's ACP processes and live thread bindings.
 #[derive(Clone)]
@@ -149,7 +148,7 @@ impl forge_provider_api::provider::Provider for AntigravityProvider {
         context: OperationContext,
         request: SessionRequest,
     ) -> Result<forge_provider_api::OpenedSession, ProviderError> {
-        self.open_thread(context, request).await
+        open::open_thread(self, context, request).await
     }
 
     async fn thread_configure(
@@ -158,7 +157,7 @@ impl forge_provider_api::provider::Provider for AntigravityProvider {
         binding: &BindingId,
         configuration: forge_provider_api::SessionConfiguration,
     ) -> Result<forge_provider_api::ConfiguredSession, ProviderError> {
-        self.configure_thread(context, binding, configuration).await
+        configure::configure_thread(self, context, binding, configuration).await
     }
 
     async fn thread_fork(
@@ -166,7 +165,7 @@ impl forge_provider_api::provider::Provider for AntigravityProvider {
         context: OperationContext,
         request: forge_provider_api::SessionForkRequest,
     ) -> Result<forge_provider_api::ProviderSessionId, ProviderError> {
-        self.fork_thread(context, request).await
+        fork::fork_thread(self, context, request).await
     }
 
     async fn thread_close(
@@ -211,7 +210,7 @@ impl forge_provider_api::provider::Provider for AntigravityProvider {
         binding: &BindingId,
         request: SteeringRequest,
     ) -> Result<(), ProviderError> {
-        self.steer_turn(context, binding, request).await
+        steer::steer_turn(self, context, binding, request).await
     }
 
     async fn shutdown(&self, context: OperationContext) -> Result<(), ProviderError> {

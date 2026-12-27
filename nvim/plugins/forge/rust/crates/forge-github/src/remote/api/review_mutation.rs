@@ -175,376 +175,374 @@ impl RestReview {
     }
 }
 
-impl GithubClient {
-    pub(super) async fn plan_review_write_at(
-        &self,
-        request: ReviewMutationRequest,
-    ) -> Result<Vec<ReviewMutation>, RemoteError> {
-        if let ReviewMutation::HeaderEdit { edit } = &request.mutation {
-            return self.header_plan(&request, edit).await;
-        }
-        if let ReviewMutation::ReviewerChange { add, remove } = &request.mutation {
-            let mut plan = Vec::new();
-            if !remove.reviewer.is_empty() || !remove.team.is_empty() {
-                plan.push(ReviewMutation::ReviewerRemove {
-                    reviewer: remove.reviewer.clone(),
-                    team: remove.team.clone(),
-                });
-            }
-            if !add.reviewer.is_empty() || !add.team.is_empty() {
-                plan.push(ReviewMutation::ReviewerAdd {
-                    reviewer: add.reviewer.clone(),
-                    team: add.team.clone(),
-                });
-            }
-            return Ok(plan);
-        }
-        Ok(vec![request.mutation])
+pub(super) async fn plan_review_write_at(
+    client: &GithubClient,
+    request: ReviewMutationRequest,
+) -> Result<Vec<ReviewMutation>, RemoteError> {
+    if let ReviewMutation::HeaderEdit { edit } = &request.mutation {
+        return super::header::header_plan(client, &request, edit).await;
     }
+    if let ReviewMutation::ReviewerChange { add, remove } = &request.mutation {
+        let mut plan = Vec::new();
+        if !remove.reviewer.is_empty() || !remove.team.is_empty() {
+            plan.push(ReviewMutation::ReviewerRemove {
+                reviewer: remove.reviewer.clone(),
+                team: remove.team.clone(),
+            });
+        }
+        if !add.reviewer.is_empty() || !add.team.is_empty() {
+            plan.push(ReviewMutation::ReviewerAdd {
+                reviewer: add.reviewer.clone(),
+                team: add.team.clone(),
+            });
+        }
+        return Ok(plan);
+    }
+    Ok(vec![request.mutation])
+}
 
-    pub(super) async fn read_review_write_result_at(
-        &self,
-        request: ReviewMutationRequest,
-        remote_id: u64,
-    ) -> Result<ReviewReceipt, RemoteError> {
-        request
-            .validate()
-            .map_err(|error| invalid(error.to_string()).with_source(error))?;
-        if matches!(request.mutation, ReviewMutation::PullRequestCreate { .. }) {
-            let endpoint = format!(
-                "repos/{}/pulls/{remote_id}",
-                request.resource.repository.repository_name()
-            );
-            let value: ReviewReceipt =
-                remote_result(self.review_json_at(&request, endpoint, "GET", None).await)?;
-            if !matches!(&value, ReviewReceipt::Created(parent) if parent.number == remote_id) {
-                return Err(invalid("selected PR creation identity changed"));
-            }
-            validate_confirmation(&value, &request)?;
-            return Ok(value);
-        }
-        if let ReviewMutation::HeaderEdit { edit } = &request.mutation {
-            if remote_id != request.resource.number {
-                return Err(invalid("selected header recovery identity changed"));
-            }
-            return self.confirm_header(&request, edit).await;
-        }
-        let prefix = format!("repos/{}", request.resource.repository.repository_name());
-        let number = request.resource.number;
-        let (endpoint, conversation) = match request.mutation {
-            ReviewMutation::ConversationCreate { .. } | ReviewMutation::ConversationEdit { .. } => {
-                if request.resource.kind == RecoveryResourceKind::Issue {
-                    self.validate_review_write_at(request.clone()).await?;
-                }
-                (format!("{prefix}/issues/comments/{remote_id}"), true)
-            }
-            ReviewMutation::ReviewSubmit { .. } => (
-                format!("{prefix}/pulls/{number}/reviews/{remote_id}"),
-                false,
-            ),
-            _ => {
-                return Err(invalid(
-                    "this operation requires explicit unknown closure or operation-specific reconciliation",
-                ));
-            }
-        };
+pub(super) async fn read_review_write_result_at(
+    client: &GithubClient,
+    request: ReviewMutationRequest,
+    remote_id: u64,
+) -> Result<ReviewReceipt, RemoteError> {
+    request
+        .validate()
+        .map_err(|error| invalid(error.to_string()).with_source(error))?;
+    if matches!(request.mutation, ReviewMutation::PullRequestCreate { .. }) {
+        let endpoint = format!(
+            "repos/{}/pulls/{remote_id}",
+            request.resource.repository.repository_name()
+        );
         let value: ReviewReceipt =
-            remote_result(self.review_json_at(&request, endpoint, "GET", None).await)?;
-        let ReviewReceipt::Review(record) = &value else {
-            return Err(invalid(
-                "selected recovery result has a different identity, parent, or actor",
-            ));
-        };
-        if record.id != Some(remote_id)
-            || !record.belongs_to(&request, conversation)
-            || record.actor() != Some(request.actor_node_id.as_str())
-        {
-            return Err(invalid(
-                "selected recovery result has a different identity, parent, or actor",
-            ));
+            remote_result(review_json_at(client, &request, endpoint, "GET", None).await)?;
+        if !matches!(&value, ReviewReceipt::Created(parent) if parent.number == remote_id) {
+            return Err(invalid("selected PR creation identity changed"));
         }
         validate_confirmation(&value, &request)?;
-        Ok(value)
+        return Ok(value);
     }
-
-    async fn review_json_at<Response: DeserializeOwned>(
-        &self,
-        request: &ReviewMutationRequest,
-        endpoint: String,
-        method: &'static str,
-        body: Option<ReviewBody<'_>>,
-    ) -> Result<Result<Response, RemoteError>> {
-        let method =
-            reqwest::Method::from_bytes(method.as_bytes()).map_err(GithubError::HttpMethod)?;
-        let hostname = request.resource.repository.hostname();
-        let mut api_request = ApiRequest::get(hostname, endpoint).with_method(method);
-        if let Some(body) = &body {
-            api_request = api_request.with_json(body);
+    if let ReviewMutation::HeaderEdit { edit } = &request.mutation {
+        if remote_id != request.resource.number {
+            return Err(invalid("selected header recovery identity changed"));
         }
-        self.send(api_request, |response| {
-            if response.status.is_success() && response.body.is_empty() {
-                return Response::deserialize(serde::de::value::UnitDeserializer::<
-                    serde::de::value::Error,
-                >::new())
-                .map_err(|error| invalid(error.to_string()).with_source(error));
-            }
-            response.into_json()
-        })
-        .await
+        return super::header::confirm_header(client, &request, edit).await;
     }
-
-    pub(super) async fn validate_review_write_at(
-        &self,
-        request: ReviewMutationRequest,
-    ) -> Result<(), RemoteError> {
-        request
-            .validate()
-            .map_err(|error| invalid(error.to_string()).with_source(error))?;
-        if matches!(&request.mutation, ReviewMutation::HeaderEdit { .. }) {
-            // The planner needs the same complete metadata to validate and order lifecycle steps.
-            return Ok(());
-        }
-        let prefix = format!("repos/{}", request.resource.repository.repository_name());
-        let number = request.resource.number;
-        if let ReviewMutation::PullRequestCreate {
-            repository_node_id,
-            base,
-            head,
-            head_commit,
-            ..
-        } = &request.mutation
-        {
-            let repository: RepositoryNode = remote_result(
-                self.review_json_at(&request, prefix.clone(), "GET", None)
-                    .await,
-            )?;
-            if repository.node_id.as_ref() != Some(repository_node_id) {
-                return Err(invalid("creation repository identity changed"));
+    let prefix = format!("repos/{}", request.resource.repository.repository_name());
+    let number = request.resource.number;
+    let (endpoint, conversation) = match request.mutation {
+        ReviewMutation::ConversationCreate { .. } | ReviewMutation::ConversationEdit { .. } => {
+            if request.resource.kind == RecoveryResourceKind::Issue {
+                validate_review_write_at(client, request.clone()).await?;
             }
-            for (branch, expected) in [(base, None), (head, Some(head_commit))] {
-                let endpoint = format!("{prefix}/git/ref/heads/{}", encode_component(branch));
-                let reference: BranchRef =
-                    remote_result(self.review_json_at(&request, endpoint, "GET", None).await)?;
-                if reference.r#ref.as_deref() != Some(format!("refs/heads/{branch}").as_str())
-                    || reference
+            (format!("{prefix}/issues/comments/{remote_id}"), true)
+        }
+        ReviewMutation::ReviewSubmit { .. } => (
+            format!("{prefix}/pulls/{number}/reviews/{remote_id}"),
+            false,
+        ),
+        _ => {
+            return Err(invalid(
+                "this operation requires explicit unknown closure or operation-specific reconciliation",
+            ));
+        }
+    };
+    let value: ReviewReceipt =
+        remote_result(review_json_at(client, &request, endpoint, "GET", None).await)?;
+    let ReviewReceipt::Review(record) = &value else {
+        return Err(invalid(
+            "selected recovery result has a different identity, parent, or actor",
+        ));
+    };
+    if record.id != Some(remote_id)
+        || !record.belongs_to(&request, conversation)
+        || record.actor() != Some(request.actor_node_id.as_str())
+    {
+        return Err(invalid(
+            "selected recovery result has a different identity, parent, or actor",
+        ));
+    }
+    validate_confirmation(&value, &request)?;
+    Ok(value)
+}
+
+async fn review_json_at<Response: DeserializeOwned>(
+    client: &GithubClient,
+    request: &ReviewMutationRequest,
+    endpoint: String,
+    method: &'static str,
+    body: Option<ReviewBody<'_>>,
+) -> Result<Result<Response, RemoteError>> {
+    let method =
+        reqwest::Method::from_bytes(method.as_bytes()).map_err(GithubError::HttpMethod)?;
+    let hostname = request.resource.repository.hostname();
+    let mut api_request = ApiRequest::get(hostname, endpoint).with_method(method);
+    if let Some(body) = &body {
+        api_request = api_request.with_json(body);
+    }
+    client.send(api_request, |response| {
+        if response.status.is_success() && response.body.is_empty() {
+            return Response::deserialize(serde::de::value::UnitDeserializer::<
+                serde::de::value::Error,
+            >::new())
+            .map_err(|error| invalid(error.to_string()).with_source(error));
+        }
+        response.into_json()
+    })
+    .await
+}
+
+pub(super) async fn validate_review_write_at(
+    client: &GithubClient,
+    request: ReviewMutationRequest,
+) -> Result<(), RemoteError> {
+    request
+        .validate()
+        .map_err(|error| invalid(error.to_string()).with_source(error))?;
+    if matches!(&request.mutation, ReviewMutation::HeaderEdit { .. }) {
+        // The planner needs the same complete metadata to validate and order lifecycle steps.
+        return Ok(());
+    }
+    let prefix = format!("repos/{}", request.resource.repository.repository_name());
+    let number = request.resource.number;
+    if let ReviewMutation::PullRequestCreate {
+        repository_node_id,
+        base,
+        head,
+        head_commit,
+        ..
+    } = &request.mutation
+    {
+        let repository: RepositoryNode = remote_result(
+            review_json_at(client, &request, prefix.clone(), "GET", None)
+                .await,
+        )?;
+        if repository.node_id.as_ref() != Some(repository_node_id) {
+            return Err(invalid("creation repository identity changed"));
+        }
+        for (branch, expected) in [(base, None), (head, Some(head_commit))] {
+            let endpoint = format!("{prefix}/git/ref/heads/{}", encode_component(branch));
+            let reference: BranchRef =
+                remote_result(review_json_at(client, &request, endpoint, "GET", None).await)?;
+            if reference.r#ref.as_deref() != Some(format!("refs/heads/{branch}").as_str())
+                || reference
+                    .object
+                    .as_ref()
+                    .and_then(|object| object.r#type.as_deref())
+                    != Some("commit")
+                || expected.is_some_and(|expected| {
+                    reference
                         .object
                         .as_ref()
-                        .and_then(|object| object.r#type.as_deref())
-                        != Some("commit")
-                    || expected.is_some_and(|expected| {
-                        reference
-                            .object
-                            .as_ref()
-                            .and_then(|object| object.sha.as_ref())
-                            != Some(expected)
-                    })
-                {
-                    return Err(invalid(
-                        "creation branch or head commit changed after capture",
-                    ));
-                }
+                        .and_then(|object| object.sha.as_ref())
+                        != Some(expected)
+                })
+            {
+                return Err(invalid(
+                    "creation branch or head commit changed after capture",
+                ));
             }
-            return Ok(());
         }
-        let issue = request.resource.kind == RecoveryResourceKind::Issue;
-        let parent: ReviewParent = remote_result(
-            self.review_json_at(
+        return Ok(());
+    }
+    let issue = request.resource.kind == RecoveryResourceKind::Issue;
+    let parent: ReviewParent = remote_result(
+        review_json_at(client,
+            &request,
+            format!(
+                "{prefix}/{}/{number}",
+                if issue { "issues" } else { "pulls" }
+            ),
+            "GET",
+            None,
+        )
+        .await,
+    )?;
+    if parent.number != Some(number) || (issue && parent.pull_request.is_some()) {
+        return Err(invalid("remote parent identity changed"));
+    }
+    let expected_node = match &request.mutation {
+        ReviewMutation::PullRequestStep { node_id, .. } => Some(node_id),
+        _ => request.parent_node_id.as_ref(),
+    };
+    if expected_node.is_some_and(|node_id| parent.node_id.as_ref() != Some(node_id)) {
+        return Err(invalid("remote parent node identity changed"));
+    }
+    let commit = match &request.mutation {
+        ReviewMutation::ReviewSubmit {
+            commit_id: Some(commit_id),
+            ..
+        } => Some(commit_id),
+        _ => None,
+    };
+    if commit.is_some_and(|commit| {
+        parent.head.as_ref().and_then(|head| head.sha.as_deref()) != Some(commit.as_str())
+    }) {
+        return Err(invalid("pull request head changed after capture"));
+    }
+    let comment = match request.mutation {
+        ReviewMutation::ConversationEdit { comment_id, .. }
+        | ReviewMutation::ConversationDelete { comment_id } => Some(comment_id),
+        _ => None,
+    };
+    if let Some(id) = comment {
+        let review: RestReview = remote_result(
+            review_json_at(client,
                 &request,
-                format!(
-                    "{prefix}/{}/{number}",
-                    if issue { "issues" } else { "pulls" }
-                ),
+                format!("{prefix}/issues/comments/{id}"),
                 "GET",
                 None,
             )
             .await,
         )?;
-        if parent.number != Some(number) || (issue && parent.pull_request.is_some()) {
-            return Err(invalid("remote parent identity changed"));
+        if review.id != Some(id) || !review.belongs_to(&request, true) {
+            return Err(invalid("comment identity or parent changed"));
         }
-        let expected_node = match &request.mutation {
-            ReviewMutation::PullRequestStep { node_id, .. } => Some(node_id),
-            _ => request.parent_node_id.as_ref(),
-        };
-        if expected_node.is_some_and(|node_id| parent.node_id.as_ref() != Some(node_id)) {
-            return Err(invalid("remote parent node identity changed"));
+        if review.actor() != Some(request.actor_node_id.as_str()) {
+            return Err(invalid("comment is not authored by the captured actor"));
         }
-        let commit = match &request.mutation {
-            ReviewMutation::ReviewSubmit {
-                commit_id: Some(commit_id),
-                ..
-            } => Some(commit_id),
-            _ => None,
-        };
-        if commit.is_some_and(|commit| {
-            parent.head.as_ref().and_then(|head| head.sha.as_deref()) != Some(commit.as_str())
-        }) {
-            return Err(invalid("pull request head changed after capture"));
-        }
-        let comment = match request.mutation {
-            ReviewMutation::ConversationEdit { comment_id, .. }
-            | ReviewMutation::ConversationDelete { comment_id } => Some(comment_id),
-            _ => None,
-        };
-        if let Some(id) = comment {
-            let review: RestReview = remote_result(
-                self.review_json_at(
-                    &request,
-                    format!("{prefix}/issues/comments/{id}"),
-                    "GET",
-                    None,
-                )
-                .await,
-            )?;
-            if review.id != Some(id) || !review.belongs_to(&request, true) {
-                return Err(invalid("comment identity or parent changed"));
-            }
-            if review.actor() != Some(request.actor_node_id.as_str()) {
-                return Err(invalid("comment is not authored by the captured actor"));
-            }
-        }
-        Ok(())
     }
+    Ok(())
+}
 
-    pub(super) async fn mutate_review_at(
-        &self,
-        request: ReviewMutationRequest,
-    ) -> ReviewMutationOutcome {
-        use crate::pull_request::{PullRequestMutationOutcome, PullRequestTarget};
-        if let ReviewMutation::HeaderEdit { edit } = &request.mutation {
-            return self.mutate_header(&request, edit).await;
-        }
-        if let ReviewMutation::PullRequestStep { node_id, action } = &request.mutation {
-            let target = PullRequestTarget {
-                repository: request.resource.repository.clone(),
-                number: request.resource.number,
-                node_id: node_id.clone(),
-            };
-            return match self.mutate_pr(target, *action).await {
-                PullRequestMutationOutcome::Confirmed(state) => {
-                    match validate_pull_request(&state, *action) {
-                        Ok(()) => {
-                            ReviewMutationOutcome::Confirmed(ReviewReceipt::PullRequest(state))
-                        }
-                        Err(failure) => ReviewMutationOutcome::OutcomeUnknown(failure),
+pub(super) async fn mutate_review_at(
+    client: &GithubClient,
+    request: ReviewMutationRequest,
+) -> ReviewMutationOutcome {
+    use crate::pull_request::{PullRequestMutationOutcome, PullRequestTarget};
+    if let ReviewMutation::HeaderEdit { edit } = &request.mutation {
+        return super::header::mutate_header(client, &request, edit).await;
+    }
+    if let ReviewMutation::PullRequestStep { node_id, action } = &request.mutation {
+        let target = PullRequestTarget {
+            repository: request.resource.repository.clone(),
+            number: request.resource.number,
+            node_id: node_id.clone(),
+        };
+        return match super::pull_request::mutate_pr(client, target, *action).await {
+            PullRequestMutationOutcome::Confirmed(state) => {
+                match validate_pull_request(&state, *action) {
+                    Ok(()) => {
+                        ReviewMutationOutcome::Confirmed(ReviewReceipt::PullRequest(state))
                     }
+                    Err(failure) => ReviewMutationOutcome::OutcomeUnknown(failure),
                 }
-                PullRequestMutationOutcome::Rejected(failure) => {
-                    ReviewMutationOutcome::Rejected(failure)
-                }
-                PullRequestMutationOutcome::Uncertain(failure) => {
-                    ReviewMutationOutcome::OutcomeUnknown(failure)
-                }
-            };
-        }
-        let prefix = format!("repos/{}", request.resource.repository.repository_name());
-        let number = request.resource.number;
-        let pull = format!("{prefix}/pulls/{number}");
-        let (endpoint, method, body) = match &request.mutation {
-            ReviewMutation::PullRequestCreate {
+            }
+            PullRequestMutationOutcome::Rejected(failure) => {
+                ReviewMutationOutcome::Rejected(failure)
+            }
+            PullRequestMutationOutcome::Uncertain(failure) => {
+                ReviewMutationOutcome::OutcomeUnknown(failure)
+            }
+        };
+    }
+    let prefix = format!("repos/{}", request.resource.repository.repository_name());
+    let number = request.resource.number;
+    let pull = format!("{prefix}/pulls/{number}");
+    let (endpoint, method, body) = match &request.mutation {
+        ReviewMutation::PullRequestCreate {
+            title,
+            body,
+            base,
+            head,
+            draft,
+            ..
+        } => (
+            format!("{prefix}/pulls"),
+            "POST",
+            Some(ReviewBody::Create {
                 title,
                 body,
                 base,
                 head,
-                draft,
-                ..
-            } => (
-                format!("{prefix}/pulls"),
-                "POST",
-                Some(ReviewBody::Create {
-                    title,
-                    body,
-                    base,
-                    head,
-                    draft: *draft,
-                }),
-            ),
-            ReviewMutation::HeaderEdit { .. }
-            | ReviewMutation::ReviewerChange { .. }
-            | ReviewMutation::PullRequestStep { .. } => {
-                return ReviewMutationOutcome::Rejected(invalid(
-                    "PR mutation requires its validated native plan",
-                ));
-            }
-            ReviewMutation::ConversationCreate { body } => (
-                format!("{prefix}/issues/{number}/comments"),
-                "POST",
-                Some(ReviewBody::Comment { body }),
-            ),
-            ReviewMutation::ReviewSubmit {
-                body,
-                event,
-                commit_id,
-                comment,
-            } => (
-                format!("{pull}/reviews"),
-                "POST",
-                Some(ReviewBody::Submit {
-                    body,
-                    event: *event,
-                    comments: (!comment.is_empty()).then_some(comment),
-                    commit_id: commit_id.as_deref(),
-                }),
-            ),
-            ReviewMutation::ConversationEdit { comment_id, body } => (
-                format!("{prefix}/issues/comments/{comment_id}"),
-                "PATCH",
-                Some(ReviewBody::Comment { body }),
-            ),
-            ReviewMutation::ConversationDelete { comment_id } => (
-                format!("{prefix}/issues/comments/{comment_id}"),
-                "DELETE",
-                None,
-            ),
-            ReviewMutation::ReviewerAdd { reviewer, team } => (
-                format!("{pull}/requested_reviewers"),
-                "POST",
-                Some(ReviewBody::Reviewers {
-                    reviewers: reviewer,
-                    team_reviewers: team,
-                }),
-            ),
-            ReviewMutation::ReviewerRemove { reviewer, team } => (
-                format!("{pull}/requested_reviewers"),
-                "DELETE",
-                Some(ReviewBody::Reviewers {
-                    reviewers: reviewer,
-                    team_reviewers: team,
-                }),
-            ),
-        };
-        let response = self.review_json_at(&request, endpoint, method, body).await;
-        let not_sent = response.as_ref().err().is_some_and(request_not_sent);
-        let response = remote_result(response);
-        // Judge only the write. A refused reviewer read below follows a write GitHub accepted.
-        let rejected = not_sent || response.as_ref().err().is_some_and(request_refused);
-        let response = match response {
-            Ok(_)
-                if matches!(
-                    request.mutation,
-                    ReviewMutation::ReviewerAdd { .. } | ReviewMutation::ReviewerRemove { .. }
-                ) =>
-            {
-                remote_result(
-                    self.review_json_at(
-                        &request,
-                        format!("{pull}/requested_reviewers"),
-                        "GET",
-                        None,
-                    )
-                    .await,
-                )
-            }
-            result => result,
-        };
-        match response {
-            Ok(value) => match validate_confirmation(&value, &request) {
-                Ok(()) => ReviewMutationOutcome::Confirmed(value),
-                Err(failure) => ReviewMutationOutcome::OutcomeUnknown(failure),
-            },
-            Err(failure) if rejected => ReviewMutationOutcome::Rejected(failure),
-            Err(failure) => ReviewMutationOutcome::OutcomeUnknown(failure),
+                draft: *draft,
+            }),
+        ),
+        ReviewMutation::HeaderEdit { .. }
+        | ReviewMutation::ReviewerChange { .. }
+        | ReviewMutation::PullRequestStep { .. } => {
+            return ReviewMutationOutcome::Rejected(invalid(
+                "PR mutation requires its validated native plan",
+            ));
         }
+        ReviewMutation::ConversationCreate { body } => (
+            format!("{prefix}/issues/{number}/comments"),
+            "POST",
+            Some(ReviewBody::Comment { body }),
+        ),
+        ReviewMutation::ReviewSubmit {
+            body,
+            event,
+            commit_id,
+            comment,
+        } => (
+            format!("{pull}/reviews"),
+            "POST",
+            Some(ReviewBody::Submit {
+                body,
+                event: *event,
+                comments: (!comment.is_empty()).then_some(comment),
+                commit_id: commit_id.as_deref(),
+            }),
+        ),
+        ReviewMutation::ConversationEdit { comment_id, body } => (
+            format!("{prefix}/issues/comments/{comment_id}"),
+            "PATCH",
+            Some(ReviewBody::Comment { body }),
+        ),
+        ReviewMutation::ConversationDelete { comment_id } => (
+            format!("{prefix}/issues/comments/{comment_id}"),
+            "DELETE",
+            None,
+        ),
+        ReviewMutation::ReviewerAdd { reviewer, team } => (
+            format!("{pull}/requested_reviewers"),
+            "POST",
+            Some(ReviewBody::Reviewers {
+                reviewers: reviewer,
+                team_reviewers: team,
+            }),
+        ),
+        ReviewMutation::ReviewerRemove { reviewer, team } => (
+            format!("{pull}/requested_reviewers"),
+            "DELETE",
+            Some(ReviewBody::Reviewers {
+                reviewers: reviewer,
+                team_reviewers: team,
+            }),
+        ),
+    };
+    let response = review_json_at(client, &request, endpoint, method, body).await;
+    let not_sent = response.as_ref().err().is_some_and(request_not_sent);
+    let response = remote_result(response);
+    // Judge only the write. A refused reviewer read below follows a write GitHub accepted.
+    let rejected = not_sent || response.as_ref().err().is_some_and(request_refused);
+    let response = match response {
+        Ok(_)
+            if matches!(
+                request.mutation,
+                ReviewMutation::ReviewerAdd { .. } | ReviewMutation::ReviewerRemove { .. }
+            ) =>
+        {
+            remote_result(
+                review_json_at(client,
+                    &request,
+                    format!("{pull}/requested_reviewers"),
+                    "GET",
+                    None,
+                )
+                .await,
+            )
+        }
+        result => result,
+    };
+    match response {
+        Ok(value) => match validate_confirmation(&value, &request) {
+            Ok(()) => ReviewMutationOutcome::Confirmed(value),
+            Err(failure) => ReviewMutationOutcome::OutcomeUnknown(failure),
+        },
+        Err(failure) if rejected => ReviewMutationOutcome::Rejected(failure),
+        Err(failure) => ReviewMutationOutcome::OutcomeUnknown(failure),
     }
 }
 

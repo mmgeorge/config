@@ -195,7 +195,7 @@ fn render_rows(renderer: &mut EntryRenderer<'_>, entry: EntrySource<'_>) -> Resu
             ..
         } => render_exchange(renderer, exchange, summaries, 0),
         EntrySource::Notice { event, .. } => renderer.session_event(event),
-        EntrySource::Checks { run, .. } => renderer.checks(run, true, None),
+        EntrySource::Checks { run, .. } => super::checks::render_run(renderer, run, true, None),
         EntrySource::Child(agent) => render_child(renderer, agent),
         EntrySource::SavedReview {
             identity,
@@ -212,7 +212,7 @@ fn render_rows(renderer: &mut EntryRenderer<'_>, entry: EntrySource<'_>) -> Resu
                     MarkdownRole::Detail,
                 )?;
             }
-            renderer.review_comments(identity, plan_id, revision, &detail.annotation)?;
+            super::review::review_comments(renderer, identity, plan_id, revision, &detail.annotation)?;
             renderer.blocks.offset_layout(0, 2);
             renderer.blocks.leave_indent(2);
             Ok(())

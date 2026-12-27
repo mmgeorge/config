@@ -2,6 +2,7 @@ mod error;
 mod executor;
 mod failure;
 mod invocation;
+pub(crate) use invocation::TaskReplacedError;
 pub(crate) mod mcp;
 pub(crate) mod mcp_endpoint;
 pub(crate) mod mcp_server;

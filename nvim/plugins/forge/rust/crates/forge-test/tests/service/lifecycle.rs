@@ -13,7 +13,7 @@ use std::time::Duration;
 async fn initialization_reports_incomplete_current_schema() -> Result<()> {
     let root = tempfile::tempdir()?;
     let settings = initialize(&root)?;
-    forge_test::storage::seed::incomplete_history(&root)?;
+    forge_test::storage::incomplete_history(&root)?;
 
     let service = service();
     let response = forge_test::open_session(&service, settings).await?;

@@ -1,3 +1,4 @@
+use crate::history::session::repository as session_history;
 use crate::clock::{Clock, SystemClock};
 use crate::error::{Context, Result};
 use crate::plan::{PlanFileStore, PlanRecord, PlanState};
@@ -167,7 +168,7 @@ pub(crate) fn read(
                 SavedReply::Answer(reads.exchange_answer(&input_id)?.map(Box::new))
             }
             SessionRead::ThreadExchanges(request) => SavedReply::ThreadExchanges(
-                store.thread_exchange_list(id, live_thread_exchange, request)?,
+                crate::history::thread::exchange_list(&store, id, live_thread_exchange, request)?,
             ),
             SessionRead::ExecutionReport { plan_id } => {
                 SavedReply::Plan(reads.execution_report(plan_id)?)
@@ -176,7 +177,7 @@ pub(crate) fn read(
                 SavedReply::Plan(reads.plan(plan_id, revision)?)
             }
             SessionRead::Plans => SavedReply::Plans(reads.plan_list()?),
-            SessionRead::Tokens => SavedReply::Tokens(store.session_token_spend(id)?.report()),
+            SessionRead::Tokens => SavedReply::Tokens(crate::history::usage::session_spend(&store, id)?.report()),
         })
     })
 }
@@ -238,13 +239,14 @@ impl SavedReads<'_> {
 
     /// Evaluate each segment against the provider thread that recorded its checkpoints.
     fn fork_turn_list(&self) -> Result<Vec<ForkTurnReview>> {
-        let exchanges = self.store.fork_exchanges(&self.info.id)?;
+        let exchanges = session_history::fork_exchanges(&self.store, &self.info.id)?;
         let capability = self.provider_capability()?;
         let mut choices = Vec::new();
         for segment in exchanges.chunk_by(|left, right| {
             left.session_id == right.session_id && left.disposition() == right.disposition()
         }) {
-            let checkpoints = self.store.fork_checkpoints(
+            let checkpoints = session_history::fork_checkpoints(
+                &self.store,
                 &self.info.id,
                 &segment[0],
                 &self.info.provider,
@@ -299,7 +301,7 @@ impl SavedReads<'_> {
             label: &self.info.provider_label,
             capability,
             native_history: self.info.provider_session_id.is_some(),
-            newest_session_compaction_ms: self.store.newest_session_compaction(&self.info.id)?,
+            newest_session_compaction_ms: crate::history::compaction::newest_session(&self.store, &self.info.id)?,
         })
     }
 

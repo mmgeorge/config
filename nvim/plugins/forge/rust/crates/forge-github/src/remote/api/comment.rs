@@ -13,38 +13,36 @@ struct CommentRead {
     node: Option<CommentState>,
 }
 
-impl GithubClient {
-    pub(super) async fn read_comment_at(
-        &self,
-        target: CommentTarget,
-    ) -> Result<Option<CommentState>, RemoteError> {
-        target
-            .validate()
-            .map_err(|error| invalid(&error).with_source(error))?;
-        let query =
-            format!("query($id:ID!) {{ node(id:$id) {{ ... on IssueComment {{ {FIELDS} }} }} }}");
-        let payload = super::GraphQuery {
-            query: &query,
-            variables: super::NodeVariables {
-                id: &target.node_id,
+pub(super) async fn read_comment_at(
+    client: &GithubClient,
+    target: CommentTarget,
+) -> Result<Option<CommentState>, RemoteError> {
+    target
+        .validate()
+        .map_err(|error| invalid(&error).with_source(error))?;
+    let query =
+        format!("query($id:ID!) {{ node(id:$id) {{ ... on IssueComment {{ {FIELDS} }} }} }}");
+    let payload = super::GraphQuery {
+        query: &query,
+        variables: super::NodeVariables {
+            id: &target.node_id,
+        },
+    };
+    remote_result(
+        client.send(
+            ApiRequest::graphql(target.pull_request.repository.hostname(), &payload),
+            move |response| {
+                let Some(state) = decode_data::<CommentRead>(response)?.node else {
+                    return Ok(None);
+                };
+                state
+                    .validate(&target)
+                    .map_err(|error| invalid(&error).with_source(error))?;
+                Ok(Some(state))
             },
-        };
-        remote_result(
-            self.send(
-                ApiRequest::graphql(target.pull_request.repository.hostname(), &payload),
-                move |response| {
-                    let Some(state) = decode_data::<CommentRead>(response)?.node else {
-                        return Ok(None);
-                    };
-                    state
-                        .validate(&target)
-                        .map_err(|error| invalid(&error).with_source(error))?;
-                    Ok(Some(state))
-                },
-            )
-            .await,
         )
-    }
+        .await,
+    )
 }
 
 fn decode_data<Data: serde::de::DeserializeOwned>(

@@ -630,7 +630,7 @@ impl SessionCacheRegistry {
         Ok(())
     }
 
-    fn bind(&self, store: Option<&HistoryStore>, session_id: &str) -> Result<Arc<SessionCache>> {
+    pub(super) fn bind(&self, store: Option<&HistoryStore>, session_id: &str) -> Result<Arc<SessionCache>> {
         let mut sessions = self.lock()?;
         Self::remove_closed_sessions(&mut sessions);
         if let Some(existing) = sessions
@@ -641,7 +641,7 @@ impl SessionCacheRegistry {
         }
         let (runtime, completed_task_source) = if let Some(store) = store {
             store.read_snapshot(|| {
-                let mut runtime = store.read_runtime(session_id)?;
+                let mut runtime = read_runtime(store, session_id)?;
                 if let Some(task) = &mut runtime.active_task {
                     task.pause_detached()?;
                 }
@@ -687,7 +687,7 @@ impl SessionCacheRegistry {
         Ok(created)
     }
 
-    fn refresh(
+    pub(super) fn refresh(
         &self,
         store: &HistoryStore,
         session_id: &str,
@@ -698,9 +698,9 @@ impl SessionCacheRegistry {
         };
         let mut current = session.lock()?;
         let snapshot = store.read_snapshot(|| {
-            let runtime = store.read_runtime(session_id)?;
+            let runtime = read_runtime(store, session_id)?;
             let retired = if refresh_membership {
-                store.removed_exchanges(session_id, &current.exchange)?
+                removed_exchanges(store, session_id, &current.exchange)?
             } else {
                 Vec::new()
             };
@@ -727,7 +727,7 @@ impl SessionCacheRegistry {
         }
     }
 
-    fn find_session_cache(&self, session_id: &str) -> Result<Option<Arc<SessionCache>>> {
+    pub(super) fn find_session_cache(&self, session_id: &str) -> Result<Option<Arc<SessionCache>>> {
         Ok(self
             .lock()?
             .get(session_id)
@@ -747,132 +747,106 @@ impl SessionCacheRegistry {
     }
 }
 
-impl HistoryStore {
-    /// Cache the notice after its workflow or terminal request commits.
-    pub(super) fn cache_task_notice(
-        &self,
-        event: forge_exchange::timeline::SessionEventRecord,
-    ) -> Result<()> {
-        let cache = self.session_cache(&event.session_id)?;
-        cache.lock()?.insert_task_notice(event);
-        Ok(())
-    }
+/// Cache the notice after its workflow or terminal request commits.
+pub(super) fn cache_task_notice(
+    store: &HistoryStore,
+    event: forge_exchange::timeline::SessionEventRecord,
+) -> Result<()> {
+    let cache = store.session_cache(&event.session_id)?;
+    cache.lock()?.insert_task_notice(event);
+    Ok(())
+}
 
-    /// Update the cached terminal request after its state commits.
-    pub(super) fn update_cached_terminal(
-        &self,
-        session_id: &str,
-        id: &str,
-        detail: Option<forge_exchange::timeline::SessionEventKind>,
-    ) -> Result<()> {
-        let cache = self.session_cache(session_id)?;
-        cache
-            .lock()?
-            .apply_terminal_disposition(session_id, id, detail);
-        Ok(())
-    }
+/// Update the cached terminal request after its state commits.
+pub(super) fn update_cached_terminal(
+    store: &HistoryStore,
+    session_id: &str,
+    id: &str,
+    detail: Option<forge_exchange::timeline::SessionEventKind>,
+) -> Result<()> {
+    let cache = store.session_cache(session_id)?;
+    cache
+        .lock()?
+        .apply_terminal_disposition(session_id, id, detail);
+    Ok(())
+}
 
-    /// Cache the open exchanges and the last completed task turn.
-    pub(crate) fn update_exchange_cache(&self, exchange: &forge_exchange::Exchange) -> Result<()> {
-        let Some(cache) = self.existing_session_cache(&exchange.session_id)? else {
-            return Ok(());
-        };
-        let mut state = cache.lock()?;
-        if exchange.is_finished()
-            && let Some(turn) = state
-                .runtime
-                .active_task
-                .as_ref()
-                .and_then(|task| task.turn.as_ref())
-            && turn.id.exchange_ordinal == exchange.ordinal
-        {
-            state.completed_task_source = (exchange.state() == ExchangeState::Complete
-                && turn.id.turn_ordinal == exchange.turn.len())
-            .then(|| turn.id.clone());
+/// Cache the open exchanges and the last completed task turn.
+pub(crate) fn update_exchange_cache(store: &HistoryStore, exchange: &forge_exchange::Exchange) -> Result<()> {
+    let Some(cache) = store.existing_session_cache(&exchange.session_id)? else {
+        return Ok(());
+    };
+    let mut state = cache.lock()?;
+    if exchange.is_finished()
+        && let Some(turn) = state
+            .runtime
+            .active_task
+            .as_ref()
+            .and_then(|task| task.turn.as_ref())
+        && turn.id.exchange_ordinal == exchange.ordinal
+    {
+        state.completed_task_source = (exchange.state() == ExchangeState::Complete
+            && turn.id.turn_ordinal == exchange.turn.len())
+        .then(|| turn.id.clone());
+    }
+    let waiting = (!exchange.is_finished()).then(|| exchange.awaiting_input());
+    let previous = match waiting {
+        Some(waiting) => state.exchange.insert(exchange.id.clone(), waiting),
+        None => state.exchange.remove(&exchange.id),
+    };
+    if previous != waiting {
+        if state.refresh_error.is_none() {
+            state.refresh_awaiting_answer();
         }
-        let waiting = (!exchange.is_finished()).then(|| exchange.awaiting_input());
-        let previous = match waiting {
-            Some(waiting) => state.exchange.insert(exchange.id.clone(), waiting),
-            None => state.exchange.remove(&exchange.id),
-        };
-        if previous != waiting {
-            if state.refresh_error.is_none() {
-                state.refresh_awaiting_answer();
-            }
-            cache.changed.notify_one();
+        cache.changed.notify_one();
+    }
+    Ok(())
+}
+
+fn read_runtime(store: &HistoryStore, session_id: &str) -> Result<RuntimeSnapshot> {
+    let task_payload = super::plan::read_task_payload(&store.connection, session_id)?;
+    let active_task: Option<crate::task::Task> = task_payload
+        .as_deref()
+        .map(crate::codec::from_str)
+        .transpose()?;
+    let execution_plan = match active_task.as_ref().map(|task| &task.workflow) {
+        Some(WorkflowSnapshot::Implement { execution }) => {
+            store.load_plan(&execution.record.plan_id)?.map(Arc::new)
         }
-        Ok(())
-    }
+        Some(WorkflowSnapshot::Plan { .. } | WorkflowSnapshot::Goal { .. }) | None => None,
+    };
+    let revision_request = match plan_for_task(active_task.as_ref(), execution_plan.as_deref())
+    {
+        Some(plan) => forge_history::plan::runtime::latest_revision_request(
+            &store.connection,
+            &plan.session_id,
+            &plan.id,
+            plan.model_revision,
+            plan.user_revision,
+        )?
+        .map(Arc::new),
+        None => None,
+    };
+    Ok(RuntimeSnapshot {
+        active_task,
+        execution_plan,
+        revision_request,
+        task_payload: task_payload.map(Arc::from),
+    })
+}
 
-    fn read_runtime(&self, session_id: &str) -> Result<RuntimeSnapshot> {
-        let task_payload = Self::read_task_payload(&self.connection, session_id)?;
-        let active_task: Option<crate::task::Task> = task_payload
-            .as_deref()
-            .map(crate::codec::from_str)
-            .transpose()?;
-        let execution_plan = match active_task.as_ref().map(|task| &task.workflow) {
-            Some(WorkflowSnapshot::Implement { execution }) => {
-                self.load_plan(&execution.record.plan_id)?.map(Arc::new)
-            }
-            Some(WorkflowSnapshot::Plan { .. } | WorkflowSnapshot::Goal { .. }) | None => None,
-        };
-        let revision_request = match plan_for_task(active_task.as_ref(), execution_plan.as_deref())
-        {
-            Some(plan) => forge_history::plan::runtime::latest_revision_request(
-                &self.connection,
-                &plan.session_id,
-                &plan.id,
-                plan.model_revision,
-                plan.user_revision,
-            )?
-            .map(Arc::new),
-            None => None,
-        };
-        Ok(RuntimeSnapshot {
-            active_task,
-            execution_plan,
-            revision_request,
-            task_payload: task_payload.map(Arc::from),
-        })
-    }
-    pub(crate) fn session_cache(&self, session_id: &str) -> Result<Arc<SessionCache>> {
-        self.session_caches.bind(Some(self), session_id)
-    }
-
-    pub(crate) fn new_session_cache(&self, session_id: &str) -> Result<Arc<SessionCache>> {
-        self.session_caches.bind(None, session_id)
-    }
-
-    pub(in crate::history) fn existing_session_cache(
-        &self,
-        session_id: &str,
-    ) -> Result<Option<Arc<SessionCache>>> {
-        self.session_caches.find_session_cache(session_id)
-    }
-
-    /// Refresh the session cache from committed history.
-    /// Call after the transaction commits. An error blocks reads until the next successful refresh.
-    pub(super) fn refresh_session_cache(&self, session_id: &str) -> Result<()> {
-        self.session_caches.refresh(self, session_id, false)
-    }
-
-    pub(super) fn refresh_cached_exchanges(&self, session_id: &str) -> Result<()> {
-        self.session_caches.refresh(self, session_id, true)
-    }
-
-    fn removed_exchanges(
-        &self,
-        session_id: &str,
-        exchange: &HashMap<String, bool>,
-    ) -> Result<Vec<String>> {
-        let mut retired = Vec::new();
-        for id in exchange.keys() {
-            if !forge_history::exchange::active(&self.connection, session_id, id)? {
-                retired.push(id.clone());
-            }
+fn removed_exchanges(
+    store: &HistoryStore,
+    session_id: &str,
+    exchange: &HashMap<String, bool>,
+) -> Result<Vec<String>> {
+    let mut retired = Vec::new();
+    for id in exchange.keys() {
+        if !forge_history::exchange::active(&store.connection, session_id, id)? {
+            retired.push(id.clone());
         }
-        Ok(retired)
     }
+    Ok(retired)
 }
 
 #[cfg(test)]

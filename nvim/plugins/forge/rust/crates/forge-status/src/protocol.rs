@@ -2,7 +2,7 @@ use forge_buffer::{
     block::TextPosition,
     identity::{BlockId, DocumentId, DocumentRevision, InputSequence, TargetId, ViewId},
 };
-use forge_git::snapshot::LineStats;
+use forge_git::snapshot::{ChangeKind, LineStats, PathRecord, PathState};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -86,6 +86,65 @@ pub struct StatusFile {
     pub(crate) untracked: bool,
     pub stats: LineStats,
     pub generation: u64,
+}
+
+impl StatusFile {
+    /// Build a wire heading from the current file or a captured before-image.
+    pub(crate) fn from_record(
+        id: u64,
+        generation: u64,
+        section: StatusSection,
+        record: &PathRecord,
+    ) -> Self {
+        let untracked = matches!(record.state, PathState::Untracked);
+        let kind = if untracked {
+            ChangeKind::Added
+        } else if section == StatusSection::Staged {
+            record.staged
+        } else {
+            record.unstaged
+        };
+        use forge_diff_view::file_header::FileChange;
+        let change = match kind {
+            ChangeKind::Added => FileChange::Added,
+            ChangeKind::Deleted => FileChange::Deleted,
+            ChangeKind::Renamed => FileChange::Renamed,
+            ChangeKind::Copied => FileChange::Copied,
+            ChangeKind::Unmerged => FileChange::Conflicted,
+            _ => FileChange::Modified,
+        };
+        let stats = if section == StatusSection::Staged {
+            record.staged_stats
+        } else {
+            record.unstaged_stats
+        };
+        let origin = match &record.state {
+            PathState::Tracked {
+                relocation: Some(relocation),
+                ..
+            } => Some(relocation.origin.display_label().replace(['\n', '\r'], " ")),
+            _ => None,
+        };
+        let path = record.path.display_label().replace(['\n', '\r'], " ");
+        use forge_diff_view::file_header::FileSummary;
+        let summary = match stats {
+            LineStats::Exact { added, deleted } => FileSummary::Lines { added, deleted },
+            LineStats::Lfs => FileSummary::Lfs,
+            _ if untracked => FileSummary::New,
+            _ => FileSummary::None,
+        };
+        StatusFile {
+            header: change.header(&path, summary),
+            id,
+            section,
+            change: change.name(),
+            path,
+            origin,
+            untracked,
+            stats,
+            generation,
+        }
+    }
 }
 
 /// Identify one displayed comparison, independently of unrelated inventory changes.

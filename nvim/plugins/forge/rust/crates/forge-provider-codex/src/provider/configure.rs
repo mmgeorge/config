@@ -27,243 +27,240 @@ use forge_provider_runtime::running_operation;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-impl CodexProvider {
-    pub(super) async fn configure_binding(
-        &self,
-        binding: &BindingId,
-        configuration: forge_provider_api::SessionConfiguration,
-    ) -> Result<forge_provider_api::ConfiguredSession, ProviderError> {
-        let session = self.binding(binding).await?;
-        validate_model_selection(&configuration.model)?;
-        let security = CodexSecurity::new(&configuration.access)?;
-        if session.isolated {
-            return Err(failure(
-                ProviderOperation::ThreadConfigure,
-                ProviderErrorKind::Policy,
-            ));
-        }
-        let _admission = session.admission.lock().await;
-        running_operation::check()?;
-        session.check_input_admission(ProviderOperation::ThreadConfigure)?;
-        if session.active.lock().await.is_some() {
-            return Err(failure(
-                ProviderOperation::ThreadConfigure,
-                ProviderErrorKind::ExecutionActive,
-            ));
-        }
-        let current = session.configuration.lock().await.clone();
-        let mut previous_resources = current.resources.clone();
-        let mut resources = configuration.resources.clone();
-        previous_resources.native_agents &= session.interactive;
-        resources.native_agents &= session.interactive;
-        let needs_thread_settings = previous_resources != resources
-            || current.access.isolation_mode != configuration.access.isolation_mode;
-        let model_changed = current.model != configuration.model;
-        let rpc = session.rpc.lock().await;
-        let model = if model_changed || needs_thread_settings {
-            Some(configuration_model(&rpc, &configuration.model).await?)
-        } else {
-            None
-        };
-        if needs_thread_settings
-            || needs_model_reopen(&rpc, &current, resources.native_agents, model.as_ref()).await?
-        {
-            return self
-                .reopen_configured_thread(
-                    &session,
-                    &configuration,
-                    &security,
-                    CodexResources::new(resources),
-                    model.expect("thread replacement resolves its model"),
-                )
-                .await;
-        }
-        update_thread_settings(&session, &rpc, &configuration, &current, model.as_ref()).await
+pub(super) async fn configure_binding(
+    adapter: &CodexProvider,
+    binding: &BindingId,
+    configuration: forge_provider_api::SessionConfiguration,
+) -> Result<forge_provider_api::ConfiguredSession, ProviderError> {
+    let session = super::session::binding(adapter, binding).await?;
+    validate_model_selection(&configuration.model)?;
+    let security = CodexSecurity::new(&configuration.access)?;
+    if session.isolated {
+        return Err(failure(
+            ProviderOperation::ThreadConfigure,
+            ProviderErrorKind::Policy,
+        ));
     }
-
-    async fn reopen_configured_thread(
-        &self,
-        session: &Arc<CodexBinding>,
-        configuration: &SessionConfiguration,
-        security: &CodexSecurity<'_>,
-        mut next_resources: CodexResources,
-        model_parameters: Model,
-    ) -> Result<forge_provider_api::ConfiguredSession, ProviderError> {
-        let current_rpc = session.rpc.lock().await;
-        require_collected_background(session).await?;
-        let history = session.history.lock_unpoisoned().clone();
-        running_operation::mark_changed();
-        running_operation::check()?;
-        if let Err(error) = stop_background_reader(session).await {
-            return Err(invalidate_configuration(
-                session,
-                error,
-                forge_provider_api::ProviderPhase::Collection,
-            ));
-        }
-        let runtime = session.runtime.clone();
-        let connection = match runtime.connect().await {
-            Ok(connection) => connection,
-            Err(error) => {
-                return Err(invalidate_configuration(
-                    session,
-                    connection_failure(ProviderOperation::ThreadConfigure, error),
-                    forge_provider_api::ProviderPhase::TransportSetup,
-                ));
-            }
-        };
-        let next_rpc = Arc::new(NativeRpc::new(connection, runtime.clone()));
-        session.retired_rpcs.lock().await.push(next_rpc.clone());
-        let resumed = async {
-            let validated =
-                initialize_connection(&next_rpc, &self.command, ProviderOperation::ThreadConfigure)
-                    .await?;
-            let mut config = next_resources
-                .configure(&next_rpc, &session.workspace, false)
-                .await?;
-            config.native_agents &= validated.version() >= &semver::Version::new(0, 177, 3);
-            let thread_id = session.history_id();
-            let resume =
-                matches!(&history, NativeHistory::Established(_)).then_some(thread_id.as_str());
-            let parameters = OpenThread::new(
-                &session.workspace,
-                History::open(resume, &session.native_tools, false),
-                &session.system_instructions,
-                &model_parameters,
-                security,
-                &config,
-                false,
-            );
-            // Loaded native threads ignore resume overrides; virgin threads have no
-            // rollout at all. Collect the old writer before applying complete settings.
-            release_native_thread_writer(
-                &current_rpc,
-                &thread_id,
-                ProviderOperation::ThreadConfigure,
+    let _admission = session.admission.lock().await;
+    running_operation::check()?;
+    session.check_input_admission(ProviderOperation::ThreadConfigure)?;
+    if session.active.lock().await.is_some() {
+        return Err(failure(
+            ProviderOperation::ThreadConfigure,
+            ProviderErrorKind::ExecutionActive,
+        ));
+    }
+    let current = session.configuration.lock().await.clone();
+    let mut previous_resources = current.resources.clone();
+    let mut resources = configuration.resources.clone();
+    previous_resources.native_agents &= session.interactive;
+    resources.native_agents &= session.interactive;
+    let needs_thread_settings = previous_resources != resources
+        || current.access.isolation_mode != configuration.access.isolation_mode;
+    let model_changed = current.model != configuration.model;
+    let rpc = session.rpc.lock().await;
+    let model = if model_changed || needs_thread_settings {
+        Some(configuration_model(&rpc, &configuration.model).await?)
+    } else {
+        None
+    };
+    if needs_thread_settings
+        || needs_model_reopen(&rpc, &current, resources.native_agents, model.as_ref()).await?
+    {
+        return reopen_configured_thread(adapter,
+                &session,
+                &configuration,
+                &security,
+                CodexResources::new(resources),
+                model.expect("thread replacement resolves its model"),
             )
-            .await?;
-            current_rpc.retire_routes();
-            let early_events = next_rpc.buffer_thread_events();
-            let method = match &history {
-                NativeHistory::Virgin(_) => "thread/start",
-                NativeHistory::Established(_) => "thread/resume",
-            };
-            let applied = next_rpc
-                .request::<ThreadReply>(method, parameters, ProviderOperation::ThreadConfigure)
-                .await?;
-            let applied = applied.map_err(|source| {
-                failure(
-                    ProviderOperation::ThreadConfigure,
-                    ProviderErrorKind::Protocol,
-                )
-                .with_source(source)
-            })?;
-            let next_id =
-                forge_provider_api::ProviderSessionId::try_from(applied.thread.id.clone())
-                    .map_err(|source| {
-                        failure(
-                            ProviderOperation::ThreadConfigure,
-                            ProviderErrorKind::Protocol,
-                        )
-                        .with_source(source)
-                    })?;
-            if matches!(&history, NativeHistory::Established(_)) && next_id != thread_id {
-                return Err(failure(
-                    ProviderOperation::ThreadConfigure,
-                    ProviderErrorKind::HistoryConflict,
-                ));
-            }
-            next_rpc.bind_root(next_id.as_str(), ProviderOperation::ThreadConfigure)?;
-            drop(early_events);
-            let model_provider = applied.model_provider.clone();
-            Ok::<_, ProviderError>((
-                next_id,
-                native_model_confirmation(&applied)?,
-                model_provider,
-                config.native_agents && model_parameters.supports_v2,
-            ))
-        }
-        .await;
-        let (next_history, native_confirmation, model_provider, native_agents) = match resumed {
-            Ok(settings) => settings,
-            Err(error) => {
-                let primary = invalidate_configuration(
-                    session,
-                    error,
-                    forge_provider_api::ProviderPhase::TransportSetup,
-                );
-                return Err(match next_rpc.close().await {
-                    Ok(()) => primary,
-                    Err(cleanup) => primary.with_secondary(cleanup),
-                });
-            }
-        };
+            .await;
+    }
+    update_thread_settings(&session, &rpc, &configuration, &current, model.as_ref()).await
+}
 
-        let old_rpc = session.rpc.replace_shared(next_rpc.clone()).await;
-        session
-            .retired_rpcs
-            .lock()
-            .await
-            .retain(|rpc| !Arc::ptr_eq(rpc, &next_rpc));
-        session.mcp_calls.lock().await.clear();
-        *session.resources.lock().await = next_resources;
-        *session.child_threads.lock().await = Default::default();
-        session
-            .native_agents
-            .store(native_agents, Ordering::Release);
-        *session.native_confirmation.lock().await = native_confirmation;
-        *session.native_model_provider.lock().await = model_provider;
-        if matches!(&history, NativeHistory::Virgin(_)) {
-            *session.history.lock_unpoisoned() = NativeHistory::Virgin(next_history.clone());
-        }
-        session.retired_rpcs.lock().await.push(old_rpc);
-        if let Err(error) = collect_retired(session).await {
+async fn reopen_configured_thread(
+    adapter: &CodexProvider,
+    session: &Arc<CodexBinding>,
+    configuration: &SessionConfiguration,
+    security: &CodexSecurity<'_>,
+    mut next_resources: CodexResources,
+    model_parameters: Model,
+) -> Result<forge_provider_api::ConfiguredSession, ProviderError> {
+    let current_rpc = session.rpc.lock().await;
+    require_collected_background(session).await?;
+    let history = session.history.lock_unpoisoned().clone();
+    running_operation::mark_changed();
+    running_operation::check()?;
+    if let Err(error) = stop_background_reader(session).await {
+        return Err(invalidate_configuration(
+            session,
+            error,
+            forge_provider_api::ProviderPhase::Collection,
+        ));
+    }
+    let runtime = session.runtime.clone();
+    let connection = match runtime.connect().await {
+        Ok(connection) => connection,
+        Err(error) => {
             return Err(invalidate_configuration(
+                session,
+                connection_failure(ProviderOperation::ThreadConfigure, error),
+                forge_provider_api::ProviderPhase::TransportSetup,
+            ));
+        }
+    };
+    let next_rpc = Arc::new(NativeRpc::new(connection, runtime.clone()));
+    session.retired_rpcs.lock().await.push(next_rpc.clone());
+    let resumed = async {
+        let validated =
+            initialize_connection(&next_rpc, &adapter.command, ProviderOperation::ThreadConfigure)
+                .await?;
+        let mut config = next_resources
+            .configure(&next_rpc, &session.workspace, false)
+            .await?;
+        config.native_agents &= validated.version() >= &semver::Version::new(0, 177, 3);
+        let thread_id = session.history_id();
+        let resume =
+            matches!(&history, NativeHistory::Established(_)).then_some(thread_id.as_str());
+        let parameters = OpenThread::new(
+            &session.workspace,
+            History::open(resume, &session.native_tools, false),
+            &session.system_instructions,
+            &model_parameters,
+            security,
+            &config,
+            false,
+        );
+        // Loaded native threads ignore resume overrides; virgin threads have no
+        // rollout at all. Collect the old writer before applying complete settings.
+        release_native_thread_writer(
+            &current_rpc,
+            &thread_id,
+            ProviderOperation::ThreadConfigure,
+        )
+        .await?;
+        current_rpc.retire_routes();
+        let early_events = next_rpc.buffer_thread_events();
+        let method = match &history {
+            NativeHistory::Virgin(_) => "thread/start",
+            NativeHistory::Established(_) => "thread/resume",
+        };
+        let applied = next_rpc
+            .request::<ThreadReply>(method, parameters, ProviderOperation::ThreadConfigure)
+            .await?;
+        let applied = applied.map_err(|source| {
+            failure(
+                ProviderOperation::ThreadConfigure,
+                ProviderErrorKind::Protocol,
+            )
+            .with_source(source)
+        })?;
+        let next_id =
+            forge_provider_api::ProviderSessionId::try_from(applied.thread.id.clone())
+                .map_err(|source| {
+                    failure(
+                        ProviderOperation::ThreadConfigure,
+                        ProviderErrorKind::Protocol,
+                    )
+                    .with_source(source)
+                })?;
+        if matches!(&history, NativeHistory::Established(_)) && next_id != thread_id {
+            return Err(failure(
+                ProviderOperation::ThreadConfigure,
+                ProviderErrorKind::HistoryConflict,
+            ));
+        }
+        next_rpc.bind_root(next_id.as_str(), ProviderOperation::ThreadConfigure)?;
+        drop(early_events);
+        let model_provider = applied.model_provider.clone();
+        Ok::<_, ProviderError>((
+            next_id,
+            native_model_confirmation(&applied)?,
+            model_provider,
+            config.native_agents && model_parameters.supports_v2,
+        ))
+    }
+    .await;
+    let (next_history, native_confirmation, model_provider, native_agents) = match resumed {
+        Ok(settings) => settings,
+        Err(error) => {
+            let primary = invalidate_configuration(
                 session,
                 error,
-                forge_provider_api::ProviderPhase::Collection,
-            ));
+                forge_provider_api::ProviderPhase::TransportSetup,
+            );
+            return Err(match next_rpc.close().await {
+                Ok(()) => primary,
+                Err(cleanup) => primary.with_secondary(cleanup),
+            });
         }
-        if &next_history != history.id()
-            && let Err(error) = session
-                .sink
-                .activity_writer()
-                .send_wait(AdapterActivity::Thread {
-                    thread_id: session.owner.clone(),
-                    event: forge_provider_api::ThreadEvent::IdentityResolved(next_history),
-                })
-                .await
-        {
-            return Err(invalidate_configuration(
-                session,
-                error.into(),
-                forge_provider_api::ProviderPhase::ReadingResult,
-            ));
-        }
-        match start_background_reader(session).await {
-            Ok(Some(start)) => {
-                if start.send(()).is_err() {
-                    return Err(invalidate_configuration(
-                        session,
-                        failure(
-                            ProviderOperation::ThreadConfigure,
-                            ProviderErrorKind::Runtime,
-                        ),
-                        forge_provider_api::ProviderPhase::Collection,
-                    ));
-                }
-            }
-            Ok(None) => {}
-            Err(error) => {
+    };
+
+    let old_rpc = session.rpc.replace_shared(next_rpc.clone()).await;
+    session
+        .retired_rpcs
+        .lock()
+        .await
+        .retain(|rpc| !Arc::ptr_eq(rpc, &next_rpc));
+    session.mcp_calls.lock().await.clear();
+    *session.resources.lock().await = next_resources;
+    *session.child_threads.lock().await = Default::default();
+    session
+        .native_agents
+        .store(native_agents, Ordering::Release);
+    *session.native_confirmation.lock().await = native_confirmation;
+    *session.native_model_provider.lock().await = model_provider;
+    if matches!(&history, NativeHistory::Virgin(_)) {
+        *session.history.lock_unpoisoned() = NativeHistory::Virgin(next_history.clone());
+    }
+    session.retired_rpcs.lock().await.push(old_rpc);
+    if let Err(error) = collect_retired(session).await {
+        return Err(invalidate_configuration(
+            session,
+            error,
+            forge_provider_api::ProviderPhase::Collection,
+        ));
+    }
+    if &next_history != history.id()
+        && let Err(error) = session
+            .sink
+            .activity_writer()
+            .send_wait(AdapterActivity::Thread {
+                thread_id: session.owner.clone(),
+                event: forge_provider_api::ThreadEvent::IdentityResolved(next_history),
+            })
+            .await
+    {
+        return Err(invalidate_configuration(
+            session,
+            error.into(),
+            forge_provider_api::ProviderPhase::ReadingResult,
+        ));
+    }
+    match start_background_reader(session).await {
+        Ok(Some(start)) => {
+            if start.send(()).is_err() {
                 return Err(invalidate_configuration(
                     session,
-                    error,
+                    failure(
+                        ProviderOperation::ThreadConfigure,
+                        ProviderErrorKind::Runtime,
+                    ),
                     forge_provider_api::ProviderPhase::Collection,
                 ));
             }
         }
-        Ok(commit_configuration(session, configuration).await)
+        Ok(None) => {}
+        Err(error) => {
+            return Err(invalidate_configuration(
+                session,
+                error,
+                forge_provider_api::ProviderPhase::Collection,
+            ));
+        }
     }
+    Ok(commit_configuration(session, configuration).await)
 }
 
 /// Preserve the existing writer, reader, and history while updating turn defaults.

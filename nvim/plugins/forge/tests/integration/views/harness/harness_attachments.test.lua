@@ -9,9 +9,12 @@ T["submit_leaves_insert_mode"] = function()
   state.capability = {}
   state.composer_win = vim.api.nvim_get_current_win()
   state.composer_buf = vim.api.nvim_get_current_buf()
-  state.transcript_view = { capture_prompt = function()
-    return { buffer = state.composer_buf, document = "composer", is_current = function() return true end }
-  end }
+  state.transcript_view = {
+    capture_prompt = function()
+      return { buffer = state.composer_buf, document = "composer", is_current = function() return true end }
+    end,
+    sync = function() end,
+  }
   require("forge.views.harness.winbar").refresh = function() end
   local host = dofile("nvim/plugins/forge/tests/support/mock_client.lua").new()
   local rpc = require("forge.rpc")

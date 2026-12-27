@@ -96,14 +96,11 @@ async fn permanent_storage_failure_releases_waiters_and_keeps_provider_cleanup()
     handle.attach_input(&sink)?;
     handle
         .input_request(
-            forge_protocol::RpcRequest::into_request(
-                crate::protocol::input::ApplyInput::submit(
-                    "cleanup-live-input",
-                    "Wait for cleanup",
-                )?,
-                50,
+            50,
+            crate::protocol::input::ApplyInput::submit(
+                "cleanup-live-input",
+                "Wait for cleanup",
             )?,
-            crate::protocol::RuntimeMethod::SessionInputApply,
             &sink,
         )
         .await?;

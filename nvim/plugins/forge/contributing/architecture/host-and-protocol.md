@@ -32,6 +32,8 @@ The event constructors check each payload against the shared contract as they en
 
 Typed requests declare their response in the protocol module. For example, the usage breakdown request and report rows live together in the history protocol. The handler reads usage, groups it for the requested view and fills those rows. [Usage protocol](../../rust/crates/forge-harness/src/protocol/history.rs) · [Usage handler](../../rust/crates/forge-harness/src/harness/sessions/usage_breakdown.rs)
 
+The session handler decodes an input operation once. The same selection and target reach provider recovery, provisional admission and the live queue. A batch of question answers retains its own method and one operation ID for the entire set. The single-answer method also accepts plan answers and keeps its per-session ordering ticket until admission. [Session requests](../../rust/crates/forge-harness/src/harness/sessions.rs) · [Input dispatch](../../rust/crates/forge-harness/src/harness/sessions/session_handle.rs)
+
 The host keeps each request's session, method and arrival time with the response in the output queue. This lets the writer correlate replies even when commands finish out of order. The trace measures elapsed time through the final flush. Only an editor acknowledgement can establish that Lua processed the reply. Transport credit updates stay out of the request trace.
 
 ## Flow control

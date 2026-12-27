@@ -2,7 +2,6 @@
 
 use serde::{Deserialize, Serialize};
 
-pub(crate) use crate::error::ConfigurationError;
 use crate::session::{AccessPolicy, ApprovalMode, DirectoryScope, WriteScope};
 
 /// Change session policy through the same FIFO as input and exchange controls.
@@ -143,17 +142,4 @@ impl InvocationDisposition {
     pub(crate) const RESUME_FAILED: Self = Self::Committed {
         resume_failed: true,
     };
-}
-
-impl ConfigurationError {
-    /// Preserve the reason for a rejected catalog lookup or unchanged settings change.
-    pub(in crate::session) fn provider(
-        operation: forge_provider_api::ProviderOperation,
-        error: &forge_provider_api::ProviderError,
-    ) -> Self {
-        Self::provider_rejected(
-            crate::session::provider::lifecycle_error::diagnostic(operation, error).kind(),
-            error.message().map(str::to_owned),
-        )
-    }
 }

@@ -1,12 +1,11 @@
 //! Page repository notifications and execute explicit picker actions.
 
-use crate::error::{Context, GithubError, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use crate::model::GithubRepositoryId;
 use crate::remote::RemoteError;
-use crate::service::GithubService;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashSet, future::Future, num::NonZeroU64, path::PathBuf, pin::Pin, sync::Arc,
+    collections::HashSet, future::Future, num::NonZeroU64, path::PathBuf, pin::Pin,
 };
 
 /// GitHub's page size before filtering unsupported subjects.
@@ -175,71 +174,6 @@ struct Subject {
     url: Option<String>,
 }
 
-impl GithubService {
-    /// Read a comment count or change one thread. Every action is safe to repeat after a failure.
-    pub async fn notification_action(
-        &self,
-        remote: Arc<dyn GithubNotificationRemote>,
-        params: NotificationActionParams,
-    ) -> Result<NotificationActionResult> {
-        let NotificationActionParams {
-            directory,
-            repository,
-            id,
-            action,
-            number,
-        } = params;
-        let thread = thread_id(&id)?;
-        let change = match action {
-            NotificationAction::Count => {
-                let number = number.context("notification count requires a subject number")?;
-                let comments = self
-                    .run_remote(directory, "notification count", move |_| async move {
-                        remote
-                            .notification_count(repository, number)
-                            .await
-                            .map_err(GithubError::from)
-                    })
-                    .await?;
-                return Ok(NotificationActionResult {
-                    comments: Some(comments),
-                });
-            }
-            NotificationAction::Read => NotificationChange::Read,
-            NotificationAction::Done => NotificationChange::Done,
-            NotificationAction::Unsubscribe => NotificationChange::Unsubscribe,
-        };
-        ensure!(
-            number.is_none(),
-            "notification writes use only the thread ID"
-        );
-        self.run_remote(directory, "notification change", move |_| async move {
-            remote
-                .change_notification(repository, thread, change)
-                .await
-                .map_err(GithubError::from)
-        })
-        .await?;
-        Ok(NotificationActionResult { comments: None })
-    }
-
-    /// Read one participating page with shared remote job admission.
-    pub async fn notification_page(
-        &self,
-        directory: PathBuf,
-        remote: Arc<dyn GithubNotificationRemote>,
-        request: NotificationReadRequest,
-    ) -> Result<NotificationPage> {
-        self.run_remote(directory, "notification read", move |_| async move {
-            remote
-                .notification_page(request)
-                .await
-                .map_err(GithubError::from)
-        })
-        .await
-    }
-}
-
 /// Use the raw page length for pagination even when every subject is filtered out.
 pub fn decode_page(bytes: &[u8], request: &NotificationReadRequest) -> Result<NotificationPage> {
     let raw: Vec<Notification> = serde_json::from_slice(bytes)?;
@@ -312,7 +246,7 @@ pub fn decode_page(bytes: &[u8], request: &NotificationReadRequest) -> Result<No
 }
 
 /// Reject signs, zero and aliases before admitting a thread mutation.
-fn thread_id(value: &str) -> Result<u64> {
+pub(crate) fn thread_id(value: &str) -> Result<u64> {
     let id = value
         .parse::<NonZeroU64>()
         .ok()

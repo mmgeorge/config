@@ -1,4 +1,4 @@
-//! Share sealed UTF-8 chunks across tool output snapshots.
+//! Share UTF-8 chunks across tool output snapshots.
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2_stream::{Digest, Sha256};
@@ -25,12 +25,11 @@ impl Drop for OutputChunk {
     }
 }
 
-/// Owns the writable tail of a tool stream and shares sealed chunks with older revisions.
-/// An append touches only the tail and new bytes, even while another view holds the prefix.
+/// Own a tool stream whose snapshots share every chunk, including the current tail.
+/// An append extends the tail only when no other reader holds it.
 #[derive(Clone, Default)]
 pub struct ToolOutputText {
-    sealed: Option<Arc<OutputChunk>>,
-    tail: String,
+    tail: Option<Arc<OutputChunk>>,
     text: Arc<OnceLock<String>>,
     digest: Arc<OnceLock<String>>,
     hash: Sha256,
@@ -57,18 +56,39 @@ impl ToolOutputText {
     /// Borrow the saved UTF-8 chunks in stream order without joining their text.
     pub fn chunks(&self) -> impl Iterator<Item = &str> {
         let mut chunks = Vec::new();
-        let mut chunk = self.sealed.as_deref();
-        while let Some(sealed) = chunk {
-            chunks.push(sealed.text.as_str());
-            chunk = sealed.previous.as_deref();
+        let mut chunk = self.tail.as_deref();
+        while let Some(current) = chunk {
+            chunks.push(current.text.as_str());
+            chunk = current.previous.as_deref();
         }
-        chunks
-            .into_iter()
-            .rev()
-            .chain(std::iter::once(self.tail.as_str()))
+        chunks.into_iter().rev().flat_map(|mut text| {
+            std::iter::from_fn(move || {
+                if text.is_empty() {
+                    return None;
+                }
+                let end = text.floor_char_boundary(CHUNK_BYTES);
+                let (chunk, rest) = text.split_at(end);
+                text = rest;
+                Some(chunk)
+            })
+        })
     }
 
-    /// Append text without copying sealed chunks.
+    /// Borrow a suffix contained in the newest chunk without traversing the prefix.
+    pub fn tail_from(&self, offset: usize) -> Option<&str> {
+        let tail = self.tail.as_deref()?;
+        let start = offset.checked_sub(self.bytes - tail.text.len())?;
+        tail.text.get(start..)
+    }
+
+    /// Create a new stream for a standalone reader while preserving this snapshot.
+    pub fn appended(&self, text: &str) -> Self {
+        let mut next = self.clone();
+        next.push_str(text);
+        next
+    }
+
+    /// Append text without copying chunks held by another reader.
     pub fn push_str(&mut self, text: &str) {
         if text.is_empty() {
             return;
@@ -77,21 +97,17 @@ impl ToolOutputText {
         self.digest = Default::default();
         self.hash.update(text.as_bytes());
         self.bytes += text.len();
-        let mut remaining = text;
-        while !remaining.is_empty() {
-            let mut end = remaining.len().min(CHUNK_BYTES - self.tail.len());
-            while !remaining.is_char_boundary(end) {
-                end -= 1;
-            }
-            self.tail.push_str(&remaining[..end]);
-            remaining = &remaining[end..];
-            if !remaining.is_empty() {
-                self.sealed = Some(Arc::new(OutputChunk {
-                    previous: self.sealed.take(),
-                    text: std::mem::take(&mut self.tail),
-                }));
-            }
+        if let Some(tail) = self.tail.as_mut().and_then(Arc::get_mut)
+            && tail.text.len() + text.len() <= CHUNK_BYTES
+        {
+            tail.text.push_str(text);
+            return;
         }
+        // Keep each append contiguous so a reader can borrow it from the committed tail.
+        self.tail = Some(Arc::new(OutputChunk {
+            previous: self.tail.take(),
+            text: text.to_owned(),
+        }));
     }
 
     /// Replace the stream only when its text changes.
@@ -105,16 +121,14 @@ impl ToolOutputText {
         if self.bytes != text.len() {
             return false;
         }
-        let Some(mut prefix) = text.strip_suffix(&self.tail) else {
-            return false;
-        };
-        let mut chunk = self.sealed.as_deref();
-        while let Some(sealed) = chunk {
-            let Some(previous) = prefix.strip_suffix(&sealed.text) else {
+        let mut prefix = text;
+        let mut chunk = self.tail.as_deref();
+        while let Some(current) = chunk {
+            let Some(previous) = prefix.strip_suffix(&current.text) else {
                 return false;
             };
             prefix = previous;
-            chunk = sealed.previous.as_deref();
+            chunk = current.previous.as_deref();
         }
         prefix.is_empty()
     }
@@ -122,15 +136,18 @@ impl ToolOutputText {
 
 impl From<String> for ToolOutputText {
     fn from(text: String) -> Self {
-        if text.len() <= CHUNK_BYTES {
-            return Self {
-                hash: Sha256::new().chain_update(text.as_bytes()),
-                bytes: text.len(),
-                tail: text,
-                ..Self::default()
-            };
+        if text.is_empty() {
+            return Self::default();
         }
-        Self::from(text.as_str())
+        Self {
+            hash: Sha256::new().chain_update(text.as_bytes()),
+            bytes: text.len(),
+            tail: Some(Arc::new(OutputChunk {
+                previous: None,
+                text,
+            })),
+            ..Self::default()
+        }
     }
 }
 
@@ -145,8 +162,11 @@ impl From<&str> for ToolOutputText {
 impl Deref for ToolOutputText {
     type Target = str;
     fn deref(&self) -> &str {
-        if self.sealed.is_none() {
-            return &self.tail;
+        let Some(tail) = self.tail.as_deref() else {
+            return "";
+        };
+        if tail.previous.is_none() {
+            return &tail.text;
         }
         self.text.get_or_init(|| {
             let mut text = String::with_capacity(self.bytes);
@@ -181,10 +201,10 @@ impl fmt::Debug for ToolOutputText {
 
 impl PartialEq for ToolOutputText {
     fn eq(&self, other: &Self) -> bool {
-        if let (Some(left), Some(right)) = (&self.sealed, &other.sealed)
+        if let (Some(left), Some(right)) = (&self.tail, &other.tail)
             && Arc::ptr_eq(left, right)
         {
-            return self.tail == other.tail;
+            return true;
         }
         self.bytes == other.bytes && self.as_ref() == other.as_ref()
     }

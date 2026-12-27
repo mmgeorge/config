@@ -36,56 +36,7 @@ impl BoundarySteeringProvider {
             fail_response: Default::default(),
         }
     }
-}
 
-async fn await_boundary_barrier(semaphore: &tokio::sync::Semaphore) -> Result<()> {
-    semaphore.acquire().await?.forget();
-    Ok(())
-}
-
-fn admit_steering(
-    queue: &SessionInputQueue,
-    id: &str,
-    input: ProviderInput,
-) -> Result<ProviderInput> {
-    let message = InputMessage::queued(crate::session::input::InputDraft {
-        id: InputId::new(id)?,
-        text: input.text(),
-        kind: crate::session::input::InputKind::User,
-        attachments: Vec::new(),
-        config: None,
-        can_steer: true,
-    });
-    let update = queue.apply(InputOperation {
-        id: format!("submit-{id}"),
-        pause_revision: 0,
-        after_pause: None,
-        action: InputAction::Submit {
-            message: Box::new(message),
-        },
-    })?;
-    ensure!(
-        update.error.is_none(),
-        "steering admission failed: {:?}",
-        update.error
-    );
-    let message = queue
-        .snapshot()?
-        .messages
-        .into_iter()
-        .find(|message| message.id.as_str() == id)
-        .context("steer is missing from the queue")?;
-    let claimed = queue
-        .claim(id, message.revision, InputRoute::Steering)?
-        .context("steer could not claim delivery")?;
-    let prompt_id = claimed
-        .message
-        .prompt_id()
-        .context("steer has no admitted prompt")?;
-    Ok(input.with_prompt_id(Some(prompt_id)))
-}
-
-impl BoundarySteeringProvider {
     fn fixture(
         self: &Arc<Self>,
     ) -> Arc<crate::session::provider::test_support::EventFixtureProvider> {
@@ -210,6 +161,53 @@ impl BoundarySteeringProvider {
     }
 }
 
+async fn await_boundary_barrier(semaphore: &tokio::sync::Semaphore) -> Result<()> {
+    semaphore.acquire().await?.forget();
+    Ok(())
+}
+
+fn admit_steering(
+    queue: &SessionInputQueue,
+    id: &str,
+    input: ProviderInput,
+) -> Result<ProviderInput> {
+    let message = InputMessage::queued(crate::session::input::InputDraft {
+        id: InputId::new(id)?,
+        text: input.text(),
+        kind: crate::session::input::InputKind::User,
+        attachments: Vec::new(),
+        config: None,
+        can_steer: true,
+    });
+    let update = queue.apply(InputOperation {
+        id: format!("submit-{id}"),
+        pause_revision: 0,
+        after_pause: None,
+        action: InputAction::Submit {
+            message: Box::new(message),
+        },
+    })?;
+    ensure!(
+        update.error.is_none(),
+        "steering admission failed: {:?}",
+        update.error
+    );
+    let message = queue
+        .snapshot()?
+        .messages
+        .into_iter()
+        .find(|message| message.id.as_str() == id)
+        .context("steer is missing from the queue")?;
+    let claimed = queue
+        .claim(id, message.revision, InputRoute::Steering)?
+        .context("steer could not claim delivery")?;
+    let prompt_id = claimed
+        .message
+        .prompt_id()
+        .context("steer has no admitted prompt")?;
+    Ok(input.with_prompt_id(Some(prompt_id)))
+}
+
 /// Exercise a receipt between its final relay and the session view. The provider fixture
 /// cannot hold an already validated relay item until the successor owns the request.
 #[tokio::test]
@@ -222,7 +220,7 @@ async fn settled_steering_receipt_preserves_the_successors_status() -> Result<()
     let workspace = repository();
     let data = tempfile::tempdir()?;
     let mut state = fixture_state(workspace.path(), data.path());
-    let mut original = state.test_open_exchange("Count the bats", 1).await?;
+    let mut original = crate::session::exchange::open_exchange::test_open_exchange(&mut state, "Count the bats", 1).await?;
     let turn = crate::history::test::allocate_fixture_turn(&state.store, &original, 2)?;
     original.start_turn(turn.clone(), 2)?;
 
@@ -261,10 +259,10 @@ async fn settled_steering_receipt_preserves_the_successors_status() -> Result<()
     original.finish(ExchangeOutcome::Interrupted, 4)?;
     crate::history::test::close_exchange(&mut state.store, &original)?;
     let original_id = original.id.clone();
-    state.update_live_exchange(original)?;
+    crate::session::exchange::timeline_updates::update_live_exchange(&state, original)?;
 
-    let successor = state.test_open_exchange("Map the water sources", 5).await?;
-    let published = state.update_live_exchange(successor)?;
+    let successor = crate::session::exchange::open_exchange::test_open_exchange(&mut state, "Map the water sources", 5).await?;
+    let published = crate::session::exchange::timeline_updates::update_live_exchange(&state, successor)?;
     assert!(matches!(
         published.status(),
         Some(SessionPhase::Working { .. })
@@ -279,7 +277,7 @@ async fn settled_steering_receipt_preserves_the_successors_status() -> Result<()
         timeline.revision()
     };
 
-    let events = state.apply_session_event(QueueItem::InputAccepted(AcceptedInput {
+    let events = crate::session::provider_events::apply_session_event(&mut state, QueueItem::InputAccepted(AcceptedInput {
         scope: turn.scope,
         receipt: Arc::clone(&receipt),
         text: text.into(),
@@ -310,7 +308,7 @@ async fn goal_change_steering_expires_with_the_original_turn() -> Result<()> {
     let workspace = repository();
     let data = tempfile::tempdir()?;
     let mut live = fixture_state(workspace.path(), data.path());
-    let exchange = live.test_open_exchange("Inspect the orchard", 1).await?;
+    let exchange = crate::session::exchange::open_exchange::test_open_exchange(&mut live, "Inspect the orchard", 1).await?;
     let turn = crate::history::test::allocate_fixture_turn(&live.store, &exchange, 2)?;
     let (sink, mut events) = events::channel(turn.scope.clone());
     let mut active = live.parent_input.activate(Some(sink))?;
@@ -320,7 +318,7 @@ async fn goal_change_steering_expires_with_the_original_turn() -> Result<()> {
         .context("missing steering target")?;
     let text = "Finish the current row";
     let request =
-        live.input_submission_request(ProviderInput::from_user_text(text), PromptMode::Chat)?;
+        crate::session::provider_request::input_submission_request(&live, ProviderInput::from_user_text(text), PromptMode::Chat)?;
     for accepted in [false, true] {
         let submission = live
             .submission_store
@@ -400,8 +398,7 @@ async fn cancelled_terminal_releases_undispatched_steering_before_retention() ->
         live.submission_store
             .prepare_input(&catalog, input, Some("cancelled-followup".into()))?;
     let mut running = tokio::spawn(async move {
-        let result = live
-            .run_interaction(
+        let result = crate::session::exchange::local::run_interaction(&mut live,
                 "initial request".into(),
                 PromptMode::Chat,
                 Some(ExchangeAdmission::chat("initial request".into())),
@@ -459,7 +456,7 @@ async fn assert_deferred_steering(input: ProviderInput) -> Result<()> {
         let store = crate::history::HistoryStore::open(data.path())?;
         let submissions = crate::session::provider::submission::SubmissionStore::open(data.path())?;
         let mut running = tokio::spawn(async move {
-            let result = live.run_interaction("initial request".into(), PromptMode::Chat,
+            let result = crate::session::exchange::local::run_interaction(&mut live, "initial request".into(), PromptMode::Chat,
                 Some(ExchangeAdmission::chat("initial request".into()))).await;
             (live, result)
         });

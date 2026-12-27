@@ -18,7 +18,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
-use tokio::sync::{Mutex, watch};
+use tokio::sync::{Mutex, oneshot, watch};
 
 type PromptHandler = dyn Fn(
         PromptRequest,
@@ -166,6 +166,7 @@ pub struct EventFixtureProvider {
     thread_open: std::sync::RwLock<Option<Arc<OpenHandler>>>,
     names: std::sync::Mutex<Vec<(BindingId, String)>>,
     forks: std::sync::Mutex<Vec<SessionForkRequest>>,
+    compaction: std::sync::Mutex<Option<oneshot::Sender<oneshot::Sender<()>>>>,
     fork: std::sync::RwLock<Option<Arc<ForkHandler>>>,
     thread_configure: std::sync::RwLock<Option<Arc<ConfigureHandler>>>,
     cleanup: std::sync::RwLock<Option<Arc<CleanupHandler>>>,
@@ -207,6 +208,7 @@ impl EventFixtureProvider {
             thread_open: Default::default(),
             names: Default::default(),
             forks: Default::default(),
+            compaction: Default::default(),
             fork: Default::default(),
             thread_configure: Default::default(),
             cleanup: Default::default(),
@@ -221,6 +223,13 @@ impl EventFixtureProvider {
             closed_bindings: Default::default(),
             closed: AtomicBool::new(false),
         })
+    }
+
+    /// Hold the next compaction after admission. Await the receiver to get its release handle.
+    pub fn hold_compaction(&self) -> oneshot::Receiver<oneshot::Sender<()>> {
+        let (started, arrival) = oneshot::channel();
+        *self.compaction.lock().unwrap() = Some(started);
+        arrival
     }
 
     /// Drain native name requests in delivery order.
@@ -497,27 +506,7 @@ impl EventFixtureProvider {
             .cloned()
             .ok_or_else(|| fixture_error(operation, ProviderErrorKind::SessionMissing))
     }
-}
 
-impl FixtureInvocation {
-    /// Wait for retained collection evidence independently of any stream consumer.
-    async fn wait(&self) -> Result<CompletedTurn, ProviderError> {
-        let mut receiver = self.settlement.subscribe();
-        loop {
-            if let Some(result) = receiver.borrow_and_update().clone() {
-                return result;
-            }
-            if receiver.changed().await.is_err() {
-                return Err(fixture_error(
-                    ProviderOperation::TurnInterrupt,
-                    ProviderErrorKind::Runtime,
-                ));
-            }
-        }
-    }
-}
-
-impl EventFixtureProvider {
     async fn open_inner(
         &self,
         context: OperationContext,
@@ -1098,6 +1087,24 @@ impl EventFixtureProvider {
     }
 }
 
+impl FixtureInvocation {
+    /// Wait for retained collection evidence independently of any stream consumer.
+    async fn wait(&self) -> Result<CompletedTurn, ProviderError> {
+        let mut receiver = self.settlement.subscribe();
+        loop {
+            if let Some(result) = receiver.borrow_and_update().clone() {
+                return result;
+            }
+            if receiver.changed().await.is_err() {
+                return Err(fixture_error(
+                    ProviderOperation::TurnInterrupt,
+                    ProviderErrorKind::Runtime,
+                ));
+            }
+        }
+    }
+}
+
 #[async_trait::async_trait]
 impl Provider for EventFixtureProvider {
     fn thread_rename(&self, binding: &BindingId, name: &str) {
@@ -1178,6 +1185,41 @@ impl Provider for EventFixtureProvider {
                 ),
             )
             .await
+    }
+
+    async fn thread_compact(
+        &self,
+        context: OperationContext,
+        binding: &BindingId,
+        request: CompactionRequest,
+    ) -> Result<CompactionResult, ProviderError> {
+        let operation = ProviderOperation::ThreadCompact;
+        context.check_admission(operation)?;
+        let Some(started) = self.compaction.lock().unwrap().take() else {
+            return Err(UnsupportedCapabilityError(ProviderFeature::NativeCompact).into());
+        };
+        request.validate_context(&context)?;
+        let session = self.session(binding, operation).await?;
+        let _admission = session.admission.lock().await;
+        if session.state.lock().await.active.is_some() {
+            return Err(fixture_error(operation, ProviderErrorKind::ExecutionActive));
+        }
+        let sink = session.sink.bind_scope(request.scope)?;
+        let (release, released) = oneshot::channel();
+        started.send(release).map_err(|_| ProviderError::Cancelled)?;
+        released.await.map_err(|_| ProviderError::Cancelled)?;
+        Ok(CompactionResult {
+            compaction: Compaction {
+                id: context.id().as_str().to_owned(),
+                thread_id: session.binding.thread_id.as_str().to_owned(),
+                state: CompactionState::Completed,
+                manual: true,
+                started_at_ms: None,
+                completed_at_ms: None,
+                result: Default::default(),
+            },
+            watermark: sink.watermark(),
+        })
     }
 
     async fn thread_fork(

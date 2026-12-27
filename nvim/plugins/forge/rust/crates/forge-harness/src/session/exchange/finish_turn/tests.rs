@@ -35,23 +35,23 @@ async fn stop_while_finishing_closes_the_exchange_as_cancelled() -> Result<()> {
         .await?;
 
     let (sink, updates) = updates::channel();
-    let staged = live.stage_turn(
+    let staged = crate::session::exchange::start::stage_turn(&mut live,
         "finish",
         PromptMode::Chat,
         TurnTarget::Open(&ExchangeAdmission::chat("finish".into())),
         ProviderInput::from_user_text("finish"),
         None,
     )?;
-    let exchange = live
-        .live_exchange(staged.exchange_id.as_str())?
+    let exchange = crate::session::exchange::open_exchange::live_exchange(&live, staged.exchange_id.as_str())?
         .context("staged exchange")?;
-    live.start_exchange(&exchange, live.clock.now_ms())?;
+    let now = live.clock.now_ms();
+    crate::session::exchange::open_exchange::start_exchange(&mut live, &exchange, now)?;
     let engine = live
         .provider_threads()
         .open_thread(&crate::session::provider::SessionId::from(id.as_str()))
         .await?;
     let mut request =
-        InputRequest::for_turn(live.start_provider_turn(&mut Some(staged), engine)?, sink);
+        request_for_turn(crate::session::exchange::start::provider_prompt::start_provider_turn(&mut live, &mut Some(staged), engine)?, sink);
 
     let exchange_id = live
         .exchange
@@ -64,13 +64,12 @@ async fn stop_while_finishing_closes_the_exchange_as_cancelled() -> Result<()> {
     check.workspace = workspace.path().to_string_lossy().into_owned();
     check.state = CheckState::Running;
     check.context.snapshot = ConfigSnapshot::load(workspace.path())?;
-    live.store.admit_check(&check)?;
+    crate::history::check::admit(&mut live.store, &check)?;
 
     let mut jobs = ExchangeJobs::new(updates, None);
-    let mut waiting = None;
-    jobs.accepts_changes = true;
+    jobs.can_advance = true;
     // The fixture already opened the exchange.
-    jobs.pending.clear();
+    jobs.after_jobs = None;
     let saved_state = || -> Result<_> {
         Ok(HistoryStore::open(data.path())?
             .load_exchange(&exchange_id)?
@@ -96,20 +95,20 @@ async fn stop_while_finishing_closes_the_exchange_as_cancelled() -> Result<()> {
                 ExchangeState::Running,
                 "closed before acknowledgment"
             );
-            live.update_exchange(&mut request, &mut waiting, *event)?
+            crate::session::exchange::update_exchange(&mut live, &mut request, *event)?
         };
-        let progress = jobs.schedule(action)?;
+        let progress = jobs.schedule(action);
         if !stopped && request.finished().is_some() {
             stopped = true;
             check.state = CheckState::Interrupted;
             check.completed_at_ms = Some(3);
-            live.store.finish_check(&check, false)?;
+            crate::history::check::finish(&mut live.store, &check, false)?;
             for event in [
                 ExchangeEvent::Stop(StopUpdate::Started(stop)),
                 ExchangeEvent::Stop(StopUpdate::Confirmed(stop)),
             ] {
-                let action = live.update_exchange(&mut request, &mut waiting, event)?;
-                jobs.schedule(action)?;
+                let action = crate::session::exchange::update_exchange(&mut live, &mut request, event)?;
+                jobs.schedule(action);
             }
         }
         match progress {
@@ -128,7 +127,7 @@ async fn stop_while_finishing_closes_the_exchange_as_cancelled() -> Result<()> {
         ExchangeState::Cancelled
     );
     assert_eq!(
-        reopened.load_check_history(&id)?[0].state,
+        crate::history::check::load_history(&reopened, &id)?[0].state,
         CheckState::Interrupted
     );
     Ok(())
@@ -142,17 +141,17 @@ async fn finalizing_fixture()
     let mut live = crate::session::test::fixture_state(workspace.path(), data.path());
     live.checkpoint = None;
     let (sink, _updates) = updates::channel();
-    let staged = live.stage_turn(
+    let staged = crate::session::exchange::start::stage_turn(&mut live,
         "finish",
         PromptMode::Chat,
         TurnTarget::Open(&ExchangeAdmission::chat("finish".into())),
         ProviderInput::from_user_text("finish"),
         None,
     )?;
-    let exchange = live
-        .live_exchange(staged.exchange_id.as_str())?
+    let exchange = crate::session::exchange::open_exchange::live_exchange(&live, staged.exchange_id.as_str())?
         .context("staged exchange")?;
-    live.start_exchange(&exchange, live.clock.now_ms())?;
+    let now = live.clock.now_ms();
+    crate::session::exchange::open_exchange::start_exchange(&mut live, &exchange, now)?;
     let engine = live
         .provider_threads()
         .open_thread(&crate::session::provider::SessionId::from(
@@ -160,7 +159,7 @@ async fn finalizing_fixture()
         ))
         .await?;
     let request =
-        InputRequest::for_turn(live.start_provider_turn(&mut Some(staged), engine)?, sink);
+        request_for_turn(crate::session::exchange::start::provider_prompt::start_provider_turn(&mut live, &mut Some(staged), engine)?, sink);
     Ok((live, request, workspace, data))
 }
 
@@ -177,7 +176,7 @@ async fn stop_keeps_a_reply_that_waits_for_steering() -> Result<()> {
         ExchangeEvent::Stop(StopUpdate::Confirmed(stop)),
     ] {
         assert!(matches!(
-            live.update_exchange(&mut request, &mut None, signal)?,
+            crate::session::exchange::update_exchange(&mut live, &mut request, signal)?,
             ExchangeAction::Wait
         ));
     }
@@ -199,7 +198,7 @@ async fn cancelled_input_never_restarts_provider() -> Result<()> {
     let InputStage::Turn { running, finished } = &mut request.stage else {
         crate::error::bail!("the fixture has no turn");
     };
-    let prompt = live.provider_prompt(ProviderInput::from_user_text("finish"), PromptMode::Chat)?;
+    let prompt = crate::session::provider_request::provider_prompt(&live, ProviderInput::from_user_text("finish"), PromptMode::Chat)?;
     running
         .turn
         .hold_for_retry(Box::new(prompt), None, RetryState::default());
@@ -207,7 +206,7 @@ async fn cancelled_input_never_restarts_provider() -> Result<()> {
         .turn
         .record_stop(StopReason::Cancel, StopStatus::Confirmed)?;
     *finished = Some(FinishedTurn::new(Ok(TurnReport::default())));
-    let resend = live.with_finishing(&mut request, Session::resend_prompt)?;
+    let resend = super::with_finishing(&mut live, &mut request, super::resend_prompt)?;
     assert!(matches!(resend, Resend::Cancelled));
     let running = request
         .running()
@@ -226,16 +225,14 @@ async fn cancelled_input_never_restarts_provider() -> Result<()> {
     Ok(())
 }
 
-impl InputRequest {
-    fn for_turn(running: RunningTurn, sink: updates::SessionUpdateSink) -> Self {
-        Self {
+fn request_for_turn(running: RunningTurn, sink: updates::SessionUpdateSink) -> InputRequest {
+        InputRequest {
             stage: InputStage::Turn {
                 running: Box::new(running),
                 finished: None,
             },
             input: Input::new(Default::default(), sink),
-            failure: None,
-            ending: None,
+            reason: None,
+            deferred: None,
         }
-    }
 }

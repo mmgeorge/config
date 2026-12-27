@@ -107,8 +107,7 @@ async fn compaction_updates_context_only_after_commit_and_keeps_one_row() -> Res
         "CREATE TEMP TRIGGER refuse_compaction BEFORE INSERT ON compaction
          BEGIN SELECT RAISE(ABORT,'rejected compaction'); END;",
     )?;
-    let error = live
-        .record_root_compaction(&mut active, &update, 50, None, &root)
+    let error = super::record_root_compaction(&mut live, &mut active, &update, 50, None, &root)
         .unwrap_err();
     assert!(crate::error::display_error_chain(&error).contains("rejected compaction"));
     assert_eq!(active.record().compactions().count(), 0);
@@ -118,18 +117,18 @@ async fn compaction_updates_context_only_after_commit_and_keeps_one_row() -> Res
     let mut failed = update.clone();
     failed.id = "failed".into();
     failed.state = CompactionState::Failed;
-    live.record_root_compaction(&mut active, &failed, 50, None, &root)?;
+    super::record_root_compaction(&mut live, &mut active, &failed, 50, None, &root)?;
     assert_eq!(
         active.record().compactions().next().unwrap().state,
         CompactionState::Failed
     );
     assert_eq!(active.record().context_endpoints(), (Some(500), Some(800)));
-    live.record_root_compaction(&mut active, &update, 51, None, &root)?;
+    super::record_root_compaction(&mut live, &mut active, &update, 51, None, &root)?;
     assert_eq!(active.record().context_endpoints(), (Some(500), None));
     update.result.pre_compaction_tokens = Some(850);
-    live.record_root_compaction(&mut active, &update, 52, Some(&address), &root)?;
+    super::record_root_compaction(&mut live, &mut active, &update, 52, Some(&address), &root)?;
     update.state = CompactionState::Completed;
-    live.record_root_compaction(&mut active, &update, 53, None, &root)?;
+    super::record_root_compaction(&mut live, &mut active, &update, 53, None, &root)?;
     assert_eq!(
         active
             .record()
@@ -147,7 +146,7 @@ async fn compaction_updates_context_only_after_commit_and_keeps_one_row() -> Res
     assert!(measure(active.record_mut(), &mut live, 100));
     assert_eq!(active.record().context_endpoints(), (Some(500), Some(100)));
     assert_eq!(active.record().metrics.context.compacted(), Some(750));
-    live.record_root_compaction(&mut active, &update, 54, None, &root)?;
+    super::record_root_compaction(&mut live, &mut active, &update, 54, None, &root)?;
     assert_eq!(active.record().context_endpoints(), (Some(500), Some(100)));
     Ok(())
 }

@@ -164,9 +164,7 @@ impl CallPresentation {
                 source
             })
     }
-}
 
-impl CallPresentation {
     /// Reuses container analysis for the same immutable declaration presentation.
     pub fn folds(&self, path: &str) -> Result<&[forge_syntax::syntax::DeclarationFold]> {
         if let Some(folding) = self.folding.get() {

@@ -110,6 +110,19 @@ pub enum TaskCommandError {
 }
 
 impl TaskCommandError {
+    /// Report the underlying cause of a rejected task operation, preserving stale plan paths.
+    pub(crate) fn rejected_with_cause(error: &crate::error::HarnessError) -> Self {
+        if let crate::error::HarnessError::TaskCommandError(refused) = error.kind()
+            && let Self::CommandRejected { .. } = refused.as_ref()
+        {
+            return refused.as_ref().clone();
+        }
+        Self::CommandRejected {
+            reason: format!("{error:#}"),
+            stale_paths: Vec::new(),
+        }
+    }
+
     /// Refuse execution against changed captures or occupied destinations.
     pub(crate) fn stale_plan(stale_paths: Vec<String>, reason: String) -> Self {
         Self::CommandRejected {
@@ -184,6 +197,17 @@ pub enum ConfigurationError {
 }
 
 impl ConfigurationError {
+    /// Preserve the reason for a rejected catalog lookup or unchanged settings change.
+    pub(crate) fn provider(
+        operation: forge_provider_api::ProviderOperation,
+        error: &forge_provider_api::ProviderError,
+    ) -> Self {
+        Self::provider_rejected(
+            crate::session::provider::lifecycle_error::diagnostic(operation, error).kind(),
+            error.message().map(str::to_owned),
+        )
+    }
+
     /// Retain the normalized failure and its live explanation.
     pub(crate) fn provider_rejected(
         kind: forge_provider_api::ProviderErrorKind,

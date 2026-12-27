@@ -12,7 +12,10 @@ use self::compactions::Compactions;
 use self::frames::decode::{classify_pending, finished_tool, item};
 use crate::tools::targets::ToolKind;
 use crate::transport::wire::content::Usage;
-use crate::transport::wire::stdout::{CommandLifecycleFrame, CommandState, ResultFrame};
+use crate::transport::wire::stdout::{CommandLifecycleFrame, CommandState, ResultFrame, StdoutFrame};
+use crate::transport::wire::control::{ControlReply, InboundControlRequest};
+use crate::transport::{FrameHandler, TransportError};
+use async_trait::async_trait;
 use forge_provider_api::*;
 use forge_provider_runtime::dedicated::{CallbackGate, InvocationCallbacks};
 use forge_provider_runtime::error::{LockUnpoisoned, failure, now_ms, provider_failure};
@@ -996,6 +999,80 @@ impl ThreadEvents {
             message,
         }))
         .await
+    }
+}
+
+#[async_trait]
+impl FrameHandler for ThreadEvents {
+    async fn frame(&self, frame: StdoutFrame) {
+        let stage = match &frame {
+            StdoutFrame::Assistant(_) => "Claude assistant message",
+            StdoutFrame::User(_) => "Claude user or tool result message",
+            StdoutFrame::Result(_) => "Claude terminal result",
+            StdoutFrame::System(_) => "Claude system notification",
+            StdoutFrame::StreamEvent(_) => "Claude streaming content update",
+            StdoutFrame::RateLimit(_) => "Claude rate limit notification",
+            StdoutFrame::ControlRequest(_) => "Claude control request",
+            StdoutFrame::ControlResponse(_) => "Claude control response",
+            StdoutFrame::ControlCancelRequest { .. } => "Claude control cancellation",
+            StdoutFrame::CommandLifecycle(_) => "Claude command lifecycle transition",
+            StdoutFrame::Notice { .. } => "Claude advisory",
+            StdoutFrame::ToolProgress(_) | StdoutFrame::ToolSummary(_) => "Claude tool progress",
+            StdoutFrame::Compaction(_) => "Claude compaction progress",
+            StdoutFrame::Recognized => "Claude unhandled schema frame",
+            StdoutFrame::Unknown { .. } => "Claude unknown stdout frame",
+        };
+        if let Err(error) = frames::handle_frame(self, frame).await {
+            let invalid_event =
+                lifecycle::ExecutionError::InvalidRequiredEvent.at_provider_stage(stage, &error);
+            if let Some(sink) = self.event_sink().await {
+                sink.fail(events::EventSendError::Execution(invalid_event.clone()));
+            }
+            self.invalidate_binding(ProviderError::Execution(invalid_event))
+                .await;
+        }
+    }
+
+    async fn control(
+        &self,
+        request: InboundControlRequest,
+        cancelled: CancellationToken,
+    ) -> Result<ControlReply, String> {
+        callbacks::reply(self, request, cancelled).await
+    }
+
+    async fn closed(&self, failure: Option<TransportError>) {
+        self.commands.lock_unpoisoned().clear();
+        let kind = match &failure {
+            Some(TransportError::Decode(_)) => ProviderErrorKind::Protocol,
+            _ => ProviderErrorKind::Transport,
+        };
+        use crate::transport::wire::stdout::FrameDecodeError;
+        let reason = match &failure {
+            Some(TransportError::Decode(error)) => match error.as_ref() {
+                FrameDecodeError::NotJson(_) => "Claude stdout contained invalid JSON",
+                FrameDecodeError::MissingType(_) => "Claude stdout frame omitted its type",
+                FrameDecodeError::InvalidPayload { .. } => "Claude stdout frame has invalid fields",
+            },
+            Some(TransportError::Read(_)) => "Claude stdout read failed",
+            Some(TransportError::Write(_)) => "Claude stdin write failed",
+            Some(TransportError::Waiter(_)) => "Claude control reply channel closed",
+            Some(TransportError::Encode(_)) => "Claude input serialization failed",
+            Some(TransportError::Rejected { .. }) => "Claude rejected a control request",
+            Some(TransportError::Closed) | None => "Claude stdout closed",
+        };
+        let cause = ProviderError::from_failure(
+            ProviderOperationError::new(ProviderOperation::TurnStart, kind).at_phase(
+                ProviderPhase::ReadingResult,
+                FailureDisposition::Invalidated,
+            ),
+            Some(reason.to_owned()),
+        );
+        let cause = match failure {
+            Some(failure) => cause.with_source(failure),
+            None => cause,
+        };
+        self.invalidate_binding(cause).await;
     }
 }
 

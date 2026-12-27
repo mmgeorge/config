@@ -321,25 +321,19 @@ async fn document_shows_admitted_inputs_while_the_session_is_busy() -> Result<()
     let revision = super::opened_transcript(opened)?.transcript.revision;
     let (sink, mut frames) = forge_protocol::outbound::channel();
     let live = fixture.handle.session.lock().await;
-    let submit = |id, request: ApplyInput| -> Result<_> {
-        Ok(fixture.handle.input_request(
-            forge_protocol::RpcRequest::into_request(request, id)?,
-            crate::protocol::RuntimeMethod::SessionInputApply,
-            &sink,
-        ))
-    };
+    let submit = |id, request| fixture.handle.input_request(id, request, &sink);
     let mut first = std::pin::pin!(submit(
         3,
         ApplyInput::queue("first follow-up", "first follow-up")?
-    )?);
+    ));
     let mut steer = std::pin::pin!(submit(
         4,
         ApplyInput::submit("pending steer", "pending steer")?
-    )?);
+    ));
     let mut follow_up = std::pin::pin!(submit(
         5,
         ApplyInput::queue("pending follow-up", "pending follow-up")?
-    )?);
+    ));
     for wait in [first.as_mut(), steer.as_mut(), follow_up.as_mut()] {
         assert!(futures_util::poll!(wait).is_pending());
         let frame = frames.recv().await?.context("admission transport closed")?;
@@ -554,7 +548,7 @@ pub(super) fn admit_fixture_turn(
     exchange: &crate::session::Exchange,
     requested_at: i64,
 ) -> Result<crate::session::provider::InvocationScope> {
-    let request = live.input_submission_request(
+    let request = crate::session::provider_request::input_submission_request(live,
         crate::session::provider::ProviderInput::from_user_text(exchange.prompt.clone()),
         crate::session::provider::PromptMode::Chat,
     )?;

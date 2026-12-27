@@ -94,6 +94,78 @@ impl Cell {
             target,
         );
     }
+
+    fn emit(
+        &self,
+        state: &mut RenderState<'_>,
+        line: &Line<'_>,
+        width: usize,
+        alignment: Alignment,
+    ) -> Result<(), ContractError> {
+        let text = &self.text[line.bytes.clone()];
+        let unused = width.saturating_sub(state.profile.cells(text, 0)?);
+        let padding = match alignment {
+            Alignment::Right => unused,
+            Alignment::Center => unused / 2,
+            Alignment::Left | Alignment::None => 0,
+        };
+        state.append_span(&" ".repeat(padding), None)?;
+        let row = state.row.len() - 1;
+        let column = state.row[row].len();
+        state.append_span(text, None)?;
+        let rebase = |range: &TextRange| {
+            let start = range.start.column.max(line.bytes.start);
+            let end = range.end.column.min(line.bytes.end);
+            (start < end).then(|| {
+                row_range(
+                    row,
+                    column + start - line.bytes.start,
+                    column + end - line.bytes.start,
+                )
+            })
+        };
+        state
+            .metadata
+            .decoration
+            .extend(self.metadata.decoration.iter().filter_map(|span| {
+                Some(forge_buffer::block::Decoration {
+                    range: rebase(&span.range)?,
+                    ..span.clone()
+                })
+            }));
+        state
+            .metadata
+            .target
+            .extend(self.metadata.target.iter().filter_map(|target| {
+                Some(forge_buffer::block::TargetRange {
+                    range: rebase(&target.range)?,
+                    ..target.clone()
+                })
+            }));
+        let mut preceding = line.join;
+        for segment in &self.metadata.markdown_segment {
+            let Some(display) = rebase(&segment.display) else {
+                continue;
+            };
+            let source = if segment.source.len()
+                == segment.display.end.column - segment.display.start.column
+            {
+                let start = segment.display.start.column;
+                segment.source.start + line.bytes.start.max(start) - start
+                    ..segment.source.start + line.bytes.end.min(segment.display.end.column) - start
+            } else {
+                segment.source.clone()
+            };
+            let join = std::mem::take(&mut preceding).to_owned();
+            state.metadata.markdown_segment.push(MarkdownSegment {
+                display,
+                source,
+                cell: Some(self.id),
+                join,
+            });
+        }
+        state.append_span(&" ".repeat(unused - padding), None)
+    }
 }
 
 impl Table {
@@ -212,80 +284,6 @@ impl Table {
             }
         }
         Ok(result)
-    }
-}
-
-impl Cell {
-    fn emit(
-        &self,
-        state: &mut RenderState<'_>,
-        line: &Line<'_>,
-        width: usize,
-        alignment: Alignment,
-    ) -> Result<(), ContractError> {
-        let text = &self.text[line.bytes.clone()];
-        let unused = width.saturating_sub(state.profile.cells(text, 0)?);
-        let padding = match alignment {
-            Alignment::Right => unused,
-            Alignment::Center => unused / 2,
-            Alignment::Left | Alignment::None => 0,
-        };
-        state.append_span(&" ".repeat(padding), None)?;
-        let row = state.row.len() - 1;
-        let column = state.row[row].len();
-        state.append_span(text, None)?;
-        let rebase = |range: &TextRange| {
-            let start = range.start.column.max(line.bytes.start);
-            let end = range.end.column.min(line.bytes.end);
-            (start < end).then(|| {
-                row_range(
-                    row,
-                    column + start - line.bytes.start,
-                    column + end - line.bytes.start,
-                )
-            })
-        };
-        state
-            .metadata
-            .decoration
-            .extend(self.metadata.decoration.iter().filter_map(|span| {
-                Some(forge_buffer::block::Decoration {
-                    range: rebase(&span.range)?,
-                    ..span.clone()
-                })
-            }));
-        state
-            .metadata
-            .target
-            .extend(self.metadata.target.iter().filter_map(|target| {
-                Some(forge_buffer::block::TargetRange {
-                    range: rebase(&target.range)?,
-                    ..target.clone()
-                })
-            }));
-        let mut preceding = line.join;
-        for segment in &self.metadata.markdown_segment {
-            let Some(display) = rebase(&segment.display) else {
-                continue;
-            };
-            let source = if segment.source.len()
-                == segment.display.end.column - segment.display.start.column
-            {
-                let start = segment.display.start.column;
-                segment.source.start + line.bytes.start.max(start) - start
-                    ..segment.source.start + line.bytes.end.min(segment.display.end.column) - start
-            } else {
-                segment.source.clone()
-            };
-            let join = std::mem::take(&mut preceding).to_owned();
-            state.metadata.markdown_segment.push(MarkdownSegment {
-                display,
-                source,
-                cell: Some(self.id),
-                join,
-            });
-        }
-        state.append_span(&" ".repeat(unused - padding), None)
     }
 }
 

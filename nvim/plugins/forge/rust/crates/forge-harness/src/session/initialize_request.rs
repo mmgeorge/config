@@ -49,6 +49,16 @@ pub struct InitializeRequest {
     pub goal_max_turns: u32,
 }
 
+impl InitializeRequest {
+    pub(crate) fn model_defaults(&self, provider: &str) -> (String, String) {
+        if provider == self.provider.kind.as_str() {
+            (self.model.clone(), self.effort.clone())
+        } else {
+            ("default".into(), "default".into())
+        }
+    }
+}
+
 pub(super) fn default_selection() -> String {
     "default".into()
 }

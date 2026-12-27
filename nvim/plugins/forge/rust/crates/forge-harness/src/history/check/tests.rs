@@ -45,11 +45,11 @@ fn stopped_exchange_closes_before_its_retired_check_finishes() -> Result<()> {
     store.save_allocated_exchange_opening(&mut exchange, None, None)?;
     let log = b"fixture check output\n";
     let mut run = running_check(&exchange, log)?;
-    store.admit_check(&run)?;
+    super::admit(&mut store, &run)?;
 
     exchange.cancellation_requested = true;
     exchange.finish(ExchangeOutcome::Cancelled, 40)?;
-    store.save_stopped_exchange(&exchange, &[], false, &[])?;
+    crate::history::exchange::stop::save_stopped_exchange(&mut store, &exchange, &[], false, &[])?;
     assert_eq!(
         store
             .load_exchange(&exchange.id)?
@@ -57,7 +57,7 @@ fn stopped_exchange_closes_before_its_retired_check_finishes() -> Result<()> {
             .state(),
         ExchangeState::Cancelled
     );
-    let history = store.load_check_history(&exchange.session_id)?;
+    let history = super::load_history(&store, &exchange.session_id)?;
     assert_eq!(history[0].state, CheckState::Running);
     let width = WidthProfile::default();
     let view = forge_transcript::history::entry::HistoryView {
@@ -66,8 +66,7 @@ fn stopped_exchange_closes_before_its_retired_check_finishes() -> Result<()> {
         heading_display: Default::default(),
     };
     let group = format!("{}:results:checks", exchange.id);
-    let before = store
-        .saved_exchange(view, &exchange.id, &Default::default(), None)?
+    let before = crate::history::saved_timeline::exchange(&store, view, &exchange.id, &Default::default(), None)?
         .context("missing stopped exchange summary")?;
     assert!(before.entry.block.iter().all(|block| block.id.0 != group));
 
@@ -76,9 +75,8 @@ fn stopped_exchange_closes_before_its_retired_check_finishes() -> Result<()> {
     run.commands[0].state = CheckState::Passed;
     run.commands[0].completed_at_ms = Some(50);
     run.commands[0].exit_code = Some(0);
-    assert!(store.finish_check(&run, false)?.is_none());
-    let after = store
-        .saved_exchange(view, &exchange.id, &Default::default(), None)?
+    assert!(super::finish(&mut store, &run, false)?.is_none());
+    let after = crate::history::saved_timeline::exchange(&store, view, &exchange.id, &Default::default(), None)?
         .context("missing refreshed check summary")?;
     let heading = after
         .entry
@@ -100,8 +98,7 @@ fn stopped_exchange_closes_before_its_retired_check_finishes() -> Result<()> {
             .all(|block| { block.text.rows().all(|row| !row.contains("fixture-check")) })
     );
     let folds = [FoldId(group)].into_iter().collect();
-    let expanded = store
-        .saved_exchange(view, &exchange.id, &folds, None)?
+    let expanded = crate::history::saved_timeline::exchange(&store, view, &exchange.id, &folds, None)?
         .context("missing expanded check summary")?;
     assert!(
         expanded
@@ -130,11 +127,10 @@ fn stopped_exchange_closes_before_its_retired_check_finishes() -> Result<()> {
     let run = std::sync::Arc::new(run);
     let live = crate::session::checks::LiveCheckRuns::default();
     live.remember(&run);
-    let expanded = store
-        .saved_exchange(view, &exchange.id, &folds, Some(&live))?
+    let expanded = crate::history::saved_timeline::exchange(&store, view, &exchange.id, &folds, Some(&live))?
         .context("missing expanded cached check summary")?;
     assert_eq!(read_log(&expanded)?, ["fixture check output"]);
-    let history = store.load_check_history(&exchange.session_id)?;
+    let history = super::load_history(&store, &exchange.session_id)?;
     assert_eq!(history[0].state, CheckState::Passed);
     assert_eq!(history[0].completed_at_ms, Some(50));
     assert_eq!(

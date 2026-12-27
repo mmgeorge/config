@@ -4,7 +4,7 @@ use crate::session::provider::ThreadScope;
 use super::{
     SessionView,
     question_event::{QuestionCreation, QuestionEventError, QuestionTool, QuestionToolCall},
-    questions::QuestionWaits,
+    questions::{LocalQuestionWait, QuestionWaits},
     services::SessionServices,
 };
 use tokio::sync::oneshot;
@@ -20,63 +20,42 @@ pub(super) enum QuestionToolAdmission<'scope> {
     },
 }
 
-impl QuestionTool {
-    /// Defer a waiting destination while letting replies and other callbacks make progress.
-    /// A closed admission gate must still consume and reject the original callback promptly.
-    pub(super) fn waits_for_capacity(&self, waits: &QuestionWaits) -> bool {
-        matches!(self, Self::Wait { .. }) && !waits.has_capacity()
-    }
-
-    /// Reject a callback before executing it.
-    pub(super) fn reject(self) {
-        match self {
-            Self::Change { reply, .. } => {
-                let _ = reply.send(Err(QuestionEventError::AdmissionClosed));
-            }
-            Self::Create { reply, .. } => {
-                let _ = reply.send(Err(QuestionEventError::AdmissionClosed));
-            }
-            Self::Wait { reply, .. } => {
-                let _ = reply.send(Err(QuestionEventError::AdmissionClosed));
-            }
-        }
-    }
-
+impl QuestionToolAdmission<'_> {
     /// Replay committed results before checking whether the invocation can write.
     pub(super) fn apply(
         self,
-        admission: QuestionToolAdmission<'_>,
+        request: QuestionTool,
         services: &SessionServices,
         waits: &mut QuestionWaits,
     ) -> bool {
         let view = &services.view;
-        match self {
-            Self::Change { change, reply } => {
+        match request {
+            QuestionTool::Change { change, reply } => {
                 let result = match change.replay(&view.questions) {
                     Ok(Some(snapshot)) => Ok(snapshot),
-                    Ok(None) => validate_live_call(change.tool_call(), admission, view)
+                    Ok(None) => validate_live_call(change.tool_call(), self, view)
                         .and_then(|()| change.apply_new(&view.questions, &services.tasks)),
                     Err(error) => Err(error),
                 };
                 respond(reply, result)
             }
-            Self::Create {
+            QuestionTool::Create {
                 mut creation,
                 reply,
             } => {
                 let result = match creation.replay(&view.questions) {
                     Ok(Some(ids)) => Ok(ids),
-                    Ok(None) => validate_live_call(creation.call(), admission, view)
+                    Ok(None) => validate_live_call(creation.call(), self, view)
                         .and_then(|()| validate_creation(&mut creation, services))
                         .and_then(|()| creation.publish(&view.questions)),
                     Err(error) => Err(error),
                 };
                 respond(reply, result)
             }
-            Self::Wait { creation, reply } => {
+            QuestionTool::Wait { creation, reply } => {
                 let result = match creation.replay_wait(&view.questions) {
                     Ok(Some(ids)) => register_wait(waits, creation, Some(ids), services),
-                    Ok(None) => validate_live_call(creation.call(), admission, view)
+                    Ok(None) => validate_live_call(creation.call(), self, view)
                         .and_then(|()| register_wait(waits, creation, None, services)),
                     Err(error) => Err(error),
                 };
@@ -95,8 +74,7 @@ fn register_wait(
     waits.check_registration()?;
     let questions = &services.view.questions;
     let local = match existing {
-        Some(ids) => questions
-            .register_tool_wait(ids)
+        Some(ids) => LocalQuestionWait::register(questions, ids)
             .map_err(QuestionEventError::State)?,
         None => {
             validate_creation(&mut creation, services)?;

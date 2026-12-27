@@ -1,5 +1,5 @@
 local M = {}
-local decorations = require("forge.decorations")
+local decoration_span = require("forge.decoration_span")
 local show_imports = "forge:show-imports"
 
 function M.toggle_imports(choice)
@@ -16,7 +16,7 @@ local function comment_rows(entry)
   local rows = {}
   local capture_table = entry.metadata.capture_table
   for _, mark in ipairs(entry.metadata.visible_decoration or {}) do
-    local first_row, first_col, last_row, last_col, capture = decorations.span_fields(mark, capture_table)
+    local first_row, first_col, last_row, last_col, capture = decoration_span.fields(mark, capture_table)
     if capture and capture:match("^@comment[%.]?") then
       local text = entry.text[first_row + 1]
       if text and not text:sub(1, first_col):find("%S")
@@ -138,7 +138,7 @@ function M.collect(source, choice, hidden)
     if not (scope and scope.kind) then
       local capture_table = meta.capture_table
       for _, mark in ipairs(meta.visible_decoration or {}) do
-        local row, _, _, _, capture = decorations.span_fields(mark, capture_table)
+        local row, _, _, _, capture = decoration_span.fields(mark, capture_table)
         if capture == "ForgeInlineAddBg" then changed[row] = "adds" end
       end
       for _, gutter in ipairs(meta.gutter or {}) do

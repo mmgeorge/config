@@ -99,51 +99,49 @@ impl DeleteBranch {
             .iter()
             .any(|checkout| checkout.branch.as_deref() == Some(name));
         Ok((
-            layout.push_summary(bases, &self.base.commit, check)?,
+            push_summary(&layout, bases, &self.base.commit, check)?,
             checked_out,
         ))
     }
 }
 
-impl Layout {
-    /// Show the first four commits absent from every remote-tracking branch.
-    pub(super) fn push_summary(
-        &self,
-        bases: Vec<Base>,
-        commit: &str,
-        check: &mut dyn FnMut() -> Result<()>,
-    ) -> Result<Vec<String>> {
-        let mut remote = Vec::new();
-        for base in bases {
-            if base.reference.starts_with("refs/remotes/") {
-                remote.push(gix::ObjectId::from_hex(base.commit.as_bytes())?);
-            }
+/// Show the first four commits absent from every remote-tracking branch.
+pub(super) fn push_summary(
+    layout: &Layout,
+    bases: Vec<Base>,
+    commit: &str,
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<Vec<String>> {
+    let mut remote = Vec::new();
+    for base in bases {
+        if base.reference.starts_with("refs/remotes/") {
+            remote.push(gix::ObjectId::from_hex(base.commit.as_bytes())?);
         }
-        let tip = gix::ObjectId::from_hex(commit.as_bytes())?;
-        let mut lines = Vec::new();
-        let mut count = 0;
-        for entry in self
-            .repository
-            .find_commit(tip)?
-            .ancestors()
-            .with_hidden(remote)
-            .all()?
-        {
-            check()?;
-            let id = entry?.id;
-            count += 1;
-            if count <= 4 {
-                let revision = super::CheckoutRevision::read(&self.repository, id)?;
-                lines.push(format!("  {} {}", &id.to_string()[..7], revision.subject));
-            }
-        }
-        if count == 0 {
-            return Ok(vec!["Pushed tip".into()]);
-        }
-        lines.insert(0, format!("Unpushed commits: {count}"));
-        if count > 4 {
-            lines.push(format!("  ...and {} more", count - 4));
-        }
-        Ok(lines)
     }
+    let tip = gix::ObjectId::from_hex(commit.as_bytes())?;
+    let mut lines = Vec::new();
+    let mut count = 0;
+    for entry in layout
+        .repository
+        .find_commit(tip)?
+        .ancestors()
+        .with_hidden(remote)
+        .all()?
+    {
+        check()?;
+        let id = entry?.id;
+        count += 1;
+        if count <= 4 {
+            let revision = super::CheckoutRevision::read(&layout.repository, id)?;
+            lines.push(format!("  {} {}", &id.to_string()[..7], revision.subject));
+        }
+    }
+    if count == 0 {
+        return Ok(vec!["Pushed tip".into()]);
+    }
+    lines.insert(0, format!("Unpushed commits: {count}"));
+    if count > 4 {
+        lines.push(format!("  ...and {} more", count - 4));
+    }
+    Ok(lines)
 }

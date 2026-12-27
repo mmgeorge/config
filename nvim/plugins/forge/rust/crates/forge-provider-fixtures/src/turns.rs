@@ -3,7 +3,7 @@
 use super::{EventFixtureProvider, native_result};
 use forge_provider_api::{
     AdapterActivityWriter, PromptRequest, ProviderDescriptor, ProviderError,
-    registry::ProviderResolutionError, turn::TurnOutcome,
+    turn::TurnOutcome,
 };
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
@@ -94,20 +94,4 @@ pub fn recording_provider(
         }
     });
     (peer, received)
-}
-
-impl super::MockProvider {
-    /// Complete each turn normally and report the actual request the named peer received.
-    pub fn record_turns(
-        &self,
-        provider: &str,
-        model: &str,
-    ) -> Result<mpsc::UnboundedReceiver<PromptRequest>, ProviderResolutionError> {
-        let catalog = super::catalog();
-        let id = catalog.select(provider)?;
-        let (peer, received) = recording_provider(catalog.descriptor(&id)?);
-        peer.with_models(vec![crate::model(model)]);
-        self.named(id, peer);
-        Ok(received)
-    }
 }

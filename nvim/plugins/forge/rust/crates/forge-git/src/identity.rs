@@ -85,6 +85,12 @@ pub(crate) fn discover_repository(
         )) => return Ok(None),
         Err(error) => return Err(error).context("discover Git repository"),
     };
+    let identity = repository_identity(&repository)?;
+    Ok(Some((identity, repository.into_sync())))
+}
+
+/// Resolve the same canonical paths for discovered and already-open worktrees.
+pub(crate) fn repository_identity(repository: &gix::Repository) -> Result<RepositoryIdentity> {
     let git_directory =
         dunce::canonicalize(repository.git_dir()).context("resolve Git directory")?;
     let common_directory =
@@ -98,7 +104,7 @@ pub(crate) fn discover_repository(
     let index = dunce::canonicalize(index_path.parent().context("index has no parent")?)
         .context("resolve index parent")?
         .join(index_path.file_name().context("index has no filename")?);
-    let identity = RepositoryIdentity {
+    Ok(RepositoryIdentity {
         worktree: worktree_root
             .as_ref()
             .map(|_| WorktreeId(git_directory.clone())),
@@ -107,8 +113,7 @@ pub(crate) fn discover_repository(
         git_directory,
         common_directory,
         index,
-    };
-    Ok(Some((identity, repository.into_sync())))
+    })
 }
 
 /// Returns one exact native argument. Git callers must separately disable pathspec interpretation.

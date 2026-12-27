@@ -61,14 +61,11 @@ async fn open_root_binding(
     let prior_exchange_count = store.list_exchange(session)?.len();
     handle
         .input_request(
-            forge_protocol::RpcRequest::into_request(
-                crate::protocol::input::ApplyInput::submit(
-                    "binding-open",
-                    "Open the native binding",
-                )?,
-                1,
+            1,
+            crate::protocol::input::ApplyInput::submit(
+                "binding-open",
+                "Open the native binding",
             )?,
-            crate::protocol::RuntimeMethod::SessionInputApply,
             message_sink,
         )
         .await?;
@@ -238,8 +235,7 @@ async fn provider_events_do_not_wait_for_session_state() -> Result<()> {
     .await?;
     let store = HistoryStore::read_only(&handle.services.view.data_root)?;
     let thread_id = thread.thread_id();
-    let persisted = store
-        .load_session_compaction(&session_id, thread_id.as_str(), "saved-compaction")?
+    let persisted = crate::history::compaction::load_session(&store, &session_id, thread_id.as_str(), "saved-compaction")?
         .context("provider event was not saved")?;
     let crate::session::timeline::SessionEventKind::Compaction { compaction } = persisted.detail
     else {
@@ -249,8 +245,7 @@ async fn provider_events_do_not_wait_for_session_state() -> Result<()> {
     assert_eq!(compaction.result.context_tokens_before, Some(100));
     assert_eq!(compaction.result.context_tokens_after, Some(25));
     assert!(
-        store
-            .load_session_compaction(&session_id, thread_id.as_str(), "late-turn-compaction")?
+        crate::history::compaction::load_session(&store, &session_id, thread_id.as_str(), "late-turn-compaction")?
             .is_none()
     );
     let exchange = store
@@ -458,7 +453,7 @@ async fn shutdown_drains_background_terminal_evidence_before_releasing_lease() -
             "shutdown released the session lease before queued evidence drained: {outcome:?}"
         );
     }
-    assert!(HistoryStore::read_only(&data_root)?.session_locked(&session_id)?);
+    assert!(crate::history::session_lease::session_locked(&HistoryStore::read_only(&data_root)?, &session_id)?);
     drop(state_guard);
     shutdown.await??;
 
@@ -469,7 +464,7 @@ async fn shutdown_drains_background_terminal_evidence_before_releasing_lease() -
     assert!(tool.output.is_empty());
     assert_eq!(saved.state(), crate::session::ExchangeState::Cancelled);
     reader.abort();
-    assert!(!store.session_locked(&session_id)?);
+    assert!(!crate::history::session_lease::session_locked(&store, &session_id)?);
     Ok(())
 }
 
@@ -793,7 +788,7 @@ async fn background_terminals_keep_their_exchange_open() -> Result<()> {
     .await
     .context("the completed native turn did not release pending check results")??;
     assert_eq!(
-        fixture.handle.session.lock().await.waiting_exchange_id(),
+        crate::session::exchange::open_exchange::waiting_exchange_id(&*fixture.handle.session.lock().await),
         Some(first.exchange_id.as_str()),
     );
     finish_check()?;

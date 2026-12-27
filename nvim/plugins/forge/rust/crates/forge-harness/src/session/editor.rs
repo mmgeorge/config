@@ -54,12 +54,6 @@ pub(crate) enum EditorError {
     Codec(#[from] serde_json::Error),
 }
 
-impl From<EditorError> for crate::error::HarnessError {
-    fn from(error: EditorError) -> Self {
-        Self::External(Box::new(error))
-    }
-}
-
 /// Use the connection writer when attached. Keep required events only until a send can start.
 pub(crate) struct SessionEditor {
     session: String,

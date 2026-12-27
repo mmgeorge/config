@@ -8,7 +8,7 @@ use tokio::time::Instant;
 use super::{SessionView, services::SessionServices};
 use crate::{
     history::pending_messages::{PendingSource, QuestionSource},
-    session::input::{InputKind, InputMessage},
+    session::input::{can_send, InputKind, InputMessage},
 };
 
 /// Schedule automatic question replies and publish changed questions.
@@ -184,7 +184,7 @@ pub(super) fn pending_clarification(
         })
         .with_turn(pending.input.turn().clone());
         if can_send_pending(services, message.id.as_str(), None)?
-            && services.can_send(&message, false)?
+            && can_send(&services.view, &message, false)?
         {
             return Ok(Some(message));
         }
@@ -242,10 +242,4 @@ pub(crate) enum QuestionInputError {
     Codec(#[from] serde_json::Error),
     #[error("question notification could not be retained")]
     Editor(#[from] super::editor::EditorError),
-}
-
-impl From<QuestionInputError> for crate::error::HarnessError {
-    fn from(error: QuestionInputError) -> Self {
-        Self::External(Box::new(error))
-    }
 }

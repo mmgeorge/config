@@ -8,77 +8,74 @@ use forge_provider_api::{
 use forge_provider_runtime::dedicated::{validate_configuration, validate_model};
 use forge_provider_runtime::error::{failure, operation_failure};
 
-impl AntigravityProvider {
-    pub(super) async fn configure_thread(
-        &self,
-        context: OperationContext,
-        binding: &BindingId,
-        configuration: forge_provider_api::SessionConfiguration,
-    ) -> Result<forge_provider_api::ConfiguredSession, ProviderError> {
-        const OPERATION: ProviderOperation = ProviderOperation::ThreadConfigure;
-        let provider = self.clone();
-        let target = binding.clone();
-        let worker_context = context.clone();
-        self.bindings
-            .change(context, OPERATION, binding, async move {
-                provider
-                    .apply_configuration(worker_context, &target, configuration)
-                    .await
-            })
-            .await
-    }
-
-    /// Apply complete defaults to settled history while preserving its public binding.
-    async fn apply_configuration(
-        &self,
-        context: OperationContext,
-        binding: &BindingId,
-        configuration: forge_provider_api::SessionConfiguration,
-    ) -> Result<forge_provider_api::ConfiguredSession, ProviderError> {
-        let thread = self
-            .bindings
-            .get(binding, ProviderOperation::ThreadConfigure)?;
-        let _operation = thread
-            .lock_idle(&context, ProviderOperation::ThreadConfigure)
-            .await?;
-        validate_configuration(&configuration.model, &configuration.access)?;
-        let resources_changed = !same_resources(&thread.native.selection, &configuration.resources);
-        if resources_changed {
-            return Err(forge_provider_api::capability::UnsupportedCapabilityError(
-                forge_provider_api::capability::ProviderFeature::ResourceSelection,
-            )
-            .into());
-        }
-        let stored_model = thread.native.model.lock().await.clone();
-        if let Err(error) = configure_model(
-            &thread,
-            &configuration.model,
-            &stored_model,
-            forge_provider_api::ExecutionMode::Default,
-            None,
-        )
+pub(super) async fn configure_thread(
+    adapter: &AntigravityProvider,
+    context: OperationContext,
+    binding: &BindingId,
+    configuration: forge_provider_api::SessionConfiguration,
+) -> Result<forge_provider_api::ConfiguredSession, ProviderError> {
+    const OPERATION: ProviderOperation = ProviderOperation::ThreadConfigure;
+    let provider = adapter.clone();
+    let target = binding.clone();
+    let worker_context = context.clone();
+    adapter.bindings
+        .change(context, OPERATION, binding, async move {
+            apply_configuration(&provider, worker_context, &target, configuration)
+                .await
+        })
         .await
+}
+
+/// Apply complete defaults to settled history while preserving its public binding.
+async fn apply_configuration(
+    adapter: &AntigravityProvider,
+    context: OperationContext,
+    binding: &BindingId,
+    configuration: forge_provider_api::SessionConfiguration,
+) -> Result<forge_provider_api::ConfiguredSession, ProviderError> {
+    let thread = adapter
+        .bindings
+        .get(binding, ProviderOperation::ThreadConfigure)?;
+    let _operation = thread
+        .lock_idle(&context, ProviderOperation::ThreadConfigure)
+        .await?;
+    validate_configuration(&configuration.model, &configuration.access)?;
+    let resources_changed = !same_resources(&thread.native.selection, &configuration.resources);
+    if resources_changed {
+        return Err(forge_provider_api::capability::UnsupportedCapabilityError(
+            forge_provider_api::capability::ProviderFeature::ResourceSelection,
+        )
+        .into());
+    }
+    let stored_model = thread.native.model.lock().await.clone();
+    if let Err(error) = configure_model(
+        &thread,
+        &configuration.model,
+        &stored_model,
+        forge_provider_api::ExecutionMode::Default,
+        None,
+    )
+    .await
+    {
+        if matches!(&error, ProviderError::Unsupported(_))
+            || matches!(&error, ProviderError::Failure { failure, .. } if failure.disposition() == forge_provider_api::FailureDisposition::Unchanged)
         {
-            if matches!(&error, ProviderError::Unsupported(_))
-                || matches!(&error, ProviderError::Failure { failure, .. } if failure.disposition() == forge_provider_api::FailureDisposition::Unchanged)
-            {
-                return Err(error);
-            }
-            let error = operation_failure(
-                ProviderOperation::ThreadConfigure,
-                &error,
-                forge_provider_api::ProviderPhase::TransportSetup,
-                forge_provider_api::FailureDisposition::Invalidated,
-            );
-            thread.invalidate(error.clone()).await;
             return Err(error);
         }
-        *thread.native.model.lock().await = configuration.model.clone();
-        let capabilities = capabilities(&thread.native).await;
-        thread
-            .finish_configuration(&context, configuration, capabilities)
-            .await
+        let error = operation_failure(
+            ProviderOperation::ThreadConfigure,
+            &error,
+            forge_provider_api::ProviderPhase::TransportSetup,
+            forge_provider_api::FailureDisposition::Invalidated,
+        );
+        thread.invalidate(error.clone()).await;
+        return Err(error);
     }
+    *thread.native.model.lock().await = configuration.model.clone();
+    let capabilities = capabilities(&thread.native).await;
+    thread
+        .finish_configuration(&context, configuration, capabilities)
+        .await
 }
 
 /// Resolve provider-default resets from the native snapshot captured before task overrides.

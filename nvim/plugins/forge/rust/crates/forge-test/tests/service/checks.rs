@@ -461,6 +461,31 @@ async fn wait_between_turns(
     }
 }
 
+/// Stop after the provider replies while its check still holds the exchange open.
+#[tokio::test]
+async fn stop_between_turns_interrupts_the_check_and_cancels_the_exchange() -> Result<()> {
+    let mut test = SessionFixture::builder().checks(["catalog"]).open().await?;
+    test.provider()
+        .turn([step::run_check("catalog"), step::response("Checking shelves")])
+        .await?;
+    let prompt = test.submit("Check the shelf catalog").await?;
+    let mut check = test.checks.started("catalog").await?;
+    let id = wait_between_turns(&mut test.client, &test.store, &test.session).await?;
+
+    let stop = test.client.stop(&test.session, "stop-catalog");
+    let collect = async {
+        check.cancelled().await?;
+        check.exit(0)?;
+        Ok::<_, forge_harness::HarnessError>(())
+    };
+    tokio::try_join!(stop, collect)?;
+    let exchange = test.settled(&prompt).await?;
+    assert_eq!(exchange.id, id);
+    assert_eq!(exchange.state(), ExchangeState::Cancelled);
+    assert_eq!(test.store.list_exchange(&test.session)?.len(), 1);
+    test.shutdown().await
+}
+
 /// Settle one exchange after a failure and a success arrive on separate continuations.
 #[tokio::test]
 async fn separate_check_results_keep_one_exchange_open_across_three_turns() -> Result<()> {

@@ -94,122 +94,120 @@ pub(crate) fn definitions(agents: Vec<AgentInfo>) -> Vec<AgentDefinition> {
         .collect()
 }
 
-impl CopilotThread {
-    /// Include built-ins visible to this session, without loading prompts.
-    pub(crate) async fn agent_list(&self) -> copilot_sdk::Result<Vec<AgentInfo>> {
-        typed(
-            "session.agent.list",
-            self.sdk_session
-                .rpc()
-                .agent()
-                .list_with_params(AgentListRequest {
-                    include_built_in_agents: Some(true),
-                    include_prompt: None,
-                }),
-        )
-        .await
-        .map(|reply| reply.agents)
-    }
+/// Include built-ins visible to this session, without loading prompts.
+pub(crate) async fn agent_list(thread: &CopilotThread) -> copilot_sdk::Result<Vec<AgentInfo>> {
+    typed(
+        "session.agent.list",
+        thread.sdk_session
+            .rpc()
+            .agent()
+            .list_with_params(AgentListRequest {
+                include_built_in_agents: Some(true),
+                include_prompt: None,
+            }),
+    )
+    .await
+    .map(|reply| reply.agents)
+}
 
-    /// Read live settings or, when no live override exists, persisted user defaults.
-    async fn read_agents(
-        &self,
-        operation: ProviderOperation,
-    ) -> Result<Option<SubagentSettingsConfig>, ProviderError> {
-        typed(
-            "session.tools.getSubagentSettings",
-            self.sdk_session.rpc().tools().get_subagent_settings(),
-        )
-        .await
-        .map(|reply| reply.subagents)
-        .map_err(|error| crate::error::sdk_failure(operation, ProviderErrorKind::Transport, error))
-    }
+/// Read live settings or, when no live override exists, persisted user defaults.
+async fn read_agents(
+    thread: &CopilotThread,
+    operation: ProviderOperation,
+) -> Result<Option<SubagentSettingsConfig>, ProviderError> {
+    typed(
+        "session.tools.getSubagentSettings",
+        thread.sdk_session.rpc().tools().get_subagent_settings(),
+    )
+    .await
+    .map(|reply| reply.subagents)
+    .map_err(|error| crate::error::sdk_failure(operation, ProviderErrorKind::Transport, error))
+}
 
-    /// Replace the session override only after matching preferences to fresh provider definitions.
-    pub(crate) async fn apply_agents(
-        &self,
-        requested: &Overrides,
-        operation: ProviderOperation,
-    ) -> Result<(), ProviderError> {
-        let mut state = self.agent_settings.lock().await;
-        if state.pending.is_none() && requested.is_empty() && state.applied.is_empty() {
-            return Ok(());
-        }
-        let mut roles = definitions(self.agent_list().await.map_err(|error| {
-            crate::error::sdk_failure(operation, ProviderErrorKind::Transport, error)
-        })?);
-        state.include_hidden(&mut roles);
-        let mut selected = Overrides::new();
-        let mut hidden = Vec::new();
-        for role in roles {
-            let Some(choice) = requested.get(&role.name) else {
-                continue;
-            };
-            if !role.controls.model
-                || choice.source != role.path
-                || choice.enabled.is_some() && !role.controls.enablement
-            {
-                continue;
-            }
-            selected.insert(role.name.clone(), choice.clone());
-            if choice.enabled == Some(false) {
-                hidden.push(role);
-            }
-        }
-        if selected.is_empty() && state.applied.is_empty() && state.pending.is_none() {
-            return Ok(());
-        }
-        let current = self.read_agents(operation).await?;
-        if state.pending.is_none() && state.applied.is_empty() {
-            state.baseline = current.clone();
-        }
-        let previous = merge(state.baseline.clone(), &state.applied);
-        if !matches_settings(&previous, &current)
-            && !state.pending.as_ref().is_some_and(|pending| {
-                matches_settings(&merge(state.baseline.clone(), pending), &current)
-            })
-        {
-            // The SDK replaces the entire block. Never overwrite another client's changes.
-            return Err(failure(operation, ProviderErrorKind::ResourceConflict));
-        }
-        if state.pending.is_none() && selected == state.applied {
-            return Ok(());
-        }
-        let expected = merge(state.baseline.clone(), &selected);
-        let subagents = if selected.is_empty() {
-            None
-        } else {
-            expected.clone()
+/// Replace the session override only after matching preferences to fresh provider definitions.
+pub(crate) async fn apply_agents(
+    thread: &CopilotThread,
+    requested: &Overrides,
+    operation: ProviderOperation,
+) -> Result<(), ProviderError> {
+    let mut state = thread.agent_settings.lock().await;
+    if state.pending.is_none() && requested.is_empty() && state.applied.is_empty() {
+        return Ok(());
+    }
+    let mut roles = definitions(agent_list(thread).await.map_err(|error| {
+        crate::error::sdk_failure(operation, ProviderErrorKind::Transport, error)
+    })?);
+    state.include_hidden(&mut roles);
+    let mut selected = Overrides::new();
+    let mut hidden = Vec::new();
+    for role in roles {
+        let Some(choice) = requested.get(&role.name) else {
+            continue;
         };
-        state.pending = Some(selected.clone());
-        // If the transport loses the acknowledgement, keep the role addressable
-        // for a reset even when the native list already hides it.
-        for role in &hidden {
-            if !state.hidden.iter().any(|prior| prior.name == role.name) {
-                state.hidden.push(role.clone());
-            }
+        if !role.controls.model
+            || choice.source != role.path
+            || choice.enabled.is_some() && !role.controls.enablement
+        {
+            continue;
         }
-        typed(
-            "session.tools.updateSubagentSettings",
-            self.sdk_session
-                .rpc()
-                .tools()
-                .update_subagent_settings(UpdateSubagentSettingsRequest { subagents }),
-        )
-        .await
-        .map_err(|error| {
-            crate::error::sdk_failure(operation, ProviderErrorKind::Rejected, error)
-        })?;
-        let actual_settings = self.read_agents(operation).await?;
-        if !matches_settings(&expected, &actual_settings) {
-            return Err(failure(operation, ProviderErrorKind::Rejected));
+        selected.insert(role.name.clone(), choice.clone());
+        if choice.enabled == Some(false) {
+            hidden.push(role);
         }
-        state.hidden = hidden;
-        state.applied = selected;
-        state.child_models = ChildModelEvidence::default();
-        state.pending = None;
-        Ok(())
     }
+    if selected.is_empty() && state.applied.is_empty() && state.pending.is_none() {
+        return Ok(());
+    }
+    let current = read_agents(thread, operation).await?;
+    if state.pending.is_none() && state.applied.is_empty() {
+        state.baseline = current.clone();
+    }
+    let previous = merge(state.baseline.clone(), &state.applied);
+    if !matches_settings(&previous, &current)
+        && !state.pending.as_ref().is_some_and(|pending| {
+            matches_settings(&merge(state.baseline.clone(), pending), &current)
+        })
+    {
+        // The SDK replaces the entire block. Never overwrite another client's changes.
+        return Err(failure(operation, ProviderErrorKind::ResourceConflict));
+    }
+    if state.pending.is_none() && selected == state.applied {
+        return Ok(());
+    }
+    let expected = merge(state.baseline.clone(), &selected);
+    let subagents = if selected.is_empty() {
+        None
+    } else {
+        expected.clone()
+    };
+    state.pending = Some(selected.clone());
+    // If the transport loses the acknowledgement, keep the role addressable
+    // for a reset even when the native list already hides it.
+    for role in &hidden {
+        if !state.hidden.iter().any(|prior| prior.name == role.name) {
+            state.hidden.push(role.clone());
+        }
+    }
+    typed(
+        "session.tools.updateSubagentSettings",
+        thread.sdk_session
+            .rpc()
+            .tools()
+            .update_subagent_settings(UpdateSubagentSettingsRequest { subagents }),
+    )
+    .await
+    .map_err(|error| {
+        crate::error::sdk_failure(operation, ProviderErrorKind::Rejected, error)
+    })?;
+    let actual_settings = read_agents(thread, operation).await?;
+    if !matches_settings(&expected, &actual_settings) {
+        return Err(failure(operation, ProviderErrorKind::Rejected));
+    }
+    state.hidden = hidden;
+    state.applied = selected;
+    state.child_models = ChildModelEvidence::default();
+    state.pending = None;
+    Ok(())
 }
 
 impl AgentSettings {

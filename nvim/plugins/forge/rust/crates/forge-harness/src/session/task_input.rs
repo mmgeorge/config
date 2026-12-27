@@ -6,12 +6,6 @@ use crate::session::input::{
 };
 use crate::task::{Task, TaskStatus};
 
-impl From<ScheduleError> for crate::error::HarnessError {
-    fn from(error: ScheduleError) -> Self {
-        Self::External(Box::new(error))
-    }
-}
-
 /// Select the task's exact pending instruction, ready for the shared native receipt path.
 pub(super) fn pending(
     services: &SessionServices,

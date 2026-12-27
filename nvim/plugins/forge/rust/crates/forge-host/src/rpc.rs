@@ -10,7 +10,7 @@ pub(crate) mod markdown_source_style;
 
 pub use self::markdown_preview::PreviewRequest;
 pub use self::markdown_source_style::SourceStyleRequest;
-use forge_protocol::{HostRequest, RpcRequest};
+use forge_protocol::RpcRequest;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -94,16 +94,4 @@ pub struct RevisionPage {
     pub(crate) total_bytes: usize,
     pub(crate) count: usize,
     pub(crate) data: String,
-}
-
-impl HostRequest for PreviewRequest {
-    fn method(&self) -> &'static str {
-        "markdown.preview"
-    }
-}
-
-impl HostRequest for SourceStyleRequest {
-    fn method(&self) -> &'static str {
-        "markdown.source_style"
-    }
 }

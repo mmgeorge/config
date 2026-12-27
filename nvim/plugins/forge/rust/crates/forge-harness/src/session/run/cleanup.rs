@@ -5,7 +5,7 @@ use crate::error::Result;
 use crate::session::{
     checkpoint_settlement::FinalCheckpointResult,
     command::CommandId,
-    failure_action::FailureAction,
+    recovery::RecoveryAction,
     input::send::InputCleanup,
     provider::ProviderError,
     services::{SessionServices, StopResources},
@@ -83,20 +83,22 @@ pub(super) enum FinishedCleanup {
 
 /// What an ended input left for the session loop to apply.
 pub(super) struct EndedInput {
-    pub(super) action: FailureAction,
+    pub(super) action: RecoveryAction,
     pub(super) input: Option<RunningInput>,
     pub(super) original: crate::error::HarnessError,
     pub(super) cleanup: Result<(), ProviderError>,
-    pub(super) catalog: Option<Box<crate::session::provider::ProviderSessionSettings>>,
     pub(super) updates: Vec<crate::session::updates::SessionUpdate>,
-    /// The user pressed Stop, so the caller already has its answer.
-    pub(super) stopped: bool,
+    /// Only an acknowledged Stop still owes the exchange a closing checkpoint.
+    pub(super) stop: Option<StoppedTurn>,
+}
+
+pub(super) struct StoppedTurn {
     /// The stopped exchange's closing workspace, once its capture has finished.
     pub(super) closing_capture: Option<Result<FinalCheckpointResult>>,
     /// The provider thread is closed.
     pub(super) retired: bool,
     /// Why a Stop's native interrupt did not settle, worded for the user.
-    pub(super) stop_failure: Option<(&'static str, String)>,
+    pub(super) failure: Option<(&'static str, String)>,
 }
 
 pub(super) struct StoppedCommand {

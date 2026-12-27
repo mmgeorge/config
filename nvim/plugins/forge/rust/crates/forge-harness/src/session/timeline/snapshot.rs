@@ -202,8 +202,7 @@ pub(in crate::session) fn status_root(
     store: &HistoryStore,
     session_id: &str,
 ) -> Result<Option<String>> {
-    Ok(store
-        .compaction_status_root(session_id)?
+    Ok(crate::history::compaction::status_root(&store, session_id)?
         .filter(|(_, state)| matches!(state, ExchangeState::Running | ExchangeState::Finalizing))
         .map(|(id, _)| id))
 }

@@ -1,53 +1,5 @@
 use super::*;
 
-impl SessionTasks {
-    pub(crate) fn test_goal() -> (tempfile::TempDir, HistoryStore, Arc<Self>) {
-        let root = tempfile::tempdir().unwrap();
-        let mut store = HistoryStore::open(root.path()).unwrap();
-        let session = crate::session::SessionInfo {
-            name: "Test".into(),
-            provider: "mock".into(),
-            provider_label: String::new(),
-            model: "mock".into(),
-            effort: String::new(),
-            created_at_ms: 0,
-            updated_at_ms: 0,
-            ..crate::history::test::session("session", "workspace")
-        };
-        store.save_session(&session).unwrap();
-        let tasks = Arc::new(
-            Self::new(
-                store.session_cache(&session.id).unwrap(),
-                Default::default(),
-            )
-            .unwrap(),
-        );
-        tasks
-            .start_test_task(
-                &mut store,
-                Task::goal("Finish".into(), Default::default(), 1),
-                1,
-            )
-            .unwrap();
-        (root, store, tasks)
-    }
-
-    pub(crate) fn start_test_task(
-        &self,
-        store: &mut HistoryStore,
-        next: Task,
-        now_ms: i64,
-    ) -> Result<Task> {
-        let current = self.current()?;
-        let fence = TaskFence::Revision(current.as_ref().map(|task| &task.revision));
-        store.commit_task(self.session_cache.session_id(), fence, now_ms, |active| {
-            let mut records = TaskRecords::default();
-            let task = self.replace_task(active, next, now_ms, None, &mut records)?;
-            Ok((task.clone(), records))
-        })
-    }
-}
-
 /// A Stop that pauses the task before the session records provider acceptance still
 /// records that acceptance on the entry.
 ///
@@ -155,7 +107,7 @@ fn saved_goal(store: &HistoryStore) -> Result<(Option<String>, Task)> {
     Ok((goal.workspace_checkpoint.clone(), task))
 }
 
-fn workspace_checkpoint(store: &HistoryStore) -> Result<Arc<forge_checkpoint::CheckpointRecord>> {
+fn workspace_checkpoint() -> Result<Arc<forge_checkpoint::CheckpointRecord>> {
     let mut checkpoint = forge_checkpoint::CheckpointRecord {
         id: String::new(),
         session_id: "session".into(),
@@ -169,7 +121,7 @@ fn workspace_checkpoint(store: &HistoryStore) -> Result<Arc<forge_checkpoint::Ch
         excluded: Default::default(),
         created_at_ms: 3,
     };
-    checkpoint.id = store.checkpoint_identity(&checkpoint)?;
+    checkpoint.id = forge_history::artifact::checkpoint_identity(&checkpoint)?;
     Ok(Arc::new(checkpoint))
 }
 
@@ -253,7 +205,7 @@ fn resume_before_a_deferred_close_does_not_repeat_the_first_instruction() -> Res
     })?;
 
     exchange.finish(crate::session::ExchangeOutcome::Cancelled, 17)?;
-    store.close_exchange(&exchange, None, &[], |active, changed| {
+    crate::history::task::close_exchange(&mut store, &exchange, None, &[], |active, changed| {
         crate::session::tasks::task_outcome_apply(active, &exchange, changed, None, None)
     })?;
     let (_, resumed) = saved_goal(&store)?;
@@ -275,7 +227,7 @@ fn goal_workspace_is_saved_with_the_task_that_names_it() -> Result<()> {
     let mut exchange = crate::history::test::running_exchange("orchard-survey");
     store.save_allocated_exchange_opening(&mut exchange, None, None)?;
     complete_turn(&mut store, &mut exchange, 12)?;
-    let checkpoint = workspace_checkpoint(&store)?;
+    let checkpoint = workspace_checkpoint()?;
     tasks.record_task_turn(
         &permit,
         &exchange.id,
@@ -293,7 +245,7 @@ fn goal_workspace_is_saved_with_the_task_that_names_it() -> Result<()> {
     assert!(store.load_checkpoint(&checkpoint.id)?.is_none());
 
     exchange.finish(crate::session::ExchangeOutcome::Complete, 15)?;
-    store.close_exchange(&exchange, None, &[], |active, changed| {
+    crate::history::task::close_exchange(&mut store, &exchange, None, &[], |active, changed| {
         crate::session::tasks::task_outcome_apply(active, &exchange, changed, None, None)
     })?;
     assert_eq!(
@@ -334,7 +286,7 @@ fn goal_finishes_on_the_turn_after_a_refused_completion() -> Result<()> {
         )?;
     }
     exchange.finish(crate::session::ExchangeOutcome::Complete, 19)?;
-    let closed = store.close_exchange(&exchange, None, &[], |active, changed| {
+    let closed = crate::history::task::close_exchange(&mut store, &exchange, None, &[], |active, changed| {
         crate::session::tasks::task_outcome_apply(active, &exchange, changed, None, None)
     })?;
     assert_eq!(closed, Some(TaskKind::Goal));

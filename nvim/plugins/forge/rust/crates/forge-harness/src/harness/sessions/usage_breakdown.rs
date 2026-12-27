@@ -1,3 +1,4 @@
+use crate::history::session::repository as session_history;
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::sync::Arc;
 
@@ -254,7 +255,7 @@ pub(super) async fn respond_billing(
                 let session = history
                     .load_session(entry.key())?
                     .context("usage session is missing")?;
-                let forked = history.has_inherited_history(entry.key())?;
+                let forked = session_history::has_inherited_history(&history, entry.key())?;
                 entry.insert(SessionUsage {
                     copilot: session.provider == "copilot",
                     forked,
@@ -344,7 +345,7 @@ pub(super) async fn respond_billing(
 
 fn read_usage(history: &HistoryStore, session_id: &str, view: UsageView) -> Result<Breakdown> {
     let mut usage = Breakdown::default();
-    history.usage_turns(session_id, matches!(view, UsageView::Model), |turn| {
+    crate::history::usage::turns(&history, session_id, matches!(view, UsageView::Model), |turn| {
         usage
             .sessions
             .entry(turn.session_id.to_owned())

@@ -16,144 +16,20 @@ use super::{
     ThreadIdentity, failure, failure_with_source,
 };
 
-impl Provider {
-    /// Reuse the configuration already read during session admission on its first binding open.
-    pub(crate) fn seed_startup_resources(
-        &self,
-        session: &crate::session::SessionInfo,
-        cache: crate::settings::SettingsCache,
-        snapshot: Arc<crate::settings::WorkspaceSettings>,
-        selection: crate::settings::PortableSettings,
-    ) {
-        self.startup_resources
-            .seed(session, cache, snapshot, selection);
-    }
-
-    /// Remove the captured resource selection when the root thread closes.
-    pub(crate) fn clear_startup_resources(&self, identity: &ThreadIdentity) {
-        self.startup_resources.clear(identity);
-    }
-
-    /// Advance the captured version when the expected default is saved.
-    pub(crate) fn seed_startup_preference(
-        &self,
-        session: &crate::session::SessionInfo,
-        choice: &crate::session::HarnessPreference,
-    ) -> crate::error::Result<()> {
-        self.startup_resources
-            .seed_preference(session, choice, &self.root)
-    }
-
-    /// Apply settings to the current thread or defer them until it opens.
-    pub(crate) async fn thread_configure(
-        &self,
-        identity: &ThreadIdentity,
-        desired: ThreadConfiguration,
-        selection: &crate::settings::PortableSettings,
-        deadline: Option<tokio::time::Instant>,
-    ) -> Result<ThreadSettings, ProviderError> {
-        self.ensure_admission(ProviderOperation::ThreadConfigure)?;
-        // Wait for this thread's operations only until the configuration deadline.
-        let _admission = self
-            .provider_shared_before(ProviderOperation::ThreadConfigure, deadline)
-            .await?;
-        let _thread_lock = self
-            .lock_thread_exclusive(ProviderOperation::ThreadConfigure, identity, deadline)
-            .await?;
-        if self.closed.load(std::sync::atomic::Ordering::Acquire) {
-            return Err(failure(
-                ProviderOperation::ThreadConfigure,
-                ProviderErrorKind::Rejected,
-            ));
-        }
-        let thread = self.threads.lock().await.get(identity).cloned();
-        let Some(thread) = thread else {
-            return Ok(ThreadSettings::OnOpen);
-        };
-        if thread.closing.load(std::sync::atomic::Ordering::Acquire) {
-            return Err(failure(
-                ProviderOperation::ThreadConfigure,
-                ProviderErrorKind::BindingClosed,
-            ));
-        }
-        // Initialization reads committed settings; no native configuration exists to mutate yet.
-        let Some(bound) = thread.open_binding.get() else {
-            return Ok(ThreadSettings::OnOpen);
-        };
-        if bound.is_retiring() {
-            return Err(failure(
-                ProviderOperation::ThreadConfigure,
-                ProviderErrorKind::BindingClosed,
-            ));
-        }
-        SettingsChange::apply(self, identity, &thread, bound, desired, selection, deadline)
-            .await
-            .map(ThreadSettings::Applied)
-    }
-
-    /// Commit a resource setting against the same binding admission that samples it on open.
-    pub(crate) async fn commit_resource_settings<T>(
-        &self,
-        request: provider::ProviderSessionSettings,
-        changes: &[forge_provider_api::capability::CapabilityId],
-        commit: impl FnOnce() -> crate::error::Result<T>,
-    ) -> crate::error::Result<T> {
-        use forge_provider_api::capability::{ProviderFeature, UnsupportedCapabilityError};
-        let _resource_edit = self.resource_admission.write().await;
-        self.ensure_admission(ProviderOperation::Inspect)?;
-        let identity = request.thread().map_err(|error| {
-            failure_with_source(
-                ProviderOperation::Inspect,
-                ProviderErrorKind::Rejected,
-                error,
-            )
-        })?;
-        let thread = self.threads.lock().await.get(&identity).cloned();
-        if let Some(thread) = thread {
-            thread.ensure_resource_admission()?;
-            let capabilities = if thread.open_binding.get().is_some() {
-                thread
-                    .event_progress
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .capabilities()
-                    .cloned()
-            } else if thread.open_operation.pending_resources().is_some() {
-                // A native open outlives its waiter and retains the original settings.
-                Some(forge_provider_api::CapabilityManifest::from_descriptor(
-                    self.descriptor().clone(),
-                ))
-            } else {
-                None
-            };
-            crate::error::ensure!(
-                capabilities.is_none_or(|capabilities| {
-                    changes
-                        .iter()
-                        .all(|capability| capabilities.supports(*capability))
-                }),
-                UnsupportedCapabilityError(ProviderFeature::ResourceSelection)
-            );
-        }
-        commit()
-    }
-
-    /// Resolve a provider's requested resources without starting native work.
-    fn desired_resources(
-        &self,
-        scope: provider::ResourceCatalogScope<'_>,
-    ) -> crate::error::Result<Option<Arc<ResourceOverrides>>> {
-        self.descriptor()
-            .capability
-            .integration
-            .native_resources
-            .then(|| {
-                crate::settings::load_resource_overrides(&self.root, scope, self.descriptor(), None)
-                    .map(Arc::new)
-            })
-            .transpose()
-    }
+/// Resolve a provider's requested resources without starting native work.
+fn desired_resources(
+    provider: &Provider,
+    scope: provider::ResourceCatalogScope<'_>,
+) -> crate::error::Result<Option<Arc<ResourceOverrides>>> {
+    provider.descriptor()
+        .capability
+        .integration
+        .native_resources
+        .then(|| {
+            crate::settings::load_resource_overrides(&provider.root, scope, provider.descriptor(), None)
+                .map(Arc::new)
+        })
+        .transpose()
 }
 
 /// Describe where the requested settings take effect.
@@ -467,7 +343,7 @@ impl StartupResources {
                 .resource_overrides(descriptor, &startup.selection);
             return Ok(Some(Arc::new(resources)));
         }
-        provider.desired_resources(scope)
+        desired_resources(provider, scope)
     }
 }
 

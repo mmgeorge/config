@@ -34,30 +34,25 @@ impl CoveredInput {
     }
 }
 
-/// Preserve one native outcome and its exact input and accounting coverage.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(try_from = "TurnResultWire")]
+/// Share immutable terminal evidence. Live diagnostics and tool waits are local
+/// to the consumers of this completion and have no bearing on replay identity.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(try_from = "TurnRecord")]
 pub struct TurnResult {
-    outcome: TurnOutcome,
-    completed_at_ms: i64,
-    reported_duration_ms: Option<u64>,
-    covered_inputs: Vec<CoveredInput>,
-    final_usage: Vec<TurnUsageReport>,
-    checkpoint_id: Option<CheckpointId>,
-    #[serde(skip)]
+    record: Arc<TurnRecord>,
     native_tool_waits: Option<Arc<[(Instant, Instant)]>>,
-    #[serde(skip)]
-    failure_message: Option<String>,
+    failure_message: Option<Arc<str>>,
+}
+
+impl Serialize for TurnResult {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.record.serialize(serializer)
+    }
 }
 
 impl PartialEq for TurnResult {
     fn eq(&self, other: &Self) -> bool {
-        self.outcome == other.outcome
-            && self.completed_at_ms == other.completed_at_ms
-            && self.reported_duration_ms == other.reported_duration_ms
-            && self.covered_inputs == other.covered_inputs
-            && self.final_usage == other.final_usage
-            && self.checkpoint_id == other.checkpoint_id
+        self.record == other.record
     }
 }
 
@@ -83,10 +78,18 @@ impl CompletedTurn {
     pub fn result(&self) -> &TurnResult {
         &self.result
     }
+
+    /// Keep only the evidence used to validate a late native completion.
+    pub fn into_replay(mut self) -> Self {
+        self.result.native_tool_waits = None;
+        self.result.failure_message = None;
+        self
+    }
 }
 
-#[derive(Deserialize)]
-struct TurnResultWire {
+#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename = "TurnResult")]
+struct TurnRecord {
     outcome: TurnOutcome,
     completed_at_ms: i64,
     reported_duration_ms: Option<u64>,
@@ -141,12 +144,14 @@ impl TurnResult {
             }
         }
         Ok(Self {
-            outcome,
-            completed_at_ms,
-            reported_duration_ms,
-            covered_inputs: coverage,
-            final_usage: reports,
-            checkpoint_id,
+            record: Arc::new(TurnRecord {
+                outcome,
+                completed_at_ms,
+                reported_duration_ms,
+                covered_inputs: coverage,
+                final_usage: reports,
+                checkpoint_id,
+            }),
             native_tool_waits: None,
             failure_message: None,
         })
@@ -154,8 +159,8 @@ impl TurnResult {
 
     /// Keep nonblank provider text for a failed turn without changing receipt identity.
     pub fn with_failure_message(mut self, message: Option<String>) -> Self {
-        if matches!(self.outcome, TurnOutcome::Failed { .. }) {
-            self.failure_message = message.filter(|text| !text.trim().is_empty());
+        if matches!(self.record.outcome, TurnOutcome::Failed { .. }) {
+            self.failure_message = message.filter(|text| !text.trim().is_empty()).map(Arc::from);
         }
         self
     }
@@ -167,10 +172,10 @@ impl TurnResult {
 
     /// Convert a failed outcome to an operation error while retaining its original facts.
     pub fn failure_error(&self) -> Option<crate::ProviderError> {
-        match self.outcome {
+        match self.record.outcome {
             TurnOutcome::Failed { error, .. } => Some(crate::ProviderError::from_failure(
                 error,
-                self.failure_message.clone(),
+                self.failure_message().map(str::to_owned),
             )),
             TurnOutcome::Completed { .. } | TurnOutcome::Unknown | TurnOutcome::Interrupted => None,
         }
@@ -189,55 +194,47 @@ impl TurnResult {
 
     /// Get the native outcome independently of provider collection or host success.
     pub fn outcome(&self) -> TurnOutcome {
-        self.outcome
+        self.record.outcome
     }
 
     /// Get the timestamp retained when native completion was observed.
     pub fn completed_at_ms(&self) -> i64 {
-        self.completed_at_ms
+        self.record.completed_at_ms
     }
 
     /// Get provider-reported duration without substituting host wall-clock elapsed time.
     pub fn reported_duration_ms(&self) -> Option<u64> {
-        self.reported_duration_ms
+        self.record.reported_duration_ms
     }
 
     /// Get the exact accepted input attempts covered by this cycle.
     pub fn covered_inputs(&self) -> &[CoveredInput] {
-        &self.covered_inputs
+        &self.record.covered_inputs
     }
 
     /// Get identified final accounting without assigning it lifecycle authority.
     pub fn final_usage(&self) -> &[TurnUsageReport] {
-        &self.final_usage
+        &self.record.final_usage
     }
 
     /// Get the native checkpoint boundary established by this result.
     pub fn checkpoint_id(&self) -> Option<&CheckpointId> {
-        self.checkpoint_id.as_ref()
+        self.record.checkpoint_id.as_ref()
     }
 }
 
-impl TryFrom<TurnResultWire> for TurnResult {
+impl TryFrom<TurnRecord> for TurnResult {
     type Error = TurnResultError;
 
     /// Validate loaded results through the same boundary used by native drivers.
-    fn try_from(wire: TurnResultWire) -> Result<Self, Self::Error> {
-        let TurnResultWire {
-            outcome,
-            completed_at_ms,
-            reported_duration_ms,
-            covered_inputs,
-            final_usage,
-            checkpoint_id,
-        } = wire;
+    fn try_from(wire: TurnRecord) -> Result<Self, Self::Error> {
         Self::new(
-            outcome,
-            completed_at_ms,
-            reported_duration_ms,
-            covered_inputs,
-            final_usage,
-            checkpoint_id,
+            wire.outcome,
+            wire.completed_at_ms,
+            wire.reported_duration_ms,
+            wire.covered_inputs,
+            wire.final_usage,
+            wire.checkpoint_id,
         )
     }
 }

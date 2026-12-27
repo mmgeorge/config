@@ -581,6 +581,15 @@ pub struct SettingsSnapshot {
 }
 
 impl SettingsSnapshot {
+    /// Read provider-local Ask settings, defaulting to the planning model.
+    pub(crate) fn ask_model(&self) -> Result<super::AskModel> {
+        self.provider
+            .as_ref()
+            .and_then(|provider| provider.ask_model.clone())
+            .unwrap_or_else(|| Some(super::AskModel::default()))
+            .context("read Ask model settings")
+    }
+
     /// Apply the optional plan executor without changing the remembered main model.
     pub(crate) fn apply_provider_defaults(
         &self,
@@ -608,6 +617,40 @@ pub(crate) struct WorkspaceSettings {
     /// Exact settings rows used at startup, excluding the optional
     /// workspace choice which the owner may seed after opening.
     seed_identity: [u8; 32],
+}
+
+impl WorkspaceSettings {
+    /// Combine this workspace's agent preferences with one session's skill and server choices.
+    pub(crate) fn resource_overrides(
+        &self,
+        descriptor: &forge_provider_api::ProviderDescriptor,
+        settings: &PortableSettings,
+    ) -> forge_provider_api::session::ResourceOverrides {
+        let prefix = format!("native:{}:", descriptor.kind.as_str());
+        let choices = |saved: &BTreeMap<String, bool>| {
+            saved
+                .iter()
+                .filter_map(|(key, enabled)| {
+                    key.strip_prefix(&prefix)
+                        .map(|name| (name.to_owned(), *enabled))
+                })
+                .collect()
+        };
+        // Tool isolation is reported independently of the delegation toggle.
+        let native_agents = descriptor.capability.integration.native_delegation
+            && settings.subagent_tools.unwrap_or(true);
+        forge_provider_api::session::ResourceOverrides {
+            native_agents,
+            agent_overrides: if native_agents {
+                self.agent_overrides.clone()
+            } else {
+                BTreeMap::new()
+            },
+            skill_overrides: choices(&settings.skill),
+            mcp_overrides: choices(&settings.mcp),
+            copilot_instruction_exclusions: self.copilot_instruction_exclusions.clone(),
+        }
+    }
 }
 
 /// Reuse decoded workspace preferences while the configuration and history files are unchanged.

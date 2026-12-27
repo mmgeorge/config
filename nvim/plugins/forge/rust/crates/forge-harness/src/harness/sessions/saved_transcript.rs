@@ -1,5 +1,5 @@
 use super::{
-    Arc, HarnessHost, MessageSender, Path, PathBuf, Response, Result, RwLockReadGuard,
+    Arc, HarnessHost, Path, PathBuf, Response, Result, RwLockReadGuard,
     SessionRegistry,
 };
 use crate::error::SessionNotFoundError;
@@ -11,21 +11,9 @@ use crate::settings::SettingsStore;
 
 /// Keep shutdown behind the saved-history read and its response send.
 pub struct SessionHistory<'runtime> {
-    runtime: &'runtime HarnessHost,
-    _activity: RwLockReadGuard<'runtime, ()>,
-    registry: Arc<SessionRegistry>,
-}
-
-impl HarnessHost {
-    /// Read saved transcript data without opening a live session.
-    pub async fn history(&self, sink: &MessageSender) -> Result<SessionHistory<'_>> {
-        let (activity, registry) = self.admit_initialized(sink).await?;
-        Ok(SessionHistory {
-            runtime: self,
-            _activity: activity,
-            registry,
-        })
-    }
+    pub(super) runtime: &'runtime HarnessHost,
+    pub(super) _activity: RwLockReadGuard<'runtime, ()>,
+    pub(super) registry: Arc<SessionRegistry>,
 }
 
 impl SessionHistory<'_> {
@@ -33,7 +21,7 @@ impl SessionHistory<'_> {
     pub async fn preview(
         &self,
         request_id: u64,
-        preview: crate::protocol::session::SessionPreviewRequest,
+        preview: SessionPreviewRequest,
     ) -> Result<Response> {
         let root = PathBuf::from(&self.registry.initialize.data_root);
         self.runtime
@@ -41,8 +29,7 @@ impl SessionHistory<'_> {
             .reads
             .submit_wait(move |cancellation| {
                 cancellation.check()?;
-                Ok(preview
-                    .read(&root)
+                Ok(read_preview(&preview, &root)
                     .and_then(|snapshot| Ok(Response::success(request_id, snapshot)?)))
             })
             .await?
@@ -138,32 +125,30 @@ impl SavedTranscript {
     }
 }
 
-impl SessionPreviewRequest {
-    /// Read a saved timeline without opening a session handle or acquiring its lease.
-    pub(crate) fn read(&self, data_root: &std::path::Path) -> Result<SessionPreview> {
-        let session_id = self.session_id.as_str();
-        let store = ReadStore::current(data_root)?;
-        let (workspace, provider) =
-            SessionNotFoundError::require(store.saved_preview_scope(session_id)?, session_id)?;
-        let settings = crate::settings::SettingsStore::read_only(data_root)?
-            .get(&workspace, session_id, &provider)?;
-        let entries = store
-            .saved_preview_window(
-                session_id,
-                &self.width,
-                settings.desired.heading_display(),
-                self.viewport_rows,
-            )?
-            .entries
-            .into_iter()
-            .map(|row| row.entry)
-            .collect();
-        let transcript = forge_transcript::history::preview_snapshot(session_id, entries)?;
-        Ok(SessionPreview {
-            transcript,
-            show_transcript_guides: settings.desired.show_transcript_guides.unwrap_or(true),
-            show_exchange_timestamps: settings.desired.show_exchange_timestamps.unwrap_or(true),
-            show_sticky_prompt: settings.desired.show_sticky_prompt.unwrap_or(true),
-        })
-    }
+/// Read a saved timeline without opening a session handle or acquiring its lease.
+fn read_preview(request: &SessionPreviewRequest, data_root: &Path) -> Result<SessionPreview> {
+    let session_id = request.session_id.as_str();
+    let store = ReadStore::current(data_root)?;
+    let (workspace, provider) =
+        SessionNotFoundError::require(crate::history::saved_timeline::preview_scope(&store, session_id)?, session_id)?;
+    let settings = SettingsStore::read_only(data_root)?
+        .get(&workspace, session_id, &provider)?;
+    let entries = crate::history::saved_timeline::preview_window(
+            &store,
+            session_id,
+            &request.width,
+            settings.desired.heading_display(),
+            request.viewport_rows,
+        )?
+        .entries
+        .into_iter()
+        .map(|row| row.entry)
+        .collect();
+    let transcript = forge_transcript::history::preview_snapshot(session_id, entries)?;
+    Ok(SessionPreview {
+        transcript,
+        show_transcript_guides: settings.desired.show_transcript_guides.unwrap_or(true),
+        show_exchange_timestamps: settings.desired.show_exchange_timestamps.unwrap_or(true),
+        show_sticky_prompt: settings.desired.show_sticky_prompt.unwrap_or(true),
+    })
 }

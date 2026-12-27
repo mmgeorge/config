@@ -282,6 +282,60 @@ impl CheckRun {
             "Checks interrupted".into(),
         );
     }
+
+    /// Appends a stable event only when execution changes state.
+    pub fn record(&mut self, kind: CheckEventKind, check_id: Option<String>, text: String) {
+        self.lifecycle.push(CheckEvent {
+            id: format!("{}:event:{}", self.id, self.lifecycle.len()),
+            created_at_ms: super::now_ms(),
+            kind,
+            check_id,
+            text,
+        });
+    }
+
+    /// Summarizes actual recorded results without labeling excluded checks as passed.
+    pub fn summary(&self) -> String {
+        let count = |state: CheckState| {
+            self.commands
+                .iter()
+                .filter(|check| check.state == state)
+                .count()
+        };
+        let mut summary = vec![format!("{} passed", count(CheckState::Passed))];
+        let failed = count(CheckState::Failed);
+        if failed > 0 {
+            summary.push(format!("{failed} failed"));
+        }
+        for (state, label) in [
+            (CheckState::Interrupted, "interrupted"),
+            (CheckState::Blocked, "blocked"),
+            (CheckState::ConfigurationError, "configuration errors"),
+            (CheckState::ExecutionError, "execution errors"),
+        ] {
+            let total = count(state);
+            if total > 0 {
+                summary.push(format!("{total} {label}"));
+            }
+        }
+        summary.join(" · ")
+    }
+
+    /// Get the recorded execution start, which can follow queue acceptance.
+    pub fn execution_started_at_ms(&self) -> i64 {
+        self.lifecycle
+            .iter()
+            .find(|event| matches!(event.kind, CheckEventKind::Started))
+            .map_or(self.started_at_ms, |event| event.created_at_ms)
+    }
+
+    /// Counts recorded execution time while excluding paused intervals.
+    pub fn duration_ms(&self) -> u64 {
+        self.commands
+            .iter()
+            .filter_map(|check| check.elapsed_ms(super::now_ms()))
+            .fold(0, u64::saturating_add)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -347,60 +401,4 @@ pub struct CheckEvent {
     pub kind: CheckEventKind,
     pub(crate) check_id: Option<String>,
     pub text: String,
-}
-
-impl CheckRun {
-    /// Appends a stable event only when execution changes state.
-    pub fn record(&mut self, kind: CheckEventKind, check_id: Option<String>, text: String) {
-        self.lifecycle.push(CheckEvent {
-            id: format!("{}:event:{}", self.id, self.lifecycle.len()),
-            created_at_ms: super::now_ms(),
-            kind,
-            check_id,
-            text,
-        });
-    }
-
-    /// Summarizes actual recorded results without labeling excluded checks as passed.
-    pub fn summary(&self) -> String {
-        let count = |state: CheckState| {
-            self.commands
-                .iter()
-                .filter(|check| check.state == state)
-                .count()
-        };
-        let mut summary = vec![format!("{} passed", count(CheckState::Passed))];
-        let failed = count(CheckState::Failed);
-        if failed > 0 {
-            summary.push(format!("{failed} failed"));
-        }
-        for (state, label) in [
-            (CheckState::Interrupted, "interrupted"),
-            (CheckState::Blocked, "blocked"),
-            (CheckState::ConfigurationError, "configuration errors"),
-            (CheckState::ExecutionError, "execution errors"),
-        ] {
-            let total = count(state);
-            if total > 0 {
-                summary.push(format!("{total} {label}"));
-            }
-        }
-        summary.join(" · ")
-    }
-
-    /// Get the recorded execution start, which can follow queue acceptance.
-    pub fn execution_started_at_ms(&self) -> i64 {
-        self.lifecycle
-            .iter()
-            .find(|event| matches!(event.kind, CheckEventKind::Started))
-            .map_or(self.started_at_ms, |event| event.created_at_ms)
-    }
-
-    /// Counts recorded execution time while excluding paused intervals.
-    pub fn duration_ms(&self) -> u64 {
-        self.commands
-            .iter()
-            .filter_map(|check| check.elapsed_ms(super::now_ms()))
-            .fold(0, u64::saturating_add)
-    }
 }

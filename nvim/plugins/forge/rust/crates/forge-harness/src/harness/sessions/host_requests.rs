@@ -1,4 +1,5 @@
 //! Handle host requests that do not need an open session.
+use crate::history::session::repository as session_history;
 use super::*;
 use crate::protocol::settings::{
     FeatureReport, ProviderPreference, SettingsReceipt, SettingsState,
@@ -253,7 +254,7 @@ pub(super) async fn handle_host_request(
                         crate::session::SessionPurpose::Chat => true,
                         crate::session::SessionPurpose::InlineDiscussion => {
                             method == RuntimeMethod::SessionArchiveSet
-                                && store.thread_has_opening(&session_id)?
+                                && crate::history::thread::has_opening(&store, &session_id)?
                         }
                     },
                     None => false,
@@ -274,16 +275,6 @@ pub(super) async fn handle_host_request(
             create_session(registry, session_id, request, message_sink).await
         }
         _ => crate::error::bail!("request is not owned by shared services"),
-    }
-}
-
-impl InitializeRequest {
-    fn model_defaults(&self, provider: &str) -> (String, String) {
-        if provider == self.provider.kind.as_str() {
-            (self.model.clone(), self.effort.clone())
-        } else {
-            ("default".into(), "default".into())
-        }
     }
 }
 
@@ -339,7 +330,8 @@ async fn open_thread(
                         .provider
                         .as_ref()
                         .is_none_or(|provider| provider == &child.provider)
-                    && store.thread_matches_reservation(
+                    && crate::history::thread::matches_reservation(
+                        &store,
                         &fork_session_id,
                         origin_session_id.as_deref(),
                         &opening.reservation
@@ -1034,8 +1026,7 @@ async fn list_sessions(
             Ok((session_id.clone(), !queue.messages.is_empty()))
         })
         .collect::<Result<std::collections::HashMap<_, _>>>()?;
-    let sessions = store
-        .list_user_session(params.scope, workspace)?
+    let sessions = session_history::list_user_session(&store, params.scope, workspace)?
         .into_iter()
         .map(|mut listed| {
             let queued = live_queue_by_session.get(&listed.session.id);
@@ -1183,8 +1174,7 @@ pub(super) async fn create_session(
         .insert(session_id, handle.clone());
     let event_cursor = handle.services.editor.event_cursor();
     let snapshot = handle.attachment_snapshot()?;
-    handle
-        .send_attached(request.id, event_cursor, snapshot, attachment, message_sink)
+    attachment::send_attached(&handle, request.id, event_cursor, snapshot, attachment, message_sink)
         .await?;
     if !interactive {
         handle.start_provider(message_sink).await;

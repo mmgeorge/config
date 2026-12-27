@@ -112,7 +112,7 @@ impl forge_provider_api::provider::Provider for ClaudeProvider {
     }
 
     fn thread_rename(&self, binding: &BindingId, name: &str) {
-        self.queue_thread_name(binding, name)
+        configure::queue_thread_name(self, binding, name)
     }
 
     fn image_input(&self) -> forge_provider_api::input::ImageInput {
@@ -128,7 +128,7 @@ impl forge_provider_api::provider::Provider for ClaudeProvider {
         context: OperationContext,
         request: SessionRequest,
     ) -> Result<forge_provider_api::OpenedSession, ProviderError> {
-        self.open_thread(context, request).await
+        open::open_thread(self, context, request).await
     }
 
     async fn thread_configure(
@@ -137,7 +137,7 @@ impl forge_provider_api::provider::Provider for ClaudeProvider {
         binding: &BindingId,
         configuration: forge_provider_api::SessionConfiguration,
     ) -> Result<forge_provider_api::ConfiguredSession, ProviderError> {
-        self.configure_thread(context, binding, configuration).await
+        configure::configure_thread(self, context, binding, configuration).await
     }
 
     async fn thread_fork(
@@ -145,7 +145,7 @@ impl forge_provider_api::provider::Provider for ClaudeProvider {
         context: OperationContext,
         request: forge_provider_api::SessionForkRequest,
     ) -> Result<forge_provider_api::ProviderSessionId, ProviderError> {
-        self.fork_thread(context, request).await
+        fork::fork_thread(self, context, request).await
     }
 
     async fn thread_compact(
@@ -154,7 +154,7 @@ impl forge_provider_api::provider::Provider for ClaudeProvider {
         binding: &BindingId,
         request: forge_provider_api::CompactionRequest,
     ) -> Result<forge_provider_api::CompactionResult, ProviderError> {
-        self.compact_thread(context, binding, request).await
+        compact::compact_thread(self, context, binding, request).await
     }
 
     async fn thread_rewind(
@@ -163,7 +163,7 @@ impl forge_provider_api::provider::Provider for ClaudeProvider {
         binding: &BindingId,
         request: forge_provider_api::ThreadRewindRequest,
     ) -> Result<(), ProviderError> {
-        self.rewind_thread(context, binding, request).await
+        history::rewind_thread(self, context, binding, request).await
     }
 
     async fn thread_close(
@@ -208,7 +208,7 @@ impl forge_provider_api::provider::Provider for ClaudeProvider {
         binding: &BindingId,
         request: SteeringRequest,
     ) -> Result<(), ProviderError> {
-        self.steer_turn(context, binding, request).await
+        steer::steer_turn(self, context, binding, request).await
     }
 
     async fn shutdown(&self, context: OperationContext) -> Result<(), ProviderError> {
@@ -220,7 +220,7 @@ impl forge_provider_api::provider::Provider for ClaudeProvider {
         context: OperationContext,
         binding: &forge_provider_api::BindingId,
     ) -> Result<Option<forge_provider_api::context::ContextBreakdown>, ProviderError> {
-        self.inspect_context(context, binding).await
+        usage::inspect_context(self, context, binding).await
     }
 
     async fn usage_read(
@@ -228,7 +228,7 @@ impl forge_provider_api::provider::Provider for ClaudeProvider {
         context: OperationContext,
         binding: &BindingId,
     ) -> Result<Option<forge_provider_api::usage::ProviderUsage>, ProviderError> {
-        self.read_usage(context, binding).await
+        usage::read_usage(self, context, binding).await
     }
 
     async fn model_list(
@@ -236,7 +236,7 @@ impl forge_provider_api::provider::Provider for ClaudeProvider {
         context: OperationContext,
         query: forge_provider_api::catalog::QueryContext,
     ) -> Result<Vec<forge_provider_api::ProviderModel>, ProviderError> {
-        self.query_models(context, query).await
+        catalog::query_models(self, context, query).await
     }
 
     async fn agent_definition_list(
@@ -244,7 +244,7 @@ impl forge_provider_api::provider::Provider for ClaudeProvider {
         context: OperationContext,
         query: forge_provider_api::catalog::QueryContext,
     ) -> Result<Option<Vec<forge_provider_api::catalog::AgentDefinition>>, ProviderError> {
-        self.query_agents(context, query).await
+        catalog::query_agents(self, context, query).await
     }
 
     async fn skill_list(
@@ -252,7 +252,7 @@ impl forge_provider_api::provider::Provider for ClaudeProvider {
         context: OperationContext,
         query: forge_provider_api::catalog::QueryContext,
     ) -> Result<Vec<forge_provider_api::catalog::SkillDefinition>, ProviderError> {
-        self.query_skills(context, query).await
+        catalog::query_skills(self, context, query).await
     }
 
     async fn mcp_list(
@@ -260,6 +260,6 @@ impl forge_provider_api::provider::Provider for ClaudeProvider {
         context: OperationContext,
         query: forge_provider_api::catalog::McpQuery,
     ) -> Result<Vec<forge_provider_api::catalog::McpDefinition>, ProviderError> {
-        self.query_mcp(context, query).await
+        catalog::query_mcp(self, context, query).await
     }
 }

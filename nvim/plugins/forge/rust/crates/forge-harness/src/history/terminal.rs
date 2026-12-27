@@ -23,95 +23,93 @@ pub(super) struct TerminalNoticeChange {
     pub(super) detail: Option<forge_exchange::timeline::SessionEventKind>,
 }
 
-impl HistoryStore {
-    /// Record acceptance intent with the key used by retries under new command IDs.
-    pub(crate) fn record_plan_acceptance_request(
-        &mut self,
-        session: &str,
-        id: &str,
-        selection: &crate::task_selection::PlanExecutionSelection,
-        request: &crate::task::ExecuteSelection,
-        event: Option<forge_exchange::timeline::SessionEventRecord>,
-    ) -> Result<()> {
-        let key = acceptance_key(selection)?;
-        let intent = serde_json::to_string(&(selection, request))?;
-        let task = selection.prior().map(|task| task.id.as_str());
-        let transaction = self
-            .connection
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+/// Record acceptance intent with the key used by retries under new command IDs.
+pub(crate) fn record_plan_acceptance_request(
+    store: &mut HistoryStore,
+    session: &str,
+    id: &str,
+    selection: &crate::task_selection::PlanExecutionSelection,
+    request: &crate::task::ExecuteSelection,
+    event: Option<forge_exchange::timeline::SessionEventRecord>,
+) -> Result<()> {
+    let key = acceptance_key(selection)?;
+    let intent = serde_json::to_string(&(selection, request))?;
+    let task = selection.prior().map(|task| task.id.as_str());
+    let transaction = store
+        .connection
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
 
-        let inserted = receipt_store::record(&transaction, session, id, task, &intent, Some(&key))?;
-        if inserted && let Some(event) = &event {
-            ensure!(
-                event.session_id == session,
-                "terminal event belongs to another session"
-            );
-            Self::write_task_notice(&transaction, event)?;
-        }
-        transaction.commit()?;
-        if inserted && let Some(event) = event {
-            self.cache_task_notice(event)?;
-        }
-        Ok(())
+    let inserted = receipt_store::record(&transaction, session, id, task, &intent, Some(&key))?;
+    if inserted && let Some(event) = &event {
+        ensure!(
+            event.session_id == session,
+            "terminal event belongs to another session"
+        );
+        super::plan::write_task_notice(&transaction, event)?;
     }
-
-    /// Find the original committed decision for the same submitted content and caller settings.
-    pub(crate) fn committed_plan_acceptance(
-        &self,
-        session: &str,
-        selection: &crate::task_selection::PlanExecutionSelection,
-    ) -> Result<Option<forge_exchange::input::CommandId>> {
-        let id = receipt_store::committed_plan_acceptance(
-            &self.connection,
-            session,
-            &acceptance_key(selection)?,
-        )?;
-        id.map(|id| {
-            let id = id
-                .strip_prefix("plan_acceptance:")
-                .context("committed acceptance has an invalid receipt identity")?;
-            Ok(forge_exchange::input::CommandId::new(id)?)
-        })
-        .transpose()
+    transaction.commit()?;
+    if inserted && let Some(event) = event {
+        super::session_cache::cache_task_notice(store, event)?;
     }
+    Ok(())
+}
 
-    /// Get the durable disposition without interpreting pending intent as task success.
-    pub(crate) fn terminal_disposition(
-        &self,
-        session: &str,
-        id: &str,
-    ) -> Result<Option<TerminalDisposition>> {
-        self.read_snapshot(|| {
-            receipt_store::disposition(&self.connection, session, id)
-                .map_err(crate::HarnessError::from)
-        })
+/// Find the original committed decision for the same submitted content and caller settings.
+pub(crate) fn committed_plan_acceptance(
+    store: &HistoryStore,
+    session: &str,
+    selection: &crate::task_selection::PlanExecutionSelection,
+) -> Result<Option<forge_exchange::input::CommandId>> {
+    let id = receipt_store::committed_plan_acceptance(
+        &store.connection,
+        session,
+        &acceptance_key(selection)?,
+    )?;
+    id.map(|id| {
+        let id = id
+            .strip_prefix("plan_acceptance:")
+            .context("committed acceptance has an invalid receipt identity")?;
+        Ok(forge_exchange::input::CommandId::new(id)?)
+    })
+    .transpose()
+}
+
+/// Get the durable disposition without interpreting pending intent as task success.
+pub(crate) fn terminal_disposition(
+    store: &HistoryStore,
+    session: &str,
+    id: &str,
+) -> Result<Option<TerminalDisposition>> {
+    store.read_snapshot(|| {
+        receipt_store::disposition(&store.connection, session, id)
+            .map_err(crate::HarnessError::from)
+    })
+}
+
+/// Reject an unsettled receipt while retaining its original intent.
+pub(crate) fn reject_terminal_request(
+    store: &mut HistoryStore,
+    session: &str,
+    id: &str,
+    reason: &str,
+) -> Result<()> {
+    let transaction = store
+        .connection
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+
+    if !receipt_store::reject(&transaction, session, id, reason)? {
+        return Ok(transaction.commit()?);
     }
-
-    /// Reject an unsettled receipt while retaining its original intent.
-    pub(crate) fn reject_terminal_request(
-        &mut self,
-        session: &str,
-        id: &str,
-        reason: &str,
-    ) -> Result<()> {
-        let transaction = self
-            .connection
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-
-        if !receipt_store::reject(&transaction, session, id, reason)? {
-            return Ok(transaction.commit()?);
-        }
-        let detail = Self::refresh_terminal_notice(
-            &transaction,
-            session,
-            id,
-            &TerminalDisposition::Rejected {
-                reason: reason.into(),
-            },
-        )?;
-        transaction.commit()?;
-        self.update_cached_terminal(session, id, detail)
-    }
+    let detail = super::plan::refresh_terminal_notice(
+        &transaction,
+        session,
+        id,
+        &TerminalDisposition::Rejected {
+            reason: reason.into(),
+        },
+    )?;
+    transaction.commit()?;
+    super::session_cache::update_cached_terminal(store, session, id, detail)
 }
 
 /// Commit the terminal receipt inside the task effect transaction.
@@ -123,7 +121,7 @@ pub(super) fn commit_indexed(
     let Some((id, next)) = receipt_store::commit(transaction, session, receipt)? else {
         return Ok(None);
     };
-    let detail = HistoryStore::refresh_terminal_notice(transaction, session, &id, &next)?;
+    let detail = super::plan::refresh_terminal_notice(transaction, session, &id, &next)?;
     Ok(Some(TerminalNoticeChange { id, detail }))
 }
 

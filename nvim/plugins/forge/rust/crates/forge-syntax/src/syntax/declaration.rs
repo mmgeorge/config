@@ -10,39 +10,62 @@ use super::plan_surrogate::{
     PlanSurrogate, declaration_tree, for_language, source_declaration_tree,
 };
 
-use super::{ConfigurationFormat, SyntaxError, SyntaxLanguage};
+use super::structure::ReviewSymbol;
+use super::{DeclarationCalls, ConfigurationFormat, SyntaxError, SyntaxLanguage};
 use super::{LanguageCapability, LanguageSpec};
 
 /// Extracts and validates body-free declarations using the bundled source grammars.
 pub struct DeclarationOverview;
 
-/// Locates a token in the saved declaration document, independently of display layout.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct DeclarationPosition {
-    /// One-based line in the saved text.
-    pub line: u32,
-    /// Zero-based byte column in the saved text.
-    pub column: u32,
-}
-
-/// Retains a source comment and its location independently of display formatting.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct DeclarationComment {
-    /// Start of the comment marker in the saved declaration text.
-    pub position: DeclarationPosition,
-    /// Complete comment text, including its native delimiters.
-    pub text: String,
-}
-
-/// Holds disposable formatted text and its mapping to the saved declaration document.
-pub struct DeclarationPresentation {
-    /// Text formatted with the current inspection rules.
-    pub text: String,
-    /// Saved text positions for display rows, with no target for inserted blank rows.
-    pub source: Vec<Option<DeclarationPosition>>,
-}
-
 impl DeclarationOverview {
+    /// Get type and callable anchors in source order using the plan's declaration grammar.
+    pub fn review_symbols(path: &str, overview: &str) -> Option<Vec<ReviewSymbol>> {
+        if super::ConfigurationFormat::for_path(path).is_some() {
+            return Some(Vec::new());
+        }
+        let language = Self::language(path)?;
+        let source = declaration_surrogate(language, overview).ok()?;
+        let tree = declaration_tree(language, &source).ok()?;
+        let root = tree.root_node();
+        if root.has_error() {
+            return None;
+        }
+        let entries = tree.signatures().ok()?;
+        let separator = LanguageSpec::of(language)?.path_separator.as_str();
+        let mut symbols = Vec::new();
+        for entry in entries
+            .iter()
+            .filter(|entry| entry.role.is_review_type() || entry.review)
+        {
+            let mut names = vec![entry.name.as_str()];
+            let mut parent = entry.parent;
+            while let Some(index) = parent {
+                let entry = &entries[index];
+                if entry.callable || entry.role.is_review_type() || entry.container {
+                    names.push(entry.name.as_str());
+                }
+                parent = entry.parent;
+            }
+            names.reverse();
+            symbols.push(ReviewSymbol {
+                name: names.join(separator),
+                start: entry.start_line,
+                signature: entry.range_start_line,
+                end: entry.end_line,
+            });
+        }
+        for callable in DeclarationCalls::from_tree(&source, language, &tree).ok()? {
+            symbols.push(ReviewSymbol {
+                name: callable.owner,
+                start: callable.heading_line as usize,
+                signature: callable.line as usize,
+                end: callable.end_line as usize,
+            });
+        }
+        symbols.sort_by_key(|symbol| symbol.start);
+        Some(symbols)
+    }
+
     /// Extract native comments without interpreting markers inside string values.
     /// Body-free signatures tolerate grammar errors. Unsupported paths yield no comments.
     pub fn comments(path: &str, text: &str) -> Result<Vec<DeclarationComment>, SyntaxError> {
@@ -95,6 +118,25 @@ impl DeclarationOverview {
                 SyntaxError::Query("declaration token is hidden in the presentation".into())
             })
     }
+    /// Match saved token starts to an existing declaration layout in one pass.
+    /// Omit tokens that have no counterpart in the formatted text.
+    pub fn display_positions(
+        path: &str,
+        saved: &str,
+        displayed: &str,
+    ) -> Result<HashMap<DeclarationPosition, DeclarationPosition>, SyntaxError> {
+        let language = Self::language(path).ok_or_else(|| SyntaxError::Language(path.into()))?;
+        let saved_tokens = layout_tokens(language, saved)?;
+        let displayed_tokens = layout_tokens(language, displayed)?;
+        Ok(saved_tokens
+            .iter()
+            .filter_map(|(identity, (source, _))| {
+                let (position, _) = displayed_tokens.get(identity)?;
+                Some((*source, *position))
+            })
+            .collect())
+    }
+
     /// Map a selected rendered token to its saved declaration position.
     pub fn token_position(
         path: &str,
@@ -396,6 +438,32 @@ impl DeclarationOverview {
         )?;
         format_indentation(language, &text)
     }
+}
+
+/// Locates a token in the saved declaration document, independently of display layout.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct DeclarationPosition {
+    /// One-based line in the saved text.
+    pub line: u32,
+    /// Zero-based byte column in the saved text.
+    pub column: u32,
+}
+
+/// Retains a source comment and its location independently of display formatting.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DeclarationComment {
+    /// Start of the comment marker in the saved declaration text.
+    pub position: DeclarationPosition,
+    /// Complete comment text, including its native delimiters.
+    pub text: String,
+}
+
+/// Holds disposable formatted text and its mapping to the saved declaration document.
+pub struct DeclarationPresentation {
+    /// Text formatted with the current inspection rules.
+    pub text: String,
+    /// Saved text positions for display rows, with no target for inserted blank rows.
+    pub source: Vec<Option<DeclarationPosition>>,
 }
 
 fn xml_comments(text: &str) -> Result<Vec<DeclarationComment>, SyntaxError> {

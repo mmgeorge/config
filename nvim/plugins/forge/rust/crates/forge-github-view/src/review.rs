@@ -3,13 +3,13 @@ use crate::error::{Context, Result, ensure};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-mod comment;
+pub(crate) mod comment;
 pub mod commit;
 /// Host-owned local review drafts and their revision.
-mod draft;
+pub(crate) mod draft;
 pub(crate) mod file;
-mod restore;
-mod reviewer;
+pub(crate) mod restore;
+pub(crate) mod reviewer;
 pub mod section;
 pub mod walkthrough;
 pub(crate) use comment::CapturedComment;
@@ -134,6 +134,19 @@ struct StoredComment {
     record: crate::comments::CommentRecord,
     field: ReviewCommentSnapshot,
     target: Option<forge_github::comment::CommentTarget>,
+}
+
+impl StoredComment {
+    /// Identify a local draft independently of its deleted marker.
+    fn authored(&self) -> bool {
+        self.record.remote.is_none() && self.record.anchor.is_some()
+    }
+
+    /// Mark a removed or successfully published draft as deleted.
+    fn delete_draft(&mut self) {
+        self.record.deleted = true;
+        self.field.deleted = true;
+    }
 }
 
 /// Capture either an explicit whole file or blocks in a specific published PR revision.
@@ -278,7 +291,7 @@ impl ReviewDocument {
             repo: self.target.repository.repository_name(),
             number: self.target.number,
             pr_fields: self.snapshot()?,
-            pr_pending: self.pending_draft(),
+            pr_pending: restore::pending_draft(self),
             pr_operation: self.pending_operation.clone(),
             native_comments: comments,
             review_summary: self.stored_summary()?,
@@ -295,7 +308,7 @@ impl ReviewDocument {
         self.comments
             .records()
             .map(|(identity, record)| {
-                let mut field = self.comment_snapshot(identity)?;
+                let mut field = comment::comment_snapshot(self, identity)?;
                 if self.comments.is_local_draft(identity) {
                     field.text = field.baseline.clone();
                     field.dirty = false;
@@ -864,5 +877,24 @@ impl ReviewDocument {
         self.viewed_file = progress;
         self.viewed_comparison = comparison;
         Ok(())
+    }
+
+    pub(crate) fn comparison(&self) -> Option<&section::ReviewComparisonIdentity> {
+        self.section
+            .get(&section::ReviewSectionKind::Overview)?
+            .item
+            .first()?
+            .comparison
+            .as_ref()
+    }
+
+    pub(crate) fn file_source(&self, path: &str) -> Option<&section::ReviewFileSource> {
+        self.section
+            .get(&section::ReviewSectionKind::Files)?
+            .item
+            .iter()
+            .find(|item| item.identity == path)?
+            .source
+            .as_ref()
     }
 }

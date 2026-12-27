@@ -10,15 +10,17 @@ Lua keeps a local replica with the applied revision, Neovim change counter and b
 
 Fragments index fold boundaries before visibility is known. After resolving folds, editable reviews prepare layout and highlight indexes on the visible entries in the active replica. A snapshot can replace these entries independently of the fragment cache. PlanReview reserves whitespace for gutter overlays before placing drafts. GitHub review uses inline gutters. Both map drafts against the current source rows after body updates.
 
-Rust emits Forge style roles and syntax captures. The Neovim adapter links roles such as `ForgeText` and `ForgeMarkdownH1Bg` to local highlight groups at setup and after colorscheme changes. Compact and expanded spans share the same capture lookup.
+Rust emits Forge style roles and syntax captures. The Neovim adapter links roles such as `ForgeText` and `ForgeMarkdownH1Bg` to local highlight groups at setup and after colorscheme changes. The [span reader](../../lua/forge/decoration_span.lua) decodes compact and expanded spans into the same half-open byte ranges and captures. [Fold markers](../../lua/forge/node_display.lua) follow the node's display state or the leading fold when a block has no node.
 
 The editor reports how many cells to leave for text after continuation indentation. Rust limits indentation to the remaining width after insets. Omitting the minimum disables continuation indentation. Neovim derives the minimum from each window's break indent options.
 
 ## Applying updates
 
-A snapshot establishes a base. A patch describes changes relative to that base. The transcript bounds retained history by patch count and estimated byte size. It uses text lengths and estimated metadata sizes to make that decision before serialization. If the retained patches cannot bridge the client's revision to the current one, the transcript sends a snapshot. [Patch retention](../../rust/crates/forge-transcript/src/transcript.rs)
+A transcript keeps a source document and a visible document. Both validate block edits and enclosing fold boundaries before committing changes. A source edit advances its revision only when the block sequence changes. It can update a folded body without building a patch for the editor. The section renderer turns pending source changes into visible edits and produces patches in revision order. [Document edits](../../rust/crates/forge-buffer/src/document.rs) · [Source entries](../../rust/crates/forge-transcript/src/entry_document.rs) · [Visible sections](../../rust/crates/forge-transcript/src/sections.rs)
 
-Before applying a patch, `buffer.lua` checks the document identity, revision, local edits, base row count, and base block count in a single `preflight` pass (`keep_sequence = true`) without deep-copying block metadata or running `change_sequence` twice. Normal streaming patches write exact descending row ranges directly with `nvim_buf_set_text` and `nvim_buf_set_lines`, skipping `vim.text.diff` (which remains reserved for whole-buffer replacements such as editable-region restores). Lua commits text and metadata together on the main loop and advances the revision only after both succeed.
+A snapshot establishes a base for the visible document. The transcript bounds retained patches by count and estimated byte size. It uses text lengths and estimated metadata sizes to make that decision before serialization. If the retained patches cannot bridge the client's revision to the current one, the transcript sends a snapshot. [Patch retention](../../rust/crates/forge-transcript/src/transcript.rs)
+
+Before applying a patch, [buffer.lua](../../lua/forge/buffer.lua) checks document identity, revision, the Neovim change counter and the base row and block counts. It retains the validated block sequence for the commit. [Buffer edits](../../lua/forge/buffer_edits.lua) apply exact ranges in descending order. A text append or a single-row replacement uses `nvim_buf_set_text`. Other row edits use `nvim_buf_set_lines`. Whole-buffer replacements can request a diff to preserve marks on unchanged rows. Lua commits text and metadata together on the main loop.
 
 A partial Neovim API failure can leave the text and its action targets out of sync. Lua marks the replica invalid and recovers from a complete snapshot. Replacing the host revokes the old owner's authority even if the buffer remains visible during recovery.
 
@@ -40,7 +42,9 @@ Collapsing a section removes its descendants from the visible buffer. Expansion 
 
 ## Views
 
-The editor restores the cursor and viewport relative to surviving content after an update. Diff views capture each visible cursor's screen row just before changing the buffer. After resolving the new position, the shared buffer code corrects for changes in display height from wrapping and virtual rows. Status supplies a different anchor when a Git action removes or moves the selected change.
+The editor restores the cursor and viewport relative to surviving content after an update. [Position mapping](../../lua/forge/buffer_position.lua) uses visible rows for decorations and source coordinates for actions. When a filter hides a row, the cursor can move to the nearest visible row. An annotation requires its exact source row.
+
+Diff views capture each visible cursor's screen row just before changing the buffer. After resolving the new position, the shared buffer code corrects for changes in display height from wrapping and virtual rows. Status supplies a different anchor when a Git action removes or moves the selected change.
 
 A buffer wipe revokes the replica so pending callbacks cannot act on a replacement. Opening a repository view does not require a Harness session.
 

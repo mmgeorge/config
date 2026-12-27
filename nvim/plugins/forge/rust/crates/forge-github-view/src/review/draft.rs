@@ -487,217 +487,200 @@ enum DraftChange {
     },
 }
 
-impl ReviewDocument {
-    /// Validate an editor operation against the in-memory draft and reserve any new identity.
-    pub(crate) fn capture_draft_edit(
-        &self,
-        expected: ReviewDraftRevision,
-        operation: ReviewDraftOperation,
-    ) -> Result<DraftEdit> {
-        ensure!(
-            self.mode == super::ReviewMode::Batched,
-            "review drafts require Review mode"
-        );
-        ensure!(
-            self.submission_operation.is_none(),
-            "the review draft is locked until its submission settles"
-        );
-        let change = match operation {
-            ReviewDraftOperation::Summary { text } => DraftChange::Summary { text },
-            ReviewDraftOperation::Delete { comment } => {
-                self.comments.local_draft(comment)?;
-                DraftChange::Delete { comment }
-            }
-            ReviewDraftOperation::Upsert {
-                comment,
-                anchor,
-                text,
-            } => {
-                ensure!(
-                    !text.trim().is_empty(),
-                    "review draft comment body is empty"
-                );
-                let mut record = self.comments.prepare_local_draft(comment, anchor)?;
-                let identity = self.comments.reserve_local_draft(comment)?;
-                record.region = RegionId(format!("comment-{}/body", identity.0));
-                DraftChange::Upsert {
-                    comment: identity,
-                    record,
-                    text,
-                }
-            }
-        };
-        Ok(DraftEdit { expected, change })
-    }
-
-    /// Apply a written change in memory. Called only after `DraftEdit::write` saved it.
-    pub(crate) fn apply_saved_draft_edit(
-        &mut self,
-        edit: DraftEdit,
-        revision: ReviewDraftRevision,
-    ) -> Result<Option<CommentId>> {
-        self.authored_revision = Some(revision);
-        match edit.change {
-            DraftChange::Summary { text } => {
-                self.edits
-                    .restore_confirmed_baseline(&RegionId("review_summary".into()), text)?;
-                Ok(None)
-            }
-            DraftChange::Delete { comment } => {
-                self.comments.delete_local_draft(comment)?;
-                Ok(None)
-            }
+/// Validate an editor operation against the in-memory draft and reserve any new identity.
+pub(crate) fn capture_draft_edit(
+    document: &ReviewDocument,
+    expected: ReviewDraftRevision,
+    operation: ReviewDraftOperation,
+) -> Result<DraftEdit> {
+    ensure!(
+        document.mode == super::ReviewMode::Batched,
+        "review drafts require Review mode"
+    );
+    ensure!(
+        document.submission_operation.is_none(),
+        "the review draft is locked until its submission settles"
+    );
+    let change = match operation {
+        ReviewDraftOperation::Summary { text } => DraftChange::Summary { text },
+        ReviewDraftOperation::Delete { comment } => {
+            document.comments.local_draft(comment)?;
+            DraftChange::Delete { comment }
+        }
+        ReviewDraftOperation::Upsert {
+            comment,
+            anchor,
+            text,
+        } => {
+            ensure!(
+                !text.trim().is_empty(),
+                "review draft comment body is empty"
+            );
+            let mut record = document.comments.prepare_local_draft(comment, anchor)?;
+            let identity = document.comments.reserve_local_draft(comment)?;
+            record.region = RegionId(format!("comment-{}/body", identity.0));
             DraftChange::Upsert {
-                comment,
+                comment: identity,
                 record,
                 text,
-            } => {
-                self.comments
-                    .commit_local_draft(&mut self.edits, comment, record, text)?;
-                Ok(Some(comment))
             }
         }
-    }
+    };
+    Ok(DraftEdit { expected, change })
+}
 
-    /// Replace the in-memory authored draft with stored fields after a conflict or a reopen.
-    pub(crate) fn adopt_authored_fields(&mut self, stored: &DraftFields) -> Result<()> {
-        if let Some(saved) = stored
-            .review
-            .review_summary
-            .as_ref()
-            .and_then(Option::as_ref)
-            && self.edits.contains(&RegionId("review_summary".into()))
-        {
-            self.edits.restore_confirmed_baseline(
-                &RegionId("review_summary".into()),
-                saved.summary.baseline.clone(),
-            )?;
+/// Apply a written change in memory. Called only after `DraftEdit::write` saved it.
+pub(crate) fn apply_saved_draft_edit(
+    document: &mut ReviewDocument,
+    edit: DraftEdit,
+    revision: ReviewDraftRevision,
+) -> Result<Option<CommentId>> {
+    document.authored_revision = Some(revision);
+    match edit.change {
+        DraftChange::Summary { text } => {
+            document.edits
+                .restore_confirmed_baseline(&RegionId("review_summary".into()), text)?;
+            Ok(None)
         }
-        let mut drafts = Vec::new();
-        for entry in stored.review.native_comments.as_deref().unwrap_or_default() {
-            if entry.authored() && !entry.record.deleted {
-                drafts.push((
-                    entry.identity,
-                    entry.record.clone(),
-                    entry.field.baseline.clone(),
-                ));
-            }
+        DraftChange::Delete { comment } => {
+            document.comments.delete_local_draft(comment)?;
+            Ok(None)
         }
-        self.comments
-            .replace_local_drafts(&mut self.edits, drafts)?;
-        self.authored_revision = Some(draft_revision(stored)?);
-        Ok(())
-    }
-
-    /// Committed draft for the editor. Stale flags compare each inline anchor with the retained PR head.
-    pub(crate) fn draft_state(&self) -> Result<ReviewDraftState> {
-        let head = self
-            .comparison()
-            .map(|comparison| comparison.head_commit.clone());
-        let mut comment = Vec::new();
-        for (identity, record) in self.comments.records() {
-            if record.deleted || !self.comments.is_local_draft(identity) {
-                continue;
-            }
-            let body = self.comments.body(&self.edits, identity)?;
-            comment.push(ReviewDraftComment {
-                comment: identity,
-                anchor: record
-                    .anchor
-                    .clone()
-                    .context("draft comment has no anchor")?,
-                text: body.baseline.to_owned(),
-                stale: head.as_ref().is_some_and(|head| {
-                    record
-                        .anchor
-                        .as_ref()
-                        .is_some_and(|anchor| &anchor.revision != head)
-                }),
-            });
-        }
-        let summary = if self.edits.contains(&RegionId("review_summary".into())) {
-            self.edits
-                .snapshot(&RegionId("review_summary".into()))?
-                .baseline
-                .to_owned()
-        } else {
-            String::new()
-        };
-        Ok(ReviewDraftState {
-            revision: self
-                .authored_revision
-                .clone()
-                .unwrap_or_else(|| ReviewDraftRevision(String::new())),
-            summary,
+        DraftChange::Upsert {
             comment,
-            submission: self.submission_state(),
-        })
-    }
-
-    fn submission_state(&self) -> Option<ReviewSubmissionState> {
-        let operation_id = self.submission_operation.clone()?;
-        let phase = if self.submission_running {
-            ReviewSubmissionPhase::Running
-        } else {
-            ReviewSubmissionPhase::OutcomeUnknown
-        };
-        Some(ReviewSubmissionState {
-            operation_id,
-            phase,
-        })
-    }
-
-    /// Select only comments belonging to this owner before publishing the patch.
-    pub(crate) fn owned_patch(&self, owner: DraftOwner) -> Result<OwnedDraftPatch> {
-        let mut draft = self.stored_review()?;
-        draft
-            .native_comments
-            .retain(|entry| entry.authored() == (owner == DraftOwner::Authored));
-        draft.into_patch(owner)
+            record,
+            text,
+        } => {
+            document.comments
+                .commit_local_draft(&mut document.edits, comment, record, text)?;
+            Ok(Some(comment))
+        }
     }
 }
 
-impl super::StoredComment {
-    /// Identify a local draft independently of its deleted marker.
-    pub(super) fn authored(&self) -> bool {
-        self.record.remote.is_none() && self.record.anchor.is_some()
+/// Replace the in-memory authored draft with stored fields after a conflict or a reopen.
+pub(crate) fn adopt_authored_fields(document: &mut ReviewDocument, stored: &DraftFields) -> Result<()> {
+    if let Some(saved) = stored
+        .review
+        .review_summary
+        .as_ref()
+        .and_then(Option::as_ref)
+        && document.edits.contains(&RegionId("review_summary".into()))
+    {
+        document.edits.restore_confirmed_baseline(
+            &RegionId("review_summary".into()),
+            saved.summary.baseline.clone(),
+        )?;
     }
-
-    /// Mark a removed or successfully published draft as deleted.
-    fn delete_draft(&mut self) {
-        self.record.deleted = true;
-        self.field.deleted = true;
+    let mut drafts = Vec::new();
+    for entry in stored.review.native_comments.as_deref().unwrap_or_default() {
+        if entry.authored() && !entry.record.deleted {
+            drafts.push((
+                entry.identity,
+                entry.record.clone(),
+                entry.field.baseline.clone(),
+            ));
+        }
     }
+    document.comments
+        .replace_local_drafts(&mut document.edits, drafts)?;
+    document.authored_revision = Some(draft_revision(stored)?);
+    Ok(())
 }
 
-impl super::StoredReview<'_> {
-    /// Encode only the fields this owner replaces under the draft-file lock.
-    pub(super) fn into_patch(self, owner: DraftOwner) -> Result<OwnedDraftPatch> {
-        let mut fields = DraftFields::new(self.repo, self.number);
-        let comments = match owner {
-            DraftOwner::Published => {
-                fields.review.pr_fields = Some(self.pr_fields.into());
-                fields.review.pr_pending = Some(self.pr_pending);
-                fields.review.pr_operation = Some(self.pr_operation);
-                Some(self.native_comments)
-            }
-            DraftOwner::Authored => {
-                fields.review.review_summary = Some(self.review_summary);
-                Some(self.native_comments)
-            }
-            DraftOwner::Viewed => {
-                fields.review.review_progress_v2 =
-                    Some(self.review_progress_v2.map(|progress| SavedReviewProgress {
-                        progress: progress.progress.into_owned(),
-                        comparison: progress.comparison,
-                    }));
-                None
-            }
-        };
-        Ok(OwnedDraftPatch {
-            owner,
-            fields,
-            comments,
-        })
+/// Committed draft for the editor. Stale flags compare each inline anchor with the retained PR head.
+pub(crate) fn draft_state(document: &ReviewDocument) -> Result<ReviewDraftState> {
+    let head = document
+        .comparison()
+        .map(|comparison| comparison.head_commit.clone());
+    let mut comment = Vec::new();
+    for (identity, record) in document.comments.records() {
+        if record.deleted || !document.comments.is_local_draft(identity) {
+            continue;
+        }
+        let body = document.comments.body(&document.edits, identity)?;
+        comment.push(ReviewDraftComment {
+            comment: identity,
+            anchor: record
+                .anchor
+                .clone()
+                .context("draft comment has no anchor")?,
+            text: body.baseline.to_owned(),
+            stale: head.as_ref().is_some_and(|head| {
+                record
+                    .anchor
+                    .as_ref()
+                    .is_some_and(|anchor| &anchor.revision != head)
+            }),
+        });
     }
+    let summary = if document.edits.contains(&RegionId("review_summary".into())) {
+        document.edits
+            .snapshot(&RegionId("review_summary".into()))?
+            .baseline
+            .to_owned()
+    } else {
+        String::new()
+    };
+    Ok(ReviewDraftState {
+        revision: document
+            .authored_revision
+            .clone()
+            .unwrap_or_else(|| ReviewDraftRevision(String::new())),
+        summary,
+        comment,
+        submission: submission_state(document),
+    })
+}
+
+fn submission_state(document: &ReviewDocument) -> Option<ReviewSubmissionState> {
+    let operation_id = document.submission_operation.clone()?;
+    let phase = if document.submission_running {
+        ReviewSubmissionPhase::Running
+    } else {
+        ReviewSubmissionPhase::OutcomeUnknown
+    };
+    Some(ReviewSubmissionState {
+        operation_id,
+        phase,
+    })
+}
+
+/// Select only comments belonging to this owner before publishing the patch.
+pub(crate) fn owned_patch(document: &ReviewDocument, owner: DraftOwner) -> Result<OwnedDraftPatch> {
+    let mut draft = document.stored_review()?;
+    draft
+        .native_comments
+        .retain(|entry| entry.authored() == (owner == DraftOwner::Authored));
+    into_patch(draft, owner)
+}
+
+/// Encode only the fields this owner replaces under the draft-file lock.
+pub(super) fn into_patch(draft: super::StoredReview<'_>, owner: DraftOwner) -> Result<OwnedDraftPatch> {
+    let mut fields = DraftFields::new(draft.repo, draft.number);
+    let comments = match owner {
+        DraftOwner::Published => {
+            fields.review.pr_fields = Some(draft.pr_fields.into());
+            fields.review.pr_pending = Some(draft.pr_pending);
+            fields.review.pr_operation = Some(draft.pr_operation);
+            Some(draft.native_comments)
+        }
+        DraftOwner::Authored => {
+            fields.review.review_summary = Some(draft.review_summary);
+            Some(draft.native_comments)
+        }
+        DraftOwner::Viewed => {
+            fields.review.review_progress_v2 =
+                Some(draft.review_progress_v2.map(|progress| SavedReviewProgress {
+                    progress: progress.progress.into_owned(),
+                    comparison: progress.comparison,
+                }));
+            None
+        }
+    };
+    Ok(OwnedDraftPatch {
+        owner,
+        fields,
+        comments,
+    })
 }

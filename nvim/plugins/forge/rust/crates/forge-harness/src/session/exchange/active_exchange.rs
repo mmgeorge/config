@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use crate::error::Result;
 use crate::session::Exchange;
+use crate::session::timeline::SessionTimeline;
 use crate::session::provider::{InvocationScope, ProviderInput};
 
 /// Keep one exchange active from the opening prompt to the closing checkpoint.
@@ -70,6 +71,37 @@ impl ActiveExchange {
 
     pub(in crate::session) fn attach(&mut self, record: Arc<Exchange>) {
         self.phase = ExchangePhase::Running(record);
+    }
+
+    /// Release the request reference while the session holds the timeline lock.
+    /// Restore it even when the provider event fails validation.
+    pub(in crate::session) fn update<T>(
+        &mut self,
+        timeline: &mut SessionTimeline,
+        apply: impl FnOnce(&mut Exchange) -> Result<T>,
+    ) -> Result<T> {
+        let Some(shared) = self.share(timeline)? else {
+            return apply(self.record_mut());
+        };
+        self.release_record();
+        let result = apply(Arc::make_mut(shared));
+        self.attach(Arc::clone(shared));
+        result
+    }
+
+    /// Keep question, plan and check rows that changed independently of the request.
+    pub(super) fn share<'a>(
+        &mut self,
+        timeline: &'a mut SessionTimeline,
+    ) -> Result<Option<&'a mut Arc<Exchange>>> {
+        let Some(shared) = timeline.exchange_mut(&self.record().id) else {
+            return Ok(None);
+        };
+        if !Arc::ptr_eq(shared, self.shared_mut()) {
+            crate::session::timeline::events::merge_rows(shared, self.record_mut(), None)?;
+            *shared = Arc::clone(self.shared_mut());
+        }
+        Ok(Some(shared))
     }
 
     /// Release the running reference so the timeline holds the latest record.

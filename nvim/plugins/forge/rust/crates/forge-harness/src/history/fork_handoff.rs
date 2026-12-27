@@ -26,19 +26,17 @@ use forge_provider_api::forge::{
 /// Maximum diagnostics kept for one failed check.
 const DIAGNOSTIC_LIMIT: usize = 5;
 
-impl HistoryStore {
-    /// Build the handoff for a fork that has yet to start its first provider turn.
-    ///
-    /// `None` means the session is not a continued chat, or its conversation already received
-    /// the handoff.
-    pub(crate) fn load_fork_handoff(&self, session_id: &str) -> Result<Option<Handoff>> {
-        self.read_snapshot(|| build_handoff(&self.connection, &self.objects, session_id))
-    }
+/// Build the handoff for a fork that has yet to start its first provider turn.
+///
+/// `None` means the session is not a continued chat, or its conversation already received
+/// the handoff.
+pub(crate) fn load(store: &HistoryStore, session_id: &str) -> Result<Option<Handoff>> {
+    store.read_snapshot(|| build_handoff(&store.connection, &store.objects, session_id))
+}
 
-    /// Report whether the interactive chat continues on a different provider.
-    pub(crate) fn is_cross_provider_fork(&self, session_id: &str) -> Result<bool> {
-        Ok(fork_source(&self.connection, session_id)?.is_some())
-    }
+/// Report whether the interactive chat continues on a different provider.
+pub(crate) fn is_cross_provider_fork(store: &HistoryStore, session_id: &str) -> Result<bool> {
+    Ok(fork_source(&store.connection, session_id)?.is_some())
 }
 
 /// Build the handoff on one read snapshot.

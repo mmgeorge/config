@@ -2,12 +2,13 @@
 
 use crate::error::{LockUnpoisoned, failure};
 use crate::resource_cleanup::ResourceCleanup;
+use crate::running_operation::RunningOperation;
 use forge_provider_api::{
     FailureDisposition, OpenedSession, OperationContext, OperationId, OperationInterruption,
     ProviderError, ProviderErrorKind, ProviderOperation, ProviderOperationError, ProviderPhase,
     ProviderSessionId, error::combine_errors,
 };
-use futures_util::future::BoxFuture;
+pub use crate::running_operation::Interruption;
 use std::{
     collections::HashMap,
     future::ready,
@@ -29,6 +30,31 @@ pub struct Operations {
 type Workers<Output> = HashMap<OperationId, Arc<Worker<Output>>>;
 
 impl Operations {
+    /// Run `work` as the [`crate::running_operation::current`] operation.
+    pub async fn run_native<Output: Send + 'static>(
+        &self,
+        context: OperationContext,
+        operation: ProviderOperation,
+        work: impl Future<Output = Result<Output, ProviderError>> + Send + 'static,
+    ) -> Result<Output, ProviderError> {
+        self.run_change(context, operation, work, ready(Ok(())))
+            .await
+    }
+
+    /// Run `work` as the [`crate::running_operation::current`] operation, and `cleanup` if it is interrupted after a change.
+    pub async fn run_change<Output: Send + 'static>(
+        &self,
+        context: OperationContext,
+        operation: ProviderOperation,
+        work: impl Future<Output = Result<Output, ProviderError>> + Send + 'static,
+        cleanup: impl Future<Output = Result<(), ProviderError>> + Send + 'static,
+    ) -> Result<Output, ProviderError> {
+        let running = RunningOperation::new(context.clone(), operation);
+        let on_interrupt = running.clone().on_interrupt(cleanup);
+        self.run(context, operation, running.run(work), on_interrupt)
+            .await
+    }
+
     /// Run `work` once and hand its result to this caller.
     pub async fn run<Output: Send + 'static>(
         &self,
@@ -134,25 +160,6 @@ fn find_or_start<Output>(
     let worker = start()?;
     workers.insert(id, worker.clone());
     Ok(worker)
-}
-
-/// Report an interrupted operation while its worker and `cleanup` continue.
-pub struct Interruption {
-    failure: ProviderError,
-    cleanup: BoxFuture<'static, Result<(), ProviderError>>,
-}
-
-impl Interruption {
-    /// Describe what the operation may have changed and how to clean it up.
-    pub fn new(
-        failure: ProviderError,
-        cleanup: impl Future<Output = Result<(), ProviderError>> + Send + 'static,
-    ) -> Self {
-        Self {
-            failure,
-            cleanup: Box::pin(cleanup),
-        }
-    }
 }
 
 /// Report an interruption whose worker needs no cleanup beyond its own result.

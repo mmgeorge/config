@@ -233,18 +233,6 @@ impl AdapterConfig {
         }
         Ok(())
     }
-
-    /// Get the fixed invocation shown during admission and check review.
-    pub fn display(&self) -> String {
-        match self {
-            Self::RustBuild(options) => options.display("build", crate::explicit::Operation::Run),
-            Self::RustCheck(options) => options.display("check", crate::explicit::Operation::Check),
-            Self::RustClippy(options) => {
-                options.display("clippy", crate::explicit::Operation::Check)
-            }
-            Self::RustFormat(options) => crate::invocation::display("cargo", &options.arguments()),
-        }
-    }
 }
 
 /// Select Cargo target groups independently of a named binary.

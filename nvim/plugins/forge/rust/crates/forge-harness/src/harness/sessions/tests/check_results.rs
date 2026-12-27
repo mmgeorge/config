@@ -1,3 +1,4 @@
+use crate::history::saved_timeline;
 use super::super::*;
 use super::input::{
     InputSession, admit_fixture_turn, apply_fixture_turn_start, native_fixture_address,
@@ -12,8 +13,8 @@ fn retain_completed_check_fixture(
     mut run: crate::session::checks::CheckRun,
 ) -> Result<()> {
     *run.placement = crate::session::timeline::TimelinePlacement::exchange(exchange);
-    store.admit_check(&run)?;
-    let message = store.finish_check(&run, true)?;
+    crate::history::check::admit(store, &run)?;
+    let message = crate::history::check::finish(store, &run, true)?;
     let writer = crate::history::writer::HistoryWriter::for_root(data_root)?;
     if let (Some(pending_inputs), Some(message)) =
         (writer.pending(run.placement.session_id()), message)
@@ -175,7 +176,7 @@ async fn check_follow_up_finishes_before_the_next_exchange_opens() -> Result<()>
     let fixture = InputSession::start("check-before-next-exchange").await?;
     let handle = &fixture.handle;
     let history = crate::history::ReadStore::current(&handle.services.view.data_root)?;
-    let timeline = handle.session.lock().await.timeline();
+    let timeline = &handle.services.view.timeline;
     let document = DocumentId("check-response-document".into());
     timeline.lock().expect("transcript lock").open(
         document.clone(),
@@ -251,8 +252,8 @@ async fn check_follow_up_finishes_before_the_next_exchange_opens() -> Result<()>
     let steer = InputSession::submission("steer", STEER, true)?;
     handle
         .input_request(
-            forge_protocol::message::Request::new(2, "session.active.input.apply", steer)?,
-            crate::protocol::RuntimeMethod::SessionInputApply,
+            2,
+            crate::protocol::input::ApplyInput { operation: steer, target: None },
             &fixture.sink,
         )
         .await?;
@@ -385,7 +386,8 @@ async fn check_follow_up_finishes_before_the_next_exchange_opens() -> Result<()>
     let (_, answer) = checked.response().context("missing final reply")?;
     assert_eq!(answer.text(), final_reply);
     assert_eq!(next.prompt, "Start the next exchange");
-    let page = history.history_window(
+    let page = saved_timeline::window(
+        &history,
         forge_transcript::history::entry::HistoryView {
             session_id: &fixture.session,
             width: &WidthProfile::default(),
@@ -412,8 +414,8 @@ async fn check_follow_up_finishes_before_the_next_exchange_opens() -> Result<()>
         "saved check exchange needs its final response"
     );
     assert!(finals[0].text.rows().any(|row| row.contains(final_reply)));
-    let with_thoughts = history
-        .saved_exchange(
+    let with_thoughts = saved_timeline::exchange(
+            &history,
             forge_transcript::history::entry::HistoryView {
                 session_id: &fixture.session,
                 width: &WidthProfile::default(),

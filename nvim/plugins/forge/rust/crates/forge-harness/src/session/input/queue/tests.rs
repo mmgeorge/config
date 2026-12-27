@@ -365,7 +365,7 @@ fn waiting_exchange_transfers_an_unsent_prompt_and_its_attachment() -> Result<()
         Default::default(),
     )?;
     let transfer =
-        |staged: &crate::session::Exchange| queue.transfer_steering(staged, &removed, source_start);
+        |staged: &crate::session::Exchange| history::transfer_steering(&queue, staged, &removed, source_start);
     let error = exchange
         .commit_unsent_steering(vec![adopted.clone()], transfer)
         .expect_err("an offline session must reject adoption");

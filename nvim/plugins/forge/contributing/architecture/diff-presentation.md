@@ -4,7 +4,9 @@ Forge uses one comparison engine for source files, Git changes, reviews and save
 
 ## Analysis engine
 
-`forge-diff` accepts source snapshots or deferred readers. A list of files can open before any file is parsed. Analysis loads the requested pairs and shares matching work through the runtime's worker pool and cache. A document comparison considers one pair. Snapshot analysis can search across pairs, where a competing candidate may invalidate a proposed match.
+`forge-diff` accepts a loaded document pair or two snapshots with an explicit list of pairs. A list of files can open before any file is parsed. The engine validates the requested membership before reading sources. A single pair goes directly to local analysis. A snapshot request reuses local comparisons and maps their results to the caller's document identities.
+
+The engine shares work for matching requests through the worker pool and cache. By default each pair stands alone. A caller can request matching across selected pairs, where a competing candidate may invalidate a proposed match. [Comparison requests](../../rust/crates/forge-diff/src/comparison/mod.rs) · [Shared work](../../rust/crates/forge-diff/src/engine.rs)
 
 The engine narrows matching to the changed regions and relevant surrounding scopes. Structural matching identifies owners, line matching aligns gaps and token matching locates changes within rows. Relationship analysis can connect displaced blocks, renames and extracted code across separate raw edits.
 

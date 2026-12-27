@@ -1,8 +1,7 @@
 //! Record what a finished turn achieved for its goal or plan execution.
 
-use super::session_changes::SessionChanges;
 use super::*;
-use crate::task::progress::TaskTurnEvidence;
+use crate::task::TaskTurnEvidence;
 use crate::task::{
     GoalRequest, GoalTermination, Task, TaskKind, TaskPermit, TaskTurnId, WorkflowSnapshot,
 };
@@ -23,35 +22,8 @@ pub(super) enum ReportStep {
     },
 }
 
-/// Run the remaining capture, show its result, then refuse further tool changes.
-pub(super) async fn finish_report(session: &SessionChanges, step: ReportStep) -> Result<()> {
-    let updates = match step {
-        ReportStep::Seal => None,
-        ReportStep::Send(updates) => Some(updates),
-        ReportStep::CaptureGoal(capture) => {
-            let progress = capture.run().await?;
-            session
-                .finish(move |session, finishing| {
-                    commit_workspace_progress(session, finishing, progress)
-                })
-                .await?
-        }
-        ReportStep::CapturePlannedSources { job, permit } => {
-            let sources = job.run().await?;
-            session
-                .finish(move |session, finishing| {
-                    record_implementation_turn(session, finishing, &permit, sources)
-                })
-                .await?
-        }
-    };
-    if let Some(updates) = updates {
-        session.send(updates).await?;
-    }
-    session.finish(seal_report).await
-}
-
-fn seal_report(session: &mut Session, finishing: &mut Finishing<'_>) -> Result<()> {
+/// Seal tool changes once the session has committed any captured evidence.
+pub(super) fn seal_report(session: &mut Session, finishing: &mut Finishing<'_>) -> Result<()> {
     let staged = finishing
         .finished
         .staged
@@ -69,9 +41,6 @@ pub(super) fn next_report_step(
     session: &mut Session,
     finishing: &mut Finishing<'_>,
 ) -> Result<Option<ReportStep>> {
-    if finishing.finished.waiting_for_answer && !session.goal_answer_arrived(finishing)? {
-        return Ok(None);
-    }
     let Finishing {
         active,
         running,
@@ -98,7 +67,6 @@ pub(super) fn next_report_step(
     }
     if waits_for_user(session, exchange) {
         if staged.output.goal_request.is_some() && !exchange.requires_user_input() {
-            finished.waiting_for_answer = true;
             running.questions.enabled = true;
             return Ok(None);
         }
@@ -133,24 +101,21 @@ pub(super) fn latest_turn(exchange: &Exchange) -> TaskTurnId {
     }
 }
 
-impl Session {
-    /// Check whether every question that holds the goal request has its answer.
-    fn goal_answer_arrived(&mut self, finishing: &mut Finishing<'_>) -> Result<bool> {
-        if let Some(discussion) = finishing.input.question_discussion.take() {
-            self.finish_question_discussion(discussion)?;
-        }
-        self.restore_question_state(finishing.active.record_mut())?;
-        let exchange = finishing.active.record();
-        if self.view.questions.snapshot().required_pending()
-            || exchange.awaiting_input()
-            || self.question_model.is_some()
-        {
-            finishing.running.questions.enabled = true;
-            return Ok(false);
-        }
-        finishing.finished.waiting_for_answer = false;
-        Ok(true)
+/// Check whether every question that holds the goal request has its answer.
+pub(super) fn goal_answer_arrived(session: &mut Session, finishing: &mut Finishing<'_>) -> Result<bool> {
+    if let Some(discussion) = finishing.input.question_discussion.take() {
+        crate::session::exchange::start::question::finish_question_discussion(session, discussion)?;
     }
+    super::restore_question_state(session, finishing.active.record_mut())?;
+    let exchange = finishing.active.record();
+    if session.view.questions.snapshot().required_pending()
+        || exchange.awaiting_input()
+        || session.question_model.is_some()
+    {
+        finishing.running.questions.enabled = true;
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 fn waits_for_user(session: &Session, exchange: &Exchange) -> bool {
@@ -185,8 +150,8 @@ fn capture_progress(
                 })
                 .transpose()?;
             return Ok(ReportStep::CaptureGoal(Box::new(GoalProgressJob {
-                capture: session.prepare_workspace_capture(),
-                unprotected_capture: session.prepare_workspace_capture(),
+                capture: crate::session::plan_execution::prepare_workspace_capture(session),
+                unprotected_capture: crate::session::plan_execution::prepare_workspace_capture(session),
                 previous,
                 permit,
             })));
@@ -226,7 +191,7 @@ fn goal_request<'finished>(finishing: &'finished Finishing<'_>) -> Option<&'fini
 }
 
 /// Record whether an implementation turn changed the planned files.
-fn record_implementation_turn(
+pub(super) fn record_implementation_turn(
     session: &mut Session,
     finishing: &mut Finishing<'_>,
     permit: &TaskPermit,
@@ -255,7 +220,7 @@ fn record_implementation_turn(
 }
 
 /// Apply captured workspace and goal evidence only to the still-current task owner.
-fn commit_workspace_progress(
+pub(super) fn commit_workspace_progress(
     session: &mut Session,
     finishing: &mut Finishing<'_>,
     progress: GoalProgressResult,
@@ -280,7 +245,7 @@ fn commit_workspace_progress(
         })
         .map(|_| GOAL_WORKSPACE_BUSY.to_owned());
     let mut checkpoint = workspace.checkpoint().clone();
-    checkpoint.id = session.store.checkpoint_identity(&checkpoint)?;
+    checkpoint.id = forge_history::artifact::checkpoint_identity(&checkpoint)?;
     let checkpoint = Arc::new(checkpoint);
     let updates = record_turn(
         session,
@@ -319,7 +284,6 @@ fn record_turn(
         Err(error) => return Err(error),
     }
     let event = session.state_changed()?;
-    session
-        .pending_updates_with_events(Vec::new(), vec![event])
+    crate::session::pending_updates::pending_updates_with_events(session, Vec::new(), vec![event])
         .map(Some)
 }

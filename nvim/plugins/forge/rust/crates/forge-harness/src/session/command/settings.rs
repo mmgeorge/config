@@ -210,8 +210,6 @@ pub enum SettingsPatchError {
     EmptySelection,
 }
 
-crate::error::external_sources!(SettingsPatchError);
-
 macro_rules! catalog_selection {
     ($name:ident, $description:literal) => {
         #[doc = $description]

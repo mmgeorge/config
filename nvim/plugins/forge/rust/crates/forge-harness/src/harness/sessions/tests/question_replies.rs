@@ -104,19 +104,9 @@ async fn question_reply_reaches_provider_once(stop_before_reply: bool) -> Result
         tokio::task::yield_now().await;
     }
     let paused = handle.services.view.input.suspend(true, None)?;
-    handle
-        .input_request(
-            forge_protocol::RpcRequest::into_request(
-                {
-                    let mut input = ApplyInput::queue("held-followup", "Later")?;
-                    input.operation.pause_revision = paused.pause_revision;
-                    input
-                },
-                2,
-            )?,
-            crate::protocol::RuntimeMethod::SessionInputApply,
-            &sink,
-        )
+    let mut input = ApplyInput::queue("held-followup", "Later")?;
+    input.operation.pause_revision = paused.pause_revision;
+    handle.input_request(2, input, &sink)
         .await?;
     let questions = handle.services.view.questions.ask(
         "outbox-question",

@@ -39,111 +39,10 @@ pub(crate) struct TurnCallbacks {
     binding_tools: Option<Arc<BindingTools>>,
     events: super::HarnessEventSink,
     state: Mutex<CallbackState>,
+    collected: OnceCell<()>,
     changed: Notify,
     tool_callbacks: Option<tokio::sync::mpsc::Sender<super::CallbackRequest>>,
     calls: Mutex<std::collections::HashMap<CallbackKey, Arc<HostCall>>>,
-}
-
-#[derive(Eq, Hash, PartialEq)]
-struct CallbackKey {
-    actor: InvocationScope,
-    id: forge_provider_api::host_tools::ToolCallId,
-}
-
-/// Report a refusal without turning a cancelled tool into a failed native interrupt.
-fn refused_before_execution(name: &str, error: crate::error::HarnessError) -> ToolReply {
-    if matches!(
-        error.kind(),
-        crate::error::HarnessError::TurnCancelledError(_)
-    ) {
-        tracing::trace!(
-            target: "forge::record",
-            event_name = "adapter.tool.cancelled",
-            stage = "before_publication",
-            outcome = "failed_reply",
-        );
-        return cancelled_reply();
-    }
-    ToolReply::failed(crate::session::tools::tool_failure_text(
-        name,
-        &crate::session::tools::ToolError::Operation(error.into()),
-        None,
-        false,
-    ))
-}
-
-/// Run one tool call once and share its reply with every delivery of the same call.
-struct HostCall {
-    transport: HostCallTransport,
-    call: ToolCall,
-    reply: OnceCell<Result<ToolReply, ProviderError>>,
-    /// Reply for the next waiter when the caller running this call is dropped.
-    abandoned_reply: Mutex<Option<HostCallReply>>,
-}
-
-type HostCallReply = future::Shared<future::BoxFuture<'static, Result<ToolReply, ProviderError>>>;
-
-impl HostCall {
-    /// Bind a replay to the same transport, tool name, and arguments.
-    fn matches(&self, call: &ToolCall, transport: HostCallTransport) -> bool {
-        self.transport == transport && self.call.same_input(call)
-    }
-
-    /// Set what the next waiter receives if the running caller is dropped from here on.
-    fn retain_reply(&self, reply: HostCallReply) {
-        *self
-            .abandoned_reply
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(reply);
-    }
-}
-
-/// Distinguish native callbacks from HTTP calls that require host authorization.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum HostCallTransport {
-    Direct,
-    Http,
-    Child,
-}
-
-/// Own the callback transports and policy leases retained by one invocation.
-pub(crate) struct TurnCallbackResources {
-    pub(crate) provider_closed: Arc<std::sync::atomic::AtomicBool>,
-    pub(crate) provider_id: ProviderId,
-    pub(crate) permissions: Arc<crate::session::approvals::provider::ProviderPermissionContext>,
-    pub(crate) binding_tools: Option<Arc<BindingTools>>,
-    pub(crate) events: super::HarnessEventSink,
-}
-
-#[derive(Default)]
-struct CallbackState {
-    admission: Admission,
-    native_input: NativeInputAdmission,
-    pending: usize,
-    failure: Option<CallbackError>,
-    call_settled: bool,
-}
-
-/// Distinguish host-only preparation from an input request handed to the adapter.
-#[derive(Clone, Copy, Default)]
-pub(super) enum NativeInputAdmission {
-    #[default]
-    Preparing,
-    Requested,
-}
-
-#[derive(Default)]
-enum Admission {
-    #[default]
-    Open,
-    Finishing,
-    Cancelled,
-}
-
-struct CallbackPermit<'turn> {
-    callbacks: &'turn TurnCallbacks,
-    /// Set while dropping the callback could leave a mutation unfinished.
-    uncertain: bool,
 }
 
 impl TurnCallbacks {
@@ -198,6 +97,7 @@ impl TurnCallbacks {
             binding_tools,
             events,
             state: Mutex::new(CallbackState::default()),
+            collected: OnceCell::new(),
             changed: Notify::new(),
             tool_callbacks,
             calls: Mutex::new(std::collections::HashMap::new()),
@@ -233,7 +133,7 @@ impl TurnCallbacks {
 
     /// Keep settled invocations and their late background work outside call cleanup.
     pub(crate) fn call_pending(&self) -> bool {
-        self.state.lock().map_or(true, |state| !state.call_settled)
+        !self.collected.initialized()
     }
 
     /// Commit the native-call boundary while this turn still permits admission.
@@ -263,6 +163,14 @@ impl TurnCallbacks {
             return Err(rejected());
         }
         Ok(&self.binding)
+    }
+
+    /// Close callback admission and drain admitted work and reply after native execution.
+    pub(crate) async fn collect(&self) -> Result<(), CallbackError> {
+        // Interrupt, terminal observation and binding close can collect the same turn.
+        self.collected.get_or_try_init(|| self.finish_callbacks()).await?;
+        let state = self.state.lock().map_err(|_| CallbackError::Uncertain)?;
+        state.failure.map_or(Ok(()), Err)
     }
 
     /// Admit a callback only while its immutable invocation retains authority.
@@ -298,8 +206,7 @@ impl TurnCallbacks {
         })
     }
 
-    /// Close callback admission and drain admitted work and reply after native execution.
-    pub(crate) async fn collect(&self) -> Result<(), CallbackError> {
+    async fn finish_callbacks(&self) -> Result<(), CallbackError> {
         {
             let mut state = self.state.lock().map_err(|_| CallbackError::Uncertain)?;
             if matches!(state.admission, Admission::Open) {
@@ -329,7 +236,7 @@ impl TurnCallbacks {
         if self.executor.mutation_failed() || self.child_executor.mutation_failed() {
             return Err(CallbackError::Uncertain);
         }
-        let mut state = self.state.lock().map_err(|_| CallbackError::Uncertain)?;
+        let state = self.state.lock().map_err(|_| CallbackError::Uncertain)?;
         if let Some(failure) = state.failure {
             return Err(failure);
         }
@@ -342,165 +249,9 @@ impl TurnCallbacks {
             }
             Err(_) => return Err(CallbackError::Uncertain),
         }
-        state.call_settled = true;
         Ok(())
     }
-}
 
-impl Drop for CallbackPermit<'_> {
-    /// Mark an abandoned mutation uncertain before releasing the callback count.
-    fn drop(&mut self) {
-        let mut state = self
-            .callbacks
-            .state
-            .lock()
-            .expect("callback state is available");
-        state.pending -= 1;
-        if self.uncertain {
-            state.failure = Some(CallbackError::Uncertain);
-        }
-        drop(state);
-        self.callbacks.changed.notify_waiters();
-    }
-}
-
-impl TurnCallbacks {
-    /// Run a tool and wait for the session to record its result when required.
-    async fn execute_call(
-        &self,
-        record: &HostCall,
-        admitted: &mut CallbackPermit<'_>,
-        child: Option<&forge_provider_api::TurnAddress>,
-    ) -> Result<ToolReply, ProviderError> {
-        let mut invocation = ToolInvocation::from(record.call.clone());
-        if let Some(child) = child {
-            invocation.child = Some(crate::session::tools::ChildToolTarget {
-                address: child.clone(),
-                binding: self.binding.clone(),
-                sink: self
-                    .permissions
-                    .child_sink(&self.scope, child)
-                    .ok_or_else(rejected)?,
-            });
-        }
-        let executor = match record.transport {
-            // Serialize draft operations with Main under the same task permit.
-            HostCallTransport::Child if forge_tools::plan::allows_child(&record.call.name) => {
-                &self.executor
-            }
-            HostCallTransport::Child => &self.child_executor,
-            HostCallTransport::Direct | HostCallTransport::Http => &self.executor,
-        };
-        let outcome = executor.execute(invocation).await;
-        // A call that fails before producing its batch, such as a question wait retired by
-        // cancellation, produces no pending tool update that would block collection.
-        let outcome = match outcome {
-            Ok(outcome) => outcome,
-            Err(error) => {
-                admitted.uncertain = false;
-                return Ok(refused_before_execution(&record.call.name, error));
-            }
-        };
-        let mut report = TurnReport::default();
-        let message = match outcome.result {
-            Ok(result) => ToolReply::succeeded(result.into_message(&mut report)),
-            Err(error) => ToolReply::failed(crate::session::tools::tool_failure_text(
-                &record.call.name,
-                &error,
-                outcome.rejected_plan.as_ref(),
-                self.filesystem_authoring,
-            )),
-        };
-        let batch = self.turn_updates.record_for_commit(report)?;
-        let commit = commit_update(
-            self.tool_callbacks.clone(),
-            self.scope.clone(),
-            record.call.id.clone(),
-            batch,
-            message,
-        )
-        .boxed()
-        .shared();
-        record.retain_reply(commit.clone());
-        admitted.uncertain = false;
-        commit.await
-    }
-}
-
-/// Wait for the session to apply a plan or goal request, then settle the reply text.
-async fn commit_update(
-    session: Option<tokio::sync::mpsc::Sender<super::CallbackRequest>>,
-    scope: InvocationScope,
-    call_id: forge_provider_api::host_tools::ToolCallId,
-    update: super::TurnUpdate,
-    mut message: ToolReply,
-) -> Result<ToolReply, ProviderError> {
-    let report = update.report();
-    if report.plan_submit.is_none() && report.goal_request.is_none() {
-        return Ok(message);
-    }
-    let session = session.ok_or_else(rejected)?;
-    // The session adopts the new task revision before acknowledging the commit.
-    match super::CallbackRequest::send(&session, scope, call_id, update).await? {
-        super::CallbackReply::Applied => {}
-        super::CallbackReply::PlanApproved(revision) => {
-            let (_, warnings) = message.text.split_once('\n').unwrap_or(("", ""));
-            message.text = if warnings.is_empty() {
-                format!("Approved revision {revision}. End this turn.")
-            } else {
-                format!("Approved revision {revision}. End this turn.\n{warnings}")
-            };
-        }
-        super::CallbackReply::PlanRejected(reason) => return Ok(ToolReply::failed(reason)),
-    }
-    Ok(message)
-}
-
-#[async_trait]
-impl ProviderTools for TurnCallbacks {
-    /// Name the toolset or task that enables a tool, matching its advertised requirement.
-    fn unavailable_reason(&self, name: &str) -> String {
-        forge_tools::toolsets::unavailable_reason(name)
-    }
-
-    /// Execute one call and report whether Harness refused it, with the refusal's reason.
-    async fn call(
-        &self,
-        scope: &InvocationScope,
-        call: ToolCall,
-    ) -> Result<ToolReply, ProviderError> {
-        self.call_with_trace(scope, call, HostCallTransport::Direct, None)
-            .await
-    }
-
-    async fn call_child_tool(
-        &self,
-        parent: &InvocationScope,
-        child: &forge_provider_api::TurnAddress,
-        call: ToolCall,
-    ) -> Result<ToolReply, ProviderError> {
-        if parent != &self.scope || !self.permissions.live_child(parent, child) {
-            return Err(rejected());
-        }
-        if !self.permissions.child_tool(&call.name) {
-            return Ok(ToolReply::failed("This tool requires the main agent."));
-        }
-        self.call_with_trace(parent, call, HostCallTransport::Child, Some(child))
-            .await
-    }
-
-    /// Gate the actual HTTP call under the invocation selected by the binding endpoint.
-    async fn call_http_reply(
-        &self,
-        scope: &InvocationScope,
-        call: ToolCall,
-    ) -> Result<ToolReply, ProviderError> {
-        self.call_with_trace(scope, call, HostCallTransport::Http, None)
-            .await
-    }
-}
-
-impl TurnCallbacks {
     /// Correlate provider callbacks with replies without logging arguments or reply text.
     #[tracing::instrument(level = "trace", skip_all, fields(
         session_id = self.scope.thread().session_id().as_str(),
@@ -651,6 +402,111 @@ impl TurnCallbacks {
             )),
         })
     }
+
+    /// Run a tool and wait for the session to record its result when required.
+    async fn execute_call(
+        &self,
+        record: &HostCall,
+        admitted: &mut CallbackPermit<'_>,
+        child: Option<&forge_provider_api::TurnAddress>,
+    ) -> Result<ToolReply, ProviderError> {
+        let mut invocation = ToolInvocation::from(record.call.clone());
+        if let Some(child) = child {
+            invocation.child = Some(crate::session::tools::ChildToolTarget {
+                address: child.clone(),
+                binding: self.binding.clone(),
+                sink: self
+                    .permissions
+                    .child_sink(&self.scope, child)
+                    .ok_or_else(rejected)?,
+            });
+        }
+        let executor = match record.transport {
+            // Serialize draft operations with Main under the same task permit.
+            HostCallTransport::Child if forge_tools::plan::allows_child(&record.call.name) => {
+                &self.executor
+            }
+            HostCallTransport::Child => &self.child_executor,
+            HostCallTransport::Direct | HostCallTransport::Http => &self.executor,
+        };
+        let outcome = executor.execute(invocation).await;
+        // A call that fails before producing its batch, such as a question wait retired by
+        // cancellation, produces no pending tool update that would block collection.
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                admitted.uncertain = false;
+                return Ok(refused_before_execution(&record.call.name, error));
+            }
+        };
+        let mut report = TurnReport::default();
+        let message = match outcome.result {
+            Ok(result) => ToolReply::succeeded(result.into_message(&mut report)),
+            Err(error) => ToolReply::failed(crate::session::tools::tool_failure_text(
+                &record.call.name,
+                &error,
+                outcome.rejected_plan.as_ref(),
+                self.filesystem_authoring,
+            )),
+        };
+        let batch = self.turn_updates.record_for_commit(report)?;
+        let commit = commit_update(
+            self.tool_callbacks.clone(),
+            self.scope.clone(),
+            record.call.id.clone(),
+            batch,
+            message,
+        )
+        .boxed()
+        .shared();
+        record.retain_reply(commit.clone());
+        admitted.uncertain = false;
+        commit.await
+    }
+}
+
+#[async_trait]
+impl ProviderTools for TurnCallbacks {
+    /// Name the toolset or task that enables a tool, matching its advertised requirement.
+    fn unavailable_reason(&self, name: &str) -> String {
+        forge_tools::toolsets::unavailable_reason(name)
+    }
+
+    /// Execute one call and report whether Harness refused it, with the refusal's reason.
+    async fn call(
+        &self,
+        scope: &InvocationScope,
+        call: ToolCall,
+    ) -> Result<ToolReply, ProviderError> {
+        self.call_with_trace(scope, call, HostCallTransport::Direct, None)
+            .await
+    }
+
+    async fn call_child_tool(
+        &self,
+        parent: &InvocationScope,
+        child: &forge_provider_api::TurnAddress,
+        call: ToolCall,
+    ) -> Result<ToolReply, ProviderError> {
+        if parent != &self.scope || !self.permissions.live_child(parent, child) {
+            return Err(rejected());
+        }
+        if !self.permissions.child_tool(&call.name) {
+            return Ok(ToolReply::failed("This tool requires the main agent."));
+        }
+        self.call_with_trace(parent, call, HostCallTransport::Child, Some(child))
+            .await
+    }
+
+    /// Gate the actual HTTP call under the invocation selected by the binding endpoint.
+    async fn call_http_reply(
+        &self,
+        scope: &InvocationScope,
+        call: ToolCall,
+    ) -> Result<ToolReply, ProviderError> {
+        self.call_with_trace(scope, call, HostCallTransport::Http, None)
+            .await
+    }
 }
 
 #[async_trait]
@@ -698,6 +554,153 @@ impl TurnGuard for TurnCallbacks {
         let state = self.state.lock().map_err(|_| rejected())?;
         Ok(matches!(state.admission, Admission::Cancelled))
     }
+}
+
+#[derive(Eq, Hash, PartialEq)]
+struct CallbackKey {
+    actor: InvocationScope,
+    id: forge_provider_api::host_tools::ToolCallId,
+}
+
+/// Report a refusal without turning a cancelled tool into a failed native interrupt.
+fn refused_before_execution(name: &str, error: crate::error::HarnessError) -> ToolReply {
+    if matches!(
+        error.kind(),
+        crate::error::HarnessError::TurnCancelledError(_)
+    ) {
+        tracing::trace!(
+            target: "forge::record",
+            event_name = "adapter.tool.cancelled",
+            stage = "before_publication",
+            outcome = "failed_reply",
+        );
+        return cancelled_reply();
+    }
+    ToolReply::failed(crate::session::tools::tool_failure_text(
+        name,
+        &crate::session::tools::ToolError::Operation(error.into()),
+        None,
+        false,
+    ))
+}
+
+/// Run one tool call once and share its reply with every delivery of the same call.
+struct HostCall {
+    transport: HostCallTransport,
+    call: ToolCall,
+    reply: OnceCell<Result<ToolReply, ProviderError>>,
+    /// Reply for the next waiter when the caller running this call is dropped.
+    abandoned_reply: Mutex<Option<HostCallReply>>,
+}
+
+type HostCallReply = future::Shared<future::BoxFuture<'static, Result<ToolReply, ProviderError>>>;
+
+impl HostCall {
+    /// Bind a replay to the same transport, tool name, and arguments.
+    fn matches(&self, call: &ToolCall, transport: HostCallTransport) -> bool {
+        self.transport == transport && self.call.same_input(call)
+    }
+
+    /// Set what the next waiter receives if the running caller is dropped from here on.
+    fn retain_reply(&self, reply: HostCallReply) {
+        *self
+            .abandoned_reply
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(reply);
+    }
+}
+
+/// Distinguish native callbacks from HTTP calls that require host authorization.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HostCallTransport {
+    Direct,
+    Http,
+    Child,
+}
+
+/// Own the callback transports and policy leases retained by one invocation.
+pub(crate) struct TurnCallbackResources {
+    pub(crate) provider_closed: Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) provider_id: ProviderId,
+    pub(crate) permissions: Arc<crate::session::approvals::provider::ProviderPermissionContext>,
+    pub(crate) binding_tools: Option<Arc<BindingTools>>,
+    pub(crate) events: super::HarnessEventSink,
+}
+
+#[derive(Default)]
+struct CallbackState {
+    admission: Admission,
+    native_input: NativeInputAdmission,
+    pending: usize,
+    failure: Option<CallbackError>,
+}
+
+/// Distinguish host-only preparation from an input request handed to the adapter.
+#[derive(Clone, Copy, Default)]
+pub(super) enum NativeInputAdmission {
+    #[default]
+    Preparing,
+    Requested,
+}
+
+#[derive(Default)]
+enum Admission {
+    #[default]
+    Open,
+    Finishing,
+    Cancelled,
+}
+
+struct CallbackPermit<'turn> {
+    callbacks: &'turn TurnCallbacks,
+    /// Set while dropping the callback could leave a mutation unfinished.
+    uncertain: bool,
+}
+
+impl Drop for CallbackPermit<'_> {
+    /// Mark an abandoned mutation uncertain before releasing the callback count.
+    fn drop(&mut self) {
+        let mut state = self
+            .callbacks
+            .state
+            .lock()
+            .expect("callback state is available");
+        state.pending -= 1;
+        if self.uncertain {
+            state.failure = Some(CallbackError::Uncertain);
+        }
+        drop(state);
+        self.callbacks.changed.notify_waiters();
+    }
+}
+
+/// Wait for the session to apply a plan or goal request, then settle the reply text.
+async fn commit_update(
+    session: Option<tokio::sync::mpsc::Sender<super::CallbackRequest>>,
+    scope: InvocationScope,
+    call_id: forge_provider_api::host_tools::ToolCallId,
+    update: super::TurnUpdate,
+    mut message: ToolReply,
+) -> Result<ToolReply, ProviderError> {
+    let report = update.report();
+    if report.plan_submit.is_none() && report.goal_request.is_none() {
+        return Ok(message);
+    }
+    let session = session.ok_or_else(rejected)?;
+    // The session adopts the new task revision before acknowledging the commit.
+    match super::CallbackRequest::send(&session, scope, call_id, update).await? {
+        super::CallbackReply::Applied => {}
+        super::CallbackReply::PlanApproved(revision) => {
+            let (_, warnings) = message.text.split_once('\n').unwrap_or(("", ""));
+            message.text = if warnings.is_empty() {
+                format!("Approved revision {revision}. End this turn.")
+            } else {
+                format!("Approved revision {revision}. End this turn.\n{warnings}")
+            };
+        }
+        super::CallbackReply::PlanRejected(reason) => return Ok(ToolReply::failed(reason)),
+    }
+    Ok(message)
 }
 
 /// Reject callbacks without exposing host storage or provider implementation state.

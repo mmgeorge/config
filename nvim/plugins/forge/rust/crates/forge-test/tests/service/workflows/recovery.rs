@@ -15,6 +15,13 @@ use forge_test::protocol::rollback::{
     ContinueRestore, PrepareRollback, RecoveryStatus, ReverseRestore,
 };
 
+/// Exercise recovery of untracked files and active turns without a committed baseline.
+fn empty_worktree() -> Result<tempfile::TempDir> {
+    let directory = tempfile::tempdir()?;
+    forge_git::test_support::init_repository(directory.path());
+    Ok(directory)
+}
+
 async fn open(
     client: &mut Client,
     workspace: &tempfile::TempDir,
@@ -79,7 +86,7 @@ async fn allow_writes(client: &mut Client, session: &str) -> Result<()> {
 #[tokio::test]
 async fn undo_warns_about_gaps_between_matching_exchanges_and_preserves_later_edit_warnings()
 -> Result<()> {
-    let workspace = forge_test_support::git_repository();
+    let workspace = empty_worktree()?;
     let path = workspace.path().join("notes.txt");
     std::fs::write(&path, "original\n")?;
     let data = tempfile::tempdir()?;
@@ -94,7 +101,7 @@ async fn undo_warns_about_gaps_between_matching_exchanges_and_preserves_later_ed
     client
         .submit(&session, "first", "First removed exchange")
         .await?;
-    let first = &settled(&store, &session, 1).await?[0];
+    let first = &client.idle_exchanges(&store, &session, 1).await?[0];
     let matching = client
         .rpc(Some(&session), PrepareRollback::new(&first.id))
         .await?;
@@ -109,7 +116,7 @@ async fn undo_warns_about_gaps_between_matching_exchanges_and_preserves_later_ed
     client
         .submit(&session, "second", "Second removed exchange")
         .await?;
-    settled(&store, &session, 2).await?;
+    client.idle_exchanges(&store, &session, 2).await?;
     std::fs::write(&path, "later edit\n")?;
     let preview = client
         .rpc(Some(&session), PrepareRollback::new(&first.id))
@@ -130,7 +137,7 @@ async fn undo_warns_about_gaps_between_matching_exchanges_and_preserves_later_ed
 
 #[tokio::test]
 async fn undo_treats_an_unreplayable_patch_as_unverified() -> Result<()> {
-    let workspace = forge_test_support::git_repository();
+    let workspace = empty_worktree()?;
     let path = workspace.path().join("notes.txt");
     std::fs::write(&path, "original\n")?;
     let data = tempfile::tempdir()?;
@@ -139,21 +146,17 @@ async fn undo_treats_an_unreplayable_patch_as_unverified() -> Result<()> {
     let (session, store) = open(&mut client, &workspace, &data).await?;
     allow_writes(&mut client, &session).await?;
     client
-        .submit(&session, "first", "Keep this exchange")
-        .await?;
-    settled(&store, &session, 1).await?;
-    client
         .provider(&session)
         .turn([
             step::barrier("before-edit"),
             step::write_file(&path, "changed\n"),
         ])
         .await?;
-    client.submit(&session, "second", "Change notes").await?;
+    client.submit(&session, "edit", "Change notes").await?;
     client.wait(&session, "before-edit").await?;
     std::fs::write(&path, "external edit\n")?;
     client.release(&session, "before-edit").await?;
-    let exchange = &settled(&store, &session, 2).await?[1];
+    let exchange = &client.idle_exchanges(&store, &session, 1).await?[0];
     let preview = client
         .rpc(Some(&session), PrepareRollback::new(&exchange.id))
         .await?;
@@ -169,26 +172,22 @@ async fn undo_treats_an_unreplayable_patch_as_unverified() -> Result<()> {
 #[tokio::test]
 async fn undo_preserves_checkpoint_discrepancies_after_unreported_changes_cancel_out() -> Result<()>
 {
-    let workspace = forge_test_support::git_repository();
+    let workspace = empty_worktree()?;
     let path = workspace.path().join("notes.txt");
     std::fs::write(&path, "original\n")?;
     let data = tempfile::tempdir()?;
     let host = service();
     let mut client = Client::new(&host);
     let (session, store) = open(&mut client, &workspace, &data).await?;
-    client
-        .submit(&session, "first", "Keep this exchange")
-        .await?;
-    settled(&store, &session, 1).await?;
     for (index, contents) in ["external\n", "original\n"].into_iter().enumerate() {
         let hold = client.hold(&session).await?;
         client.submit(&session, &hold, "Observe workspace").await?;
         client.wait(&session, &hold).await?;
         std::fs::write(&path, contents)?;
         client.release(&session, &hold).await?;
-        let second = &settled(&store, &session, index + 2).await?[1];
+        let first = &client.idle_exchanges(&store, &session, index + 1).await?[0];
         let preview = client
-            .rpc(Some(&session), PrepareRollback::new(&second.id))
+            .rpc(Some(&session), PrepareRollback::new(&first.id))
             .await?;
         if index == 0 {
             assert_eq!(preview.files, 1);
@@ -217,11 +216,11 @@ async fn interrupted_restore_offers_recovery_only_after_native_rewind_fails() ->
     client
         .submit(&session, "first", "Keep the first exchange")
         .await?;
-    settled(&store, &session, 1).await?;
+    client.idle_exchanges(&store, &session, 1).await?;
     client
         .submit(&session, "second", "Roll back the second exchange")
         .await?;
-    let second = &settled(&store, &session, 2).await?[1];
+    let second = &client.idle_exchanges(&store, &session, 2).await?[1];
     let preview = client
         .rpc(Some(&session), PrepareRollback::new(&second.id))
         .await?;
@@ -232,7 +231,7 @@ async fn interrupted_restore_offers_recovery_only_after_native_rewind_fails() ->
 
 #[tokio::test]
 async fn undo_and_reverse_restore_remain_available_while_a_turn_runs() -> Result<()> {
-    let workspace = forge_test_support::git_repository();
+    let workspace = empty_worktree()?;
     let data = tempfile::tempdir()?;
     let host = service();
     let mut client = Client::new(&host);
@@ -240,7 +239,7 @@ async fn undo_and_reverse_restore_remain_available_while_a_turn_runs() -> Result
     client
         .submit(&session, "first", "Keep this exchange")
         .await?;
-    settled(&store, &session, 1).await?;
+    client.idle_exchanges(&store, &session, 1).await?;
     for reverse in [false, true] {
         let hold = client.hold(&session).await?;
         client

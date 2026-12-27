@@ -3,10 +3,10 @@ use crate::{
     engine::{DiffEngine, EngineError},
     source::{Document, DocumentId, DocumentPair, LoadError, PairId, Snapshot},
 };
-use forge_syntax::profile::Outcome;
+use forge_syntax::profile::{Outcome, Profile};
 use forge_syntax::{source::SourceSide, workers::WorkPriority};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 /// Bound comparison work by changed bytes and their semantic dependents.
 pub(crate) mod affected;
@@ -20,21 +20,29 @@ pub mod state;
 /// Cache charged immutable facts by input and scope.
 pub mod store;
 
-/// Lazy request over two immutable snapshots.
+/// Loaded file pair or validated membership across two snapshots.
+#[derive(Clone)]
+pub(crate) enum ComparisonInput {
+    /// Single pair with canonical coordinates.
+    Pair(DocumentPair<Document>),
+    /// Caller-defined coordinates and optional cross-file scope.
+    Snapshots {
+        before: Snapshot,
+        after: Snapshot,
+        pairs: Arc<BTreeMap<PairId, DocumentPair>>,
+    },
+}
+
+/// Lazy request over immutable sources.
 #[derive(Clone)]
 pub struct Comparison {
     /// Analysis services and admission.
-    pub(crate) engine: Arc<DiffEngine>,
-    /// Baseline sources.
-    pub(crate) before: Snapshot,
-    /// Revised sources.
-    pub(crate) after: Snapshot,
-    /// Validated one-to-one file membership.
-    pub(crate) pairs: Arc<BTreeMap<PairId, DocumentPair>>,
+    engine: Arc<DiffEngine>,
+    input: ComparisonInput,
     /// Analysis policy shared by this request.
-    pub(crate) options: DiffOptions,
+    options: DiffOptions,
     /// Execution policy independent of comparison identity.
-    pub(crate) retention: CachePolicy,
+    retention: CachePolicy,
 }
 
 /// Control retention without changing comparison semantics.
@@ -54,7 +62,38 @@ impl Comparison {
     }
 
     pub fn documents(&self) -> &BTreeMap<PairId, DocumentPair> {
-        &self.pairs
+        // Only callers inspecting a loaded pair need the snapshot membership view.
+        static BOTH: LazyLock<BTreeMap<PairId, DocumentPair>> = LazyLock::new(|| {
+            BTreeMap::from([(PairId(0), DocumentPair::Both(DocumentId(0), DocumentId(0)))])
+        });
+        static CREATED: LazyLock<BTreeMap<PairId, DocumentPair>> =
+            LazyLock::new(|| BTreeMap::from([(PairId(0), DocumentPair::Created(DocumentId(0)))]));
+        static DELETED: LazyLock<BTreeMap<PairId, DocumentPair>> =
+            LazyLock::new(|| BTreeMap::from([(PairId(0), DocumentPair::Deleted(DocumentId(0)))]));
+        match &self.input {
+            ComparisonInput::Pair(DocumentPair::Both(..)) => &BOTH,
+            ComparisonInput::Pair(DocumentPair::Created(_)) => &CREATED,
+            ComparisonInput::Pair(DocumentPair::Deleted(_)) => &DELETED,
+            ComparisonInput::Snapshots { pairs, .. } => pairs,
+        }
+    }
+
+    /// Keep the charged analysis alive for a single-file view or write.
+    pub async fn analyze_one(&self, priority: WorkPriority) -> Result<AnalysisHandle, EngineError> {
+        let id = if let ComparisonInput::Snapshots { pairs, .. } = &self.input {
+            let mut keys = pairs.keys();
+            let id = *keys.next().ok_or(EngineError::WorkerFailed)?;
+            if keys.next().is_some() {
+                return Err(EngineError::WorkerFailed);
+            }
+            id
+        } else {
+            PairId(0)
+        };
+        self.analyze(&[id], priority)
+            .await?
+            .handle(id)
+            .ok_or(EngineError::WorkerFailed)
     }
 
     /// Validate the entire request before reading any document.
@@ -66,36 +105,7 @@ impl Comparison {
         let profile = self.engine.profile();
         let request = profile.measure("comparison.request");
         let result = async {
-            let scope: BTreeSet<_> = ids.iter().copied().collect();
-            if scope.len() != ids.len() || scope.iter().any(|id| !self.pairs.contains_key(id)) {
-                return Err(LoadError::Invalid.into());
-            }
-            self.engine.check_open()?;
-            let mut sources = Vec::with_capacity(scope.len());
-            for id in scope {
-                let pair = self.pairs[&id];
-                let load = profile.measure("comparison.load");
-                let source = match pair {
-                    DocumentPair::Both(old, new) => {
-                        DocumentPair::Both(self.before.load(old)?, self.after.load(new)?)
-                    }
-                    DocumentPair::Created(new) => DocumentPair::Created(self.after.load(new)?),
-                    DocumentPair::Deleted(old) => DocumentPair::Deleted(self.before.load(old)?),
-                };
-                load.finish(
-                    Outcome::Completed,
-                    1,
-                    source.old().bytes().len() + source.new_side().bytes().len(),
-                );
-                let languages = [
-                    pair.side(SourceSide::Old)
-                        .and_then(|id| self.before.documents()[id].language),
-                    pair.side(SourceSide::New)
-                        .and_then(|id| self.after.documents()[id].language),
-                ];
-                sources.push((id, pair, source, languages));
-            }
-            let mut result = store::acquire(self, sources, priority, &profile).await?;
+            let mut result = self.acquire(ids, priority, &profile).await?;
             if profile.enabled() {
                 for handle in Arc::make_mut(&mut result.files).values_mut() {
                     handle.observe(profile.clone());
@@ -114,6 +124,74 @@ impl Comparison {
             0,
         );
         result
+    }
+
+    /// Capture the requested sources without starting worker admission.
+    pub(crate) fn new(
+        engine: &Arc<DiffEngine>,
+        input: ComparisonInput,
+        options: DiffOptions,
+    ) -> Self {
+        Self {
+            engine: engine.clone(),
+            input,
+            options,
+            retention: CachePolicy::Retain,
+        }
+    }
+
+    async fn acquire(
+        &self,
+        ids: &[PairId],
+        priority: WorkPriority,
+        profile: &Profile,
+    ) -> Result<Diff, ComparisonError> {
+        match &self.input {
+            ComparisonInput::Pair(pair) => {
+                if !ids.is_empty() && ids != [PairId(0)] {
+                    return Err(LoadError::Invalid.into());
+                }
+                self.engine.check_open()?;
+                if ids.is_empty() {
+                    return Ok(Diff::default());
+                }
+                let local = store::local(self, pair.as_ref(), priority, profile).await?;
+                Ok((*local).clone())
+            }
+            ComparisonInput::Snapshots {
+                before,
+                after,
+                pairs,
+            } => {
+                let scope: BTreeSet<_> = ids.iter().copied().collect();
+                if scope.len() != ids.len() || scope.iter().any(|id| !pairs.contains_key(id)) {
+                    return Err(LoadError::Invalid.into());
+                }
+                self.engine.check_open()?;
+                let sources = scope
+                    .into_iter()
+                    .map(|id| {
+                        let pair = pairs[&id];
+                        let load = profile.measure("comparison.load");
+                        let documents = match pair {
+                            DocumentPair::Both(old, new) => DocumentPair::Both(
+                                &before.documents()[&old],
+                                &after.documents()[&new],
+                            ),
+                            DocumentPair::Created(new) => {
+                                DocumentPair::Created(&after.documents()[&new])
+                            }
+                            DocumentPair::Deleted(old) => {
+                                DocumentPair::Deleted(&before.documents()[&old])
+                            }
+                        };
+                        load.finish(Outcome::Completed, 1, documents.bytes());
+                        (id, pair, documents)
+                    })
+                    .collect();
+                store::acquire(self, sources, priority, profile).await
+            }
+        }
     }
 }
 
@@ -212,6 +290,10 @@ impl Diff {
     /// Keep the decisions alive for a single-file consumer after the enclosing
     /// comparison is gone. Overlay tables share the local decision allocations.
     pub(crate) fn attach(&mut self, store: Option<&crate::cache::AnalysisStore>, overlay: bool) {
+        // Exact-only results have no decision allocations beyond the charged raw handle.
+        if self.rows.is_empty() {
+            return;
+        }
         let charge = store.map(|store| Arc::new(store.charge_result(self.result_bytes(overlay))));
         for (id, handle) in Arc::make_mut(&mut self.files) {
             if overlay {
@@ -352,17 +434,3 @@ pub enum Span {
     Added(Location),
 }
 
-impl Comparison {
-    /// Keep the charged analysis alive for a single-file view or write.
-    pub async fn analyze_one(&self, priority: WorkPriority) -> Result<AnalysisHandle, EngineError> {
-        let mut keys = self.documents().keys();
-        let id = *keys.next().ok_or(EngineError::WorkerFailed)?;
-        if keys.next().is_some() {
-            return Err(EngineError::WorkerFailed);
-        }
-        self.analyze(&[id], priority)
-            .await?
-            .handle(id)
-            .ok_or(EngineError::WorkerFailed)
-    }
-}

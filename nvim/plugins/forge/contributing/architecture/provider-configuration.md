@@ -50,9 +50,14 @@ A dash means Forge does not offer that setting for the provider.
 
 A live change can still require an idle conversation. Harness owns turn interruption,
 collection and replay. Idle changes preserve running checks. Reopening a session
-or replacing a process can require collecting checks first. A write-scope edit alone
-drains host callbacks. Approval, check editing, TUI test, LSP and session history
-tools remain host decisions. Provider launch switches require a host restart.
+or replacing a process can require collecting checks first. Approval, check editing,
+TUI test, LSP and session history tools remain host decisions. Provider launch
+switches require a host restart.
+
+When only the write scope changes during a turn, Harness blocks new permission
+callbacks and lets started writes finish under the old scope. If the turn still
+runs, Harness pauses it, checks the settings again and saves the change before
+resuming the exchange on the existing binding. [Write scope](../../rust/crates/forge-harness/src/session/turn_change.rs)
 
 Codex updates the loaded thread for model, effort, speed and sandbox changes.
 It keeps the event reader attached. Changes to the sandbox backend, skills

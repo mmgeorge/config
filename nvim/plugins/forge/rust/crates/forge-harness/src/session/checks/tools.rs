@@ -432,13 +432,13 @@ impl CheckToolScope {
                     permits_model_run(&self.mode, self.check_setup_active),
                     "this check operation is unavailable during check setup or plan execution"
                 );
-                let (document, ignored) = self.read_catalog(workspace.as_deref()).await?;
-                let definition = visible_checks(&document.checks, &ignored)?
-                    .into_iter()
-                    .find(|definition| definition.name() == invocation.check)
-                    .with_context(|| format!("unknown check: {}", invocation.check))?;
-                definition.validate_invocation(&invocation)?;
                 if let Some(workspace) = &workspace {
+                    let (document, ignored) = self.read_catalog(Some(workspace)).await?;
+                    let definition = visible_checks(&document.checks, &ignored)?
+                        .into_iter()
+                        .find(|definition| definition.name() == invocation.check)
+                        .with_context(|| format!("unknown check: {}", invocation.check))?;
+                    definition.validate_invocation(&invocation)?;
                     self.authorize(
                         self.approval_mode()?,
                         vec![PermissionTarget::Write {
@@ -448,8 +448,7 @@ impl CheckToolScope {
                     )
                     .await?;
                 }
-                let requested = invocation.clone();
-                let run = self.runner.prepare_invocation(
+                let prepared = self.runner.prepare_invocation(
                     workspace.as_deref().unwrap_or(&self.runner.workspace),
                     self.runner
                         .exchange_placement(self.scope.exchange_id.as_str())?,
@@ -458,7 +457,7 @@ impl CheckToolScope {
                 )?;
 
                 if let Some(workspace) = &workspace {
-                    self.review_external_run(workspace, &run).await?;
+                    self.review_external_run(workspace, &prepared.run).await?;
                 }
                 return self.respond(ToolResult::Started {
                     ids: self
@@ -467,8 +466,7 @@ impl CheckToolScope {
                         .start(
                             self.scope.clone(),
                             self.callback_permit.clone(),
-                            requested,
-                            run,
+                            prepared,
                             self.cancelled.clone(),
                         )
                         .await?,
@@ -685,7 +683,8 @@ impl CheckToolScope {
 }
 
 /// Apply the workspace policy to a validated configuration edit.
-trait ConfigurationEdit {
+/// Review and apply changes against the saved check definitions.
+pub(super) trait ConfigurationEdit {
     fn review(
         &self,
         workspace: &Path,
@@ -884,289 +883,204 @@ fn visible_checks<'a>(
         .collect())
 }
 
-impl CheckSupervisor {
-    /// Get check names hidden by this worktree's personal preferences.
-    fn ignored_checks(&self) -> Result<std::collections::BTreeSet<String>> {
-        WorkspaceExclusion::Check
-            .load(&self.data_root, &self.workspace)
-            .map_err(crate::HarnessError::from)
-    }
+/// Combine saved configuration, task controls, and check history.
+pub(super) fn catalog(
+    runner: &CheckSupervisor,
+    document: super::config::CheckDocument,
+    task_id: Option<&str>,
+) -> Result<Catalog> {
+    let revision = document.source_revision.clone();
+    let ignored = runner.ignored_checks()?;
+    let snapshot = super::explicit::definitions(&document).and_then(|definitions| {
+        let mut snapshot = ConfigSnapshot::from_definitions(&runner.workspace, &definitions)?;
+        snapshot.exclude_checks(&ignored);
+        let definitions = definitions
+            .into_iter()
+            .map(|definition| CatalogDefinition {
+                ignore: ignored.contains(definition.name()),
+                definition,
+            })
+            .collect();
+        Ok((snapshot, definitions))
+    });
+    let configured = !document.checks.missing();
+    let configuration = match snapshot {
+        Ok((snapshot, definitions)) => CatalogConfiguration::Ready {
+            snapshot,
+            definitions,
+            error: (),
+        },
+        Err(error) => CatalogConfiguration::Invalid {
+            snapshot: (),
+            error: format!("{error:#}"),
+        },
+    };
+    Ok(Catalog {
+        configured,
+        revision,
+        history: runner.history()?,
+        active_run: runner.active()?,
+        task_id: task_id.map(str::to_owned),
+        configuration,
+    })
+}
 
-    /// Projects saved configuration, task controls, and history without inventing defaults.
-    pub fn catalog(&self, task_id: Option<&str>) -> Result<Catalog> {
-        let document = super::config::read_document(&self.workspace)?;
-        let revision = document.source_revision.clone();
-        let ignored = self.ignored_checks()?;
-        let snapshot = super::explicit::definitions(&document).and_then(|definitions| {
-            let mut snapshot = ConfigSnapshot::from_definitions(&self.workspace, &definitions)?;
-            snapshot.exclude_checks(&ignored);
-            let definitions = definitions
-                .into_iter()
-                .map(|definition| CatalogDefinition {
-                    ignore: ignored.contains(definition.name()),
-                    definition,
-                })
-                .collect();
-            Ok((snapshot, definitions))
-        });
-        let configured = !document.checks.missing();
-        let configuration = match snapshot {
-            Ok((snapshot, definitions)) => CatalogConfiguration::Ready {
-                snapshot,
-                definitions,
-                error: (),
-            },
-            Err(error) => CatalogConfiguration::Invalid {
-                snapshot: (),
-                error: format!("{error:#}"),
-            },
+/// Publish changed definitions and helpers together, and get the new definition count.
+pub(super) fn write_definitions(
+    runner: &CheckSupervisor,
+    directory: &Path,
+    expected_revision: &str,
+    editing: Option<&AtomicBool>,
+    task: Option<&crate::session::tasks::TaskCallbackPermit>,
+    change: impl FnOnce(
+        &SavedChecks,
+    ) -> Result<(
+        Vec<super::Definition>,
+        Vec<forge_checks::request::CheckHelper>,
+    )>,
+) -> Result<usize> {
+    ensure!(
+        runner.active()?.is_none(),
+        "check setup cannot change an active run"
+    );
+    let validate_directory = || -> Result<()> {
+        ensure!(
+            super::config::checks_directory(&runner.workspace)? == directory,
+            "check configuration directory changed or is not local to this editor"
+        );
+        Ok(())
+    };
+    validate_directory()?;
+    let _config_lock = crate::workspace_lock::lock_check_config(directory)?;
+    validate_directory()?;
+    let destination = directory.join("checks.toml");
+    let original = super::config::read_document_at(directory)?;
+    ensure!(
+        original.source_revision == expected_revision,
+        "{CHECK_CONFIG_PATH} configuration changed since it was loaded"
+    );
+    let (definitions, captured_helpers) = change(&original.checks)?;
+    let mut helpers = Vec::new();
+    let mut helper_path = std::collections::BTreeSet::new();
+    for helper in captured_helpers {
+        let destination = super::config::helper_destination(directory, &helper.path)?;
+        ensure!(
+            helper_path.insert(destination.clone()),
+            "duplicate helper path: {}",
+            helper.path
+        );
+        let previous = match std::fs::read(&destination) {
+            Ok(source) => Some(source),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
         };
-        Ok(Catalog {
-            configured,
-            revision,
-            history: self.history()?,
-            active_run: self.active()?,
-            task_id: task_id.map(str::to_owned),
-            configuration,
-        })
-    }
-
-    /// Replace the check definitions and their helpers, and record the new configuration.
-    pub(super) async fn replace_definitions(
-        self: &Arc<Self>,
-        placement: crate::session::timeline::TimelinePlacement,
-        request: ConfigureChecks,
-        directory: PathBuf,
-        editing: &AtomicBool,
-        task: Option<&crate::session::tasks::TaskCallbackPermit>,
-    ) -> Result<Catalog> {
-        if let Some(task) = task {
-            task.validate_scope()?;
-            task.admit_mutation()?;
-        }
-        self.validate_placement(&placement)?;
-        let expected_revision = request.expected_revision.clone();
-        let ignored = self.ignored_checks()?;
-        let count = self.write_definitions(
-            &directory,
-            &expected_revision,
-            Some(editing),
-            task,
-            |saved| {
-                let checks = request.replacement(saved, &ignored)?;
-                Ok((checks, request.helpers))
-            },
-        )?;
-        self.record_configuration(placement, count, task).await?;
-        self.catalog(None)
-    }
-
-    /// Delete one saved check at the configuration revision seen by the editor.
-    pub(crate) fn delete_definition(
-        &self,
-        check_id: &str,
-        expected_revision: &str,
-    ) -> Result<Catalog> {
-        let reservation = super::CheckReservation::acquire(
-            &self.data_root,
-            &self.workspace,
-            crate::workspace_lock::RepositoryAccess::Write,
-        )?;
-        let directory = self.workspace.join(".forge");
-        self.write_definitions(&directory, expected_revision, None, None, |saved| {
-            let mut checks = saved.entries()?.to_vec();
-            super::explicit::validate_definitions(&checks)?;
-            let index = checks
-                .iter()
-                .position(|entry| entry.name() == check_id)
-                .with_context(|| format!("unknown check: {check_id}"))?;
-            checks.remove(index);
-            Ok((checks, Vec::new()))
-        })?;
-        reservation.published()?;
-        self.catalog(None)
-    }
-
-    /// Apply a check picker toggle without waiting for provider or check execution.
-    pub(crate) fn set_definition_ignore(
-        &self,
-        params: crate::protocol::settings::SetCheckIgnored,
-    ) -> Result<Catalog> {
-        let check_id = params.check_id.as_str();
-        let expected = params.expected_revision;
-        let ignore = params.ignore;
-        let document = super::config::read_document(&self.workspace)?;
         ensure!(
-            document.source_revision == expected,
-            "{CHECK_CONFIG_PATH} configuration changed since it was loaded"
+            previous.as_ref().map(|source| crate::plan::digest(source))
+                == helper.expected_digest,
+            "helper changed since setup began: {}",
+            helper.path
         );
-        ensure!(
-            super::explicit::definitions(&document)?
-                .iter()
-                .any(|definition| definition.name() == check_id),
-            "unknown check: {check_id}"
-        );
-        WorkspaceExclusion::Check.set(&self.data_root, &self.workspace, check_id, ignore)?;
-        self.catalog(None)
+        helpers.push((destination, previous, helper.source.into_bytes()));
     }
-
-    /// Publish changed definitions and helpers together, and get the new definition count.
-    fn write_definitions(
-        &self,
-        directory: &Path,
-        expected_revision: &str,
-        editing: Option<&AtomicBool>,
-        task: Option<&crate::session::tasks::TaskCallbackPermit>,
-        change: impl FnOnce(
-            &SavedChecks,
-        ) -> Result<(
-            Vec<super::Definition>,
-            Vec<forge_checks::request::CheckHelper>,
-        )>,
-    ) -> Result<usize> {
+    let replacement = render_toml(
+        &read_toml_source(directory)?,
+        &original.checks,
+        &definitions,
+    )?
+    .into_bytes();
+    ensure!(
+        super::config::read_document_at(directory)? == original,
+        "{CHECK_CONFIG_PATH} configuration changed during validation"
+    );
+    for (path, previous, _) in &helpers {
+        super::config::reject_links(directory, path)?;
         ensure!(
-            self.active()?.is_none(),
-            "check setup cannot change an active run"
+            std::fs::read(path).ok().as_ref() == previous.as_ref(),
+            "helper changed during validation"
         );
-        let validate_directory = || -> Result<()> {
-            ensure!(
-                super::config::checks_directory(&self.workspace)? == directory,
-                "check configuration directory changed or is not local to this editor"
-            );
-            Ok(())
-        };
+    }
+    ensure!(
+        editing.is_none_or(|permission| permission.load(Ordering::Acquire)),
+        "Check editing was disabled before configuration publication"
+    );
+    let write_configuration = |written_helpers: &mut usize| {
         validate_directory()?;
-        let _config_lock = crate::workspace_lock::lock_check_config(directory)?;
-        validate_directory()?;
-        let destination = directory.join("checks.toml");
-        let original = super::config::read_document_at(directory)?;
         ensure!(
-            original.source_revision == expected_revision,
-            "{CHECK_CONFIG_PATH} configuration changed since it was loaded"
+            editing.is_none_or(|permission| permission.load(Ordering::Acquire)),
+            "Check editing was disabled before configuration publication"
         );
-        let (definitions, captured_helpers) = change(&original.checks)?;
-        let mut helpers = Vec::new();
-        let mut helper_path = std::collections::BTreeSet::new();
-        for helper in captured_helpers {
-            let destination = super::config::helper_destination(directory, &helper.path)?;
-            ensure!(
-                helper_path.insert(destination.clone()),
-                "duplicate helper path: {}",
-                helper.path
-            );
-            let previous = match std::fs::read(&destination) {
-                Ok(source) => Some(source),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-                Err(error) => return Err(error.into()),
-            };
-            ensure!(
-                previous.as_ref().map(|source| crate::plan::digest(source))
-                    == helper.expected_digest,
-                "helper changed since setup began: {}",
-                helper.path
-            );
-            helpers.push((destination, previous, helper.source.into_bytes()));
-        }
-        let replacement = render_toml(
-            &read_toml_source(directory)?,
-            &original.checks,
-            &definitions,
-        )?
-        .into_bytes();
         ensure!(
             super::config::read_document_at(directory)? == original,
-            "{CHECK_CONFIG_PATH} configuration changed during validation"
+            "{CHECK_CONFIG_PATH} configuration changed before setup publication"
         );
         for (path, previous, _) in &helpers {
             super::config::reject_links(directory, path)?;
             ensure!(
                 std::fs::read(path).ok().as_ref() == previous.as_ref(),
-                "helper changed during validation"
+                "helper changed before setup publication"
             );
         }
+        std::fs::create_dir_all(directory)?;
+        let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
+        temporary.write_all(&replacement)?;
+        for (path, _, source) in &helpers {
+            validate_directory()?;
+            super::config::reject_links(directory, path)?;
+            std::fs::create_dir_all(path.parent().unwrap())?;
+            std::fs::write(path, source)?;
+            *written_helpers += 1;
+        }
+        validate_directory()?;
         ensure!(
-            editing.is_none_or(|permission| permission.load(Ordering::Acquire)),
-            "Check editing was disabled before configuration publication"
+            super::config::read_document_at(directory)? == original,
+            "{CHECK_CONFIG_PATH} configuration changed before setup publication"
         );
-        let write_configuration = |written_helpers: &mut usize| {
-            validate_directory()?;
-            ensure!(
-                editing.is_none_or(|permission| permission.load(Ordering::Acquire)),
-                "Check editing was disabled before configuration publication"
-            );
-            ensure!(
-                super::config::read_document_at(directory)? == original,
-                "{CHECK_CONFIG_PATH} configuration changed before setup publication"
-            );
-            for (path, previous, _) in &helpers {
+        temporary
+            .persist(&destination)
+            .map_err(|error| error.error)?;
+        Ok::<_, crate::error::HarnessError>(())
+    };
+    let save_configuration = || {
+        let mut written_helpers = 0;
+        let result = write_configuration(&mut written_helpers);
+        if result.is_err() {
+            for (path, previous, source) in &helpers[..written_helpers] {
                 super::config::reject_links(directory, path)?;
-                ensure!(
-                    std::fs::read(path).ok().as_ref() == previous.as_ref(),
-                    "helper changed before setup publication"
-                );
-            }
-            std::fs::create_dir_all(directory)?;
-            let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
-            temporary.write_all(&replacement)?;
-            for (path, _, source) in &helpers {
-                validate_directory()?;
-                super::config::reject_links(directory, path)?;
-                std::fs::create_dir_all(path.parent().unwrap())?;
-                std::fs::write(path, source)?;
-                *written_helpers += 1;
-            }
-            validate_directory()?;
-            ensure!(
-                super::config::read_document_at(directory)? == original,
-                "{CHECK_CONFIG_PATH} configuration changed before setup publication"
-            );
-            temporary
-                .persist(&destination)
-                .map_err(|error| error.error)?;
-            Ok::<_, crate::error::HarnessError>(())
-        };
-        let save_configuration = || {
-            let mut written_helpers = 0;
-            let result = write_configuration(&mut written_helpers);
-            if result.is_err() {
-                for (path, previous, source) in &helpers[..written_helpers] {
-                    super::config::reject_links(directory, path)?;
-                    if std::fs::read(path).ok().as_ref() == Some(source) {
-                        if let Some(previous) = previous {
-                            std::fs::write(path, previous)?;
-                        } else {
-                            std::fs::remove_file(path)?;
-                        }
+                if std::fs::read(path).ok().as_ref() == Some(source) {
+                    if let Some(previous) = previous {
+                        std::fs::write(path, previous)?;
+                    } else {
+                        std::fs::remove_file(path)?;
                     }
                 }
             }
-            result
-        };
-        match task {
-            Some(task) => task.while_current(save_configuration)?,
-            None => save_configuration()?,
         }
-        Ok(definitions.len())
+        result
+    };
+    match task {
+        Some(task) => task.while_current(save_configuration)?,
+        None => save_configuration()?,
     }
+    Ok(definitions.len())
+}
 
-    /// Add the saved configuration to the exchange that changed it.
-    async fn record_configuration(
-        self: &Arc<Self>,
-        placement: crate::session::timeline::TimelinePlacement,
-        definition_count: usize,
-        task: Option<&crate::session::tasks::TaskCallbackPermit>,
-    ) -> Result<()> {
-        let snapshot = super::load_effective(&self.workspace, &self.data_root)?;
-        let mut run = self.new_run(&self.workspace, placement, snapshot, None)?;
-        run.state = super::CheckState::Skipped;
-        run.completed_at_ms = Some(forge_exchange::checks::now_ms());
-        run.record(
-            super::CheckEventKind::ConfigurationSaved,
-            None,
-            format!("Check configuration saved · {definition_count} definitions"),
-        );
-        self.save_configuration_run(run, task).await
-    }
+/// Add the saved configuration to the exchange that changed it.
+pub(super) async fn record_configuration(
+    runner: &Arc<CheckSupervisor>,
+    placement: crate::session::timeline::TimelinePlacement,
+    definition_count: usize,
+    task: Option<&crate::session::tasks::TaskCallbackPermit>,
+) -> Result<()> {
+    let snapshot = super::load_effective(&runner.workspace, &runner.data_root)?;
+    let mut run = runner.new_run(&runner.workspace, placement, snapshot, None)?;
+    run.state = super::CheckState::Skipped;
+    run.completed_at_ms = Some(forge_exchange::checks::now_ms());
+    run.record(
+        super::CheckEventKind::ConfigurationSaved,
+        None,
+        format!("Check configuration saved · {definition_count} definitions"),
+    );
+    runner.save_configuration_run(run, task).await
 }
 
 #[cfg(test)]

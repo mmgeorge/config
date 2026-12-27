@@ -1,130 +1,35 @@
-use forge_buffer::node::NodeKind;
 use forge_exchange::checks::{heading::CheckRunHeading, model::CheckRun};
 
-use crate::action::TranscriptAction;
 use crate::error::{Context, Result};
-use crate::rows::entry::Section;
 
 use super::EntryRenderer;
-use crate::checks::{
-    CheckAction, CheckRows, rows,
-    summary::{CheckLeaf, LeafResult},
-};
+use crate::checks::rows;
 
-impl CheckRows for EntryRenderer<'_> {
-    type Group = Section;
-
-    fn display_cells(&self, text: &str) -> usize {
-        self.blocks
-            .content_width()
-            .cells(text, 0)
-            .unwrap_or_else(|_| text.chars().count())
+pub(super) fn render_run(
+    renderer: &mut EntryRenderer<'_>,
+    run: &CheckRun,
+    separate: bool,
+    summary: Option<&str>,
+) -> Result<()> {
+    crate::error::ensure!(
+        run.state != forge_checks::CheckState::Running,
+        "active checks belong to session status"
+    );
+    if separate && renderer.leading_separator {
+        renderer.literal(&format!("{}:separator", run.id), "", None)?;
     }
-
-    /// Renders one execution with compact status and lazily expanded diagnostics.
-    fn check_leaf(&mut self, leaf: &CheckLeaf<'_>, label: &str) -> crate::error::Result<()> {
-        let check = leaf.check;
-        let call_id = match leaf.result {
-            LeafResult::Case(case) => self.display.test_case(&check.id, &case.id),
-            LeafResult::NotFound(id) => self.display.test_case(&check.id, id),
-            LeafResult::Command => self.display.check(&check.id),
-        };
-        let expanded = self.expansion.get(&format!("{call_id}:tool")).copied() == Some(true);
-        let width = self.blocks.content_width();
-        let start = self.blocks.len();
-        let (heading, output) =
-            crate::checks::rows::check_output(width, leaf, label, call_id, self.now_ms, expanded)?;
-        self.push_tool_block(heading, call_id);
-        let more = self.push_tool_output(call_id, &output, expanded)?;
-        rows::details(self, call_id, leaf)?;
-        self.blocks
-            .fold(start, &format!("{call_id}:tool"), true, NodeKind::Tool)
-            .more = more;
-        self.tool.insert(call_id, output);
-        Ok(())
-    }
-
-    fn item_key(check: &str, item: &str) -> serde_json::Result<String> {
-        forge_plan::digest_serialized(&(check, item))
-    }
-
-    fn source_key(source: &[u8]) -> String {
-        forge_plan::digest(source)
-    }
-
-    fn check_heading(
-        &mut self,
-        id: &str,
-        heading: crate::heading::HeadingText,
-    ) -> crate::error::Result<()> {
-        let width = self.blocks.content_width();
-        self.check_row(id, &heading.text, None)?;
-        heading.decorate(
-            self.blocks.last_mut().expect("check row has a heading"),
-            width,
-        );
-        Ok(())
-    }
-
-    fn check_row(
-        &mut self,
-        id: &str,
-        text: &str,
-        action: Option<CheckAction>,
-    ) -> crate::error::Result<()> {
-        let action = action.map(|action| match action {
-            CheckAction::File {
-                mut path,
-                line,
-                column,
-            } => {
-                if let Some(root) = &self.check_source_root
-                    && std::path::Path::new(&path).is_relative()
-                {
-                    path = root.join(path).to_string_lossy().into_owned();
-                }
-                TranscriptAction::File { path, line, column }
-            }
-        });
-        self.literal(id, text, action)
-    }
-
-    fn begin_group(&mut self, indent: usize) -> Self::Group {
-        self.blocks.begin_section(indent)
-    }
-
-    fn finish_group(&mut self, group: Self::Group, id: &str, closed: bool) {
-        self.blocks.finish_section(group, id, closed);
-    }
-}
-
-impl EntryRenderer<'_> {
-    pub(super) fn checks(
-        &mut self,
-        run: &forge_exchange::checks::CheckRun,
-        separate: bool,
-        summary: Option<&str>,
-    ) -> Result<()> {
-        crate::error::ensure!(
-            run.state != forge_checks::CheckState::Running,
-            "active checks belong to session status"
-        );
-        if separate && self.leading_separator {
-            self.literal(&format!("{}:separator", run.id), "", None)?;
-        }
-        let heading = summary.map_or_else(|| rows::heading(run), str::to_owned);
-        self.literal(&format!("{}:checks", run.id), &heading, None)?;
-        let checks = self.blocks.begin_section(2);
-        let now_ms = self.now_ms;
-        let root = std::path::Path::new(&run.workspace);
-        self.check_source_root = root.is_absolute().then(|| root.to_owned());
-        let categories = rows::categories(self, run, now_ms);
-        self.check_source_root = None;
-        categories?;
-        self.blocks
-            .finish_section(checks, &format!("{}:checks", run.id), true);
-        Ok(())
-    }
+    let heading = summary.map_or_else(|| rows::heading(run), str::to_owned);
+    renderer.literal(&format!("{}:checks", run.id), &heading, None)?;
+    let checks = renderer.blocks.begin_section(2);
+    let now_ms = renderer.now_ms;
+    let root = std::path::Path::new(&run.workspace);
+    renderer.check_source_root = root.is_absolute().then(|| root.to_owned());
+    let categories = rows::categories(renderer, run, now_ms);
+    renderer.check_source_root = None;
+    categories?;
+    renderer.blocks
+        .finish_section(checks, &format!("{}:checks", run.id), true);
+    Ok(())
 }
 
 /// Combines attempts under one checks entry while preserving each command's output source.
@@ -189,5 +94,5 @@ fn check_workspace_group(
         .collect();
     let (heading, _) =
         crate::checks::summary::group(&headings).context("check group lost its runs")?;
-    renderer.checks(&combined, false, Some(&heading))
+    render_run(renderer, &combined, false, Some(&heading))
 }

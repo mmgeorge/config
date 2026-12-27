@@ -2,56 +2,14 @@
 
 use forge_buffer::identity::BlockId;
 use forge_buffer::width::WidthProfile;
-use forge_exchange::timeline::compaction::compaction_detail;
-use forge_history::activity::{Activity, ActivityRow, Compaction, DisplayKind, DisplayOrder};
+use forge_history::activity::{Activity, ActivityRow, Compaction};
 
 use crate::{
-    Transcript, blocks, compaction, error::Result, render::RenderedEntry, saved::DocumentBodyPage,
+    blocks, compaction, error::Result, render::RenderedEntry, saved::DocumentBodyPage,
     sections::PAGE_BYTES,
 };
 
 use super::super::rows as saved_rows;
-
-impl Transcript {
-    /// Install an in-memory standalone compaction in Main and refresh its open body.
-    pub fn update_compaction(
-        &mut self,
-        row_id: i64,
-        display_at_ms: i64,
-        compaction: &forge_provider_api::Compaction,
-    ) -> Result<bool> {
-        let Some(history) = self.scoped_saved_history() else {
-            return Ok(false);
-        };
-        if self.failure().is_some() {
-            return Ok(false);
-        }
-        let detail = compaction_detail(compaction);
-        let detail = detail.as_deref().unwrap_or_default().as_bytes();
-        let summary = compaction
-            .result
-            .summary_content
-            .as_deref()
-            .unwrap_or_default()
-            .as_bytes();
-        let has_body = !detail.is_empty() || !summary.is_empty();
-        let Some(mut heading) =
-            render_committed_compaction(self.width(), row_id, compaction, has_body)?
-        else {
-            return Ok(false);
-        };
-        heading.order = Some(DisplayOrder(display_at_ms, DisplayKind::Compaction, row_id));
-        let id = heading.entry.id.clone();
-        let reload = has_body
-            && self.sections.expansion(&id) == Some(true)
-            && history.body.contains_key(&id);
-        self.replace_saved_entry(heading)?;
-        if reload {
-            self.install_summary_page(&id, Vec::new(), summary_page(detail, summary))?;
-        }
-        Ok(true)
-    }
-}
 
 /// Render the saved row for a standalone compaction.
 pub fn compaction_row(width: &WidthProfile, row: &ActivityRow) -> Result<Option<RenderedEntry>> {
@@ -90,7 +48,7 @@ pub(crate) fn render_compaction(
     )
 }
 
-fn render_committed_compaction(
+pub(crate) fn render_committed_compaction(
     width: &WidthProfile,
     compaction_id: i64,
     compaction: &forge_provider_api::Compaction,
@@ -100,7 +58,7 @@ fn render_committed_compaction(
     render_compaction_heading(width, None, compaction_id, heading, has_body)
 }
 
-fn summary_page(detail: &[u8], summary: &[u8]) -> DocumentBodyPage {
+pub(crate) fn summary_page(detail: &[u8], summary: &[u8]) -> DocumentBodyPage {
     let separator: &[u8] = if detail.is_empty() || summary.is_empty() {
         b""
     } else {

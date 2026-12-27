@@ -75,8 +75,6 @@ impl AgentKey {
 #[error("child identity conflicts with its registered binding or parent")]
 pub(crate) struct AgentIdentityError;
 
-crate::error::external_sources!(AgentIdentityError);
-
 /// Record the child's metadata and latest event independently of its exchanges.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 struct AgentInfo {

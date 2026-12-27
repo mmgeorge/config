@@ -9,106 +9,163 @@ use forge_syntax::syntax::SyntaxLanguage;
 use forge_syntax::workers::{WorkBudget, WorkPriority};
 
 use super::{
-    Comparison, ComparisonError, Diff, DiffOptions, MatchingScope, Relationship, Span, pipeline,
+    Comparison, ComparisonError, Diff, MatchingMode, MatchingScope, Relationship, Span, pipeline,
 };
-use crate::engine::{DiffRequest, EngineError};
-use crate::source::{DocumentId, DocumentPair, PairId};
+use crate::engine::EngineError;
+use crate::source::{Document, DocumentId, DocumentPair, PairId};
 
-pub(crate) type Sources = (
-    PairId,
-    DocumentPair,
-    DocumentPair<SourceVersion>,
-    [Option<SyntaxLanguage>; 2],
-);
-type Member = (
-    PairId,
-    DocumentPair,
-    Option<SourceIdentity>,
-    Option<SourceIdentity>,
-);
+type Sources<'a> = (PairId, DocumentPair, DocumentPair<&'a Document>);
 
+/// Distinguish raw-only results from local decisions and snapshot coordinates.
 #[derive(Clone, Eq, PartialEq, Hash)]
-pub struct ComparisonKey {
-    pub(crate) options: DiffOptions,
-    pub(crate) members: Vec<Member>,
-    pub(crate) languages: Vec<Option<SyntaxLanguage>>,
+enum Identity {
+    Exact(DocumentPair<SourceIdentity>),
+    Local(LocalKey),
+    Overlay(Arc<Overlay>),
 }
 
-pub(crate) async fn acquire(
-    request: &Comparison,
-    sources: Vec<Sources>,
-    priority: WorkPriority,
-    profile: &Profile,
-) -> Result<Diff, ComparisonError> {
-    let mut locals = Vec::with_capacity(sources.len());
-    let mut keys = ComparisonKey {
-        options: request.options,
-        members: Vec::with_capacity(sources.len()),
-        languages: Vec::with_capacity(sources.len() * 2),
-    };
-    let options = DiffOptions {
-        scope: MatchingScope::Document,
-        ..request.options
-    };
-    for (id, pair, source, languages) in &sources {
+/// Identity shared by active jobs and retained comparisons.
+#[derive(Clone, Eq, PartialEq, Hash)]
+pub struct ComparisonKey(Identity);
+
+impl ComparisonKey {
+    /// Overlay results own coordinates while sharing the local decisions.
+    pub(crate) fn is_overlay(&self) -> bool {
+        matches!(self.0, Identity::Overlay(_))
+    }
+
+    /// Identify one exact comparison independently of interpretation.
+    pub(crate) fn exact(source: &DocumentPair<SourceVersion>) -> Self {
+        Self(Identity::Exact(source.as_ref().map(SourceVersion::identity)))
+    }
+
+    /// Identify a comparison by the sources and capabilities used for local matching.
+    pub(crate) fn local(
+        source: &DocumentPair<SourceVersion>,
+        languages: [Option<SyntaxLanguage>; 2],
+        mode: MatchingMode,
+    ) -> Self {
+        Self(Identity::Local(LocalKey {
+            source: source.as_ref().map(SourceVersion::identity),
+            languages,
+            mode,
+        }))
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq, Hash)]
+struct LocalKey {
+    source: DocumentPair<SourceIdentity>,
+    languages: [Option<SyntaxLanguage>; 2],
+    mode: MatchingMode,
+}
+
+impl LocalKey {
+    fn new(request: &Comparison, documents: DocumentPair<&Document>, profile: &Profile) -> Self {
         let identity = profile.measure("comparison.identity");
-        let old = source.side(SourceSide::Old).map(SourceVersion::identity);
-        let new = source.side(SourceSide::New).map(SourceVersion::identity);
+        let source = documents.map(|document| document.source.identity());
+        let languages = [SourceSide::Old, SourceSide::New]
+            .map(|side| documents.side(side).and_then(|document| document.language));
         identity.finish(
             Outcome::Completed,
-            usize::from(old.is_some()) + usize::from(new.is_some()),
-            source.old().bytes().len() + source.new_side().bytes().len(),
+            if matches!(documents, DocumentPair::Both(..)) { 2 } else { 1 },
+            documents.bytes(),
         );
-        keys.members.push((*id, *pair, old, new));
-        keys.languages.extend(languages);
+        Self {
+            source,
+            languages,
+            mode: request.options.mode,
+        }
     }
-    let canonical = matches!(&keys.members[..], [(PairId(0), pair, _, _)] if *pair == pair.map(|_| DocumentId(0)));
-    if !canonical && let Some(diff) = request.engine.cached(&keys)? {
-        profile
-            .measure("comparison.cache")
-            .finish(Outcome::Hit, keys.members.len(), 0);
-        return Ok((*diff).clone());
-    }
-    for ((_, pair, source, languages), &(_, _, old, new)) in sources.into_iter().zip(&keys.members)
-    {
-        let key = ComparisonKey {
-            options,
-            members: vec![(PairId(0), pair.map(|_| DocumentId(0)), old, new)],
-            languages: languages.to_vec(),
-        };
-        let diff = request
+
+    async fn schedule(
+        self,
+        request: &Comparison,
+        documents: DocumentPair<&Document>,
+        priority: WorkPriority,
+        profile: &Profile,
+    ) -> Result<Arc<Diff>, EngineError> {
+        let source = documents.map(|document| document.source.clone());
+        request
             .engine
             .schedule(
-                Arc::new(key),
-                DiffRequest::Local(source),
+                ComparisonKey(Identity::Local(self)),
                 priority,
                 request.retention,
                 profile,
+                move |engine, budget| engine.compare_local(source, self.languages, self.mode, budget),
             )
-            .await?;
-        locals.push(diff);
+            .await
     }
-    if canonical {
-        return Ok((*locals.pop().unwrap()).clone());
-    }
-    if locals.is_empty() {
+}
+
+#[derive(Clone, Eq, PartialEq, Hash)]
+struct Overlay {
+    scope: MatchingScope,
+    members: Vec<(PairId, DocumentPair, LocalKey)>,
+}
+
+/// Schedule the canonical comparison directly for a loaded pair.
+pub(super) async fn local(
+    request: &Comparison,
+    documents: DocumentPair<&Document>,
+    priority: WorkPriority,
+    profile: &Profile,
+) -> Result<Arc<Diff>, EngineError> {
+    LocalKey::new(request, documents, profile)
+        .schedule(request, documents, priority, profile)
+        .await
+}
+
+/// Reuse local comparisons and bind their coordinates to the requested snapshot.
+pub(super) async fn acquire(
+    request: &Comparison,
+    sources: Vec<Sources<'_>>,
+    priority: WorkPriority,
+    profile: &Profile,
+) -> Result<Diff, ComparisonError> {
+    if sources.is_empty() {
         return Ok(Diff::default());
     }
+    if let [(PairId(0), pair, documents)] = sources.as_slice()
+        && *pair == pair.map(|_| DocumentId(0))
+    {
+        return Ok((*local(request, *documents, priority, profile).await?).clone());
+    }
+    let overlay = Arc::new(Overlay {
+        scope: request.options.scope,
+        members: sources
+            .iter()
+            .map(|&(id, pair, documents)| (id, pair, LocalKey::new(request, documents, profile)))
+            .collect(),
+    });
+    let key = ComparisonKey(Identity::Overlay(overlay.clone()));
+    if let Some(diff) = request.engine.cached(&key)? {
+        profile
+            .measure("comparison.cache")
+            .finish(Outcome::Hit, overlay.members.len(), 0);
+        return Ok((*diff).clone());
+    }
+    let mut locals = Vec::with_capacity(sources.len());
+    for ((_, _, documents), (_, _, local)) in sources.into_iter().zip(&overlay.members) {
+        locals.push(local.schedule(request, documents, priority, profile).await?);
+    }
+    let locals: Arc<[_]> = locals.into();
     let result = request
         .engine
         .schedule(
-            Arc::new(keys),
-            DiffRequest::Overlay(locals.into()),
+            key,
             priority,
             request.retention,
             profile,
+            move |_, budget| assemble(&overlay, &locals, budget),
         )
         .await?;
     Ok((*result).clone())
 }
 
-pub(crate) fn assemble(
-    key: &ComparisonKey,
+fn assemble(
+    key: &Overlay,
     locals: &[Arc<Diff>],
     budget: &WorkBudget,
 ) -> Result<Diff, EngineError> {
@@ -117,7 +174,7 @@ pub(crate) fn assemble(
     let mut rows = BTreeMap::new();
     let mut spans = Vec::new();
     let mut relationships = Vec::new();
-    for (&(id, pair, _, _), local) in key.members.iter().zip(locals) {
+    for (&(id, pair, _), local) in key.members.iter().zip(locals) {
         budget.check().map_err(super::state::stop)?;
         let canonical = PairId(0);
         files.insert(id, local.files[&canonical].clone());
@@ -156,7 +213,7 @@ pub(crate) fn assemble(
         spans: spans.into(),
         relationships: relationships.into(),
     };
-    if key.options.scope == MatchingScope::Snapshot && locals.len() > 1 {
+    if key.scope == MatchingScope::Snapshot && locals.len() > 1 {
         pipeline::resolve_snapshot(&mut result, budget)?;
     }
     Ok(result)

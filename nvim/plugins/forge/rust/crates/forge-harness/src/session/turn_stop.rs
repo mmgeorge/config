@@ -1,9 +1,7 @@
-//! Stop the running turn for a command, queued input or shutdown.
+//! Pause or cancel the current turn for a command, queued input or shutdown.
 //!
-//! [`stop_turn`] is the whole operation, in order. It runs as one job, and its owner applies each
-//! change to the session from the session loop. An owner that gives up hands the job to
-//! [`StoppedWork`], which finishes the provider work and refuses any further change except a
-//! [`StopSteps::record`].
+//! The session selects the work, collects it outside the session lock, then resumes or closes
+//! the exchange. If the caller leaves early, [`StoppedWork`] keeps its unfinished work.
 
 mod stopped_work;
 
@@ -11,23 +9,24 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use crate::session::EditorUpdate;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use std::pin::Pin;
+use futures_util::future::{BoxFuture, MaybeDone, maybe_done};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 
 use super::command::{CommandError, CommandId, InputRevision};
 use super::exchange::{StopUpdate, pending_close::PendingClose};
-use super::failure::{OperationError, StopError};
+use super::error::{OperationError, StopError};
 
 use super::provider::threads::ExchangeCollection as CollectedTurn;
 use super::provider::{
     ExchangeId, InvocationScope, ProviderError, ProviderReadGuard, ThreadIdentity, ThreadScope,
 };
-use super::provider_slot::{ProviderPermit, ProviderSlot};
 use super::services::{SessionServices, StopResources};
 use super::turn_interrupt::TurnInterrupt;
-use super::updates::{PendingCleanup, SessionUpdate, SessionUpdateStream};
-use super::{Exchange, ExchangeActivity, ExchangeEvent, InputRequest, Session, StopReason};
-pub(super) use stopped_work::StoppedWork;
+use super::updates::{PendingCleanup, SessionUpdate};
+use super::{Exchange, ExchangeActivity, ExchangeEvent, Session, StopReason};
+pub(super) use stopped_work::{StoppedWork, Unrecorded};
 
 /// Report whether Stop still needs to wait for a provider turn.
 #[derive(Clone)]
@@ -109,89 +108,71 @@ pub(super) enum StopOutcome {
     },
 }
 
-/// Report whether the owner must wait for more work or can continue.
-pub(super) enum StopProgress<T = StopOutcome> {
+/// Report changes before a caller continues with the stopped exchange.
+pub(super) enum StopProgress {
     Waiting { events: Vec<EditorUpdate> },
-    Finished(T),
+    Finished(StopOutcome),
 }
 
-/// The next thing the owner must apply or report.
-pub(super) enum StopEvent<T = StopOutcome> {
-    /// The first change, which selects the turn to interrupt.
-    Begin(StopChange),
-    Change(StopChange),
-    /// Start the replacement turn. Input that was already queued can join it first.
-    Replace(StopChange),
-    /// Save a result that must not be lost, even when nobody waits for the job any more.
-    Record(Record),
-    TurnEnded,
-    /// Report progress once while the stop continues.
+/// The ready action. Completed I/O stays with its owner until the session can apply it.
+#[derive(Clone, Copy)]
+pub(super) enum StopEvent {
+    Begin,
+    Ready,
     Slow,
     Overdue,
-    Finished(Result<T, OperationError>),
 }
 
-impl<T> StopEvent<T> {
-    /// Get the log label, without provider or caller text.
-    pub(super) fn name(&self) -> &'static str {
+impl StopEvent {
+    pub(super) fn name(self) -> &'static str {
         match self {
-            Self::Begin(_) => "stop_begin",
-            Self::Change(_) => "stop_change",
-            Self::Replace(_) => "stop_replace_turn",
-            Self::Record(_) => "stop_record",
-            Self::TurnEnded => "stop_turn_ended",
+            Self::Begin => "stop_begin",
+            Self::Ready => "stop_ready",
             Self::Slow => "stop_slow",
             Self::Overdue => "stop_overdue",
-            Self::Finished(_) => "stop_finished",
         }
     }
 }
 
-/// A running stop, polled by the command, input or shutdown that needs the turn to end.
-///
-/// A command can continue the same job after the stop and return its own result.
-pub(super) struct TurnStop<T = StopOutcome> {
+/// Select and settle one turn. Only the session loop can advance it.
+pub(super) struct TurnStop {
     source: StopSource,
-    /// `None` while the job has no limit of its own.
     timing: Option<StopTiming>,
-    steps: mpsc::Receiver<StopStep>,
-    /// The job waits for the session loop to finish the interrupted turn.
-    turn_end: Option<oneshot::Sender<()>>,
-    /// `None` once the job has returned its result.
-    job: Option<JoinHandle<Result<T, OperationError>>>,
-    /// The turn this job started and whose acceptance it can wait for.
-    started: Option<(uuid::Uuid, oneshot::Sender<()>)>,
-    /// Results that storage has not accepted yet.
-    unrecorded: Vec<Save>,
-    session_closing: bool,
+    stage: StopStage,
     selected: SelectedTurn,
 }
 
-/// A turn that a job opened for the session loop to run.
-pub(super) struct NewTurn {
-    pub(super) id: uuid::Uuid,
-    pub(super) request: InputRequest,
-    pub(super) updates: SessionUpdateStream,
-    pub(super) provider_permit: ProviderPermit,
+enum StopStage {
+    Inactive,
+    Acquiring(BoxFuture<'static, Result<OwnedSemaphorePermit, StopError>>),
+    Begin(Result<Option<OwnedSemaphorePermit>, StopError>),
+    Collecting(MaybeDone<JoinHandle<Result<Option<CollectedTurn>, ProviderError>>>),
+    WaitingForTurn,
+    Capturing(MaybeDone<JoinHandle<Checkpoint>>),
+    Finished(StopOutcome),
+    Released,
 }
 
-/// The job's side of a turn it opened.
-pub(super) struct StartedTurn {
-    pub(super) submission: Arc<super::provider::submission::Submission>,
-    acceptance: tokio::sync::watch::Receiver<bool>,
-    not_started: oneshot::Receiver<()>,
+enum Checkpoint {
+    Baseline(crate::error::Result<super::checkpoints::CheckpointRecord>),
+    Closing(crate::error::Result<super::checkpoint_settlement::FinalCheckpointResult>),
 }
 
-impl StartedTurn {
-    /// Wait until the provider accepts the prompt. Return false if the turn ended first.
-    pub(super) async fn accepted(&mut self) -> bool {
-        tokio::select! {
-            biased;
-            accepted = self.acceptance.wait_for(|accepted| *accepted) => return accepted.is_ok(),
-            _ = &mut self.not_started => {}
+impl StopStage {
+    async fn next(&mut self, status: TurnStatus) -> StopEvent {
+        match self {
+            Self::Acquiring(permit) => {
+                *self = Self::Begin(permit.await.map(Some));
+                return StopEvent::Begin;
+            }
+            Self::Begin(_) => return StopEvent::Begin,
+            Self::Collecting(work) => work.await,
+            Self::WaitingForTurn if matches!(status, TurnStatus::Idle | TurnStatus::Blocked) => {}
+            Self::Capturing(work) => work.await,
+            Self::Finished(_) => {}
+            Self::Inactive | Self::WaitingForTurn | Self::Released => std::future::pending().await,
         }
-        // The turn can report its acceptance and its end together.
-        *self.acceptance.borrow()
+        StopEvent::Ready
     }
 }
 
@@ -211,7 +192,6 @@ impl PausedTurn {
 /// What the stop has selected and saved so far. It outlives the job if the owner gives up.
 struct SelectedTurn {
     purpose: StopPurpose,
-    phase: StopPhase,
     /// Whether the user can stop the command itself.
     can_stop: bool,
     provider_guard: Option<ProviderReadGuard>,
@@ -230,16 +210,6 @@ struct SelectedTurn {
     turn_events: VecDeque<ExchangeEvent>,
     /// Updates for the editor.
     updates: Vec<SessionUpdate>,
-    new_turn: Option<NewTurn>,
-}
-
-/// How far the stop of the current turn has come.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum StopPhase {
-    NotBegun,
-    Stopping,
-    /// The paused exchange can resume.
-    Stopped,
 }
 
 /// Remember whether the exchange could continue before the stop paused it.
@@ -261,540 +231,79 @@ impl StoppedExchange {
 }
 
 impl TurnStop {
-    /// Stop the turn for a command. Count its deadline from `admitted_at`.
+    /// Stop the turn before changing the task, reusing its command permit if held.
     pub(super) fn for_command(
         id: CommandId,
         purpose: StopPurpose,
         services: &SessionServices,
-        provider_guard: Option<ProviderReadGuard>,
         permit: Option<OwnedSemaphorePermit>,
-        admitted_at: tokio::time::Instant,
     ) -> Self {
-        Self::start(
-            StopSource::Command(id),
-            purpose,
-            services,
-            provider_guard,
-            permit,
-            admitted_at,
-        )
+        Self::start(StopSource::Command(id), purpose, services, permit)
     }
 
     pub(super) fn for_shutdown(services: &SessionServices) -> Self {
-        Self::start(
-            StopSource::Shutdown(uuid::Uuid::new_v4()),
-            StopPurpose::Cancel,
-            services,
-            None,
-            None,
-            tokio::time::Instant::now(),
-        )
+        Self::start(StopSource::Shutdown(uuid::Uuid::new_v4()), StopPurpose::Cancel, services, None)
     }
 
     fn start(
         source: StopSource,
         purpose: StopPurpose,
         services: &SessionServices,
-        provider_guard: Option<ProviderReadGuard>,
         permit: Option<OwnedSemaphorePermit>,
-        admitted_at: tokio::time::Instant,
     ) -> Self {
-        let permit = match permit {
-            // The command that queued this steering already waited for the lock.
-            _ if purpose == StopPurpose::Steer => CommandPermit::Held(permit),
-            Some(permit) => CommandPermit::Held(Some(permit)),
-            None => CommandPermit::Acquire(services.command_lock.clone()),
+        let timing = StopTiming::new(&source, purpose, tokio::time::Instant::now());
+        let stage = match permit {
+            Some(permit) => StopStage::Begin(Ok(Some(permit))),
+            None => StopStage::Acquiring(Box::pin(acquire_command(services.command_lock.clone()))),
         };
-        let timing = StopTiming::new(&source, purpose, admitted_at);
-        Self::run(source, purpose, Some(timing), |steps| async move {
-            Ok(stop_turn(&steps, purpose, permit, provider_guard).await?)
-        })
-    }
-}
-
-impl<T: Send + 'static> TurnStop<T> {
-    /// Run a command that starts by cancelling the turn.
-    pub(super) fn cancel_for<F: Future<Output = Result<T, OperationError>> + Send + 'static>(
-        id: CommandId,
-        job: impl FnOnce(StopSteps) -> F,
-    ) -> Self {
-        let source = StopSource::Command(id);
-        let timing = StopTiming::new(&source, StopPurpose::Cancel, tokio::time::Instant::now());
-        Self::run(source, StopPurpose::Cancel, Some(timing), job)
+        Self { source, timing: Some(timing), stage, selected: SelectedTurn::new(purpose) }
     }
 
-    /// Run a command that pauses the turn only if its change needs that.
-    pub(super) fn change_for<F: Future<Output = Result<T, OperationError>> + Send + 'static>(
-        id: CommandId,
-        deadline: Option<tokio::time::Instant>,
-        job: impl FnOnce(StopSteps) -> F,
-    ) -> Self {
-        let timing = deadline.map(|deadline| StopTiming::for_work(deadline, job_deadline));
-        Self::run(StopSource::Command(id), PAUSE, timing, job)
-    }
-
-    /// Prepare queued input, pausing the turn before it.
-    pub(super) fn prepare_input<F: Future<Output = Result<T, OperationError>> + Send + 'static>(
-        input: InputRevision,
-        job: impl FnOnce(StopSteps) -> F,
-    ) -> Self {
-        Self::run(StopSource::Input(input), PAUSE, None, job)
-    }
-
-    fn run<F: Future<Output = Result<T, OperationError>> + Send + 'static>(
-        source: StopSource,
-        purpose: StopPurpose,
-        timing: Option<StopTiming>,
-        job: impl FnOnce(StopSteps) -> F,
-    ) -> Self {
-        // The single job waits for each reply before it asks for the next change.
-        let (sender, steps) = mpsc::channel(1);
-        let job = tokio::spawn(job(StopSteps(sender)));
+    /// Defer selection until the change knows whether it needs an idle provider.
+    pub(super) fn for_change(id: CommandId, deadline: Option<tokio::time::Instant>) -> Self {
         Self {
-            timing,
-            source,
-            steps,
-            turn_end: None,
-            job: Some(job),
-            started: None,
-            unrecorded: Vec::new(),
-            session_closing: false,
-            selected: SelectedTurn::new(purpose),
+            source: StopSource::Command(id),
+            timing: deadline.map(|end| StopTiming::for_work(end, || OperationError::JobDeadline)),
+            stage: StopStage::Inactive,
+            selected: SelectedTurn::new(PAUSE),
         }
     }
 
-    /// Wait for the next event while the session keeps processing input and provider output.
-    pub(super) async fn next(&mut self, status: TurnStatus) -> StopEvent<T> {
-        let Some(report_at) = self.timing.as_ref().map(StopTiming::next_at) else {
-            return self.next_step(status).await;
-        };
-        tokio::select! {
-            biased;
-            event = self.next_step(status) => event,
-            () = tokio::time::sleep_until(report_at) => {
-                self.timing.as_ref().expect("checked above").event()
-            }
+    pub(super) fn for_input(input: InputRevision) -> Self {
+        Self {
+            source: StopSource::Input(input),
+            timing: None,
+            stage: StopStage::Inactive,
+            selected: SelectedTurn::new(PAUSE),
         }
     }
 
-    /// Wait for the job's next request or result, however long it takes.
-    pub(super) async fn next_step(&mut self, status: TurnStatus) -> StopEvent<T> {
-        loop {
-            if let Some(reply) = &mut self.turn_end {
-                if matches!(status, TurnStatus::Idle | TurnStatus::Blocked) {
-                    return StopEvent::TurnEnded;
-                }
-                // A job that also waits for something else can stop waiting for the turn.
-                reply.closed().await;
-                self.turn_end = None;
-            }
-            match self.steps.recv().await {
-                Some(StopStep::Begin(change)) => return StopEvent::Begin(change),
-                Some(StopStep::Change(change)) => return StopEvent::Change(change),
-                Some(StopStep::Replace(change)) => return StopEvent::Replace(change),
-                Some(StopStep::Record(record)) => return StopEvent::Record(record),
-                Some(StopStep::WaitForTurnEnd(reply)) => self.turn_end = Some(reply),
-                None => {
-                    let Some(job) = &mut self.job else {
-                        return std::future::pending().await;
-                    };
-                    let result = job
-                        .await
-                        .unwrap_or_else(|error| Err(OperationError::WorkerFailed(error)));
-                    self.job = None;
-                    return StopEvent::Finished(result);
-                }
-            }
-        }
-    }
-
-    /// Apply an event while the session loop holds the session.
-    pub(super) fn update(
+    /// Begin after the caller has taken the command and provider leases it needs.
+    pub(super) fn begin(
         &mut self,
-        event: StopEvent<T>,
-        status: TurnStatus,
-        live: &mut Session,
-        services: &SessionServices,
-    ) -> Result<StopProgress<T>, OperationError> {
-        let mut events = Vec::new();
-        match event {
-            StopEvent::Begin(change) | StopEvent::Change(change) | StopEvent::Replace(change) => {
-                change(&mut StopScope {
-                    live,
-                    services,
-                    status,
-                    source: &self.source,
-                    session_closing: self.session_closing,
-                    started: &mut self.started,
-                    selected: &mut self.selected,
-                    timing: &mut self.timing,
-                    events: &mut events,
-                })
-            }
-            StopEvent::Record(record) => self.record(record, live, services)?,
-            StopEvent::TurnEnded => match status {
-                TurnStatus::Idle => {
-                    if let Some(reply) = self.turn_end.take() {
-                        let _ = reply.send(());
-                    }
-                }
-                TurnStatus::Blocked => return Err(StopError::Uncertain.into()),
-                // The loop can start a request between polling and applying this event.
-                TurnStatus::Running(_) | TurnStatus::Local => {}
-            },
-            StopEvent::Slow => events.push(self.report_slow(services)?),
-            StopEvent::Overdue => {
-                if let Some(StopTiming {
-                    limit: Limit::Work(error),
-                    ..
-                }) = &self.timing
-                    && self.selected.phase != StopPhase::Stopping
-                {
-                    return Err(error());
-                }
-                self.record_timeout(live)?;
-                return Err(StopError::Overdue.into());
-            }
-            StopEvent::Finished(Ok(outcome)) => return Ok(StopProgress::Finished(outcome)),
-            StopEvent::Finished(Err(error)) => {
-                self.selected.failure = match &error {
-                    OperationError::Stop(StopError::UncertainProvider(error)) => {
-                        Some(error.clone())
-                    }
-                    _ => None,
-                };
-                return Err(error);
-            }
-        }
-        Ok(StopProgress::Waiting { events })
+        purpose: StopPurpose,
+        permit: Option<OwnedSemaphorePermit>,
+        provider: Option<ProviderReadGuard>,
+    ) {
+        self.selected.purpose = purpose;
+        self.selected.provider_guard = provider;
+        self.stage = StopStage::Begin(Ok(permit));
     }
 
-    /// Save a result, or keep it for the cleanup job when storage refuses it.
-    fn record(
-        &mut self,
-        record: Record,
-        live: &mut Session,
-        services: &SessionServices,
-    ) -> Result<(), OperationError> {
-        let Record { mut save, saved } = record;
-        match save(live, services) {
-            Ok(result) => {
-                self.selected.updates.extend(result.updates);
-                if let Some(failure) = result.failure {
-                    let mut failure = Some(failure);
-                    // The job can still end normally, so make its cleanup block the session.
-                    self.unrecorded.push(Box::new(move |_, _| {
-                        Ok(SavedResult {
-                            updates: Vec::new(),
-                            failure: failure.take(),
-                        })
-                    }));
-                }
-                let _ = saved.send(());
-                Ok(())
-            }
-            Err(error) => {
-                self.unrecorded.push(save);
-                Err(OperationError::Domain(error))
-            }
-        }
+    pub(super) fn is_input(&self) -> bool {
+        matches!(self.source, StopSource::Input(_))
     }
 
-    /// Keep a result that arrived while session storage was unavailable.
-    pub(super) fn keep(&mut self, event: StopEvent<T>) {
-        if let StopEvent::Record(record) = event {
-            self.unrecorded.push(record.save);
-        }
-    }
-
-    /// Show that the turn did not stop in time.
-    fn record_timeout(&mut self, live: &mut Session) -> Result<(), StopError> {
-        if let Some(interrupt) = &self.selected.interrupt {
-            live.record_collection_timeout(interrupt.exchange_id())
-                .map_err(stop_error)?;
-            self.selected
-                .turn_events
-                .push_back(ExchangeEvent::Stop(StopUpdate::Overdue));
-        }
-        Ok(())
-    }
-
-    /// Get the next update for the interrupted turn. Apply it before polling the provider again.
-    pub(super) fn take_turn_event(&mut self) -> Option<ExchangeEvent> {
-        self.selected.turn_events.pop_front()
-    }
-
-    /// Take the updates that the last change produced, in order.
-    pub(super) fn take_updates(&mut self) -> Vec<SessionUpdate> {
-        std::mem::take(&mut self.selected.updates)
-    }
-
-    /// Take the turn that the last change opened.
-    pub(super) fn take_new_turn(&mut self) -> Option<NewTurn> {
-        self.selected.new_turn.take()
-    }
-
-    /// Check whether `turn` is the one this job started, which may use tools before the job ends.
-    pub(super) fn started(&self, turn: uuid::Uuid) -> bool {
-        matches!(&self.started, Some((id, _)) if *id == turn)
-    }
-
-    /// Tell the job that its new turn ended without sending its prompt.
-    pub(super) fn turn_not_started(&mut self, turn: uuid::Uuid) {
-        self.started.take_if(|(id, _)| *id == turn);
-    }
-
-    /// Refuse new turns from this job once the session starts closing.
-    pub(super) fn close_session(&mut self, closing: bool) {
-        self.session_closing = closing;
-    }
-
-    /// Check whether the job has begun stopping the turn.
-    pub(super) fn began(&self) -> bool {
-        self.selected.phase != StopPhase::NotBegun
-    }
-
-    /// Check whether the user can still stop this command.
-    pub(super) fn can_stop(&self) -> bool {
-        self.selected.can_stop
-    }
-
-    /// Check whether the stop also waits for running checks.
-    pub(super) fn stops_checks(&self) -> bool {
-        self.began() && self.source.stops_checks(self.selected.purpose)
-    }
-
-    /// Check whether the command has moved on from the stop to its own work.
-    pub(super) fn working(&self) -> bool {
-        self.job.is_some()
-            && matches!(&self.timing, Some(timing) if matches!(timing.limit, Limit::Work(_)))
-    }
-
-    fn report_slow(&mut self, services: &SessionServices) -> Result<EditorUpdate, StopError> {
-        let timing = self.timing.as_mut();
-        let cleanup = timing
-            .and_then(StopTiming::report_slow)
-            .expect("only a cancel or shutdown reports progress");
-        super::updates::SessionUpdate::CleanupProgress {
-            operation_id: self.source.operation_id(),
-            cleanup,
-        }
-        .editor_update(services.view.session_id())
-        .map_err(|error| StopError::Domain(error.into()))
-    }
-}
-
-/// Stop the turn, then return its exchange to the owner or close it.
-pub(super) async fn stop_turn(
-    steps: &StopSteps,
-    purpose: StopPurpose,
-    permit: CommandPermit,
-    provider_guard: Option<ProviderReadGuard>,
-) -> Result<StopOutcome, StopError> {
-    let permit = permit.acquire().await?;
-    if let Some(work) = steps
-        .stop(StopStep::Begin, move |scope| {
-            scope.begin(purpose, permit, provider_guard)
-        })
-        .await?
-    {
-        let turn = work.collect().await.map_err(StopError::UncertainProvider)?;
-        steps
-            .stop(StopStep::Change, move |scope| scope.finish_collection(turn))
-            .await?;
-    }
-    steps.wait_for_turn_end().await?;
-    if purpose != StopPurpose::Cancel {
-        return steps
-            .stop(StopStep::Change, |scope| scope.select_paused_exchange())
-            .await;
-    }
-    if steps
-        .stop(StopStep::Change, |scope| scope.cancel_exchange())
-        .await?
-    {
-        close_cancelled_exchange(steps).await?;
-    }
-    Ok(StopOutcome::Cancelled)
-}
-
-/// Save the exchange once its opening and closing checkpoints are ready.
-async fn close_cancelled_exchange(steps: &StopSteps) -> Result<(), StopError> {
-    let mut next = steps
-        .stop(StopStep::Change, |scope| {
-            scope.close(Session::advance_pending_close)
-        })
-        .await?;
-    loop {
-        next = match next {
-            PendingClose::Closed => return Ok(()),
-            PendingClose::Baseline(capture) => {
-                let checkpoint = capture.finish().await;
-                steps
-                    .stop(StopStep::Change, move |scope| {
-                        scope.close(move |live, exchange, events| {
-                            live.save_pending_baseline(exchange, checkpoint)?;
-                            live.advance_pending_close(exchange, events)
-                        })
-                    })
-                    .await?
-            }
-            PendingClose::Capture(capture) => {
-                let checkpoint = capture.run().await;
-                steps
-                    .stop(StopStep::Change, move |scope| {
-                        scope.close(move |live, exchange, events| {
-                            live.save_closing_checkpoint(exchange, checkpoint, events)
-                        })
-                    })
-                    .await?
-            }
-        };
-    }
-}
-
-/// Send the job's changes to its owner. Each call fails once the owner has given up.
-pub(super) struct StopSteps(mpsc::Sender<StopStep>);
-
-pub(super) type StopChange = Box<dyn FnOnce(&mut StopScope<'_>) + Send>;
-
-enum StopStep {
-    Begin(StopChange),
-    Change(StopChange),
-    Replace(StopChange),
-    Record(Record),
-    WaitForTurnEnd(oneshot::Sender<()>),
-}
-
-/// Save one result. It can run again after storage refused it.
-type Save =
-    Box<dyn FnMut(&mut Session, &SessionServices) -> crate::error::Result<SavedResult> + Send>;
-
-/// What the session does after saving a result.
-struct SavedResult {
-    updates: Vec<SessionUpdate>,
-    /// A failure in the result that must block the session, whether or not a caller is left.
-    failure: Option<crate::HarnessError>,
-}
-
-/// A result to save, and the job that waits for it.
-pub(super) struct Record {
-    save: Save,
-    saved: oneshot::Sender<()>,
-}
-
-impl StopSteps {
-    /// Change the session. The change is refused once the caller has its answer.
-    pub(super) async fn apply<T: Send + 'static>(
-        &self,
-        change: impl FnOnce(&mut StopScope<'_>) -> Result<T, OperationError> + Send + 'static,
-    ) -> Result<T, OperationError> {
-        self.request(StopStep::Change, change).await
-    }
-
-    /// Open the replacement turn once queued input has had the chance to join it.
-    pub(super) async fn replace_turn<T: Send + 'static>(
-        &self,
-        change: impl FnOnce(&mut StopScope<'_>) -> Result<T, OperationError> + Send + 'static,
-    ) -> Result<T, OperationError> {
-        self.request(StopStep::Replace, change).await
-    }
-
-    /// Save a result, even if the caller has already given up or storage is busy.
-    ///
-    /// `failure` gets the error in a saved value that must block the session.
-    pub(super) async fn record<T: Send + 'static>(
-        &self,
-        mut save: impl FnMut(
-            &mut Session,
-            &SessionServices,
-        ) -> crate::error::Result<(T, Vec<SessionUpdate>)>
-        + Send
-        + 'static,
-        failure: fn(&T) -> Option<crate::HarnessError>,
-    ) -> Result<T, StopError> {
-        let (value_sender, value) = oneshot::channel();
-        let mut value_sender = Some(value_sender);
-        let (saved, reply) = oneshot::channel();
-        let record = Record {
-            save: Box::new(move |live, services| {
-                let (value, updates) = save(live, services)?;
-                let failure = failure(&value);
-                if let Some(sender) = value_sender.take() {
-                    let _ = sender.send(value);
-                }
-                Ok(SavedResult { updates, failure })
-            }),
-            saved,
-        };
-        self.0
-            .send(StopStep::Record(record))
-            .await
-            .map_err(|_| StopError::Overdue)?;
-        reply.await.map_err(|_| StopError::Overdue)?;
-        value.await.map_err(|_| StopError::Overdue)
-    }
-
-    async fn stop<T: Send + 'static>(
-        &self,
-        step: fn(StopChange) -> StopStep,
-        change: impl FnOnce(&mut StopScope<'_>) -> Result<T, StopError> + Send + 'static,
-    ) -> Result<T, StopError> {
-        self.request(step, change).await
-    }
-
-    async fn request<T: Send + 'static, E: From<StopError> + Send + 'static>(
-        &self,
-        step: fn(StopChange) -> StopStep,
-        change: impl FnOnce(&mut StopScope<'_>) -> Result<T, E> + Send + 'static,
-    ) -> Result<T, E> {
-        let (reply, result) = oneshot::channel();
-        let change: StopChange = Box::new(move |scope| {
-            let _ = reply.send(change(scope));
-        });
-        self.0
-            .send(step(change))
-            .await
-            .map_err(|_| StopError::Overdue)?;
-        result.await.map_err(|_| StopError::Overdue)?
-    }
-
-    /// Wait until the session loop has finished the current turn.
-    pub(super) async fn wait_for_turn_end(&self) -> Result<(), StopError> {
-        let (reply, ended) = oneshot::channel();
-        self.0
-            .send(StopStep::WaitForTurnEnd(reply))
-            .await
-            .map_err(|_| StopError::Overdue)?;
-        ended.await.map_err(|_| StopError::Overdue)
-    }
-}
-
-/// The session state one step of the stop can read and change.
-pub(super) struct StopScope<'a> {
-    pub(super) live: &'a mut Session,
-    pub(super) services: &'a SessionServices,
-    pub(super) status: TurnStatus,
-    /// The session is closing, so nothing may start another turn.
-    pub(super) session_closing: bool,
-    source: &'a StopSource,
-    started: &'a mut Option<(uuid::Uuid, oneshot::Sender<()>)>,
-    selected: &'a mut SelectedTurn,
-    timing: &'a mut Option<StopTiming>,
-    pub(super) events: &'a mut Vec<EditorUpdate>,
-}
-
-impl StopScope<'_> {
     /// Limit the command's own work, and choose the error for exceeding the limit.
     pub(super) fn limit_work(&mut self, limit: std::time::Duration, error: fn() -> OperationError) {
-        *self.timing = Some(StopTiming::for_work(
+        self.timing = Some(StopTiming::for_work(
             tokio::time::Instant::now() + limit,
             error,
         ));
     }
 
     pub(super) fn remove_limit(&mut self) {
-        *self.timing = None;
+        self.timing = None;
     }
 
     /// Get when the command's current limit ends.
@@ -809,6 +318,18 @@ impl StopScope<'_> {
 
     pub(super) fn send_updates(&mut self, updates: impl IntoIterator<Item = SessionUpdate>) {
         self.selected.updates.extend(updates);
+    }
+
+    /// Wait for a single fact without holding the session.
+    pub(super) async fn next(&mut self, status: TurnStatus) -> StopEvent {
+        wait_until(&self.timing, self.stage.next(status)).await
+    }
+
+    pub(super) async fn wait_for(&mut self, work: impl Future<Output = ()>) -> StopEvent {
+        wait_until(&self.timing, async {
+            work.await;
+            StopEvent::Ready
+        }).await
     }
 
     /// Get the turn that the command interrupted.
@@ -836,52 +357,212 @@ impl StopScope<'_> {
         Ok(Some(PausedTurn { interrupt, turn }))
     }
 
-    /// Hand a prepared turn to the session loop.
-    pub(super) fn start_turn(
-        &mut self,
-        request: InputRequest,
-        updates: SessionUpdateStream,
-        provider_permit: ProviderPermit,
-    ) -> StartedTurn {
-        let submission = request
-            .prepared_submission()
-            .expect("a prepared turn has a submission")
-            .clone();
-        let id = uuid::Uuid::new_v4();
-        let (sender, not_started) = oneshot::channel();
-        *self.started = Some((id, sender));
-        self.selected.new_turn = Some(NewTurn {
-            id,
-            request,
-            updates,
-            provider_permit,
-        });
-        StartedTurn {
-            acceptance: submission.acceptance(),
-            submission,
-            not_started,
+    fn scope<'a>(
+        &'a mut self,
+        status: TurnStatus,
+        live: &'a mut Session,
+        services: &'a SessionServices,
+        events: &'a mut Vec<EditorUpdate>,
+    ) -> StopScope<'a> {
+        StopScope {
+            live, services, status, source: &self.source, selected: &mut self.selected,
+            timing: &mut self.timing, events,
         }
     }
 
-    /// Select the turn and its checks. Return `None` when nothing is running.
-    fn begin(
+    /// Apply one fact. Publish Started and Confirmed before polling the turn again.
+    pub(super) fn update(
         &mut self,
-        purpose: StopPurpose,
-        permit: Option<OwnedSemaphorePermit>,
-        provider_guard: Option<ProviderReadGuard>,
-    ) -> Result<Option<RunningWork>, StopError> {
-        self.selected.purpose = purpose;
-        self.selected.phase = StopPhase::Stopping;
+        event: StopEvent,
+        status: TurnStatus,
+        live: &mut Session,
+        services: &SessionServices,
+    ) -> Result<StopProgress, OperationError> {
+        let mut events = Vec::new();
+        match event {
+            StopEvent::Slow => events.push(self.report_slow(services)?),
+            StopEvent::Overdue => return Err(self.timeout(live)),
+            StopEvent::Begin | StopEvent::Ready => {
+                let stage = std::mem::replace(&mut self.stage, StopStage::WaitingForTurn);
+                if let StopStage::Finished(outcome) = stage {
+                    self.stage = StopStage::Released;
+                    return Ok(StopProgress::Finished(outcome));
+                }
+                let mut scope = self.scope(status, live, services, &mut events);
+                match scope.advance(stage) {
+                    Ok(next) => self.stage = next,
+                    Err(error) => {
+                        if let OperationError::Stop(StopError::UncertainProvider(cause)) = &error {
+                            self.selected.failure = Some(cause.clone());
+                        }
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        Ok(StopProgress::Waiting { events })
+    }
+
+    pub(super) fn timeout(&mut self, live: &mut Session) -> OperationError {
+        if let Some(StopTiming { limit: Limit::Work(error), .. }) = &self.timing
+            && (!self.began() || matches!(self.stage, StopStage::Released))
+        {
+            return error();
+        }
+        match self.record_timeout(live) {
+            Ok(()) => StopError::Overdue.into(),
+            Err(error) => error.into(),
+        }
+    }
+
+    /// Show that the turn did not stop in time.
+    fn record_timeout(&mut self, live: &mut Session) -> Result<(), StopError> {
+        if let Some(interrupt) = &self.selected.interrupt {
+            super::exchange::events::record_collection_timeout(live, interrupt.exchange_id())
+                .map_err(stop_error)?;
+            self.selected
+                .turn_events
+                .push_back(ExchangeEvent::Stop(StopUpdate::Overdue));
+        }
+        Ok(())
+    }
+
+    /// Get the next update for the interrupted turn. Apply it before polling the provider again.
+    pub(super) fn take_turn_event(&mut self) -> Option<ExchangeEvent> {
+        self.selected.turn_events.pop_front()
+    }
+
+    /// Take the updates that the last change produced, in order.
+    pub(super) fn take_updates(&mut self) -> Vec<SessionUpdate> {
+        std::mem::take(&mut self.selected.updates)
+    }
+
+    /// Check whether selection has begun.
+    pub(super) fn began(&self) -> bool {
+        !matches!(self.stage, StopStage::Inactive | StopStage::Acquiring(_) | StopStage::Begin(_))
+    }
+
+    /// Check whether the user can still stop this command.
+    pub(super) fn can_stop(&self) -> bool {
+        self.selected.can_stop
+    }
+
+    /// Check whether the stop also waits for running checks.
+    pub(super) fn stops_checks(&self) -> bool {
+        self.began() && self.source.stops_checks(self.selected.purpose)
+    }
+
+    fn report_slow(&mut self, services: &SessionServices) -> Result<EditorUpdate, StopError> {
+        let timing = self.timing.as_mut();
+        let cleanup = timing
+            .and_then(StopTiming::report_slow)
+            .expect("only a cancel or shutdown reports progress");
+        super::updates::SessionUpdate::CleanupProgress {
+            operation_id: self.source.operation_id(),
+            cleanup,
+        }
+        .editor_update(services.view.session_id())
+        .map_err(|error| StopError::Domain(error.into()))
+    }
+}
+
+async fn wait_until(
+    timing: &Option<StopTiming>,
+    work: impl Future<Output = StopEvent>,
+) -> StopEvent {
+    let Some(timing) = timing else {
+        return work.await;
+    };
+    tokio::select! {
+        biased;
+        ready = work => ready,
+        () = tokio::time::sleep_until(timing.next_at()) => timing.event(),
+    }
+}
+
+/// The session state one step of the stop can read and change.
+struct StopScope<'a> {
+    live: &'a mut Session,
+    services: &'a SessionServices,
+    status: TurnStatus,
+    source: &'a StopSource,
+    selected: &'a mut SelectedTurn,
+    timing: &'a mut Option<StopTiming>,
+    events: &'a mut Vec<EditorUpdate>,
+}
+
+impl StopScope<'_> {
+    fn advance(&mut self, stage: StopStage) -> Result<StopStage, OperationError> {
+        match stage {
+            StopStage::Begin(permit) => match self.begin(permit?)? {
+                Some(work) => Ok(StopStage::Collecting(maybe_done(tokio::spawn(work.collect())))),
+                None => Ok(StopStage::WaitingForTurn),
+            },
+            StopStage::Collecting(mut work) => {
+                let turn = Pin::new(&mut work).take_output().expect("collection is ready")
+                    .map_err(OperationError::WorkerFailed)?
+                    .map_err(StopError::UncertainProvider)?;
+                self.finish_collection(turn)?;
+                Ok(StopStage::WaitingForTurn)
+            }
+            StopStage::WaitingForTurn => self.finish_turn(),
+            StopStage::Capturing(mut work) => {
+                let checkpoint = Pin::new(&mut work).take_output().expect("checkpoint is ready")
+                    .map_err(OperationError::WorkerFailed)?;
+                let close = self.close(move |live, exchange, events| match checkpoint {
+                    Checkpoint::Baseline(result) => {
+                        super::exchange::pending_close::save_pending_baseline(live, exchange, result)?;
+                        super::exchange::pending_close::advance_pending_close(live, exchange, events)
+                    }
+                    Checkpoint::Closing(result) => super::exchange::pending_close::save_closing_checkpoint(live, exchange, result, events),
+                })?;
+                Ok(Self::capture(close))
+            }
+            _ => unreachable!("only ready stop work is applied"),
+        }
+    }
+
+    fn finish_turn(&mut self) -> Result<StopStage, OperationError> {
+        match self.status {
+            TurnStatus::Idle => {}
+            TurnStatus::Blocked => return Err(StopError::Uncertain.into()),
+            // Another request could start between polling and applying this event.
+            TurnStatus::Running(_) | TurnStatus::Local => return Ok(StopStage::WaitingForTurn),
+        }
+        if self.selected.purpose != StopPurpose::Cancel {
+            return Ok(StopStage::Finished(self.select_paused_exchange()?));
+        }
+        if !self.cancel_exchange()? {
+            return Ok(StopStage::Finished(StopOutcome::Cancelled));
+        }
+        let action = self.close(super::exchange::pending_close::advance_pending_close)?;
+        Ok(Self::capture(action))
+    }
+
+    fn capture(close: PendingClose) -> StopStage {
+        let job = match close {
+            PendingClose::Closed => return StopStage::Finished(StopOutcome::Cancelled),
+            PendingClose::Baseline(task) => tokio::spawn(async move {
+                Checkpoint::Baseline(task.finish().await)
+            }),
+            PendingClose::Capture(task) => tokio::spawn(async move {
+                Checkpoint::Closing(task.run().await)
+            }),
+        };
+        StopStage::Capturing(maybe_done(job))
+    }
+
+    /// Select the turn and its checks. Return `None` when nothing is running.
+    fn begin(&mut self, permit: Option<OwnedSemaphorePermit>) -> Result<Option<RunningWork>, StopError> {
+        let purpose = self.selected.purpose;
         self.selected.can_stop = true;
-        self.selected.provider_guard = provider_guard;
         self.timing
             .get_or_insert_with(|| StopTiming::for_pause(tokio::time::Instant::now()));
         self.events
-            .extend(self.live.drain_session_events().map_err(stop_error)?);
-        let exchange = self.live.current_exchange().map_err(stop_error)?;
-        let waiting_for_checks = self
-            .live
-            .waiting_for_checks(exchange.as_deref())
+            .extend(super::provider_events::drain_session_events(self.live).map_err(stop_error)?);
+        let exchange = super::exchange::open_exchange::current_exchange(self.live).map_err(stop_error)?;
+        let waiting_for_checks =
+            super::exchange::open_exchange::waiting_for_checks(self.live, exchange.as_deref())
             .map_err(stop_error)?;
         let running = matches!(self.status, TurnStatus::Running(_) | TurnStatus::Local);
         let scope = match &self.status {
@@ -957,8 +638,8 @@ impl StopScope<'_> {
             StopSource::Shutdown(_) => None,
             StopSource::Input(_) => unreachable!("queued input only pauses a turn"),
         };
-        let lost = self.live.cancel_open_questions().map_err(stop_error)?;
-        let notices = self.live.report_lost_questions(&lost).map_err(stop_error)?;
+        let lost = super::stop::cancel_open_questions(self.live).map_err(stop_error)?;
+        let notices = super::stop::report_lost_questions(self.live, &lost).map_err(stop_error)?;
         self.services.refresh_task_notices(notices);
         let update = self
             .services
@@ -980,8 +661,7 @@ impl StopScope<'_> {
         self.selected.collected_turn = turn;
         let label = self.selected.purpose.label(true);
         self.events.extend(
-            self.live
-                .finish_turn_collection(self.selected.exchange_id(), label)
+            super::stop::finish_turn_collection(self.live, self.selected.exchange_id(), label)
                 .map_err(stop_error)?,
         );
         self.selected
@@ -994,7 +674,6 @@ impl StopScope<'_> {
 
     /// Return the paused exchange if it can continue and is still the current one.
     fn select_paused_exchange(&mut self) -> Result<StopOutcome, StopError> {
-        self.selected.phase = StopPhase::Stopped;
         self.selected.can_stop = matches!(
             self.selected.purpose,
             StopPurpose::WriteScope | StopPurpose::Steer
@@ -1003,8 +682,8 @@ impl StopScope<'_> {
             .take_if(|timing| matches!(timing.limit, Limit::Stop { .. }));
         self.services.cancellation.arm();
         self.events
-            .extend(self.live.drain_session_events().map_err(stop_error)?);
-        let current = self.live.current_exchange().map_err(stop_error)?;
+            .extend(super::provider_events::drain_session_events(self.live).map_err(stop_error)?);
+        let current = super::exchange::open_exchange::current_exchange(self.live).map_err(stop_error)?;
         let stopped = self.selected.exchange.take();
         if let (Some(stopped), Some(current)) = (&stopped, &current)
             && stopped.id.as_str() != current.id.as_str()
@@ -1022,10 +701,10 @@ impl StopScope<'_> {
     fn cancel_exchange(&mut self) -> Result<bool, StopError> {
         self.services.cancellation.arm();
         let target = self.selected.exchange_id();
-        let (closing, events) = self.live.cancel_pending_work(target).map_err(stop_error)?;
+        let (closing, events) = super::stop::cancel_pending_work(self.live, target).map_err(stop_error)?;
         self.events.extend(events);
         if closing.is_none() {
-            self.live.cancellation_outcome(target).map_err(stop_error)?;
+            super::stop::cancellation_outcome(self.live, target).map_err(stop_error)?;
         }
         self.selected.closing = closing;
         Ok(self.selected.closing.is_some())
@@ -1044,8 +723,7 @@ impl StopScope<'_> {
         match advance(self.live, exchange, self.events) {
             Ok(PendingClose::Closed) => {
                 self.selected.closing = None;
-                self.live
-                    .cancellation_outcome(self.selected.exchange_id())
+                super::stop::cancellation_outcome(self.live, self.selected.exchange_id())
                     .map_err(stop_error)?;
                 Ok(PendingClose::Closed)
             }
@@ -1062,7 +740,6 @@ impl SelectedTurn {
     fn new(purpose: StopPurpose) -> Self {
         Self {
             purpose,
-            phase: StopPhase::NotBegun,
             can_stop: false,
             provider_guard: None,
             permit: None,
@@ -1074,7 +751,6 @@ impl SelectedTurn {
             failure: None,
             turn_events: VecDeque::new(),
             updates: Vec::new(),
-            new_turn: None,
         }
     }
 
@@ -1088,7 +764,7 @@ impl SelectedTurn {
         error: &crate::HarnessError,
     ) -> crate::error::Result<()> {
         match self.closing.take() {
-            Some(mut exchange) => live.record_close_error(&mut exchange, error),
+            Some(mut exchange) => super::exchange::pending_close::record_close_error(live, &mut exchange, error),
             None => Ok(()),
         }
     }
@@ -1106,10 +782,11 @@ struct RunningWork {
 impl RunningWork {
     /// Wait for every part, even when one fails.
     async fn collect(self) -> Result<Option<CollectedTurn>, ProviderError> {
-        // Keep the provider from being replaced until its work has stopped.
+        // Only a native interrupt needs the provider lane. A late rollback still holds
+        // it exclusively while local checks and approvals finish.
         let guard = match self.provider_guard {
-            Some(guard) => guard,
-            None => self.resources.provider.read().await,
+            None if self.interrupt.is_some() => Some(self.resources.provider.read().await),
+            guard => guard,
         };
         let approvals = if self.cancel_approvals {
             self.resources
@@ -1122,7 +799,7 @@ impl RunningWork {
         let turn = async {
             match &self.interrupt {
                 Some(interrupt) => interrupt
-                    .run(Some(&guard))
+                    .run(guard.as_ref())
                     .await
                     .map_err(|failure| failure.into_error()),
                 None => Ok(None),
@@ -1157,66 +834,8 @@ async fn wait_for_checks(
     Ok(())
 }
 
-pub(super) enum CommandPermit {
-    Held(Option<OwnedSemaphorePermit>),
-    Acquire(Arc<Semaphore>),
-}
-
-impl CommandPermit {
-    pub(super) async fn acquire(self) -> Result<Option<OwnedSemaphorePermit>, StopError> {
-        match self {
-            Self::Held(permit) => Ok(permit),
-            Self::Acquire(lock) => lock
-                .acquire_owned()
-                .await
-                .map(Some)
-                .map_err(|_| StopError::Rejected(CommandError::ProviderBusy)),
-        }
-    }
-}
-
-/// The locks a command takes before it changes the session.
-#[derive(Clone)]
-pub(super) struct SessionLocks {
-    command: Arc<Semaphore>,
-    provider: Arc<super::provider::SessionProvider>,
-    slot: Arc<ProviderSlot>,
-}
-
-impl SessionLocks {
-    pub(super) fn new(services: &SessionServices) -> Self {
-        Self {
-            command: services.command_lock.clone(),
-            provider: services.provider.clone(),
-            slot: services.provider_slot.clone(),
-        }
-    }
-
-    /// Lock the session for one command, then the provider. Writers use the same order.
-    pub(super) async fn lock(
-        &self,
-    ) -> Result<(Option<OwnedSemaphorePermit>, ProviderReadGuard), StopError> {
-        let permit = CommandPermit::Acquire(self.command.clone())
-            .acquire()
-            .await?;
-        Ok((permit, self.read_provider().await))
-    }
-
-    pub(super) async fn read_provider(&self) -> ProviderReadGuard {
-        self.provider.read().await
-    }
-
-    /// Wait until no turn holds the provider.
-    pub(super) async fn take_slot(&self) -> Result<ProviderPermit, OperationError> {
-        self.slot
-            .acquire()
-            .await
-            .map_err(|_| OperationError::ProviderUnavailable)
-    }
-}
-
-fn job_deadline() -> OperationError {
-    OperationError::JobDeadline
+pub(super) async fn acquire_command(lock: Arc<Semaphore>) -> Result<OwnedSemaphorePermit, StopError> {
+    lock.acquire_owned().await.map_err(|_| StopError::Rejected(CommandError::ProviderBusy))
 }
 
 /// What asked for the stop.
@@ -1308,7 +927,7 @@ impl StopTiming {
         }
     }
 
-    fn event<T>(&self) -> StopEvent<T> {
+    fn event(&self) -> StopEvent {
         if tokio::time::Instant::now() >= self.deadline {
             StopEvent::Overdue
         } else {

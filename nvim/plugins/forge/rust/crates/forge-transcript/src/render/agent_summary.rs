@@ -3,7 +3,6 @@ use forge_buffer::document::BufferDocument;
 use forge_buffer::identity::BlockId;
 use forge_buffer::width::WidthProfile;
 
-use crate::action::TranscriptAction;
 use crate::agent::summary::{ChildSummary, heading, labels};
 use crate::error::Result;
 use crate::heading::HeadingDisplay;
@@ -54,7 +53,7 @@ pub(crate) fn refresh_agent_summary_blocks(
     let children = document.blocks(document.revision(), start + 1..end + 1)?;
     let mut previous_rows = Vec::with_capacity(labels.len());
     for (block, row) in children.zip(&labels) {
-        if block.id.0 != format!("{identity}:{}", row.suffix) {
+        if block.id != row.block_id(entry_id) {
             return Ok(None);
         }
         previous_rows.push(block);
@@ -108,12 +107,9 @@ pub(super) fn render(
     )?;
     for row in labels {
         renderer.literal(
-            &format!("{identity}:{}", row.suffix),
+            &row.block_id(exchange_id).0,
             &row.label,
-            row.child_key.map(|key| TranscriptAction::AgentExchange {
-                session_id: key.to_owned(),
-                exchange_id: exchange_id.to_owned(),
-            }),
+            row.action(exchange_id),
         )?;
     }
     renderer.blocks.finish_section(group, &identity, true);

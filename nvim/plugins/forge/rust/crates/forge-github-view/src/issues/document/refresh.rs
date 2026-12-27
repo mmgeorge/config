@@ -37,77 +37,76 @@ impl PreparedIssueRefresh<'_> {
         patch
     }
 }
-impl IssueDocument {
-    pub(crate) fn capture_refresh(&mut self, detail: &IssueDetail) -> Result<RefreshCapture> {
-        validate_detail(&self.repository, &self.node_id, detail)?;
-        ensure!(detail.node_id == self.node_id, "issue refresh node changed");
-        let revision = self.buffer.revision();
-        let merged = self
-            .edits
-            .prepare_merge(refresh_values(&self.edits, detail)?)?;
-        let fields = ISSUE_FIELD
-            .into_iter()
-            .map(|name| {
-                let region = RegionId(name.into());
-                field_snapshot_block(region.clone(), merged.snapshot(&region)?)
-            })
-            .collect::<Result<Vec<_>>>()?;
-        Ok(RefreshCapture {
-            revision,
-            fields,
-            width: self.width.clone(),
+pub(crate) fn capture_refresh(document: &mut IssueDocument, detail: &IssueDetail) -> Result<RefreshCapture> {
+    validate_detail(&document.repository, &document.node_id, detail)?;
+    ensure!(detail.node_id == document.node_id, "issue refresh node changed");
+    let revision = document.buffer.revision();
+    let merged = document
+        .edits
+        .prepare_merge(refresh_values(&document.edits, detail)?)?;
+    let fields = ISSUE_FIELD
+        .into_iter()
+        .map(|name| {
+            let region = RegionId(name.into());
+            field_snapshot_block(region.clone(), merged.snapshot(&region)?)
         })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(RefreshCapture {
+        revision,
+        fields,
+        width: document.width.clone(),
+    })
+}
+
+pub(crate) fn prepare_refresh(
+    document: &mut IssueDocument,
+    revision: DocumentRevision,
+    width: WidthProfile,
+    detail: IssueDetail,
+    rows: IssueRows,
+) -> Result<PreparedIssueRefresh<'_>> {
+    ensure!(
+        document.buffer.revision() == revision && document.width == width,
+        "issue changed while rendering refresh rows"
+    );
+    let next_source_generation = document
+        .source_generation
+        .checked_add(1)
+        .context("issue source generation exhausted")?;
+    let mut draft = document.draft_state()?;
+    draft.fresh_required = false;
+    let merged = document
+        .edits
+        .prepare_merge(refresh_values(&document.edits, &detail)?)?;
+    for name in ISSUE_FIELD {
+        let field = merged.snapshot(&RegionId(name.into()))?;
+        let saved = draft
+            .field
+            .get_mut(name)
+            .expect("canonical issue draft field");
+        saved.text = field.text.to_owned();
+        saved.baseline = field.baseline.to_owned();
+        saved.revision = field.revision.0;
+        saved.sequence = field.sequence.0;
+        saved.remote = field.remote.map(str::to_owned);
+        saved.uncertain = false;
+        saved.pending = None;
     }
-    pub(crate) fn prepare_refresh(
-        &mut self,
-        revision: DocumentRevision,
-        width: WidthProfile,
-        detail: IssueDetail,
-        rows: IssueRows,
-    ) -> Result<PreparedIssueRefresh<'_>> {
-        ensure!(
-            self.buffer.revision() == revision && self.width == width,
-            "issue changed while rendering refresh rows"
-        );
-        let next_source_generation = self
-            .source_generation
-            .checked_add(1)
-            .context("issue source generation exhausted")?;
-        let mut draft = self.draft_state()?;
-        draft.fresh_required = false;
-        let merged = self
-            .edits
-            .prepare_merge(refresh_values(&self.edits, &detail)?)?;
-        for name in ISSUE_FIELD {
-            let field = merged.snapshot(&RegionId(name.into()))?;
-            let saved = draft
-                .field
-                .get_mut(name)
-                .expect("canonical issue draft field");
-            saved.text = field.text.to_owned();
-            saved.baseline = field.baseline.to_owned();
-            saved.revision = field.revision.0;
-            saved.sequence = field.sequence.0;
-            saved.remote = field.remote.map(str::to_owned);
-            saved.uncertain = false;
-            saved.pending = None;
-        }
-        let payload = super::DraftFields::for_issue(&self.repository, self.number, draft);
-        let edits = refresh_edits(&self.buffer, rows.block)?;
-        let replacement = self.buffer.prepare_edits(edits)?;
-        Ok(PreparedIssueRefresh {
-            fields: merged,
-            buffer: replacement,
-            detail: &mut self.detail,
-            target: &mut self.target,
-            fresh_required: &mut self.fresh_required,
-            source_generation: &mut self.source_generation,
-            next_source_generation,
-            incoming: detail,
-            incoming_target: rows.target,
-            payload,
-        })
-    }
+    let payload = super::DraftFields::for_issue(&document.repository, document.number, draft);
+    let edits = refresh_edits(&document.buffer, rows.block)?;
+    let replacement = document.buffer.prepare_edits(edits)?;
+    Ok(PreparedIssueRefresh {
+        fields: merged,
+        buffer: replacement,
+        detail: &mut document.detail,
+        target: &mut document.target,
+        fresh_required: &mut document.fresh_required,
+        source_generation: &mut document.source_generation,
+        next_source_generation,
+        incoming: detail,
+        incoming_target: rows.target,
+        payload,
+    })
 }
 /// Match remote set ordering to the local draft before comparing field revisions.
 fn refresh_values(edits: &EditStore, detail: &IssueDetail) -> Result<Vec<(RegionId, String)>> {

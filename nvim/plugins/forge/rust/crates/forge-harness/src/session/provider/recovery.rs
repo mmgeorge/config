@@ -219,7 +219,7 @@ impl ProviderRecovery {
                 .map_err(|_| ProviderLifecycleError::ListenerUnavailable)?
             {
                 // Only the session drains events from the old binding.
-                let events = live.drain_session_events();
+                let events = crate::session::provider_events::drain_session_events(live);
                 match events {
                     Ok(events) => {
                         for event in events {
@@ -407,7 +407,7 @@ impl ProviderRecovery {
                     .view
                     .session_cache
                     .clear_configuration_uncertainty();
-                live.clear_effective_capabilities()
+                crate::session::provider_events::clear_effective_capabilities(live)
                     .map_err(|_| ProviderLifecycleError::StateUnavailable)?;
                 let queue = if lease.provider.session_lost() {
                     let queue = live.replace_invalidated_instance().map_err(|error| {

@@ -489,12 +489,6 @@ pub(crate) enum RollbackError {
     RewindFailed { cause: String },
 }
 
-impl From<RollbackError> for crate::error::HarnessError {
-    fn from(error: RollbackError) -> Self {
-        Self::External(Box::new(error))
-    }
-}
-
 impl RollbackError {
     /// Get a stable transport failure code.
     pub(crate) fn code(&self) -> &'static str {

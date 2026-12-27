@@ -110,65 +110,63 @@ fn collection<Record: serde::de::DeserializeOwned>(
         .collect())
 }
 
-impl GithubClient {
-    pub(super) async fn read_review_at(
-        &self,
-        request: ReviewReadRequest,
-    ) -> Result<ReviewPage, RemoteError> {
-        request
-            .validate()
-            .map_err(|error| invalid(error.to_string()).with_source(error))?;
-        let hostname = request.repository.hostname();
-        let (api_request, response) =
-            match ReviewOperation::from_section(&request.view, request.number) {
-                ReviewOperation::Graph(view) => {
-                    let payload = super::GraphQuery {
-                        query: view.query(),
-                        variables: ReviewVariables {
-                            owner: request.repository.owner(),
-                            name: request.repository.name(),
-                            number: request.number,
-                            cursor: request.cursor.as_deref(),
-                        },
-                    };
-                    (
-                        ApiRequest::graphql(hostname, &payload),
-                        ReviewResponse::Graph(view),
-                    )
-                }
-                ReviewOperation::Rest { path, kind } => {
-                    let page = RestPage::parse(request.cursor.as_deref())?;
-                    let prefix = format!("repos/{}/{path}", request.repository.repository_name());
-                    match kind {
-                        RestReview::Object(decode) => (
-                            ApiRequest::get(hostname, prefix),
-                            ReviewResponse::Object(decode),
+pub(super) async fn read_review_at(
+    client: &GithubClient,
+    request: ReviewReadRequest,
+) -> Result<ReviewPage, RemoteError> {
+    request
+        .validate()
+        .map_err(|error| invalid(error.to_string()).with_source(error))?;
+    let hostname = request.repository.hostname();
+    let (api_request, response) =
+        match ReviewOperation::from_section(&request.view, request.number) {
+            ReviewOperation::Graph(view) => {
+                let payload = super::GraphQuery {
+                    query: view.query(),
+                    variables: ReviewVariables {
+                        owner: request.repository.owner(),
+                        name: request.repository.name(),
+                        number: request.number,
+                        cursor: request.cursor.as_deref(),
+                    },
+                };
+                (
+                    ApiRequest::graphql(hostname, &payload),
+                    ReviewResponse::Graph(view),
+                )
+            }
+            ReviewOperation::Rest { path, kind } => {
+                let page = RestPage::parse(request.cursor.as_deref())?;
+                let prefix = format!("repos/{}/{path}", request.repository.repository_name());
+                match kind {
+                    RestReview::Object(decode) => (
+                        ApiRequest::get(hostname, prefix),
+                        ReviewResponse::Object(decode),
+                    ),
+                    RestReview::Collection(decode) => (
+                        ApiRequest::get(
+                            hostname,
+                            format!("{prefix}?per_page=100&page={}", page.0),
                         ),
-                        RestReview::Collection(decode) => (
-                            ApiRequest::get(
-                                hostname,
-                                format!("{prefix}?per_page=100&page={}", page.0),
-                            ),
-                            ReviewResponse::Collection(page, decode),
-                        ),
-                    }
+                        ReviewResponse::Collection(page, decode),
+                    ),
                 }
-            };
-        remote_result(
-            self.send(api_request, move |api_response| match response {
-                ReviewResponse::Object(decode) => Ok(ReviewPage {
-                    records: vec![decode(api_response)?],
-                    next_cursor: None,
-                    complete: true,
-                }),
-                ReviewResponse::Collection(page, decode) => {
-                    decode_collection(decode(api_response)?, page)
-                }
-                ReviewResponse::Graph(view) => decode_graph(api_response, view),
-            })
-            .await,
-        )
-    }
+            }
+        };
+    remote_result(
+        client.send(api_request, move |api_response| match response {
+            ReviewResponse::Object(decode) => Ok(ReviewPage {
+                records: vec![decode(api_response)?],
+                next_cursor: None,
+                complete: true,
+            }),
+            ReviewResponse::Collection(page, decode) => {
+                decode_collection(decode(api_response)?, page)
+            }
+            ReviewResponse::Graph(view) => decode_graph(api_response, view),
+        })
+        .await,
+    )
 }
 
 fn decode_collection(

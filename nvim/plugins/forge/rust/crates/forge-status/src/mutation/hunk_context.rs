@@ -177,8 +177,7 @@ async fn adopt_context(
         replace_body_source(&mut document, &mut file, analysis, [old, new])?;
         file.context_requested = true;
         preserve_identity(&mut document, &mut file, &previous, &VecDeque::new())?;
-        service
-            .render_source_file(&mut document, &target, &mut file, limit)
+        crate::diff_view::render_source_file(service, &mut document, &target, &mut file, limit)
             .await
     }
     .await;

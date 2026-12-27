@@ -12,54 +12,6 @@ pub(crate) struct CallbackRequest {
     pub(crate) reply: oneshot::Sender<Result<CallbackReply, ProviderError>>,
 }
 
-/// Reject the update unless the session accepts it, including when its request is dropped unread.
-pub(crate) struct UnappliedUpdate(Option<TurnUpdate>);
-
-impl UnappliedUpdate {
-    /// Take the update for the session to apply.
-    pub(crate) fn accept(mut self) -> TurnUpdate {
-        self.0.take().expect("an unapplied update is taken once")
-    }
-}
-
-impl std::ops::Deref for UnappliedUpdate {
-    type Target = TurnUpdate;
-
-    fn deref(&self) -> &Self::Target {
-        self.0
-            .as_ref()
-            .expect("an unapplied update keeps its report")
-    }
-}
-
-impl Drop for UnappliedUpdate {
-    /// Reject unapplied logical intent while retaining evidence of committed filesystem changes.
-    fn drop(&mut self) {
-        if let Some(update) = &self.0
-            && update.report().host_file_changes.is_empty()
-        {
-            update.reject();
-        }
-    }
-}
-
-impl CallbackRequest {
-    /// Reject the update before the provider receives the error.
-    pub(crate) fn reject(self, error: ProviderError) {
-        drop(self.batch);
-        let _ = self.reply.send(Err(error));
-    }
-}
-
-/// Report the session's decision after applying an update.
-pub(crate) enum CallbackReply {
-    Applied,
-    /// A validated plan revision was submitted and approved by the current task policy.
-    PlanApproved(u32),
-    /// The session state rejected the submission before publishing a revision.
-    PlanRejected(String),
-}
-
 impl CallbackRequest {
     /// Create a bounded channel for tool requests before submitting the turn.
     pub(crate) fn channel() -> (mpsc::Sender<Self>, mpsc::Receiver<Self>) {
@@ -91,6 +43,52 @@ impl CallbackRequest {
             .await
             .map_err(|_| ProviderError::MutationUnconfirmed)?
     }
+
+    /// Reject the update before the provider receives the error.
+    pub(crate) fn reject(self, error: ProviderError) {
+        drop(self.batch);
+        let _ = self.reply.send(Err(error));
+    }
+}
+
+/// Reject the update unless the session accepts it, including when its request is dropped unread.
+pub(crate) struct UnappliedUpdate(Option<TurnUpdate>);
+
+impl UnappliedUpdate {
+    /// Take the update for the session to apply.
+    pub(crate) fn accept(mut self) -> TurnUpdate {
+        self.0.take().expect("an unapplied update is taken once")
+    }
+}
+
+impl std::ops::Deref for UnappliedUpdate {
+    type Target = TurnUpdate;
+
+    fn deref(&self) -> &Self::Target {
+        self.0
+            .as_ref()
+            .expect("an unapplied update keeps its report")
+    }
+}
+
+impl Drop for UnappliedUpdate {
+    /// Reject unapplied logical intent while retaining evidence of committed filesystem changes.
+    fn drop(&mut self) {
+        if let Some(update) = &self.0
+            && update.report().host_file_changes.is_empty()
+        {
+            update.reject();
+        }
+    }
+}
+
+/// Report the session's decision after applying an update.
+pub(crate) enum CallbackReply {
+    Applied,
+    /// A validated plan revision was submitted and approved by the current task policy.
+    PlanApproved(u32),
+    /// The session state rejected the submission before publishing a revision.
+    PlanRejected(String),
 }
 
 #[cfg(test)]

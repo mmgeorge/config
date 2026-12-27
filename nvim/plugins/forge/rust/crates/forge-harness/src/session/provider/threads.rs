@@ -19,13 +19,13 @@ pub(crate) use crate::error::SettlementError;
 pub(crate) use event_queue::EventQueue;
 pub(crate) use event_queue::EventQueueClaim;
 pub(crate) use event_queue::NativeAvailability;
-pub(crate) use forge_provider_bindings::invocations::InvocationLedger;
 pub(crate) use forge_provider_bindings::invocations::SendResult;
 pub(crate) use forge_provider_bindings::invocations::SettlementStatus;
 pub(crate) use retained_work::RetainedWorkError;
 pub(crate) use retained_work::RetainedWorkErrors;
 pub(crate) use settlement::MutationAdmission;
 pub(crate) use settlement::SettlementCell;
+pub(crate) use settlement::SettlementCheckout;
 pub(crate) use settlement::TurnMutationGuard;
 pub(crate) use settlement::TurnMutationId;
 pub(crate) use settlement::TurnMutationKind;
@@ -34,8 +34,6 @@ pub(crate) use thread::NativeReady;
 pub(crate) use thread::PromptResult;
 pub(crate) use thread::SettlementTicket;
 pub(crate) use thread::ThreadHandle;
-
-crate::error::external_sources!(RetainedWorkError, RetainedWorkErrors, RegistryError);
 
 /// Preserve native and retained-work failures at the registry boundary.
 #[derive(Debug, thiserror::Error)]

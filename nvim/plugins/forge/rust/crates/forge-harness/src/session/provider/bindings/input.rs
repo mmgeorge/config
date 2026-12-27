@@ -7,142 +7,95 @@ use super::super::{ProviderPrompt, submission::Submission};
 use super::*;
 use crate::session::approvals::provider::{ProviderOwner, ProviderPermissionContext};
 
-impl Provider {
-    /// Submit the session's admitted input through the provider interface.
-    pub(crate) async fn turn_start(
-        &self,
-        prompt: ProviderPrompt,
-        scope: forge_provider_api::InvocationScope,
-    ) -> Result<(), ProviderError> {
-        let _send_worker = prompt.request.send_tracker.observe_worker();
-        let identity = prompt.request.thread().map_err(|error| {
-            ProviderError::InputNotConsumed(Some(Box::new(failure_with_source(
-                ProviderOperation::TurnStart,
-                ProviderErrorKind::Rejected,
-                error,
-            ))))
-        })?;
-        let _admission = self.provider_shared().await;
-        if self.closed.load(std::sync::atomic::Ordering::Acquire) {
-            return Err(ProviderError::InputNotConsumed(Some(Box::new(failure(
-                ProviderOperation::TurnStart,
-                ProviderErrorKind::Rejected,
-            )))));
-        }
-        let _thread_lock = self.lock_thread_shared(&identity).await;
-        let thread = self.thread(identity.clone()).await;
-        let send_lock = thread.send_lock.lock().await;
-        let (prepared, submission) = build_prompt(self, &identity, &thread, prompt, scope)
-            .await
-            .map_err(|error| ProviderError::InputNotConsumed(Some(Box::new(error))))?;
-        let AdmittedPrompt {
-            binding,
-            request,
-            context,
-        } = prepared.admit(&submission)?;
-        let sent_context = request.context.clone();
-        drop(send_lock);
-        // The dispatch slot and the invocation's cancellation now guard the native send, so
-        // configuration, close, and shutdown need not wait for the provider's reply.
-        drop(_thread_lock);
-        drop(_admission);
-        let native_scope = request.scope.clone();
-        let result = super::super::operation::run(
+/// Admit the prompt and track delivery through cancellation and native settlement.
+pub(super) async fn start(
+    provider: &Provider,
+    identity: ThreadIdentity,
+    prompt: ProviderPrompt,
+    scope: forge_provider_api::InvocationScope,
+) -> Result<(), ProviderError> {
+    let _admission = provider.provider_shared().await;
+    if provider.closed.load(std::sync::atomic::Ordering::Acquire) {
+        return Err(ProviderError::InputNotConsumed(Some(Box::new(failure(
             ProviderOperation::TurnStart,
-            &context,
-            native_scope.clone().into(),
-            Some(binding.clone()),
-            self.binding_collection
-                .session(&binding)
-                .turn_start(context.clone(), *request),
-        )
+            ProviderErrorKind::Rejected,
+        )))));
+    }
+    let _thread_lock = provider.lock_thread_shared(&identity).await;
+    let thread = provider.thread(identity.clone()).await;
+    let send_lock = thread.send_lock.lock().await;
+    let (prepared, submission) = build_prompt(provider, &identity, &thread, prompt, scope)
         .await
-        .map_err(|error| input_rejection(ProviderOperation::TurnStart, error));
-        match result {
-            Ok(()) => {}
-            Err(primary @ ProviderError::InputNotConsumed(_)) => {
-                // Negative delivery evidence does not prove an allocated native scope has collected.
-                let collected = self.cancel_unsent_invocation(&native_scope, None).await;
-                let collected = match collected {
-                    Ok(()) => {
-                        let rejected = ProviderOperationError::new(
-                            ProviderOperation::TurnStart,
-                            ProviderErrorKind::Rejected,
-                        );
-                        let failure = match &primary {
-                            ProviderError::InputNotConsumed(Some(cause)) => match cause.as_ref() {
-                                ProviderError::Failure { failure, .. } => *failure,
-                                _ => rejected,
-                            },
-                            _ => rejected.at_phase(
-                                forge_provider_api::ProviderPhase::ReadingResult,
-                                forge_provider_api::FailureDisposition::Unchanged,
-                            ),
-                        };
-                        crate::history::HistoryStore::persist_unconsumed_turn(
-                            &self.root,
-                            native_scope,
-                            failure,
-                            crate::clock::now_ms(),
-                        )
-                        .await
-                        .map_err(super::super::submission::submission_error)
-                    }
-                    Err(error) => Err(error),
-                };
-                return match collected {
-                    Ok(()) => Err(primary),
-                    Err(cleanup) => Err(primary.with_secondary(cleanup)),
-                };
-            }
-            Err(error) => return Err(error),
+        .map_err(|error| ProviderError::InputNotConsumed(Some(Box::new(error))))?;
+    let AdmittedPrompt {
+        binding,
+        request,
+        context,
+    } = prepared.admit(&submission)?;
+    let sent_context = request.context.clone();
+    drop(send_lock);
+    // The dispatch slot and the invocation's cancellation now guard the native send, so
+    // configuration, close, and shutdown need not wait for the provider's reply.
+    drop(_thread_lock);
+    drop(_admission);
+    let native_scope = request.scope.clone();
+    let result = super::super::operation::run(
+        ProviderOperation::TurnStart,
+        &context,
+        native_scope.clone().into(),
+        Some(binding.clone()),
+        provider.binding_collection
+            .session(&binding)
+            .turn_start(context.clone(), *request),
+    )
+    .await
+    .map_err(|error| input_rejection(ProviderOperation::TurnStart, error));
+    match result {
+        Ok(()) => {}
+        Err(primary @ ProviderError::InputNotConsumed(_)) => {
+            // Negative delivery evidence does not prove an allocated native scope has collected.
+            let collected = provider.cancel_unsent_invocation(&native_scope, None).await;
+            let collected = match collected {
+                Ok(()) => {
+                    let rejected = ProviderOperationError::new(
+                        ProviderOperation::TurnStart,
+                        ProviderErrorKind::Rejected,
+                    );
+                    let failure = match &primary {
+                        ProviderError::InputNotConsumed(Some(cause)) => match cause.as_ref() {
+                            ProviderError::Failure { failure, .. } => *failure,
+                            _ => rejected,
+                        },
+                        _ => rejected.at_phase(
+                            forge_provider_api::ProviderPhase::ReadingResult,
+                            forge_provider_api::FailureDisposition::Unchanged,
+                        ),
+                    };
+                    crate::history::interrupted_turn::persist_unconsumed_turn(
+                        &provider.root,
+                        native_scope,
+                        failure,
+                        crate::clock::now_ms(),
+                    )
+                    .await
+                    .map_err(super::super::submission::submission_error)
+                }
+                Err(error) => Err(error),
+            };
+            return match collected {
+                Ok(()) => Err(primary),
+                Err(cleanup) => Err(primary.with_secondary(cleanup)),
+            };
         }
-        // Resend the context until the provider confirms the input.
-        thread
-            .accepted_context
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .record_accepted(&sent_context);
-        Ok(())
+        Err(error) => return Err(error),
     }
-
-    /// Send a queued steer to its original thread and invocation.
-    pub(crate) async fn turn_steer(
-        &self,
-        identity: &ThreadIdentity,
-        scope: forge_provider_api::InvocationScope,
-        submission: &Arc<Submission>,
-        send_tracker: &SendTracker,
-    ) -> Result<(), ProviderError> {
-        let admission = self.provider_shared().await;
-        let thread_lock = self.lock_thread_shared(identity).await;
-        let (binding, request) = prepare_steering(self, identity, scope, submission, send_tracker)
-            .await
-            .map_err(|error| {
-                ProviderError::InputNotConsumed(Some(Box::new(
-                    error.for_operation(ProviderOperation::TurnSteer),
-                )))
-            })?;
-        let operation = OperationControl::fresh(ProviderOperation::TurnSteer)?;
-        let context = operation.context();
-        // Release admission before the native steer, as `turn_start` does. Some providers answer
-        // a steer only when the whole turn ends, and holding admission that long would queue
-        // configuration and close behind it. The steered invocation stays registered, so close and
-        // shutdown still cancel it and native close ends the outstanding steer.
-        drop(thread_lock);
-        drop(admission);
-        super::super::operation::run(
-            ProviderOperation::TurnSteer,
-            &context,
-            request.scope.clone().into(),
-            Some(binding.clone()),
-            self.binding_collection
-                .session(&binding)
-                .turn_steer(context.clone(), request),
-        )
-        .await
-        .map_err(|error| input_rejection(ProviderOperation::TurnSteer, error))
-    }
+    // Resend the context until the provider confirms the input.
+    thread
+        .accepted_context
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .record_accepted(&sent_context);
+    Ok(())
 }
 
 /// Retain a native request and its invocation until it can be sent.
@@ -422,7 +375,7 @@ async fn build_prompt(
 }
 
 /// Prepare steering without changing the original invocation or inventing receipt identities.
-async fn prepare_steering(
+pub(super) async fn prepare_steering(
     provider: &Provider,
     identity: &ThreadIdentity,
     scope: forge_provider_api::InvocationScope,

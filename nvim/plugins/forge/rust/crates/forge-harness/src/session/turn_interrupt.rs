@@ -9,7 +9,7 @@ use tokio::sync::watch;
 
 use super::TurnCancellationSignal;
 use super::event::Severity;
-use super::failure_action::{BlockReason, FailureAction};
+use super::recovery::{BlockReason, RecoveryAction};
 use super::provider::threads::{ExchangeCollection, ThreadHandle};
 use super::provider::{
     InvocationScope, NativeInterrupt, Provider, ProviderError, ProviderReadGuard, ThreadIdentity,
@@ -42,7 +42,7 @@ pub(super) struct TurnInterrupt {
 
 /// Why the provider's work could not be collected, and what the session must do about it.
 pub(super) struct InterruptFailure {
-    pub(super) action: FailureAction,
+    pub(super) action: RecoveryAction,
     /// The refused or unanswered interrupt that the editor already shows.
     pub(super) reported: Option<Box<ReportedFailure>>,
     /// The failed thread is closed, so its terminals are gone.
@@ -59,7 +59,7 @@ pub(super) struct ReportedFailure {
 }
 
 impl InterruptFailure {
-    pub(super) fn new(action: FailureAction, error: ProviderError) -> Self {
+    pub(super) fn new(action: RecoveryAction, error: ProviderError) -> Self {
         Self {
             action,
             reported: None,
@@ -108,7 +108,7 @@ impl TurnInterrupt {
                 &format!("Forge could not establish which invocation to stop. {error:#}"),
                 Some(Severity::Error),
             );
-            InterruptFailure::new(FailureAction::ReplaceSession, error)
+            InterruptFailure::new(RecoveryAction::ReplaceSession, error)
         })
     }
 
@@ -161,13 +161,13 @@ impl TurnInterrupt {
             .abandon_exchange(self.scope.exchange_id.clone())
             .await
             .map_err(|error| {
-                InterruptFailure::new(FailureAction::Block(BlockReason::Host), error)
+                InterruptFailure::new(RecoveryAction::Block(BlockReason::Host), error)
             })?;
         self.run(None).await?;
         release
             .released()
             .await
-            .map_err(|error| InterruptFailure::new(FailureAction::ReplaceSession, error))
+            .map_err(|error| InterruptFailure::new(RecoveryAction::ReplaceSession, error))
     }
 
     /// Interrupt the turn and wait until its callbacks and events are collected.
@@ -204,7 +204,7 @@ impl TurnInterrupt {
         let (failure, collected) = tokio::select! {
             biased;
             () = taken_over => {
-                return Err(InterruptFailure::new(FailureAction::Interrupt, ProviderError::Cancelled));
+                return Err(InterruptFailure::new(RecoveryAction::Interrupt, ProviderError::Cancelled));
             }
             failure = &mut unanswered => (failure, None),
             collected = &mut collection => (self.answered_failure(), Some(collected)),
@@ -219,9 +219,9 @@ impl TurnInterrupt {
         collected.map_err(|error| {
             // The provider stopped, so only Forge's own cleanup can have failed.
             let action = if self.answered() {
-                FailureAction::Block(BlockReason::Host)
+                RecoveryAction::Block(BlockReason::Host)
             } else {
-                FailureAction::ReplaceSession
+                RecoveryAction::ReplaceSession
             };
             InterruptFailure::new(action, error)
         })
@@ -267,7 +267,7 @@ impl TurnInterrupt {
         guard: Option<&ProviderReadGuard>,
     ) -> InterruptFailure {
         let mut result = InterruptFailure {
-            action: FailureAction::ReplaceSession,
+            action: RecoveryAction::ReplaceSession,
             reported: Some(failure.report),
             retired: false,
             error: None,

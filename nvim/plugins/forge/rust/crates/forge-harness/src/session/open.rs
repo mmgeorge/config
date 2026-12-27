@@ -1,5 +1,6 @@
 //! Open one session and install its provider, permissions, history and timeline.
 
+use crate::history::session::repository as session_history;
 use super::*;
 use crate::history::SessionMetadata;
 use forge_history::session::row::SessionConfiguration;
@@ -33,16 +34,7 @@ pub(crate) enum SessionOpening<'source> {
     NativeFork(Box<ProvisionalFork>),
 }
 
-impl Session {
-    /// Acquire the session lease and create the state the session loop needs.
-    pub(crate) fn open(
-        request: InitializeRequest,
-        runtime: Arc<WorkspaceRuntime>,
-        opening: SessionOpening<'_>,
-    ) -> Result<Self> {
-        open_with_clock(request, runtime, Arc::new(SystemClock), opening)
-    }
-}
+
 
 /// Open the session for `request`, then install its provider, permissions, history and timeline.
 ///
@@ -99,7 +91,7 @@ pub(super) fn open_with_clock(
     let force_new_session = requested_new_session_name.is_some();
     let selected =
         if let Some(session_id) = request.session_id.as_deref().filter(|_| !force_new_session) {
-            let selected = store.acquire_session_settings(session_id, &request.client_id)?;
+            let selected = session_history::acquire_session_settings(&mut store, session_id, &request.client_id)?;
             request.provider = runtime.provider_launch(&selected.session.provider)?;
             Some(selected)
         } else {
@@ -137,7 +129,8 @@ pub(super) fn open_with_clock(
         let latest_session = if force_new_session {
             None
         } else {
-            store.acquire_latest_session(
+            session_history::acquire_latest_session(
+                &mut store,
                 &workspace,
                 request.provider.kind.as_str(),
                 &request.client_id,
@@ -218,7 +211,7 @@ pub(super) fn open_with_clock(
             explicit_resume && session.purpose == crate::session::SessionPurpose::Chat,
             "session uses a different workspace"
         );
-        Session::check_restore_journal(&store, &session.id)?;
+        super::rollback_job::check_restore_journal(&store, &session.id)?;
         destination_repository = forge_history::session::row::repository_id(&workspace)?;
         if destination_repository.is_none() || repository_id != destination_repository {
             // The plan history remains readable, but its execution authority is local.
@@ -276,18 +269,19 @@ pub(super) fn open_with_clock(
     let submission_store = crate::session::provider::submission::SubmissionStore::open(&data_root)?;
     let provisional = interactive && created_session;
     if moved {
-        store.resume_workspace(
+        session_history::resume_workspace(
+            &mut store,
             &session,
             &request.client_id,
             &previous,
             destination_repository.as_deref(),
         )?;
     } else if let Some((_, reservation)) = discussion {
-        store.create_standalone_discussion(&session, reservation)?;
+        session_history::create_standalone_discussion(&mut store, &session, reservation)?;
     } else if let Some(source) = previous_session {
         // One transaction refuses a busy source and records the source as the fork parent;
         // the owned save that follows publishes the new session like any other.
-        store.create_cross_provider_fork(&source.id, &session)?;
+        session_history::create_cross_provider_fork(&mut store, &source.id, &session)?;
         store.save_session(&session)?;
     } else if created_session && !provisional {
         store.save_session(&session)?;
@@ -342,7 +336,7 @@ pub(super) fn open_with_clock(
         (None, None)
     } else {
         (
-            store.following_session_metrics(&session.id)?,
+            crate::history::usage::following_session_metrics(&store, &session.id)?,
             store.follow_up_check_setup(&session.id)?,
         )
     };
@@ -395,7 +389,7 @@ pub(super) fn open_with_clock(
     )?);
     history_writer.attach_pending(&session.id, &input.pending)?;
     let name = Arc::new(name::SessionName::new(
-        store.session_metadata_writer(&session.id, &request.client_id)?,
+        crate::history::session_lease::session_metadata_writer(&store, &session.id, &request.client_id)?,
     ));
     let provider_events = Arc::new(provider::SessionEvents::new(
         provider_runtime.event_queue(&provider::SessionId::from(session.id.as_str()))?,
@@ -449,7 +443,7 @@ pub(super) fn open_with_clock(
     } else if created_session {
         previous_session.is_some()
     } else {
-        store.is_cross_provider_fork(&session.id)?
+        crate::history::fork_handoff::is_cross_provider_fork(&store, &session.id)?
     };
     let live = Session {
         source_locations: request.source_locations,
@@ -463,10 +457,10 @@ pub(super) fn open_with_clock(
             },
         }),
         previous_workspace: if created_session {
-            store.cache_new_exchange_origin(&session)?;
+            session_history::cache_new_exchange_origin(&mut store, &session)?;
             None
         } else {
-            store.load_exchange_origin(&session.id)?
+            session_history::load_exchange_origin(&mut store, &session.id)?
         },
         question_model: None,
         question_events: None,
@@ -523,7 +517,7 @@ pub(super) fn open_with_clock(
         } else {
             let snapshot =
                 live.view
-                    .reconcile(&live.store, &live.info, live.snapshot_metadata(), &[])?;
+                    .reconcile(&live.store, &live.info, super::exchange::timeline_updates::snapshot_metadata(&live), &[])?;
             (snapshot.entries, Some(snapshot.status))
         };
     {

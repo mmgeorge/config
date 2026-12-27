@@ -8,14 +8,14 @@ pub(crate) use super::super::record::ReviewCommentHistory;
 use super::review_annotation::{
     ReviewAnnotation, ReviewAnnotationStore, RowMatch, relocate_annotations,
 };
-use super::{PlanFileStore, PlanFileWrite, PlanRecord, PlanRevisionWrite, RenderedPlan, digest};
+use super::{PlanFileWrite, PlanRevisionWrite, RenderedPlan, digest};
 use crate::error::Result;
 use forge_plan_review::review_annotation::AnnotationSession;
 use std::fs;
 use std::path::Path;
 
 /// The file beside a working document that records what prompts carried.
-const HISTORY_FILE: &str = "review-delivery.json";
+pub(super) const HISTORY_FILE: &str = "review-delivery.json";
 
 /// Read what prompts carried for the plan saved in `directory`, or nothing before the first one.
 pub(super) fn read_history(directory: &Path) -> Result<ReviewCommentHistory> {
@@ -26,15 +26,41 @@ pub(super) fn read_history(directory: &Path) -> Result<ReviewCommentHistory> {
     Ok(history.unwrap_or_default())
 }
 
+/// Read the inline review comments saved on the reviewed working document.
+///
+/// A saved comment requests revision before acceptance. Blank comments and questions
+/// are excluded. Follow-up comments include the conversation that led to them.
+pub(crate) fn saved_review_comments(
+    reviewed: &super::review_source::PlanReviewSource,
+) -> Result<Vec<super::PlanAnnotationInput>> {
+    let store = ReviewAnnotationStore::open(
+        reviewed.path.with_extension("json"),
+        reviewed.saved_digest.clone(),
+    )?;
+    store
+        .annotation()
+        .iter()
+        .filter(|annotation| has_feedback(annotation))
+        .map(|annotation| {
+            store
+                .feedback_input(annotation)
+                .map_err(crate::HarnessError::from)
+        })
+        .collect()
+}
+
 fn unsent_comment(annotation: &ReviewAnnotation, history: &ReviewCommentHistory) -> bool {
-    (!annotation.source.body.trim().is_empty() || !annotation.attachments.is_empty())
-        && !history.contains_comment(&annotation.id)
+    has_feedback(annotation) && !history.contains_comment(&annotation.id)
+}
+
+fn has_feedback(annotation: &ReviewAnnotation) -> bool {
+    !annotation.source.body.trim().is_empty() || !annotation.attachments.is_empty()
 }
 
 /// The saved comments of the working document a submission replaces, with the rows they name.
 pub(crate) struct ReviewCommentSnapshot {
     rendered: Option<RenderedPlan>,
-    annotation: Vec<ReviewAnnotation>,
+    pub(super) annotation: Vec<ReviewAnnotation>,
 }
 
 impl ReviewCommentSnapshot {
@@ -98,68 +124,35 @@ fn save_comments(files: &mut PlanFileWrite, comments: Vec<ReviewAnnotation>) -> 
     Ok(())
 }
 
-impl PlanFileStore {
-    /// Read which comments and edits prompts carried for the current model revision.
-    pub(crate) fn review_comment_history(&self, plan: &PlanRecord) -> Result<ReviewCommentHistory> {
-        let history = read_history(&self.plan_dir(&plan.session_id, &plan.id))?;
-        Ok(if history.model_revision == plan.model_revision {
-            history
-        } else {
-            ReviewCommentHistory::default()
-        })
-    }
-
-    /// Record that a prompt to the planner carried every review comment and edit now pending.
-    pub(crate) fn record_sent_review(&self, plan: &PlanRecord) -> Result<()> {
-        let mut history = self.review_comment_history(plan)?;
-        history.record_prompt(
-            plan,
-            self.review_comment_snapshot(&plan.session_id, &plan.id)?
-                .annotation
-                .into_iter()
-                .map(|annotation| annotation.id),
-        );
-        let directory = self.plan_dir(&plan.session_id, &plan.id);
-        super::write_json_atomically(&directory.join(HISTORY_FILE), &history)
-    }
-
-    /// Read the saved review annotations of the current working document and the rendered rows
-    /// they name, before a submission replaces that document.
-    pub(crate) fn review_comment_snapshot(
-        &self,
-        session_id: &str,
-        plan_id: &str,
-    ) -> Result<ReviewCommentSnapshot> {
-        let directory = self.plan_dir(session_id, plan_id);
-        let path = directory.join("working.json");
-        let bytes = match fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(ReviewCommentSnapshot {
-                    rendered: None,
-                    annotation: Vec::new(),
-                });
-            }
-            Err(error) => return Err(error.into()),
-        };
-        let annotation = ReviewAnnotationStore::open(path, digest(&bytes))?
-            .annotation()
-            .to_vec();
-        if annotation.is_empty() {
+pub(super) fn read_snapshot(directory: &Path) -> Result<ReviewCommentSnapshot> {
+    let path = directory.join("working.json");
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Ok(ReviewCommentSnapshot {
                 rendered: None,
-                annotation,
+                annotation: Vec::new(),
             });
         }
-        // The saved lines name rows of the rendering the review showed, which the working
-        // Markdown and its navigation index hold.
-        let rendered = RenderedPlan {
-            markdown: fs::read_to_string(directory.join("working.md"))?,
-            navigation: super::codec::from_slice(&fs::read(directory.join("working.index.json"))?)?,
-        };
-        Ok(ReviewCommentSnapshot {
-            rendered: Some(rendered),
+        Err(error) => return Err(error.into()),
+    };
+    let annotation = ReviewAnnotationStore::open(path, digest(&bytes))?
+        .annotation()
+        .to_vec();
+    if annotation.is_empty() {
+        return Ok(ReviewCommentSnapshot {
+            rendered: None,
             annotation,
-        })
+        });
     }
+    // The saved lines name rows of the rendering the review showed, which the working
+    // Markdown and its navigation index hold.
+    let rendered = RenderedPlan {
+        markdown: fs::read_to_string(directory.join("working.md"))?,
+        navigation: super::codec::from_slice(&fs::read(directory.join("working.index.json"))?)?,
+    };
+    Ok(ReviewCommentSnapshot {
+        rendered: Some(rendered),
+        annotation,
+    })
 }

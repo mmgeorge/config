@@ -1,4 +1,5 @@
 use std::future::Future;
+use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,11 +15,13 @@ use super::{
     GithubRemote, IssueDetailRequest, IssuePage, IssuePageRequest, RemoteError, RemoteFailureKind,
 };
 use crate::comment::{CommentState, CommentTarget};
+use crate::notification::{GithubNotificationRemote, NotificationChange, NotificationPage, NotificationReadRequest};
+use crate::remote::{ChoiceField, ConversationHead};
+use creation::CreationContext;
+use projects::Projects;
+use upload_image::UploadedImage;
 use crate::error::RequestNotSentError;
-use crate::model::{
-    ClosedIssue, IssueDetail, IssueMetadata, IssueRecord, LabelRecord, ProjectValue,
-    ProjectValueKind, SyncScope,
-};
+use crate::model::{GithubRepositoryId, IssueDetail};
 use crate::pull_request::{PullRequestState, PullRequestTarget};
 use crate::review_api::{ReviewPage, ReviewReadRequest};
 use crate::review_mutation::{ReviewMutation, ReviewMutationOutcome, ReviewMutationRequest};
@@ -29,6 +32,7 @@ mod comment;
 mod creation;
 mod detail;
 mod header;
+mod index;
 mod notification;
 pub(crate) mod project_change;
 pub mod projects;
@@ -46,42 +50,6 @@ const MAX_DIAGNOSTIC_BYTES: usize = 64 * 1024;
 const MAX_CONCURRENT_REQUESTS: u32 = 4;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 const DEFAULT_ACCEPT: &str = "application/vnd.github+json";
-const ISSUE_QUERY: &str = r#"query($owner:String!, $name:String!, $states:[IssueState!], $cursor:String,
-  $since:DateTime, $closedCursor:String, $includeOpen:Boolean!, $includeClosed:Boolean!) {
-  rateLimit { remaining }
-  repository(owner:$owner, name:$name) {
-    openIssues: issues(first:100, after:$cursor, filterBy:{states:$states, since:$since},
-      orderBy:{field:UPDATED_AT, direction:DESC}) @include(if:$includeOpen) {
-      totalCount pageInfo { hasNextPage endCursor }
-      nodes {
-        id number title body state stateReason url createdAt updatedAt lastEditedAt
-        author { login } assignees(first:100) { pageInfo { hasNextPage endCursor } nodes { login } }
-        milestone { title } issueType { name } comments { totalCount }
-        parent { number } subIssues { totalCount }
-        labels(first:100) { pageInfo { hasNextPage endCursor } nodes { name color description } }
-        projectItems(first:10) { pageInfo { hasNextPage endCursor } nodes { PROJECT_SELECTION } }
-      }
-    }
-    closedIssues: issues(first:100, after:$closedCursor, filterBy:{states:[CLOSED], since:$since},
-      orderBy:{field:UPDATED_AT, direction:DESC}) @include(if:$includeClosed) {
-      totalCount pageInfo { hasNextPage endCursor }
-      nodes { number updatedAt }
-    }
-  }
-}"#;
-
-const INDEX_FIELDS: &str = "
-  __typename
-  ... on ProjectV2ItemFieldValueCommon { field { ... on ProjectV2FieldCommon { id name } } }
-  ... on ProjectV2ItemFieldTextValue { text }
-  ... on ProjectV2ItemFieldNumberValue { number }
-  ... on ProjectV2ItemFieldDateValue { date }
-  ... on ProjectV2ItemFieldSingleSelectValue { optionId name }
-  ... on ProjectV2ItemFieldIterationValue { iterationId title }";
-const MULTIPLE: &str = "... on ProjectV2ItemFieldMultiSelectValue { options { id name } }";
-const INDEX_PROJECT: &str = "
-  id project { id title number owner { ... on Organization { login } ... on User { login } } }
-  fieldValues(first:30) { pageInfo { hasNextPage endCursor } nodes { FIELD_SELECTION } }";
 
 /// Sends GitHub REST and GraphQL requests over one pooled HTTPS client.
 ///
@@ -129,19 +97,6 @@ struct MutationVariables<Input> {
 #[derive(Serialize)]
 struct NodeVariables<'a> {
     id: &'a str,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct IssuePageVariables<'a> {
-    owner: &'a str,
-    name: &'a str,
-    states: &'a [&'a str],
-    cursor: Option<&'a str>,
-    closed_cursor: Option<&'a str>,
-    since: Option<&'a str>,
-    include_open: bool,
-    include_closed: bool,
 }
 
 impl ApiRequest {
@@ -284,53 +239,8 @@ struct GraphFailures {
 }
 
 #[derive(Deserialize)]
-struct GraphResponse<Data = GraphData> {
+struct GraphResponse<Data> {
     data: Option<Data>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct GraphData {
-    repository: Option<GraphRepository>,
-    rate_limit: Option<GraphRateLimit>,
-}
-
-#[derive(Deserialize)]
-struct GraphRateLimit {
-    remaining: u64,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct GraphRepository {
-    open_issues: Option<GraphConnection<GraphIssue>>,
-    closed_issues: Option<GraphConnection<ClosedIssue>>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct GraphConnection<T> {
-    total_count: u64,
-    page_info: GraphPageInfo,
-    nodes: Vec<T>,
-}
-
-impl<T> GraphConnection<T> {
-    fn next_cursor(&self) -> std::result::Result<Option<String>, RemoteError> {
-        if !self.page_info.has_next_page {
-            return Ok(None);
-        }
-        match &self.page_info.end_cursor {
-            Some(cursor) if !cursor.is_empty() && !self.nodes.is_empty() => {
-                Ok(Some(cursor.clone()))
-            }
-            _ => Err(RemoteError {
-                source: None,
-                kind: RemoteFailureKind::InvalidResponse,
-                message: "GitHub issue pagination omits a valid next cursor or records".into(),
-            }),
-        }
-    }
 }
 
 #[derive(Deserialize)]
@@ -338,207 +248,6 @@ impl<T> GraphConnection<T> {
 struct GraphPageInfo {
     has_next_page: bool,
     end_cursor: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct GraphIssue {
-    id: Option<String>,
-    body: Option<String>,
-    last_edited_at: Option<String>,
-    state_reason: Option<String>,
-    author: Option<IssueLogin>,
-    assignees: Option<detail::Connection<IssueLogin>>,
-    issue_type: Option<IssueName>,
-    milestone: Option<IssueMilestone>,
-    project_items: Option<detail::Connection<IssueProject>>,
-    comments: Option<IssueCount>,
-    parent: Option<IssueParent>,
-    sub_issues: Option<IssueCount>,
-    number: u64,
-    title: String,
-    state: String,
-    url: String,
-    created_at: String,
-    updated_at: String,
-    labels: detail::Connection<LabelRecord>,
-}
-
-#[derive(Deserialize)]
-struct IssueLogin {
-    login: String,
-}
-
-#[derive(Deserialize)]
-struct IssueName {
-    name: String,
-}
-
-#[derive(Deserialize)]
-struct IssueMilestone {
-    title: String,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct IssueProject {
-    id: String,
-    project: ProjectIdentity,
-    field_values: detail::Connection<IndexedField>,
-}
-
-#[derive(Deserialize)]
-struct ProjectIdentity {
-    id: String,
-    title: String,
-    number: u64,
-    owner: Option<IssueLogin>,
-}
-
-#[derive(Deserialize)]
-struct FieldIdentity {
-    id: String,
-    name: String,
-}
-
-#[derive(Deserialize)]
-struct IndexedField {
-    field: Option<FieldIdentity>,
-    #[serde(flatten)]
-    value: IndexedValue,
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "__typename")]
-enum IndexedValue {
-    ProjectV2ItemFieldTextValue {
-        text: String,
-    },
-    ProjectV2ItemFieldNumberValue {
-        number: f64,
-    },
-    ProjectV2ItemFieldDateValue {
-        date: String,
-    },
-    ProjectV2ItemFieldSingleSelectValue {
-        #[serde(rename = "optionId")]
-        id: String,
-        name: String,
-    },
-    ProjectV2ItemFieldIterationValue {
-        #[serde(rename = "iterationId")]
-        id: String,
-        title: String,
-    },
-    ProjectV2ItemFieldMultiSelectValue {
-        options: Vec<FieldIdentity>,
-    },
-    #[serde(other)]
-    Other,
-}
-
-impl IndexedField {
-    fn append(&self, fields: &mut Vec<ProjectValue>) {
-        let Some(field) = &self.field else { return };
-        let mut add = |kind| {
-            fields.push(ProjectValue {
-                name: field.name.clone(),
-                id: field.id.clone(),
-                kind,
-            })
-        };
-        use IndexedValue::*;
-        use ProjectValueKind::*;
-        match &self.value {
-            ProjectV2ItemFieldTextValue { text } => add(Text(text.clone())),
-            ProjectV2ItemFieldNumberValue { number } => add(Number(*number)),
-            ProjectV2ItemFieldDateValue { date } => add(Date(date.clone())),
-            ProjectV2ItemFieldSingleSelectValue { id, name } => add(SingleSelect {
-                id: id.clone(),
-                name: name.clone(),
-            }),
-            ProjectV2ItemFieldIterationValue { id, title } => add(Iteration {
-                id: id.clone(),
-                name: title.clone(),
-            }),
-            ProjectV2ItemFieldMultiSelectValue { options } => {
-                for option in options {
-                    add(MultiSelect {
-                        id: option.id.clone(),
-                        name: option.name.clone(),
-                    });
-                }
-            }
-            Other => {}
-        }
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct IssueCount {
-    total_count: usize,
-}
-
-#[derive(Deserialize)]
-struct IssueParent {
-    number: u64,
-}
-
-impl GraphIssue {
-    fn metadata(&self) -> Option<IssueMetadata> {
-        let mut metadata = IssueMetadata {
-            node_id: self.id.clone()?,
-            author: self
-                .author
-                .as_ref()
-                .map(|a| a.login.clone())
-                .unwrap_or_default(),
-            milestone: self
-                .milestone
-                .as_ref()
-                .map(|m| m.title.clone())
-                .unwrap_or_default(),
-            issue_type: self
-                .issue_type
-                .as_ref()
-                .map(|t| t.name.clone())
-                .unwrap_or_default(),
-            body_edited: self.last_edited_at.is_some(),
-            comments_count: self.comments.as_ref().map_or(0, |c| c.total_count),
-            state_reason: self.state_reason.clone(),
-            parent: self.parent.as_ref().map(|p| p.number),
-            sub_issues_count: self.sub_issues.as_ref().map_or(0, |c| c.total_count),
-            ..IssueMetadata::default()
-        };
-        if let Some(users) = &self.assignees {
-            metadata.assignees = users.nodes.iter().map(|user| user.login.clone()).collect();
-        }
-        if let Some(items) = &self.project_items {
-            for item in &items.nodes {
-                let project = &item.project;
-                if let Some(owner) = &project.owner {
-                    metadata
-                        .projects
-                        .push(format!("{}/{}", owner.login, project.number));
-                    let mut fields = Vec::new();
-                    for field in &item.field_values.nodes {
-                        field.append(&mut fields);
-                    }
-                    metadata.memberships.push(crate::model::IssueProject {
-                        item_id: item.id.clone(),
-                        project_id: project.id.clone(),
-                        owner: owner.login.clone(),
-                        number: project.number,
-                        title: project.title.clone(),
-                        fields,
-                    });
-                }
-                metadata.project_titles.push(project.title.clone());
-            }
-        }
-        Some(metadata)
-    }
 }
 
 #[derive(Deserialize)]
@@ -708,6 +417,71 @@ impl GithubClient {
             });
         }
     }
+
+    /// Upload a dropped file to github.com only if its SHA-256 still matches the drop.
+    pub async fn upload_image(
+        &self,
+        repository: &GithubRepositoryId,
+        path: PathBuf,
+        digest: String,
+    ) -> Result<UploadedImage> {
+        ensure!(
+            repository.hostname() == "github.com",
+            "image uploads require github.com"
+        );
+        upload_image::upload(self, repository, path, digest).await
+    }
+
+    /// Load memberships, including closed projects, and the repository and owner catalogs.
+    /// Credentials without project scope can still identify the issue or PR.
+    pub async fn projects(
+        &self,
+        repository: &GithubRepositoryId,
+        number: u64,
+    ) -> Result<Projects, RemoteError> {
+        projects::read_projects(self, repository, number, projects::ProjectRead::Picker)
+            .await
+    }
+
+    /// Read the latest top-level comment directly from GitHub, bypassing document caches.
+    /// Missing or inconsistent identities fail the read even if the conversation looks empty.
+    pub async fn conversation_head(
+        &self,
+        repository: &GithubRepositoryId,
+        number: u64,
+    ) -> Result<ConversationHead, RemoteError> {
+        if number == 0 || i32::try_from(number).is_err() {
+            return Err(detail::invalid_response(
+                "Invalid GitHub issue or pull request number",
+            ));
+        }
+        detail::read_conversation_head(self, repository, number).await
+    }
+
+    /// Captures the repository, branch, and head commit that a new pull request starts from.
+    pub async fn creation_context(&self, directory: PathBuf) -> Result<CreationContext> {
+        let checkout = std::path::absolute(directory)?;
+        creation::resolve_checkout(self, checkout).await
+    }
+
+    /// Read every page before delivering unescaped values in GitHub's order.
+    ///
+    /// Reviewer choices list logins followed by owner/team slugs. Team discovery
+    /// needs additional permissions, so an unavailable team list leaves user choices intact.
+    pub async fn header_choices(
+        &self,
+        repository: &GithubRepositoryId,
+        field: ChoiceField,
+    ) -> Result<Vec<String>, RemoteError> {
+        let collection = match field {
+            ChoiceField::Assignees => "assignees?per_page=100",
+            ChoiceField::Reviewers => "collaborators?affiliation=all&per_page=100",
+            ChoiceField::Labels => "labels?per_page=100",
+            ChoiceField::Milestone => "milestones?state=open&per_page=100",
+            ChoiceField::Base => "branches?per_page=100",
+        };
+        choices::read_collection(self, repository, field, collection).await
+    }
 }
 
 fn next_page(headers: &HeaderMap) -> Option<String> {
@@ -727,6 +501,32 @@ fn next_page(headers: &HeaderMap) -> Option<String> {
     })
 }
 
+impl GithubNotificationRemote for GithubClient {
+    fn notification_count(
+        &self,
+        repository: GithubRepositoryId,
+        number: NonZeroU64,
+    ) -> Pin<Box<dyn Future<Output = Result<u64, RemoteError>> + Send + '_>> {
+        Box::pin(notification::notification_count(self, repository, number))
+    }
+
+    fn notification_page(
+        &self,
+        request: NotificationReadRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<NotificationPage, RemoteError>> + Send + '_>> {
+        Box::pin(notification::notification_page(self, request))
+    }
+
+    fn change_notification(
+        &self,
+        repository: GithubRepositoryId,
+        thread: u64,
+        change: NotificationChange,
+    ) -> Pin<Box<dyn Future<Output = Result<(), RemoteError>> + Send + '_>> {
+        Box::pin(notification::change_notification_at(self, repository, thread, change))
+    }
+}
+
 impl GithubRemote for GithubClient {
     fn read_header(
         &self,
@@ -736,7 +536,7 @@ impl GithubRemote for GithubClient {
     ) -> Pin<Box<dyn Future<Output = Result<crate::header::HeaderValues, RemoteError>> + Send + '_>>
     {
         Box::pin(async move {
-            self.read_header_at(&repository, number, node_id.as_deref())
+            header::read_header_at(self, &repository, number, node_id.as_deref())
                 .await
                 .map(|header| header.values())
         })
@@ -749,7 +549,7 @@ impl GithubRemote for GithubClient {
         edit: crate::header::HeaderEdit,
     ) -> Pin<Box<dyn Future<Output = Result<(), RemoteError>> + Send + '_>> {
         Box::pin(async move {
-            self.prepare_header(&repository, number, &edit, None)
+            header::prepare_header(self, &repository, number, &edit, None)
                 .await
                 .map(|_| ())
         })
@@ -761,7 +561,7 @@ impl GithubRemote for GithubClient {
     ) -> Pin<
         Box<dyn Future<Output = std::result::Result<super::RemoteActor, RemoteError>> + Send + '_>,
     > {
-        Box::pin(self.read_actor_at(repository))
+        Box::pin(actor::read_actor_at(self, repository))
     }
 
     fn read_pull_request(
@@ -769,7 +569,7 @@ impl GithubRemote for GithubClient {
         target: PullRequestTarget,
     ) -> Pin<Box<dyn Future<Output = std::result::Result<PullRequestState, RemoteError>> + Send + '_>>
     {
-        Box::pin(self.read_pr(target))
+        Box::pin(pull_request::read_pr(self, target))
     }
 
     fn read_repository_users(
@@ -782,7 +582,7 @@ impl GithubRemote for GithubClient {
                 + '_,
         >,
     > {
-        Box::pin(self.read_users(repository))
+        Box::pin(users::read_users(self, repository))
     }
 
     fn read_issues(
@@ -790,7 +590,7 @@ impl GithubRemote for GithubClient {
         request: IssuePageRequest,
     ) -> Pin<Box<dyn Future<Output = std::result::Result<IssuePage, RemoteError>> + Send + '_>>
     {
-        Box::pin(async move { remote_result(self.read_page(request).await) })
+        Box::pin(async move { remote_result(index::read_page(self, request).await) })
     }
 
     fn read_issue_detail(
@@ -798,7 +598,7 @@ impl GithubRemote for GithubClient {
         request: IssueDetailRequest,
     ) -> Pin<Box<dyn Future<Output = std::result::Result<IssueDetail, RemoteError>> + Send + '_>>
     {
-        Box::pin(async move { remote_result(self.read_detail(request).await) })
+        Box::pin(async move { remote_result(detail::read_detail(self, request).await) })
     }
 
     fn read_comment(
@@ -809,7 +609,7 @@ impl GithubRemote for GithubClient {
             dyn Future<Output = std::result::Result<Option<CommentState>, RemoteError>> + Send + '_,
         >,
     > {
-        Box::pin(self.read_comment_at(target))
+        Box::pin(comment::read_comment_at(self, target))
     }
 
     fn read_review(
@@ -817,7 +617,7 @@ impl GithubRemote for GithubClient {
         request: ReviewReadRequest,
     ) -> Pin<Box<dyn Future<Output = std::result::Result<ReviewPage, RemoteError>> + Send + '_>>
     {
-        Box::pin(self.read_review_at(request))
+        Box::pin(review::read_review_at(self, request))
     }
 
     fn plan_review_write(
@@ -826,7 +626,7 @@ impl GithubRemote for GithubClient {
     ) -> Pin<
         Box<dyn Future<Output = std::result::Result<Vec<ReviewMutation>, RemoteError>> + Send + '_>,
     > {
-        Box::pin(self.plan_review_write_at(request))
+        Box::pin(review_mutation::plan_review_write_at(self, request))
     }
 
     fn read_review_write_result(
@@ -835,79 +635,21 @@ impl GithubRemote for GithubClient {
         remote_id: u64,
     ) -> Pin<Box<dyn Future<Output = std::result::Result<ReviewReceipt, RemoteError>> + Send + '_>>
     {
-        Box::pin(self.read_review_write_result_at(request, remote_id))
+        Box::pin(review_mutation::read_review_write_result_at(self, request, remote_id))
     }
 
     fn validate_review_write(
         &self,
         request: ReviewMutationRequest,
     ) -> Pin<Box<dyn Future<Output = std::result::Result<(), RemoteError>> + Send + '_>> {
-        Box::pin(self.validate_review_write_at(request))
+        Box::pin(review_mutation::validate_review_write_at(self, request))
     }
 
     fn mutate_review(
         &self,
         request: ReviewMutationRequest,
     ) -> Pin<Box<dyn Future<Output = ReviewMutationOutcome> + Send + '_>> {
-        Box::pin(self.mutate_review_at(request))
-    }
-}
-
-impl GithubClient {
-    async fn read_page(
-        &self,
-        request: IssuePageRequest,
-    ) -> Result<std::result::Result<IssuePage, RemoteError>> {
-        ensure!(
-            request
-                .cursor
-                .as_ref()
-                .is_none_or(|cursor| !cursor.is_empty()),
-            "GitHub cursor must not be empty"
-        );
-        let name = request.repository.repository_name();
-        let (owner, repository) = name
-            .split_once('/')
-            .context("GitHub repository identity omits its owner")?;
-        let states: &[&str] = if !request.incremental && matches!(request.scope, SyncScope::All) {
-            &["OPEN", "CLOSED"]
-        } else {
-            &["OPEN"]
-        };
-        let mut fields = format!("{INDEX_FIELDS} {MULTIPLE}");
-        let mut project = INDEX_PROJECT.replace("FIELD_SELECTION", &fields);
-        let mut query = ISSUE_QUERY.replace("PROJECT_SELECTION", &project);
-        let hostname = request.repository.hostname();
-        let response = loop {
-            let payload = GraphQuery {
-                query: &query,
-                variables: IssuePageVariables {
-                    owner,
-                    name: repository,
-                    states,
-                    cursor: request.cursor.as_deref(),
-                    closed_cursor: request.closed_cursor.as_deref(),
-                    since: request.since.as_deref(),
-                    include_open: request.include_open,
-                    include_closed: request.include_closed,
-                },
-            };
-            let response = match self
-                .send(ApiRequest::graphql(hostname, &payload), Ok)
-                .await?
-            {
-                Ok(response) => response,
-                Err(error) => return Ok(Err(error)),
-            };
-            if fields != INDEX_FIELDS && projects::unsupported_multi_select(&response) {
-                fields = INDEX_FIELDS.into();
-                project = INDEX_PROJECT.replace("FIELD_SELECTION", &fields);
-                query = ISSUE_QUERY.replace("PROJECT_SELECTION", &project);
-                continue;
-            }
-            break response;
-        };
-        Ok(decode_page(self, response, &request, &project, &fields).await)
+        Box::pin(review_mutation::mutate_review_at(self, request))
     }
 }
 
@@ -923,115 +665,6 @@ fn remote_result<Response>(
             message: diagnostic(&format!("{failure:#}")),
             source: Some(std::sync::Arc::new(failure)),
         })
-    })
-}
-
-async fn decode_page(
-    client: &GithubClient,
-    response: ApiResponse,
-    request: &IssuePageRequest,
-    project: &str,
-    fields: &str,
-) -> std::result::Result<IssuePage, RemoteError> {
-    let repository = request.repository.repository_name();
-    let hostname = request.repository.hostname();
-    let response: GraphResponse = response.into_json()?;
-    let data = response.data.ok_or_else(|| RemoteError {
-        source: None,
-        kind: RemoteFailureKind::InvalidResponse,
-        message: "GitHub returned no GraphQL data".into(),
-    })?;
-    let connection = data.repository.ok_or_else(|| RemoteError {
-        source: None,
-        kind: RemoteFailureKind::NotFound,
-        message: "GitHub returned no repository".into(),
-    })?;
-    let mut open = connection.open_issues;
-    let closed = connection.closed_issues;
-    if open.is_some() != request.include_open || closed.is_some() != request.include_closed {
-        return Err(RemoteError {
-            source: None,
-            kind: RemoteFailureKind::InvalidResponse,
-            message: "GitHub returned incomplete issue connections".into(),
-        });
-    }
-    let next_cursor = open
-        .as_ref()
-        .map(GraphConnection::next_cursor)
-        .transpose()?
-        .flatten();
-    let next_closed_cursor = closed
-        .as_ref()
-        .map(GraphConnection::next_cursor)
-        .transpose()?
-        .flatten();
-    let total_count = open
-        .as_ref()
-        .map(|page| page.total_count + closed.as_ref().map_or(0, |page| page.total_count));
-    for issue in open.iter_mut().flat_map(|page| &mut page.nodes) {
-        let Some(id) = issue.id.as_deref() else {
-            return Err(RemoteError {
-                source: None,
-                kind: RemoteFailureKind::InvalidResponse,
-                message: "Missing issue node ID".into(),
-            });
-        };
-        client
-            .complete_connection(
-                hostname,
-                id,
-                "Issue",
-                "labels",
-                "name color description",
-                &mut issue.labels,
-            )
-            .await?;
-        if let Some(users) = &mut issue.assignees {
-            client
-                .complete_connection(hostname, id, "Issue", "assignees", "login", users)
-                .await?;
-        }
-        if let Some(items) = &mut issue.project_items {
-            client
-                .complete_connection(hostname, id, "Issue", "projectItems", project, items)
-                .await?;
-            for item in &mut items.nodes {
-                client
-                    .complete_connection(
-                        hostname,
-                        &item.id,
-                        "ProjectV2Item",
-                        "fieldValues",
-                        fields,
-                        &mut item.field_values,
-                    )
-                    .await?;
-            }
-        }
-    }
-    let issues = open
-        .into_iter()
-        .flat_map(|page| page.nodes)
-        .map(|issue| IssueRecord {
-            metadata: issue.metadata(),
-            repo: repository.clone(),
-            number: issue.number,
-            title: issue.title,
-            state: issue.state,
-            url: issue.url,
-            created_at: Some(issue.created_at),
-            updated_at: Some(issue.updated_at),
-            body: issue.body,
-            labels: issue.labels.nodes,
-        })
-        .collect();
-    Ok(IssuePage {
-        issues,
-        closed: closed.map(|page| page.nodes).unwrap_or_default(),
-        next_closed_cursor,
-        next_cursor,
-        total_count,
-        rate_remaining: data.rate_limit.map(|rate| rate.remaining),
     })
 }
 

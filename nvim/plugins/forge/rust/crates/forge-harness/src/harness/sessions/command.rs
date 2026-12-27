@@ -2,25 +2,7 @@
 
 use super::*;
 use crate::protocol::TaskCommandStatus;
-use crate::session::command::{CommandRequest, CommandResult, ExecuteCommandError};
-
-impl SessionHandle {
-    /// Admit one immutable intent and await its finite committed outcome.
-    /// Stop admission when session shutdown begins; dropping the waiter never cancels owned work.
-    pub(super) async fn execute_command(
-        &self,
-        request: CommandRequest,
-        sink: &MessageSender,
-    ) -> std::result::Result<CommandResult, ExecuteCommandError> {
-        if self.input_stopping.load(Ordering::Acquire) {
-            return Err(ExecuteCommandError::SessionClosed);
-        }
-        if let Err(error) = self.attach_editor(sink) {
-            tracing::warn!(session_id = self.services.view.session_id(), %error, "could not attach editor output");
-        }
-        self.sender.execute_identified(request, sink.clone()).await
-    }
-}
+use crate::session::command::CommandResult;
 
 #[derive(serde::Serialize)]
 #[serde(untagged)]
@@ -118,7 +100,6 @@ pub(super) enum CommandRoute {
     Permission,
     Compact,
     Rollback,
-    Input,
     Continue,
     EditPlan,
     Task(crate::session::tasks::command::TaskRoute),
@@ -148,7 +129,6 @@ pub(super) fn classify(method: RuntimeMethod, request: &Request) -> Result<Optio
         {
             Rollback
         }
-        SessionInputApply => Input,
         SessionQuestionContinue => Continue,
         SessionPlanEntityRename | SessionPlanTestDelete | SessionPlanCheckUpdate => EditPlan,
         SessionPlanAccept => Task(TaskRoute::Execute),

@@ -176,28 +176,26 @@ pub(super) async fn apply_exclusions(
     Ok(ids)
 }
 
-impl crate::thread::CopilotThread {
-    /// Apply resolved source exclusions and update what the next turn can read.
-    pub(crate) async fn change_instruction_exclusions(
-        &self,
-        workspace: &Path,
-        excluded_paths: &BTreeSet<String>,
-    ) -> Result<(), forge_provider_api::ProviderError> {
-        use forge_provider_api::{ProviderErrorKind, ProviderOperation};
-        use forge_provider_runtime::error::LockUnpoisoned;
-        let ids = apply_exclusions(workspace, &self.sdk_session, excluded_paths, true)
-            .await
-            .map_err(|cause| {
-                crate::error::contextual_failure(
-                    ProviderOperation::ThreadConfigure,
-                    ProviderErrorKind::Runtime,
-                    cause,
-                )
-            })?;
-        *self.disabled_instruction_sources.lock_unpoisoned() = ids;
-        *self.instructions.lock_unpoisoned() = Default::default();
-        Ok(())
-    }
+/// Apply resolved source exclusions and update what the next turn can read.
+pub(crate) async fn change_instruction_exclusions(
+    thread: &crate::thread::CopilotThread,
+    workspace: &Path,
+    excluded_paths: &BTreeSet<String>,
+) -> Result<(), forge_provider_api::ProviderError> {
+    use forge_provider_api::{ProviderErrorKind, ProviderOperation};
+    use forge_provider_runtime::error::LockUnpoisoned;
+    let ids = apply_exclusions(workspace, &thread.sdk_session, excluded_paths, true)
+        .await
+        .map_err(|cause| {
+            crate::error::contextual_failure(
+                ProviderOperation::ThreadConfigure,
+                ProviderErrorKind::Runtime,
+                cause,
+            )
+        })?;
+    *thread.disabled_instruction_sources.lock_unpoisoned() = ids;
+    *thread.instructions.lock_unpoisoned() = Default::default();
+    Ok(())
 }
 
 #[cfg(test)]

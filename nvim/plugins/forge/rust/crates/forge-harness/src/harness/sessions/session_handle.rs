@@ -1,5 +1,7 @@
 //! Connect host requests to one running session.
 use super::*;
+use crate::session::command::{CommandRequest, CommandResult, ExecuteCommandError};
+use crate::session::input::{InputRoute, InputUpdate};
 
 /// Bound the time spent stopping workers after a session fails.
 const FAILED_SESSION_STOP_BOUND: Duration = Duration::from_secs(10);
@@ -127,7 +129,7 @@ impl SessionHandle {
         let handle = Arc::new_cyclic(|weak| Self {
             services: Arc::new(crate::session::SessionServices {
                 shutdown_failure: tokio::sync::watch::Sender::new(None),
-                reopen_thread: Self::reopen_thread(weak.clone()),
+                reopen_thread: provider_lifecycle::reopen_thread(weak.clone()),
                 editor,
                 submissions: live.submission_store.clone(),
                 provider: Arc::new(SessionProvider {
@@ -157,7 +159,7 @@ impl SessionHandle {
             sender,
             session_task: Mutex::new(None),
         });
-        let task = Session::run(handle.session.clone(), queue, handle.services.clone());
+        let task = crate::session::run::start(handle.session.clone(), queue, handle.services.clone());
         *handle
             .session_task
             .try_lock()
@@ -283,7 +285,7 @@ impl SessionHandle {
             .close_all()
     }
 
-    /// Close the session queue and wait for `Session::run` to finish retained work.
+    /// Close the session queue and wait for the session loop to finish retained work.
     pub(super) async fn finish_session_task(&self) -> Result<()> {
         let mut task = self.session_task.lock().await;
         if let Some(pending) = task.as_mut() {
@@ -336,6 +338,274 @@ impl SessionHandle {
             }
         });
         Ok(())
+    }
+
+    /// Admit one immutable intent and await its finite committed outcome.
+    /// Stop admission when session shutdown begins; dropping the waiter never cancels owned work.
+    pub(super) async fn execute_command(
+        &self,
+        request: CommandRequest,
+        sink: &MessageSender,
+    ) -> std::result::Result<CommandResult, ExecuteCommandError> {
+        if self.input_stopping.load(Ordering::Acquire) {
+            return Err(ExecuteCommandError::SessionClosed);
+        }
+        if let Err(error) = self.attach_editor(sink) {
+            tracing::warn!(session_id = self.services.view.session_id(), %error, "could not attach editor output");
+        }
+        self.sender.execute_identified(request, sink.clone()).await
+    }
+
+    /// Release admitted drafts only after the complete native session row commits.
+    pub(super) fn commit_provisional_input(
+        &self,
+        provider: &crate::session::provider::Provider,
+    ) -> Result<()> {
+        let thread =
+            crate::session::provider::ThreadIdentity::root(self.services.view.session_id());
+        self.services
+            .view
+            .input
+            .commit_provisional(|| provider.check_startup_resources(&thread))
+    }
+
+    /// Choose a route from published session activity when no input route was recorded.
+    pub(super) fn automatic_prompt_status_route(&self) -> Result<Option<InputRoute>> {
+        let activity = self
+            .services
+            .view
+            .activity
+            .read()
+            .map_err(|_| crate::error::HarnessError::Poisoned("session activity lock poisoned"))?
+            .clone();
+        if activity.operation_id.is_some() && self.services.view.native_steer_supported()? {
+            Ok(Some(InputRoute::Steering))
+        } else if activity.phase != crate::session::ActivityPhase::Idle
+            || self
+                .services
+                .view
+                .session_cache
+                .awaiting_answer()
+                .is_ok_and(|waiting| waiting)
+        {
+            Ok(Some(InputRoute::Turn))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Read an input operation once for recovery, provisional admission and normal dispatch.
+    pub(super) async fn input_request(
+        self: &Arc<Self>,
+        request_id: u64,
+        input: crate::protocol::input::ApplyInput,
+        sink: &MessageSender,
+    ) -> Result<()> {
+        use crate::session::input::InputAction;
+
+        ensure!(
+            !self.input_stopping.load(Ordering::Acquire),
+            "Harness session is closing"
+        );
+        let view = &self.services.view;
+        let operation = input.operation;
+        // Retry and resume can send a draft immediately, even without a new submission.
+        if !view.input.is_provisional()
+            && (self.services.provider_events.current().is_closed()
+                || view.session_cache.configuration_is_uncertain())
+            && matches!(&operation.action, InputAction::Submit { .. } | InputAction::Compact { .. }
+                | InputAction::Retry { .. } | InputAction::Resume)
+            && view.input.operation(&operation.id)?.is_none()
+        {
+            self.recover_session_events_for_queued_input(sink).await?;
+        }
+        self.attach_input(sink)?;
+        let command = crate::session::command::CommandRequest::from_input(operation, input.target)?;
+        let response = self.execute_input(request_id, command, sink).await?;
+        sink.send_response(response).await?;
+        Ok(())
+    }
+
+    async fn execute_input(
+        &self,
+        request_id: u64,
+        command: crate::session::command::CommandRequest,
+        sink: &MessageSender,
+    ) -> Result<Response> {
+        use crate::session::command::{CommandError, ExecuteCommandError};
+
+        match self.provisional_input(&command).await {
+            Ok(Some(update)) => return Ok(Response::success(request_id, update)?),
+            Ok(None) => {}
+            Err(error) if matches!(error.kind(), crate::error::HarnessError::CommandRecordError(record)
+                if matches!(record.as_ref(), crate::session::command_records::CommandRecordError::IdentityConflict)) => {
+                let conflict = ExecuteCommandError::IdentityConflict;
+                return Ok(Response::failure(request_id, conflict.code(), conflict.to_string()));
+            }
+            Err(error) => return Err(error),
+        }
+        let id = command.id.clone();
+        match self.execute_command(command, sink).await {
+            Ok(_) => {}
+            Err(ExecuteCommandError::Failed(CommandError::Input(_)))
+                if self.services.view.input.operation(id.as_str())?.is_some() => {}
+            Err(error) => return Ok(Response::failure(request_id, error.code(), error.to_string())),
+        }
+        let update = self.input_operation_receipt(id.as_str())?
+            .context("committed input command has no domain receipt")?;
+        Ok(Response::success(request_id, update)?)
+    }
+
+    async fn provisional_input(
+        &self,
+        command: &crate::session::command::CommandRequest,
+    ) -> Result<Option<InputUpdate>> {
+        use crate::session::input::{
+            InputKind, InputRejectedError, ProvisionalInput, ProvisionalInputUpdate,
+        };
+
+        let queue = &self.services.view.input;
+        let mut operation = match queue.provisional_input(command)? {
+            ProvisionalInput::Live => return Ok(None),
+            ProvisionalInput::Replay(update) => return Ok(Some(update)),
+            ProvisionalInput::Draft(operation) => operation,
+        };
+        ensure!(
+            command.command.submission().is_none_or(|message| {
+                matches!(message.kind, InputKind::User) && message.turn().is_none()
+            }),
+            "targeted input requires an established session"
+        );
+        let session = self.services.view.session_id();
+        let warnings =
+            crate::session::prepare_provisional_input(&mut operation, queue.workspace(), session)
+                .await?;
+        let update = match queue.apply_provisional(command, operation)? {
+            None => return Ok(None),
+            Some(ProvisionalInputUpdate::Replay(update)) => return Ok(Some(update)),
+            Some(ProvisionalInputUpdate::Applied(update)) => update,
+        };
+        if update.error.is_none() || update.error_code == Some(InputRejectedError::MissingContent) {
+            for event in warnings {
+                self.services.editor.send(event)?;
+            }
+        }
+        self.services.editor.send(SessionEvent::new(
+            session.into(),
+            forge_protocol::contract::SessionEventName::InputChanged,
+            &update,
+        )?)?;
+        Ok(Some(update))
+    }
+
+    fn input_operation_receipt(&self, id: &str) -> Result<Option<InputUpdate>> {
+        let queue = &self.services.view.input;
+        if let Some(update) = queue.operation(id)? {
+            return Ok(Some(update));
+        }
+        if self
+            .services
+            .view
+            .questions
+            .has_clarification_operation(id)?
+        {
+            return Ok(Some(InputUpdate::question_committed(
+                id.into(),
+                queue.snapshot()?,
+            )));
+        }
+        Ok(None)
+    }
+
+    /// Send session output to this editor and let the session deliver its queued input.
+    pub(super) fn attach_input(&self, sink: &MessageSender) -> Result<()> {
+        self.attach_editor(sink)?;
+        self.services.view.input.start_delivery();
+        Ok(())
+    }
+
+    /// Check the session's inherited model, thinking, context, and speed against the provider's
+    /// catalog in the background, once per handle, and publish any correction.
+    ///
+    /// A provider's model list can take tens of seconds on a loaded machine, and opening a
+    /// session, which every provider switch waits on, must not depend on it. The catalog query
+    /// therefore runs after the open without holding the session state, and a configuration committed
+    /// meanwhile wins over the late catalog. Until the catalog answers, the provider binding
+    /// validates the inherited values when it opens. A catalog that cannot be read leaves the
+    /// values as saved. Admission retries discovery before sending the first prompt.
+    pub(super) fn resolve_inherited_model_settings(
+        self: &Arc<Self>,
+        catalog: Result<crate::session::InheritedModelCatalog>,
+    ) {
+        let mut slot = self
+            .inherited_model_resolution
+            .lock()
+            .expect("inherited model resolution slot poisoned");
+        // Read shutdown under the slot lock so a new task cannot escape cancellation.
+        if self.input_stopping.load(Ordering::Acquire) || slot.is_some() {
+            return;
+        }
+        let handle = Arc::downgrade(self);
+        *slot = Some(tokio::spawn(async move {
+            let Some(started_handle) = handle.upgrade() else {
+                return;
+            };
+            let session_id = started_handle.services.view.session_id().to_owned();
+            // Discovery must not keep a closed session's handle alive.
+            drop(started_handle);
+            let result = match catalog {
+                Ok(catalog) => catalog.run().await,
+                Err(error) => Err(error),
+            };
+            let Some(handle) = handle.upgrade() else {
+                return;
+            };
+            let catalog = match result {
+                Ok(catalog) => catalog,
+                Err(_) => return,
+            };
+            let applied =
+                crate::session::provider_settings::apply_startup_catalog(&handle.session, catalog)
+                    .await;
+            let event = match applied {
+                Ok(Some(event)) => event,
+                Ok(None) => return,
+                Err(error) => provider_error(
+                    &session_id,
+                    &format!(
+                        "The saved model settings do not match the provider's model list: \
+                             {error:#}. Choose a model with /model."
+                    ),
+                    None,
+                )
+                .into(),
+            };
+            let _ = handle.services.editor.send(event);
+        }));
+    }
+
+    /// Start the provider and let the session record its native thread ID.
+    pub(super) async fn start_provider(self: &Arc<Self>, sink: &MessageSender) {
+        if let Err(error) = self.attach_editor(sink) {
+            tracing::warn!(%error, session_id = self.services.view.session_id(), "could not attach editor output");
+            return;
+        }
+        let _ = provider_lifecycle::startup(self).await;
+    }
+
+    /// A caller without an editor attachment needs the committed fork in its reply.
+    pub(super) async fn wait_for_provider(self: &Arc<Self>, sink: &MessageSender) -> Result<()> {
+        self.attach_editor(sink)?;
+        let mut outcome = provider_lifecycle::startup(self)
+            .await
+            .context("provider startup requires a ready conversation")?;
+        outcome
+            .wait_for(Option::is_some)
+            .await
+            .context("provider startup worker ended before reporting an outcome")?
+            .clone()
+            .expect("startup outcome was published")
+            .map_err(crate::error::HarnessError::from)
     }
 }
 

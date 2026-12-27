@@ -8,60 +8,58 @@ use crate::rows::{entry::EntryBlocks, whole_target};
 
 use super::{EntryRenderer, MarkdownRole, TranscriptAction};
 
-impl EntryRenderer<'_> {
-    /// Attach each comment and reply to its saved discussion as the row is drawn.
-    pub(super) fn review_comments(
-        &mut self,
-        identity: &str,
-        plan_id: &str,
-        revision: u32,
-        annotations: &[PlanAnnotation],
-    ) -> Result<()> {
-        let blocks = &mut self.blocks;
-        for (index, annotation) in annotations.iter().enumerate() {
-            let id = format!("{identity}:annotation:{index}");
-            let review = annotation.review.as_ref();
-            let mut link = |target, reply_index| {
-                self.action.insert(
-                    target,
-                    TranscriptAction::PlanReview {
-                        plan_id: plan_id.to_owned(),
-                        revision,
-                        annotation_id: review.and_then(|comment| comment.annotation_id.clone()),
-                        thread_id: review.and_then(|comment| comment.thread_id.clone()),
-                        reply_index,
-                    },
-                );
-            };
-            let title = blocks
-                .content_width()
-                .inset(2)
-                .clip_path_tail(&label(annotation))?;
-            let heading = blocks.literal(&id, &format!("▸ {title}"))?;
-            link(whole_target(heading), None);
-            let section = blocks.begin_section(2);
-            if let Some(review) = review {
-                for (position, message) in review.messages.iter().enumerate() {
-                    let target = review_message(
-                        blocks,
-                        &format!("{id}:message:{position}"),
-                        &message.body,
-                        message.kind,
-                    )?;
-                    link(target, Some(message.reply_index));
-                }
+/// Attach each comment and reply to its saved discussion as the row is drawn.
+pub(super) fn review_comments(
+    renderer: &mut EntryRenderer<'_>,
+    identity: &str,
+    plan_id: &str,
+    revision: u32,
+    annotations: &[PlanAnnotation],
+) -> Result<()> {
+    let blocks = &mut renderer.blocks;
+    for (index, annotation) in annotations.iter().enumerate() {
+        let id = format!("{identity}:annotation:{index}");
+        let review = annotation.review.as_ref();
+        let mut link = |target, reply_index| {
+            renderer.action.insert(
+                target,
+                TranscriptAction::PlanReview {
+                    plan_id: plan_id.to_owned(),
+                    revision,
+                    annotation_id: review.and_then(|comment| comment.annotation_id.clone()),
+                    thread_id: review.and_then(|comment| comment.thread_id.clone()),
+                    reply_index,
+                },
+            );
+        };
+        let title = blocks
+            .content_width()
+            .inset(2)
+            .clip_path_tail(&label(annotation))?;
+        let heading = blocks.literal(&id, &format!("▸ {title}"))?;
+        link(whole_target(heading), None);
+        let section = blocks.begin_section(2);
+        if let Some(review) = review {
+            for (position, message) in review.messages.iter().enumerate() {
+                let target = review_message(
+                    blocks,
+                    &format!("{id}:message:{position}"),
+                    &message.body,
+                    message.kind,
+                )?;
+                link(target, Some(message.reply_index));
             }
-            let target = review_message(
-                blocks,
-                &format!("{id}:request"),
-                review.map_or(&annotation.body, |comment| &comment.body),
-                PlanReviewMessageKind::Prompt,
-            )?;
-            link(target, None);
-            blocks.finish_section(section, &id, true);
         }
-        Ok(())
+        let target = review_message(
+            blocks,
+            &format!("{id}:request"),
+            review.map_or(&annotation.body, |comment| &comment.body),
+            PlanReviewMessageKind::Prompt,
+        )?;
+        link(target, None);
+        blocks.finish_section(section, &id, true);
     }
+    Ok(())
 }
 
 fn review_message(

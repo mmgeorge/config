@@ -56,9 +56,9 @@ pub(crate) struct Turn {
     state: PromptState,
     stop: Option<RequestedStop>,
     /// The input failed. Read the last events, but accept nothing new.
-    failing: bool,
+    draining: bool,
     event_sink: HarnessEventSink,
-    steering: TurnSteering,
+    pub(in crate::session) steering: TurnSteering,
     pub(crate) events: TurnEvents,
 }
 
@@ -83,7 +83,7 @@ impl Turn {
             cancellation,
             state: PromptState::pending(),
             stop: None,
-            failing: false,
+            draining: false,
             event_sink,
             steering: TurnSteering::new(steering),
             events,
@@ -128,7 +128,7 @@ impl Turn {
     /// Send the prompt, once the session has applied Stop and every queued command.
     pub(super) fn send(&mut self) {
         if self.stop.is_some()
-            || self.failing
+            || self.draining
             || self.cancellation.is_requested()
             || !matches!(self.state, PromptState::Pending { .. })
         {
@@ -201,12 +201,12 @@ impl Turn {
     }
 
     pub(in crate::session) fn drain_events(&mut self) -> Result<()> {
-        self.events.drain(self.failing)
+        self.events.drain(self.draining)
     }
 
     /// Check whether the session applied the provider's reply and is finishing the turn.
     pub(crate) fn answered(&self) -> bool {
-        !self.failing && matches!(self.state, PromptState::Idle | PromptState::Retry { .. })
+        !self.draining && matches!(self.state, PromptState::Idle | PromptState::Retry { .. })
     }
 
     /// Check whether the prompt still waits for its send or its reply.
@@ -214,8 +214,8 @@ impl Turn {
         self.state.is_active()
     }
 
-    pub(crate) fn failing(&self) -> bool {
-        self.failing
+    pub(crate) fn draining(&self) -> bool {
+        self.draining
     }
 
     /// Get the signal that only the user's Stop raises for this turn.
@@ -227,7 +227,7 @@ impl Turn {
     pub(in crate::session) fn is_live(&self, scope: &provider::InvocationScope) -> bool {
         scope == self.scope()
             && !self.stopping()
-            && !self.failing()
+            && !self.draining()
             && !self.answered()
             && !self.cancellation.is_requested()
     }
@@ -245,6 +245,66 @@ impl Turn {
         self.steering.is_settled() && self.events.is_settled()
     }
 
+    /// Send the input to the running turn, or keep it if the provider cannot steer.
+    pub(super) fn steer(
+        &mut self,
+        input: provider::SteerCommand,
+        native_steer: bool,
+    ) -> ExchangeAction {
+        if !native_steer {
+            self.steering.defer(input);
+            return ExchangeAction::Wait;
+        }
+        self.steering.send(input, self.thread.clone(), self.scope.clone())
+    }
+
+    /// Read the reply again if steering extended the turn. Return whether it is being read.
+    pub(super) fn refresh_steered_reply(&mut self) -> Result<bool> {
+        if !self.steering.take_reply_refresh() {
+            return Ok(false);
+        }
+        let mut checkout = self.settlement.checkout()?;
+        drop(checkout.take());
+        let thread = self.thread.clone();
+        let scope = self.scope.clone();
+        let settlement = self.settlement.clone();
+        self.state.spawn(async move {
+            let refreshed = thread.wait_ready(scope).await?;
+            settlement.set_batches(refreshed.batches)?;
+            checkout.replace(refreshed.ticket);
+            Ok(ProviderAttempt::Ready(Box::new(refreshed.outcome)))
+        });
+        Ok(true)
+    }
+
+    /// Continue the exchange with steering that the finished turn did not take.
+    pub(super) fn continue_with_steering(
+        &mut self,
+        report: &TurnReport,
+        is_queued: impl Fn(&str) -> bool,
+    ) -> Result<bool> {
+        if let Some(id) = &report.provider_session_id {
+            self.prompt.request.provider_session_id = Some(id.clone());
+        }
+        let Some(command) = self.steering.next_deferred()? else {
+            return Ok(false);
+        };
+        let request = &mut self.prompt.request;
+        let record = command.submission.record()?;
+        request.submission = Some(command.submission.clone());
+        request.input = record.request.input.clone();
+        request.pending_inputs = Default::default();
+        request.pending_message_ids = match record.input_message_id.as_ref() {
+            Some(id) if is_queued(id) => [id.clone()].into(),
+            _ => Default::default(),
+        };
+        self.state = PromptState::Pending {
+            command: Some(command),
+            retry: RetryState::default(),
+        };
+        Ok(true)
+    }
+
     /// Keep a prompt that lost its send permit to a newer result of the preceding turn.
     pub(super) fn hold_for_retry(
         &mut self,
@@ -257,6 +317,11 @@ impl Turn {
             command,
             retry,
         };
+    }
+
+    /// Check whether a fresher preceding result can still release a prompt for retry.
+    pub(super) fn has_retry(&self) -> bool {
+        matches!(self.state, PromptState::Retry { .. })
     }
 
     pub(super) fn resend(&mut self) -> Result<()> {
@@ -322,8 +387,8 @@ impl Turn {
     }
 
     /// Refuse new work and hand over the send the provider is still answering.
-    pub(super) fn fail(&mut self) -> tokio::task::JoinSet<Result<ProviderAttempt>> {
-        self.failing = true;
+    pub(super) fn begin_drain(&mut self) -> tokio::task::JoinSet<Result<ProviderAttempt>> {
+        self.draining = true;
         // Restart waits for every input to end. Refuse pending steering now so an
         // unread request cannot wait for the same failed turn to restart.
         self.steering.close();
@@ -454,5 +519,47 @@ impl PromptState {
             Self::Sending(task) => task,
             _ => tokio::task::JoinSet::new(),
         }
+    }
+}
+
+/// Everything the provider needs before it can release a finished turn.
+pub(super) struct TurnAcknowledgment {
+    pub(super) cell: Arc<crate::session::provider::threads::SettlementCell>,
+    pub(super) requirement: SettlementRequirement,
+    /// Steering the turn accepted but never sent.
+    pub(super) unsent: Vec<crate::session::provider::SteerCommand>,
+}
+
+impl TurnAcknowledgment {
+    /// Return unsent steering to its queue, then acknowledge the turn's result.
+    pub(super) async fn run(
+        self,
+    ) -> Result<(), crate::session::provider::threads::SettlementError> {
+        use crate::session::provider::threads::SettlementError;
+        for input in self.unsent {
+            input.cancel_before_send().map_err(|error| {
+                SettlementError::Provider(crate::session::provider::lifecycle_error::classify(
+                    forge_provider_api::ProviderOperation::TurnStart,
+                    error,
+                ))
+            })?;
+        }
+        self.cell
+            .validate_mutations()
+            .map_err(SettlementError::Provider)?;
+        let mut checkout = self.cell.checkout().map_err(SettlementError::Provider)?;
+        match (checkout.ticket(), self.requirement) {
+            (Some(ticket), _) => ticket.acknowledge().await?,
+            (None, SettlementRequirement::Native) => return Err(SettlementError::Unavailable),
+            (None, SettlementRequirement::CancelledBeforeSend) => {}
+            (None, SettlementRequirement::LostBinding(provider)) => {
+                provider
+                    .await_disposal()
+                    .await
+                    .map_err(SettlementError::Provider)?;
+            }
+        }
+        checkout.take();
+        Ok(())
     }
 }

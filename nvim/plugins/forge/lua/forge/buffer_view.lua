@@ -1,4 +1,5 @@
 local M = {}
+local buffer_position = require("forge.buffer_position")
 local markdown = require("forge.markdown_position")
 
 ---@class ForgeRetainedViewport
@@ -13,12 +14,12 @@ local markdown = require("forge.markdown_position")
 function M.capture_viewport(session, window, destination)
   local _, start = session.sequence:position(destination.block)
   if not start then return nil end
-  local row = require("forge.buffer").physical_row(session, start + destination.position.row) + 1
+  local row = buffer_position.physical_row(session, start + destination.position.row) + 1
   return vim.api.nvim_win_call(window, function()
     if row < vim.fn.line("w0") or row > vim.fn.line("w$") then return nil end
     local view = vim.fn.winsaveview()
     return { window = window, view = view,
-      top = require("forge.buffer").locate(session, view.topline - 1, 0) }
+      top = buffer_position.locate(session, view.topline - 1, 0) }
   end)
 end
 
@@ -33,7 +34,7 @@ function M.restore_viewport(session, retained)
     -- Resolve the source identity after publication instead of retaining a shifted physical row.
     if top and session.sequence.node[top.block] then
       local _, start = session.sequence:position(top.block)
-      view.topline = require("forge.buffer").physical_row(session, start + top.position.row) + 1
+      view.topline = buffer_position.physical_row(session, start + top.position.row) + 1
     else
       view.topline = retained.view.topline
     end
@@ -63,7 +64,8 @@ end
 ---@return ForgeRetainedPosition
 local function capture_position(session, cursor, retained, viewport)
   local original_row = cursor[1] - 1
-  local source = session.source_layout and session.locate and session.locate(original_row, cursor[2]) or nil
+  local source = session.source_layout and session.locate
+    and buffer_position.locate(session, original_row, cursor[2]) or nil
   local node = source and session.sequence.node[source.block] or session.sequence:locate(original_row)
   if node then
     local index, start = session.sequence:position(node.id)
@@ -82,7 +84,7 @@ local function capture_position(session, cursor, retained, viewport)
       end
     end
     local annotation_row_offset = source and session.physical_row
-      and original_row - session.physical_row(canonical_row) or nil
+      and original_row - buffer_position.physical_row(session, canonical_row) or nil
     local gap
     if not viewport and (annotation_row_offset or 0) == 0 and node.entry.metadata.gaps then
       for _, control in ipairs(node.entry.metadata.gaps) do
@@ -142,7 +144,7 @@ local function capture_position(session, cursor, retained, viewport)
       source_column = source_column,
       annotation_row_offset = annotation_row_offset,
       source_row = block and session.block_view and not session.refresh_source_view
-        and require("forge.block_view").source_position(session, block, {row=offset,column=0}).row or nil,
+        and buffer_position.source_position(session, block, {row=offset,column=0}).row or nil,
     }
   end
   return { row = 0, original_row = original_row, column = cursor[2] }
@@ -299,7 +301,7 @@ local function resolve_position(session, saved, allow_eol)
     end
     local offset = mapped and mapped.row or source_offset or saved.row
     if not mapped and source_offset == nil and saved.source_row and session.pending_row_mapping then
-      offset = require("forge.block_view").visible_position(session.pending_row_mapping, saved.block, saved.source_row) or 0
+      offset = buffer_position.visible_position(session.pending_row_mapping, saved.block, saved.source_row) or 0
     end
     row = start + math.min(offset, node.entry.row_count - 1)
   end
@@ -310,11 +312,11 @@ local function resolve_position(session, saved, allow_eol)
     if saved.physical and not node then
       row = math.min(row_count - 1, saved.original_row)
     else
-      row = math.min(row_count - 1, session.physical_row(row) + (saved.annotation_row_offset or 0))
+      row = math.min(row_count - 1, buffer_position.physical_row(session, row) + (saved.annotation_row_offset or 0))
     end
   end
   local column = mapped and mapped.column or saved.column
-  if saved.source_column then column = require("forge.buffer").physical_column(session, canonical_row, column) end
+  if saved.source_column then column = buffer_position.physical_column(session, canonical_row, column) end
   local line = vim.api.nvim_buf_get_lines(session.buffer, row, row + 1, true)[1] or ""
   column = math.min(column, math.max(0, #line - (allow_eol and 0 or 1)))
   while column > 0 do
@@ -334,7 +336,7 @@ local function advancing_gap(session, saved)
   for _, control in ipairs(node.entry.metadata.gaps or {}) do
     if control.id == gap.id and control.remaining < gap.remaining then
       local _, start = session.sequence:position(node.id)
-      local row = require("forge.buffer").physical_row(session, start + control.row)
+      local row = buffer_position.physical_row(session, start + control.row)
       if row > saved.original_row then return row end
     end
   end

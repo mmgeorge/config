@@ -20,8 +20,8 @@ use forge_buffer::edit::{
     EditBudget, EditLimits, EditStore, RegionEdit, SaveOutcome, SaveSubmission,
 };
 
-mod refresh;
-mod view;
+pub(super) mod refresh;
+pub(super) mod view;
 pub(crate) use view::IssueBrowserRequest;
 
 /// Editable issue fields in their physical document order.

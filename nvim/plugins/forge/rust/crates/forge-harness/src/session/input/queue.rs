@@ -157,7 +157,8 @@ impl SessionInputQueue {
                 ));
             }
         }
-        let prompts = self.save(
+        let prompts = history::save(
+            self,
             &snapshot,
             None,
             snapshot.messages.iter().map(|message| &message.id),
@@ -257,7 +258,8 @@ impl SessionInputQueue {
         submitted: Option<&InputId>,
     ) -> Result<()> {
         if !self.is_provisional() {
-            let prompts = self.save(
+            let prompts = history::save(
+                self,
                 mutation.snapshot(),
                 receipt,
                 submitted,
@@ -858,14 +860,7 @@ impl SessionInputQueue {
                 if let Some(submission) = message.submission_id() {
                     retire_attempts.push(submission);
                 }
-                let attachments = if message.attachments.is_empty() {
-                    Vec::new()
-                } else {
-                    crate::attachment::resolve_selections(
-                        &self.workspace,
-                        message.attachments.clone(),
-                    )?
-                };
+                let attachments = crate::attachment::resolve_selections(&self.workspace, &message.attachments)?;
                 rows.push(exchange.prepare_unsent_steer(
                     message,
                     attachments,
@@ -904,7 +899,7 @@ impl SessionInputQueue {
             .map(|index| snapshot.messages.remove(index))
             .collect::<Vec<_>>();
         let result: Result<()> = exchange.commit_unsent_steering(rows, |staged| {
-            self.transfer_steering(staged, &removed, source_start)
+            history::transfer_steering(self, staged, &removed, source_start)
         });
         if let Err(error) = result {
             update.error = Some(format!("Could not save steering transfer: {error:#}"));
@@ -962,7 +957,7 @@ impl SessionInputQueue {
             return Ok(());
         }
         mutation.advance(&mut update);
-        self.retire_unsent_steering(restored.iter().map(|(id, _)| *id))?;
+        history::retire_unsent_steering(self, restored.iter().map(|(id, _)| *id))?;
         mutation.keep_changes();
         state
             .submitted

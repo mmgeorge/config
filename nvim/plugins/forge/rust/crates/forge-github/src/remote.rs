@@ -13,6 +13,7 @@ use crate::review_mutation::{ReviewMutation, ReviewMutationOutcome, ReviewMutati
 mod api;
 pub use api::GithubClient;
 pub use api::ReviewReceipt;
+pub(crate) use api::project_change::{project_change, project_target_number};
 pub use api::project_change::ProjectChange;
 pub use api::project_change::ProjectChangeResult;
 pub use api::project_change::ProjectEditOutcome;

@@ -1,5 +1,6 @@
 //! Own the host, its editor connection and disposable state across a workflow.
 use crate::{
+    storage::{RejectedWrite, WriteFailure, archive},
     checks::{Checks, check_service},
     client::Client,
     initialize,
@@ -9,6 +10,13 @@ use forge_harness::error::{Context, Result};
 use forge_harness::history::HistoryStore;
 use forge_harness::protocol::{input::InputId, session::NewSessionRequest};
 use forge_harness::session::Exchange;
+use forge_harness::{ensure, plan::PlanState};
+use forge_history::{
+    check::{CheckKey, record},
+    exchange::ExchangeKey,
+    state_code::StateCode,
+};
+use rusqlite::params;
 use std::{sync::Arc, time::Duration};
 
 #[derive(Clone)]
@@ -101,24 +109,103 @@ pub struct SessionFixture {
     pub state: TestState,
 }
 
-#[derive(Debug)]
-pub struct Submission {
-    session: String,
-    input: String,
-}
-
-/// Identifies the exact queue revision acknowledged by the editor protocol.
-#[derive(Debug)]
-pub struct QueuedInput {
-    session: String,
-    id: InputId,
-    revision: u64,
-}
-
 impl SessionFixture {
     /// Configure an isolated service and session.
     pub fn builder() -> SessionSetup {
         SessionSetup::default()
+    }
+
+    /// Refuse matching writes until the fixture restores the writer or falls out of scope.
+    pub fn reject_write(&self, failure: WriteFailure) -> Result<RejectedWrite> {
+        failure.install(self.state.path().join("data"))
+    }
+
+    /// An unreadable neighboring body detects accidental eager hydration.
+    pub fn seed_paged_notice(&self, source: &str) -> Result<()> {
+        let connection = archive(&self.state.path().join("data"))?;
+        connection.execute(
+            "INSERT INTO notice (id, session_id, display_at_ms, kind, heading, path,
+                 body_stream_id, body_end_byte, body_text)
+             VALUES (2, ?1, 11, 9, 'Deferred notice', '/other',
+                 'deferred-notice', 1, CAST(X'FF' AS TEXT));",
+            [&self.session],
+        )?;
+        connection.execute(
+            "INSERT INTO notice (id, session_id, display_at_ms, kind, heading, path,
+                 body_stream_id, body_end_byte, body_text)
+             VALUES (1, ?3, 10, 9, 'Paged notice', '/paged', 'paged-notice', ?1, ?2)",
+            params![i64::try_from(source.len())?, source, self.session],
+        )?;
+        Ok(())
+    }
+
+    /// Give listing a fork, a recall-only session, a background session, and mixed plan states.
+    pub fn seed_session_catalog(&self) -> Result<()> {
+        let mut database = archive(&self.state.path().join("data"))?;
+        let transaction = database.transaction()?;
+        for (id, kind, created, updated, parent) in [
+            ("older", 0, 10, 90, None),
+            ("newer", 0, 20, 30, None),
+            ("background", 2, 40, 50, None),
+            ("inherited", 5, 25, 25, Some("older")),
+        ] {
+            transaction.execute("INSERT INTO session (id, workspace_path, name, session_type, parent_id, provider, settings, deleted, created_at_ms, updated_at_ms)
+                 SELECT ?1, workspace_path, ?1, ?2, ?3, provider, settings, 0, ?4, ?5 FROM session WHERE id=?6",
+                 params![id,kind,parent,created,updated,self.session])?;
+        }
+        transaction.execute_batch(
+            "SAVEPOINT fixture_exchange;
+             INSERT INTO exchange (id, session_id, state, opened_at_ms, closed_at_ms, opening_kind, workspace_path)
+             VALUES (1, 'older', 3, 10, 50, 0, '/workspace'), (2, 'older', 1, 60, NULL, 0, '/workspace');
+             INSERT INTO exchange_summary (exchange_id) VALUES (1), (2);
+             RELEASE fixture_exchange;
+             INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms, finished_at_ms, provider_boundary_id)
+             VALUES (1, 2, 'mock', 4, 60, 70, NULL), (2, 1, 'mock', 2, 10, 50, 'fork-checkpoint');
+             UPDATE session SET source_turn_id = 2, provider_thread_id = 'inherited-native' WHERE id = 'inherited';
+             INSERT INTO prompt (id, session_id, recall_eligible) VALUES (1, 'newer', 1);",
+        )?;
+        for (id, state) in [
+            ("accepted", PlanState::Accepted),
+            ("review", PlanState::AwaitingReview),
+            ("cancelled", PlanState::Cancelled),
+            ("draft", PlanState::Generating),
+        ] {
+            transaction.execute("INSERT INTO plan (id, session_id, title, state, draft_revision) VALUES (?1,'older',?1,?2,1)",params![id,StateCode(state)])?;
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Keep a saved fork boundary whose provider-side checkpoint has disappeared.
+    pub fn seed_missing_native_checkpoint(&self) -> Result<()> {
+        let database = archive(&self.state.path().join("data"))?;
+        let changed = database.execute(
+            "UPDATE turn SET provider_boundary_id = 'missing-native-checkpoint'
+             WHERE provider_boundary_id IS NOT NULL AND exchange_id IN
+                 (SELECT id FROM exchange WHERE session_id = ?1)",
+            [&self.session],
+        )?;
+        ensure!(changed == 1, "expected exactly one saved checkpoint");
+        Ok(())
+    }
+
+    /// Model an unfinished check row with no cached execution.
+    pub fn seed_running_check(&self, exchange: &Exchange, name: &str) -> Result<()> {
+        ensure!(exchange.session_id == self.session, "foreign check owner");
+        let mut database = archive(&self.state.path().join("data"))?;
+        let id = uuid::Uuid::new_v4().to_string();
+        let owner = CheckKey {
+            exchange: ExchangeKey {
+                session_id: &self.session,
+                exchange_id: &exchange.id,
+            },
+            check_id: &id,
+        };
+        let transaction = database.transaction()?;
+        record::admit(&transaction, owner, exchange.created_at_ms, name)?;
+        owner.start(&transaction, exchange.created_at_ms)?;
+        transaction.commit()?;
+        Ok(())
     }
 
     /// Queue a reply or tool sequence for this session's next provider turn.
@@ -230,4 +317,18 @@ impl SessionFixture {
     pub async fn shutdown(self) -> Result<()> {
         self.client.service.shutdown(Duration::from_secs(5)).await
     }
+}
+
+#[derive(Debug)]
+pub struct Submission {
+    session: String,
+    input: String,
+}
+
+/// Identifies the exact queue revision acknowledged by the editor protocol.
+#[derive(Debug)]
+pub struct QueuedInput {
+    session: String,
+    id: InputId,
+    revision: u64,
 }

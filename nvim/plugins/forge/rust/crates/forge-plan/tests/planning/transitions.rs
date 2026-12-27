@@ -1,6 +1,41 @@
 use forge_plan::{PlanEvent as Event, PlanState as State};
 
 #[test]
+fn a_pending_amendment_blocks_completion_and_rejection_restores_the_contract() -> forge_plan::error::Result<()> {
+    let document = forge_plan::test_fixture("delivery", "Pick a route");
+    let mut execution = forge_plan::PlanExecutionRecord::start(
+        "trip".into(), "dispatch".into(), 1, &document, None, 0,
+    );
+    execution.submit_amendment("Use a shorter route".into());
+    assert!(execution.require_completion(State::AwaitingReview).is_err());
+    assert_eq!(execution.revision, 1);
+    assert!(execution.reject_amendment(2, 1)?);
+    execution.require_completion(State::Accepted)?;
+    assert_eq!(execution.revision, 1);
+    assert_eq!(execution.revision_history[0].approval, "rejected");
+    Ok(())
+}
+
+#[test]
+fn unavailable_comparison_keeps_the_execution_open_until_a_verified_retry() -> forge_plan::error::Result<()> {
+    let document = forge_plan::test_fixture("delivery", "Pick a route");
+    let mut execution = forge_plan::PlanExecutionRecord::start(
+        "trip".into(), "dispatch".into(), 1, &document, None, 0,
+    );
+    let progress = forge_plan::SemanticProgress {
+        unverified: vec!["route.rs: missing evidence".into()],
+        ..Default::default()
+    };
+    assert!(execution.stage_completion(progress, 1).is_err());
+    assert_eq!(execution.findings, ["route.rs: missing evidence"]);
+    assert_eq!(execution.completed_at_ms, None);
+    execution.stage_completion(Default::default(), 2)?;
+    assert!(execution.findings.is_empty());
+    assert_eq!(execution.state, forge_plan::PlanExecutionState::Complete);
+    Ok(())
+}
+
+#[test]
 fn retry_resumes_the_right_revision() -> forge_plan::error::Result<()> {
     for (revision, next_state) in [(0, State::Generating), (2, State::Revising)] {
         assert_eq!(

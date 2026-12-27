@@ -87,15 +87,19 @@ pub fn initialize(fixture: &tempfile::TempDir) -> Result<InitializeRequest> {
 /// Wait for the expected exchanges to settle in durable history.
 pub async fn settled(store: &HistoryStore, session: &str, count: usize) -> Result<Vec<Exchange>> {
     loop {
-        let exchanges = store.list_exchange(session)?;
-        forge_harness::ensure!(
-            exchanges.len() <= count,
-            "expected {count} exchanges, found {}",
-            exchanges.len()
-        );
-        if exchanges.len() == count && exchanges.iter().all(Exchange::is_finished) {
+        if let Some(exchanges) = finished_exchanges(store, session, count)? {
             return Ok(exchanges);
         }
         tokio::task::yield_now().await;
     }
+}
+
+fn finished_exchanges(store: &HistoryStore, session: &str, count: usize) -> Result<Option<Vec<Exchange>>> {
+    let exchanges = store.list_exchange(session)?;
+    forge_harness::ensure!(
+        exchanges.len() <= count,
+        "expected {count} exchanges, found {}",
+        exchanges.len()
+    );
+    Ok((exchanges.len() == count && exchanges.iter().all(Exchange::is_finished)).then_some(exchanges))
 }

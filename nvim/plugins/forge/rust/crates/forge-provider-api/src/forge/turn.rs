@@ -314,6 +314,14 @@ impl SessionMessage {
             format!("\"{}\" ({})", self.from_session_name, self.from_session_id)
         }
     }
+
+    fn write(&self, writer: &mut Writer) {
+        let mut attributes = vec![("from_session_id", self.from_session_id.clone())];
+        if !self.from_session_name.is_empty() {
+            attributes.push(("from_session_name", self.from_session_name.clone()));
+        }
+        writer.element("session_message", &attributes, &self.text);
+    }
 }
 
 /// A side condition any turn can carry.
@@ -722,16 +730,6 @@ fn write_plan_review(
         writer.close();
     }
     writer.close();
-}
-
-impl SessionMessage {
-    fn write(&self, writer: &mut Writer) {
-        let mut attributes = vec![("from_session_id", self.from_session_id.clone())];
-        if !self.from_session_name.is_empty() {
-            attributes.push(("from_session_name", self.from_session_name.clone()));
-        }
-        writer.element("session_message", &attributes, &self.text);
-    }
 }
 
 /// Write one `<question_response>`.

@@ -14,7 +14,7 @@ use super::{
         TaskCommandError, TaskCommandOutcome, TaskSynchronizationError,
     },
     command_queue::QueuedCommand,
-    failure::{OperationError, StopError},
+    error::{OperationError, StopError},
     services::SessionServices,
     turn_stop::{
         CheckCollectionPolicy, StopEvent, StopOutcome, StopProgress, StopPurpose, StoppedWork,
@@ -581,8 +581,7 @@ impl TaskCommandRun {
         drop(store);
         // A question collection retired is lost to the task only if the task survived the
         // commit, refused or not; a command that cleared or replaced it ended it instead.
-        let mut notice_exchanges = session
-            .report_lost_questions(&std::mem::take(&mut self.lost_questions))
+        let mut notice_exchanges = super::stop::report_lost_questions(session, &std::mem::take(&mut self.lost_questions))
             .map_err(OperationError::Domain)?;
         if committed.is_ok() {
             notice_exchanges.extend(
@@ -630,21 +629,18 @@ impl TaskCommandRun {
         session: &mut Session,
         services: &SessionServices,
     ) -> Result<TaskCommandProgress, OperationError> {
-        let mut events = session
-            .close_exchange_after_task_change()
+        let mut events = super::stop::close_exchange_after_task_change(session)
             .map_err(OperationError::Domain)?;
         if let TaskCommandOutcome::AwaitingInput { source, .. } = &outcome {
             events.extend(
-                session
-                    .plan_review_question_event(source.id().as_str())
+                super::plan_review::approval::plan_review_question_event(session, source.id().as_str())
                     .map_err(OperationError::Domain)?,
             );
         }
         self.stop.take();
         let _control = self.command_permit.take();
         services.view.input.changed.notify_one();
-        if !session
-            .closing_exchange_without_task()
+        if !super::stop::closing_exchange_without_task(session)
             .map_err(OperationError::Domain)?
         {
             return Ok(TaskCommandProgress::Finished {
@@ -657,8 +653,6 @@ impl TaskCommandRun {
             StopPurpose::Cancel,
             services,
             None,
-            None,
-            tokio::time::Instant::now(),
         ));
         self.stage = TaskStage::ClosingExchange(Box::new(outcome));
         Ok(TaskCommandProgress::Waiting { events })
@@ -668,7 +662,7 @@ impl TaskCommandRun {
     pub(super) fn into_stopped_work(self) -> (QueuedCommand, StoppedWork) {
         let mut retained = self
             .stop
-            .map(TurnStop::into_stopped_work)
+            .map(StoppedWork::from)
             .unwrap_or_else(|| StoppedWork::configuration(self.command_permit));
         match self.stage {
             TaskStage::Building(job) => retained.retain_worker(job.task),
@@ -803,8 +797,7 @@ impl TaskCommandRun {
     ) -> Result<TaskCommandProgress, OperationError> {
         let prior = current.map(|task| task.permit());
         if matches!(status, TurnStatus::Running(_)) {
-            self.notice_placement = session
-                .task_notice_placement()
+            self.notice_placement = task_notice_placement(session)
                 .map_err(OperationError::Domain)?;
             self.build_task(prior, services)?;
             return Ok(TaskCommandProgress::waiting());
@@ -818,8 +811,7 @@ impl TaskCommandRun {
         };
         let store = crate::history::ReadStore::current(&services.view.data_root)
             .map_err(|_| rejected(TaskCommandError::StateUnavailable))?;
-        store
-            .validate_plan_source(services.view.session_id(), &source)
+        crate::history::plan::validate_plan_source(&store, services.view.session_id(), &source)
             .map_err(rejected)
     }
 
@@ -853,8 +845,7 @@ impl TaskCommandRun {
                 change,
                 question_set,
             } => {
-                self.notice_placement = session
-                    .task_notice_placement()
+                self.notice_placement = task_notice_placement(session)
                     .map_err(OperationError::Domain)?;
                 let change = TaskWrite::Execution(Box::new(ExecutionUpdate {
                     selection,
@@ -878,16 +869,14 @@ impl TaskCommandRun {
                     self.build_execution(selection, *validated, prior, services)?;
                     return Ok(TaskCommandProgress::waiting());
                 }
-                let placement = session
-                    .task_notice_placement()
+                let placement = task_notice_placement(session)
                     .map_err(OperationError::Domain)?
                     .ok_or_else(|| rejected(TaskCommandError::Changed))?;
                 let exchange_id = placement
                     .exchange_id()
                     .ok_or_else(|| rejected(TaskCommandError::Changed))?
                     .to_owned();
-                session
-                    .review_approval_record(
+                super::plan_review::approval::review_approval_record(session,
                         exchange_id,
                         &self.command.request.id,
                         &selection,
@@ -944,8 +933,7 @@ impl TaskCommandRun {
                 if let Some(source) = intent.plan_source() {
                     let store = crate::history::ReadStore::current(&services.view.data_root)
                         .map_err(|error| OperationError::Domain(error.into()))?;
-                    store
-                        .validate_plan_source(services.view.session_id(), &source)
+                    crate::history::plan::validate_plan_source(&store, services.view.session_id(), &source)
                         .map_err(rejected)?;
                 }
                 let change = services
@@ -980,7 +968,7 @@ impl TaskCommandRun {
         let build = move || -> Result<TaskWrite, TaskCommandError> {
             let store = crate::history::ReadStore::current(&root)
                 .map_err(|_| TaskCommandError::StateUnavailable)?;
-            store.validate_plan_source(view.session_id(), selection.source())?;
+            crate::history::plan::validate_plan_source(&store, view.session_id(), selection.source())?;
             let (task, mut records) = view
                 .plans()
                 .prepare_execution(&validated, budget, now_ms)
@@ -1035,12 +1023,10 @@ impl TaskCommandRun {
         session: &mut Session,
         services: &SessionServices,
     ) -> Result<TaskCommandProgress, OperationError> {
-        self.notice_placement = session
-            .task_notice_placement()
+        self.notice_placement = task_notice_placement(session)
             .map_err(OperationError::Domain)?;
         // Revoke pending replies before collecting their waiting tools.
-        let lost = session
-            .cancel_open_questions()
+        let lost = super::stop::cancel_open_questions(session)
             .map_err(OperationError::Domain)?;
         self.lost_questions.extend(lost);
         self.stop = Some(TurnStop::for_command(
@@ -1049,9 +1035,7 @@ impl TaskCommandRun {
                 checks: CheckCollectionPolicy::Collect,
             },
             services,
-            None,
             self.command_permit.take(),
-            tokio::time::Instant::now(),
         ));
         self.stage = TaskStage::StoppingForCommand(mutation);
         Ok(TaskCommandProgress::waiting())
@@ -1205,16 +1189,13 @@ pub(super) struct TaskSendPermits {
     pub(super) command_permit: OwnedSemaphorePermit,
 }
 
-impl Session {
-    /// Capture the unfinished exchange before collecting work for a task mutation.
-    fn task_notice_placement(
-        &self,
-    ) -> crate::error::Result<Option<crate::session::timeline::TimelinePlacement>> {
-        Ok(self
-            .current_exchange()?
-            .as_deref()
-            .map(crate::session::timeline::TimelinePlacement::exchange))
-    }
+/// Capture the unfinished exchange before collecting work for a task mutation.
+fn task_notice_placement(
+    session: &Session,
+) -> crate::error::Result<Option<crate::session::timeline::TimelinePlacement>> {
+    Ok(super::exchange::open_exchange::current_exchange(session)?
+        .as_deref()
+        .map(crate::session::timeline::TimelinePlacement::exchange))
 }
 
 fn current_task(

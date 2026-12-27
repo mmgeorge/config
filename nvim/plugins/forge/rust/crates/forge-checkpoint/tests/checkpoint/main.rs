@@ -611,6 +611,35 @@ async fn checkpoint_equivalence_survives_committing_unchanged_worktree()
     Ok(())
 }
 
+/// Preserve line endings and the missing final newline across edits and deletion.
+#[tokio::test]
+async fn checkpoint_diff_preserves_exact_line_endings() -> Result<()> {
+    let repository = repository();
+    let data = Arc::new(tempfile::tempdir()?);
+    let objects = ObjectStore::with_lease(Lease(data))?;
+    let repositories = Arc::new(RepositoryStore::default());
+    let checkpoint = GitCheckpoint::new(repository.path());
+    let path = repository.path().join("forecast.txt");
+    fs::write(&path, "east\r\nrain\r\n")?;
+    let before = checkpoint.capture(&objects, &repositories, "weather", 1).await?;
+    fs::write(&path, "east\r\nsun")?;
+    let after = checkpoint.capture(&objects, &repositories, "weather", 2).await?;
+    fs::remove_file(&path)?;
+    let deleted = checkpoint.capture(&objects, &repositories, "weather", 3).await?;
+
+    let pool = Arc::new(forge_syntax::workers::AnalysisPool::new(
+        forge_syntax::workers::PoolLimits { workers: 1, jobs: 1 },
+    ));
+    let syntax = forge_syntax::syntax::SourceAnalysis::new(pool.clone());
+    let cache = Arc::new(forge_diff::cache::AnalysisStore::new(Default::default()));
+    let engine = forge_diff::engine::DiffEngine::new(cache, syntax, pool);
+    let edit = checkpoint_diff(&objects, &repositories.reads, &engine, &before, &after).await?;
+    assert!(edit.ends_with("@@ -1,2 +1,2 @@\n east\r\n-rain\r\n+sun\n\\ No newline at end of file\n"), "{edit}");
+    let removal = checkpoint_diff(&objects, &repositories.reads, &engine, &after, &deleted).await?;
+    assert!(removal.ends_with("+++ /dev/null\n@@ -1,2 +0,0 @@\n-east\r\n-sun\n\\ No newline at end of file\n"), "{removal}");
+    Ok(())
+}
+
 /// Keep changes to file existence even when there are no lines to compare.
 #[tokio::test]
 async fn checkpoint_diff_preserves_empty_file_additions_and_deletions() -> Result<()> {

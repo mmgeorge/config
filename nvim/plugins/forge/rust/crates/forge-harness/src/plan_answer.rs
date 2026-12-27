@@ -44,8 +44,6 @@ pub(crate) enum PlanQuestionAnswerError {
     State(#[source] crate::error::HarnessError),
 }
 
-crate::error::external_sources!(PlanQuestionAnswerError);
-
 impl PlanQuestionAnswerError {
     /// Get a stable error code without interpreting diagnostic strings.
     pub(crate) fn code(&self) -> &'static str {
@@ -58,6 +56,13 @@ impl PlanQuestionAnswerError {
             Self::InvalidAnswer(_) => "question_answer_rejected",
             Self::State(_) => "question_answer_state_unavailable",
         }
+    }
+}
+
+impl From<rusqlite::Error> for PlanQuestionAnswerError {
+    /// Preserve the SQL cause while keeping the public storage failure category stable.
+    fn from(error: rusqlite::Error) -> Self {
+        Self::State(error.into())
     }
 }
 

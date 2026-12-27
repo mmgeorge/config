@@ -107,7 +107,7 @@ pub(super) fn append_tool_output(
         1
     };
     let first_chunk = if expanded { source.inline_tail()? } else { 0 };
-    if !source.apply_append(output.offset, &output.delta)? {
+    if !source.apply_append(output)? {
         return Ok(());
     }
     if source.group.is_empty() || !expanded {

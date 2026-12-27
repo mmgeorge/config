@@ -1048,9 +1048,7 @@ impl AcpCallbacks {
             result = authorizing => result,
         }
     }
-}
 
-impl AcpCallbacks {
     async fn admit_update(&self, session_id: &str, kind: &wire::UpdateKind) -> Result<bool> {
         use wire::UpdateKind;
         if !self.has_event_sink().await
@@ -1666,6 +1664,101 @@ impl AcpCallbacks {
         ))
         .await
     }
+
+    /// Set the event sink and capabilities for the binding.
+    pub(super) async fn install_capabilities(
+        &self,
+        session_id: &str,
+        sink: ProviderEventSink,
+        manifest: forge_provider_api::capability::CapabilityManifest,
+    ) {
+        *self.capabilities.write().await = Some((session_id.to_owned(), sink, manifest));
+    }
+
+    /// Get support already published on this binding's ordered stream.
+    pub(super) async fn effective_capabilities(
+        &self,
+    ) -> Option<forge_provider_api::capability::CapabilityManifest> {
+        self.capabilities
+            .read()
+            .await
+            .as_ref()
+            .map(|(_, _, manifest)| manifest.clone())
+    }
+
+    /// Publish support changes at the same boundary that replaces the native catalog.
+    async fn publish_capabilities(&self) {
+        if !self.gate.is_admitting() {
+            return;
+        }
+        let catalog = self.catalog.read().await;
+        let effort = super::models::supports_effort(&catalog);
+        drop(catalog);
+        let (sink, capabilities) = {
+            let mut capabilities = self.capabilities.write().await;
+            if !self.gate.is_admitting() {
+                return;
+            }
+            let Some((_, sink, manifest)) = capabilities.as_mut() else {
+                return;
+            };
+            let Some(capability) = manifest.capability.iter_mut().find(|capability| {
+                capability.id == forge_provider_api::capability::CapabilityId::EffortSelection
+            }) else {
+                return;
+            };
+            let support = if effort {
+                forge_provider_api::capability::Support::Supported
+            } else {
+                forge_provider_api::capability::Support::Unsupported
+            };
+            if capability.support == support {
+                return;
+            }
+            capability.support = support;
+            manifest.effective_revision = manifest.effective_revision.saturating_add(1);
+            (sink.clone(), manifest.clone())
+        };
+        if !self.gate.is_admitting() {
+            return;
+        }
+        let sent = tokio::select! {
+            biased;
+            _ = self.gate.admission_closed() => return,
+            result = sink.capabilities_changed(capabilities) => result,
+        };
+        if let Err(error) = sent {
+            sink.fail(error.clone());
+            self.gate.invalidate(error.into()).await;
+        }
+    }
+
+    /// Retain native and host server names for permission routing throughout this binding.
+    pub(super) fn set_mcp_server_names(&self, names: Vec<String>) -> Result<()> {
+        self.mcp_server_names.set(names).map_err(|_| {
+            ProviderError::failure(
+                ProviderOperation::ThreadOpen,
+                ProviderErrorKind::Initialization,
+            )
+        })
+    }
+
+    /// Get the current model and mode configuration.
+    pub(super) async fn catalog(&self) -> crate::events::Catalog {
+        self.catalog.read().await.clone()
+    }
+
+    /// Install the opening session catalog.
+    pub(super) async fn update_catalog(&self, catalog: crate::events::Catalog) {
+        *self.catalog.write().await = catalog;
+        self.publish_capabilities().await;
+    }
+
+    /// Replace only live controls, retaining the original model family snapshot.
+    pub(super) async fn update_options(&self, options: Vec<crate::events::ConfigOption>) {
+        self.catalog.write().await.config_options = options;
+        self.publish_capabilities().await;
+    }
 }
 
 fn tool_output(update: &wire::Tool) -> Result<Option<String>> {
@@ -1831,103 +1924,6 @@ impl AcpHandler for AcpCallbacks {
                 Err(AcpConnectionError::Callback(Box::new(error)))
             }
         }
-    }
-}
-
-impl AcpCallbacks {
-    /// Set the event sink and capabilities for the binding.
-    pub(super) async fn install_capabilities(
-        &self,
-        session_id: &str,
-        sink: ProviderEventSink,
-        manifest: forge_provider_api::capability::CapabilityManifest,
-    ) {
-        *self.capabilities.write().await = Some((session_id.to_owned(), sink, manifest));
-    }
-
-    /// Get support already published on this binding's ordered stream.
-    pub(super) async fn effective_capabilities(
-        &self,
-    ) -> Option<forge_provider_api::capability::CapabilityManifest> {
-        self.capabilities
-            .read()
-            .await
-            .as_ref()
-            .map(|(_, _, manifest)| manifest.clone())
-    }
-
-    /// Publish support changes at the same boundary that replaces the native catalog.
-    async fn publish_capabilities(&self) {
-        if !self.gate.is_admitting() {
-            return;
-        }
-        let catalog = self.catalog.read().await;
-        let effort = super::models::supports_effort(&catalog);
-        drop(catalog);
-        let (sink, capabilities) = {
-            let mut capabilities = self.capabilities.write().await;
-            if !self.gate.is_admitting() {
-                return;
-            }
-            let Some((_, sink, manifest)) = capabilities.as_mut() else {
-                return;
-            };
-            let Some(capability) = manifest.capability.iter_mut().find(|capability| {
-                capability.id == forge_provider_api::capability::CapabilityId::EffortSelection
-            }) else {
-                return;
-            };
-            let support = if effort {
-                forge_provider_api::capability::Support::Supported
-            } else {
-                forge_provider_api::capability::Support::Unsupported
-            };
-            if capability.support == support {
-                return;
-            }
-            capability.support = support;
-            manifest.effective_revision = manifest.effective_revision.saturating_add(1);
-            (sink.clone(), manifest.clone())
-        };
-        if !self.gate.is_admitting() {
-            return;
-        }
-        let sent = tokio::select! {
-            biased;
-            _ = self.gate.admission_closed() => return,
-            result = sink.capabilities_changed(capabilities) => result,
-        };
-        if let Err(error) = sent {
-            sink.fail(error.clone());
-            self.gate.invalidate(error.into()).await;
-        }
-    }
-
-    /// Retain native and host server names for permission routing throughout this binding.
-    pub(super) fn set_mcp_server_names(&self, names: Vec<String>) -> Result<()> {
-        self.mcp_server_names.set(names).map_err(|_| {
-            ProviderError::failure(
-                ProviderOperation::ThreadOpen,
-                ProviderErrorKind::Initialization,
-            )
-        })
-    }
-
-    /// Get the current model and mode configuration.
-    pub(super) async fn catalog(&self) -> crate::events::Catalog {
-        self.catalog.read().await.clone()
-    }
-
-    /// Install the opening session catalog.
-    pub(super) async fn update_catalog(&self, catalog: crate::events::Catalog) {
-        *self.catalog.write().await = catalog;
-        self.publish_capabilities().await;
-    }
-
-    /// Replace only live controls, retaining the original model family snapshot.
-    pub(super) async fn update_options(&self, options: Vec<crate::events::ConfigOption>) {
-        self.catalog.write().await.config_options = options;
-        self.publish_capabilities().await;
     }
 }
 

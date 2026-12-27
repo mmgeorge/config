@@ -1,8 +1,9 @@
 local M = {}
+local buffer_position = require("forge.buffer_position")
+local content_layout = require("forge.content_layout")
 local sessions = setmetatable({}, { __mode = "v" })
 local window_state = {}
 local cooperative = require("forge.cooperative")
-local heading_display, full_display = { display = "heading" }, { display = "full" }
 
 ---@param view table
 local function stop_progress(view)
@@ -120,15 +121,6 @@ function M.update(session, prepared, replace_all)
   if not session.fragment then sessions[session.buffer] = session end
 end
 
-function M.display(entry)
-  local state = entry.metadata.node
-  if state then return state end
-  for _, range in ipairs(entry.metadata.fold or {}) do
-    if range.start.row == 0 and range.closed then return heading_display end
-  end
-  return full_display
-end
-
 local function guide_capture(session, entry)
   local layout = entry.metadata.layout
   local marker = layout and layout.marker
@@ -192,7 +184,7 @@ function M.sign()
   local blank = selected and "%#Visual#  %*" or "  "
   local screen_row = vim.v.virtnum
   if screen_row < 0 then return blank end
-  local location = require("forge.buffer").locate(session, vim.v.lnum - 1, 0)
+  local location = buffer_position.locate(session, vim.v.lnum - 1, 0)
   local node = location and session.sequence.node[location.block]
   if not location or not node then return blank end
   local status = node and node.entry.metadata.status
@@ -203,7 +195,7 @@ function M.sign()
   end
   local layout = node.entry.metadata.layout
   if location.position.row == 0 and screen_row == 0 and layout and layout.indent == 2 then
-    local marker = require("forge.content_layout").marker(node.entry)
+    local marker = content_layout.marker(node.entry)
     if marker then
       local view = window_state[window]
       local progress = node.id == session.progress_marker and view and view.progress_capture
@@ -237,7 +229,7 @@ function M.at(session, row, include_body)
   local state = session.fold
   if not state then return end
   if session.source_entry then
-    local position = session.decoration_location and session.decoration_location(row)
+    local position = session.decoration_location and buffer_position.display_location(session, row, 0)
     local node = position and session.sequence.node[position.block]
       or not session.decoration_location and session.sequence:locate(row)
     local header = node and session.source_entry[node.id]
@@ -248,7 +240,7 @@ function M.at(session, row, include_body)
   end
   local function consider(record)
     local body = include_body == true or type(include_body) == "function" and include_body(record.fold.id)
-    local visible = not session.refresh_source_view or require("forge.block_view").contains(
+    local visible = not session.refresh_source_view or buffer_position.contains_source_row(
       session.block_view, record.owner, record.fold.start.row)
     local _, start = session.sequence:position(record.owner)
     local _, finish = session.sequence:position(record.fold["end"].block)
@@ -258,9 +250,9 @@ function M.at(session, row, include_body)
       local heading = record.fold.heading_start
       local first = heading and select(2, session.sequence:position(heading.block)) + heading.position.row or start
       if session.physical_row then
-        first = session.physical_row(first)
-        start = session.physical_row(start)
-        finish = session.physical_row(finish)
+        first = buffer_position.physical_row(session, first)
+        start = buffer_position.physical_row(session, start)
+        finish = buffer_position.physical_row(session, finish)
       end
       if row >= first and row <= (body and finish - 1 or start)
         and (not extent or finish - start < extent) then
@@ -284,13 +276,13 @@ end
 function M.set_open(session, window, id, opening, command)
   if session.status ~= "Applied" or session.applying or session.update_pending then return false end
   if session.node_action then return session.node_action(id, opening, window, command or (opening and "open" or "close")) end
-  return require("forge.buffer").set_expansion(session, id, opening)
+  return session.set_expansion(session, id, opening)
 end
 
 function M.toggle_heading(session, window, options)
   if session.status ~= "Applied" or session.applying or session.update_pending then return false end
   local cursor = vim.api.nvim_win_get_cursor(window)
-  local location = require("forge.buffer").locate(session, cursor[1] - 1, cursor[2])
+  local location = buffer_position.locate(session, cursor[1] - 1, cursor[2])
   local entry = location and session.block[location.block]
   if options and options.on_declaration_toggle and entry and #(entry.metadata.collapse or {}) > 0 then
     options.on_declaration_toggle()

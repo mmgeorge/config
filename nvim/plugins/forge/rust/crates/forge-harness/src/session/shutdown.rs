@@ -5,7 +5,7 @@ use futures_util::{FutureExt, future::BoxFuture};
 use crate::session::EditorUpdate;
 
 use super::{
-    failure::OperationError,
+    error::OperationError,
     services::{SessionServices, StopResources},
     turn_stop::{StopEvent, StopProgress, StoppedWork, TurnStatus, TurnStop},
 };
@@ -132,7 +132,7 @@ impl SessionShutdown {
                     unreachable!("shutdown still has Stop work")
                 };
                 self.state = ShutdownState::Recovering(Self::collect(
-                    stop.into_stopped_work(),
+                    StoppedWork::from(stop),
                     services.stop_resources(),
                 ));
                 progress.failure = Some(failure);

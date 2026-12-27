@@ -137,12 +137,11 @@ pub(super) async fn apply_command(
                 .context("task session is missing")?;
             let workspace = std::path::Path::new(&session.workspace);
             for (text, selections) in selected {
-                let attachments = crate::attachment::resolve_selections(workspace, selections)?;
-                crate::attachment::validate_source_references(&attachments)?;
+                let sources = crate::attachment::render_source_references(workspace, selections)?;
                 if !text.is_empty() {
                     text.push_str("\n\n");
                 }
-                text.push_str(&crate::attachment::format_source_references(&attachments));
+                text.push_str(&sources);
             }
             Ok(())
         };

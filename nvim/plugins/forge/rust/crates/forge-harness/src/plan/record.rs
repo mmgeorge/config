@@ -1,9 +1,11 @@
+use super::state_machine::{PlanEvent, PlanStateMachine};
 use super::{
     PlanAnnotationInput, PlanElicitation, PlanQuestion, PlanQuestionOption, PlanQuestionResponse,
     PlanQuestionSet, PlanState,
 };
 use crate::error::{Context, Result};
 use crate::task::{ExecuteSelection, TurnBudget};
+use forge_plan::PlanDocument;
 use forge_provider_api::approval::ApprovalMode;
 use forge_provider_api::forge::PlanEdit;
 use serde::{Deserialize, Serialize};
@@ -48,6 +50,108 @@ pub struct PlanRecord {
 }
 
 impl PlanRecord {
+    /// Identify the frozen copy to review when the working version still matches it.
+    pub(crate) fn reviewed_revision(&self) -> Option<u32> {
+        if self.submitted_version != Some(self.document_version) {
+            return None;
+        }
+        Some(match self.state {
+            PlanState::Accepted => self.accepted_revision.unwrap_or(self.model_revision),
+            _ => self.model_revision,
+        })
+    }
+
+    /// Compare the active implementation contract with the frozen revision read from disk.
+    pub(crate) fn matches_accepted(&self, revision: u32, document: &PlanDocument) -> Result<bool> {
+        Ok(self.accepted_revision == Some(revision)
+            && self.accepted_digest.as_deref() == Some(forge_plan::digest_serialized(document)?.as_str()))
+    }
+
+    /// Restore the accepted contract after the reviewer rejected its replacement.
+    pub(crate) fn restore_accepted(&mut self, accepted: PlanDocument) {
+        self.state = PlanState::Accepted;
+        self.document_version = accepted.version;
+        self.title = accepted.title;
+        self.review_digest = self.accepted_digest.clone();
+        self.review = None;
+    }
+
+    /// Bind the decision to a retained submission, or allocate a revision for changed work.
+    /// The caller must publish the reviewed document when a new revision is allocated.
+    pub(crate) fn freeze_review(
+        &mut self,
+        reviewed: &PlanDocument,
+        previous: Option<&PlanDocument>,
+    ) -> Result<Option<String>> {
+        if self.submitted_version == Some(reviewed.version) {
+            return Ok(Some(self.review_digest.clone().context("submitted plan digest is missing")?));
+        }
+        if let Some(previous) = previous
+            && previous.plans_same_work(reviewed)?
+        {
+            return Ok(Some(forge_plan::digest_serialized(previous)?));
+        }
+        crate::error::ensure!(
+            self.document_version == reviewed.version,
+            "plan version changed before review decision"
+        );
+        self.model_revision = self.model_revision.checked_add(1).context("plan revision exhausted")?;
+        self.submitted_version = Some(reviewed.version);
+        Ok(None)
+    }
+
+    /// Authorize a decision against the current review, including an optional editor guard.
+    pub(crate) fn require_review(
+        &self,
+        session_id: &str,
+        expected: Option<&str>,
+        changed: &str,
+    ) -> Result<&str> {
+        crate::error::ensure!(
+            self.session_id == session_id,
+            "plan belongs to another session"
+        );
+        crate::error::ensure!(
+            matches!(self.state, PlanState::AwaitingReview | PlanState::Accepted),
+            "plan does not await review"
+        );
+        let digest = self.review_digest.as_deref().context("submitted plan digest is missing")?;
+        crate::error::ensure!(expected.is_none_or(|expected| expected == digest), "{changed}");
+        Ok(digest)
+    }
+
+    /// Advance the submitted revision and retire only feedback a planner prompt carried.
+    /// Report whether every comment and edit has reached the planner.
+    pub(crate) fn replace_submission(
+        &mut self,
+        revision: u32,
+        version: u64,
+        digest: String,
+        mut history: ReviewCommentHistory,
+        unplaced: Vec<String>,
+        has_unsent_comment: bool,
+    ) -> bool {
+        self.manual_changes.retain(|edit| {
+            match history.edits.iter().position(|candidate| candidate == edit) {
+                Some(index) => {
+                    history.edits.remove(index);
+                    false
+                }
+                None => true,
+            }
+        });
+        self.unplaced_review_comments
+            .retain(|body| !history.unplaced.contains(body));
+        self.unplaced_review_comments.extend(unplaced);
+        self.model_revision = revision;
+        self.document_version = version;
+        self.submitted_version = Some(version);
+        self.review_digest = Some(digest);
+        !has_unsent_comment
+            && self.manual_changes.is_empty()
+            && self.unplaced_review_comments.is_empty()
+    }
+
     /// Summarize the plan for the artifact picker when it has a working file and remains visible.
     /// Cancelled plans remain accessible from their transcript rows.
     pub(crate) fn artifact_summary(&self) -> Option<ArtifactSummary> {
@@ -76,28 +180,18 @@ impl PlanRecord {
             .filter(|questions| !questions.question_set.questions.is_empty())
     }
 
-    /// Retire the review feedback prompts carried for the replaced revision.
+
+    /// Accept the current model revision under its submitted digest and retire its review.
     ///
-    /// The edits and row-less comments a prompt carried leave the record; the ones recorded after
-    /// the latest prompt stay pending, and `unplaced` adds the carried comments the new revision
-    /// has no rows for.
-    pub(crate) fn retire_sent_review(
-        &mut self,
-        mut history: ReviewCommentHistory,
-        unplaced: Vec<String>,
-    ) {
-        self.manual_changes.retain(|edit| {
-            match history.edits.iter().position(|candidate| candidate == edit) {
-                Some(index) => {
-                    history.edits.remove(index);
-                    false
-                }
-                None => true,
-            }
-        });
-        self.unplaced_review_comments
-            .retain(|body| !history.unplaced.contains(body));
-        self.unplaced_review_comments.extend(unplaced);
+    /// An accepted plan can be accepted again, which keeps its state.
+    pub(crate) fn accept(&mut self, digest: String, now_ms: i64) -> Result<()> {
+        if self.state != PlanState::Accepted {
+            PlanStateMachine::apply(self, PlanEvent::Accepted, now_ms)?;
+        }
+        self.accepted_digest = Some(digest);
+        self.accepted_revision = Some(self.model_revision);
+        self.review = None;
+        Ok(())
     }
 }
 

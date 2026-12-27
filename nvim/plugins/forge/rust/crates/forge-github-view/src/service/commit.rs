@@ -30,280 +30,274 @@ pub struct CommitDiff {
     pub(crate) syntax_diagnostic: Option<String>,
 }
 
-impl ReviewService {
-    /// Expand a published commit from the checkout's local Git objects.
-    pub async fn read_commit_diff(
-        &self,
-        id: &DocumentId,
-        directory: PathBuf,
-        commit: String,
-        anchor: BlockId,
-    ) -> Result<CommitDiff> {
-        let owner = self.owner(id)?;
-        owner.validate_directory(&directory)?;
-        let comparison = {
-            let document = owner.document.lock().expect("review document poisoned");
-            if document.commit_view.contains_key(&commit) {
-                return Ok(CommitDiff {
-                    patch: None,
-                    timing: None,
-                    syntax_diagnostic: None,
-                });
-            }
-            document.comparison().cloned()
-        };
-        let service = self.clone();
-        self.jobs
-            .run(async move {
-                let mut timing = ReviewDiffTiming {
-                    commit: Some(commit.clone()),
-                    ..Default::default()
+pub(super) async fn read_commit_diff(
+    owner: std::sync::Arc<super::RetainedReview>,
+    reviews: &ReviewService,
+    directory: PathBuf,
+    commit: String,
+    anchor: BlockId,
+) -> Result<CommitDiff> {
+    let comparison = {
+        let document = owner.document.lock().expect("review document poisoned");
+        if document.commit_view.contains_key(&commit) {
+            return Ok(CommitDiff {
+                patch: None,
+                timing: None,
+                syntax_diagnostic: None,
+            });
+        }
+        document.comparison().cloned()
+    };
+    let service = reviews.clone();
+    reviews.jobs
+        .run(async move {
+            let mut timing = ReviewDiffTiming {
+                commit: Some(commit.clone()),
+                ..Default::default()
+            };
+            let started = Instant::now();
+            let store = &service.repositories;
+            let repository = store
+                .open(directory)
+                .await?
+                .context("Open a local checkout containing the selected commit")?;
+            let changes =
+                pinned::commit_changes(store, Arc::clone(&repository), commit.clone()).await?;
+            timing.source_us = started.elapsed().as_micros() as u64;
+            let mut view = RetainedCommit {
+                anchor,
+                file: Vec::new(),
+            };
+            if let Some(parent) = changes.parent {
+                let identity = ReviewComparisonIdentity {
+                    base_commit: parent.clone(),
+                    head_commit: commit.clone(),
                 };
-                let started = Instant::now();
-                let store = &service.repositories;
-                let repository = store
-                    .open(directory)
-                    .await?
-                    .context("Open a local checkout containing the selected commit")?;
-                let changes =
-                    pinned::commit_changes(store, Arc::clone(&repository), commit.clone()).await?;
-                timing.source_us = started.elapsed().as_micros() as u64;
-                let mut view = RetainedCommit {
-                    anchor,
-                    file: Vec::new(),
-                };
-                if let Some(parent) = changes.parent {
-                    let identity = ReviewComparisonIdentity {
-                        base_commit: parent.clone(),
-                        head_commit: commit.clone(),
-                    };
-                    if changes.paths.is_empty() {
-                        view.file.push(CommitFile::raw(vec![message_block(
-                            &commit,
-                            "No changed files",
-                        )?]));
-                    }
-                    for record in changes.paths {
-                        view.file.push(
-                            service
-                                .acquire_commit_file(
-                                    &repository,
-                                    &identity,
-                                    record,
-                                    owner.workspace.is_some(),
-                                    &mut timing,
-                                )
-                                .await?,
-                        );
-                    }
-                } else {
+                if changes.paths.is_empty() {
                     view.file.push(CommitFile::raw(vec![message_block(
                         &commit,
-                        "Commit diff unavailable: root commit has no parent",
+                        "No changed files",
                     )?]));
                 }
-                let _section_render = owner.section_render.lock().await;
-                let started = Instant::now();
-                let options = {
-                    let document = owner.document.lock().expect("review document poisoned");
-                    if document.commit_view.contains_key(&commit) {
-                        return Ok(CommitDiff {
-                            patch: None,
-                            timing: None,
-                            syntax_diagnostic: None,
-                        });
-                    }
-                    document.diff_view.committed()
-                };
-                view = prepare_commit_view(
-                    service
-                        .analysis
-                        .clone()
-                        .context("review analysis unavailable")?,
-                    view,
-                    options,
-                )
-                .await?;
-                let syntax_diagnostic =
-                    syntax_failures(view.file.iter().filter_map(|entry| match entry {
-                        CommitFile::Source { file, .. } => Some(&file.summary),
-                        _ => None,
-                    }));
-                let mut document = owner.document.lock().expect("review document poisoned");
-                ensure!(
-                    document.comparison() == comparison.as_ref(),
-                    "PR comparison changed while rendering commit details"
-                );
-                let patch = publish_commit(&mut document, commit, view)?;
-                timing.render_us += started.elapsed().as_micros() as u64;
-                Ok(CommitDiff {
-                    patch,
-                    timing: Some(timing),
-                    syntax_diagnostic,
-                })
-            })
-            .await
-    }
-
-    async fn acquire_commit_file(
-        &self,
-        repository: &Arc<forge_git::repository::RepositoryState>,
-        identity: &ReviewComparisonIdentity,
-        record: forge_git::snapshot::PathRecord,
-        has_workspace: bool,
-        timing: &mut ReviewDiffTiming,
-    ) -> Result<CommitFile> {
-        let store = &self.repositories;
-        let PathState::Tracked {
-            head,
-            index,
-            relocation,
-        } = record.state
-        else {
-            crate::error::bail!("Commit comparison returned a non-committed path");
-        };
-        let old_path = relocation.map_or_else(|| record.path.clone(), |change| change.origin);
-        let path = record.path.display_label();
-        let navigation = std::str::from_utf8(record.path.raw())
-            .ok()
-            .filter(|_| has_workspace)
-            .map(|path| {
-                forge_diff_view::navigation::FileNavigation::from_paths(
-                    path.to_owned(),
-                    path.to_owned(),
-                )
-            });
-        let commit = &identity.head_commit;
-        let parent = &identity.base_commit;
-        let status = match record.staged {
-            ChangeKind::Added => "added",
-            ChangeKind::Deleted => "removed",
-            ChangeKind::Renamed => "renamed",
-            ChangeKind::Copied => "copied",
-            ChangeKind::TypeChanged => "changed",
-            ChangeKind::Modified => "modified",
-            ChangeKind::Unchanged | ChangeKind::Unmerged => {
-                crate::error::bail!("Unexpected change kind in a commit comparison");
+                for record in changes.paths {
+                    view.file.push(
+                        acquire_commit_file(&service,
+                                &repository,
+                                &identity,
+                                record,
+                                owner.workspace.is_some(),
+                                &mut timing,
+                            )
+                            .await?,
+                    );
+                }
+            } else {
+                view.file.push(CommitFile::raw(vec![message_block(
+                    &commit,
+                    "Commit diff unavailable: root commit has no parent",
+                )?]));
             }
-        };
-        let acquired = if head.mode == 0o160000 || index.mode == 0o160000 {
-            Err(GithubViewError::Invalid("Submodule commit IDs".to_owned()))
-        } else {
+            let _section_render = owner.section_render.lock().await;
             let started = Instant::now();
-            let [old, new] = pinned::blobs(
+            let options = {
+                let document = owner.document.lock().expect("review document poisoned");
+                if document.commit_view.contains_key(&commit) {
+                    return Ok(CommitDiff {
+                        patch: None,
+                        timing: None,
+                        syntax_diagnostic: None,
+                    });
+                }
+                document.diff_view.committed()
+            };
+            view = prepare_commit_view(
+                service
+                    .analysis
+                    .clone()
+                    .context("review analysis unavailable")?,
+                view,
+                options,
+            )
+            .await?;
+            let syntax_diagnostic =
+                syntax_failures(view.file.iter().filter_map(|entry| match entry {
+                    CommitFile::Source { file, .. } => Some(&file.summary),
+                    _ => None,
+                }));
+            let mut document = owner.document.lock().expect("review document poisoned");
+            ensure!(
+                document.comparison() == comparison.as_ref(),
+                "PR comparison changed while rendering commit details"
+            );
+            let patch = publish_commit(&mut document, commit, view)?;
+            timing.render_us += started.elapsed().as_micros() as u64;
+            Ok(CommitDiff {
+                patch,
+                timing: Some(timing),
+                syntax_diagnostic,
+            })
+        })
+        .await
+}
+
+async fn acquire_commit_file(
+    reviews: &ReviewService,
+    repository: &Arc<forge_git::repository::RepositoryState>,
+    identity: &ReviewComparisonIdentity,
+    record: forge_git::snapshot::PathRecord,
+    has_workspace: bool,
+    timing: &mut ReviewDiffTiming,
+) -> Result<CommitFile> {
+    let store = &reviews.repositories;
+    let PathState::Tracked {
+        head,
+        index,
+        relocation,
+    } = record.state
+    else {
+        crate::error::bail!("Commit comparison returned a non-committed path");
+    };
+    let old_path = relocation.map_or_else(|| record.path.clone(), |change| change.origin);
+    let path = record.path.display_label();
+    let navigation = std::str::from_utf8(record.path.raw())
+        .ok()
+        .filter(|_| has_workspace)
+        .map(|path| {
+            forge_diff_view::navigation::FileNavigation::from_paths(
+                path.to_owned(),
+                path.to_owned(),
+            )
+        });
+    let commit = &identity.head_commit;
+    let parent = &identity.base_commit;
+    let status = match record.staged {
+        ChangeKind::Added => "added",
+        ChangeKind::Deleted => "removed",
+        ChangeKind::Renamed => "renamed",
+        ChangeKind::Copied => "copied",
+        ChangeKind::TypeChanged => "changed",
+        ChangeKind::Modified => "modified",
+        ChangeKind::Unchanged | ChangeKind::Unmerged => {
+            crate::error::bail!("Unexpected change kind in a commit comparison");
+        }
+    };
+    let acquired = if head.mode == 0o160000 || index.mode == 0o160000 {
+        Err(GithubViewError::Invalid("Submodule commit IDs".to_owned()))
+    } else {
+        let started = Instant::now();
+        let [old, new] = pinned::blobs(
+            store,
+            Arc::clone(repository),
+            parent.clone(),
+            commit.clone(),
+            old_path.clone(),
+            record.path.clone(),
+        )
+        .await?;
+        timing.source_us += started.elapsed().as_micros() as u64;
+        let summary = ReviewFileAnalysis {
+            path: path.clone(),
+            new_blob: new.as_ref().map(|blob| blob.id.clone()),
+            syntax_diagnostic: None,
+            more: false,
+        };
+        analyze_file(
+            reviews.diff
+                .as_ref()
+                .context("review diff service is unavailable")?,
+            reviews.syntax
+                .as_ref()
+                .context("review syntax service is unavailable")?,
+            identity.clone(),
+            summary,
+            [
+                old.map_or_else(Vec::new, |blob| blob.bytes),
+                new.map_or_else(Vec::new, |blob| blob.bytes),
+            ],
+            Some(commit.clone()),
+            navigation.clone(),
+            timing,
+        )
+        .await
+    };
+    match acquired {
+        Ok(mut file) => {
+            render_commit_file(&mut file, status)?;
+            Ok(CommitFile::Source {
+                status: status.into(),
+                file: Box::new(file),
+            })
+        }
+        Err(failure) => {
+            let started = Instant::now();
+            let raw = pinned::patch(
                 store,
                 Arc::clone(repository),
                 parent.clone(),
                 commit.clone(),
-                old_path.clone(),
-                record.path.clone(),
+                old_path,
+                record.path,
             )
             .await?;
-            timing.source_us += started.elapsed().as_micros() as u64;
-            let summary = ReviewFileAnalysis {
-                path: path.clone(),
-                new_blob: new.as_ref().map(|blob| blob.id.clone()),
-                syntax_diagnostic: None,
-                more: false,
-            };
-            analyze_file(
-                self.diff
-                    .as_ref()
-                    .context("review diff service is unavailable")?,
-                self.syntax
-                    .as_ref()
-                    .context("review syntax service is unavailable")?,
-                identity.clone(),
-                summary,
-                [
-                    old.map_or_else(Vec::new, |blob| blob.bytes),
-                    new.map_or_else(Vec::new, |blob| blob.bytes),
-                ],
-                Some(commit.clone()),
-                navigation.clone(),
-                timing,
-            )
-            .await
-        };
-        match acquired {
-            Ok(mut file) => {
-                render_commit_file(&mut file, status)?;
-                Ok(CommitFile::Source {
-                    status: status.into(),
-                    file: Box::new(file),
-                })
-            }
-            Err(failure) => {
-                let started = Instant::now();
-                let raw = pinned::patch(
-                    store,
-                    Arc::clone(repository),
-                    parent.clone(),
-                    commit.clone(),
-                    old_path,
-                    record.path,
-                )
-                .await?;
-                timing.diff_us += started.elapsed().as_micros() as u64;
-                let started = Instant::now();
-                let mut fallback = vec![file_block(commit, &path, status)?];
-                fallback.push(BufferBlock {
-                    id: BlockId(format!("commit:{commit}:fallback:{path}")),
-                    text: BufferText::from_rows(
-                        format!("Unclassified source changes: {failure}").lines(),
-                    )?,
-                    metadata: BlockMetadata::default(),
-                });
-                fallback.extend(diff_blocks(commit, &path, &raw, navigation.as_ref())?);
-                timing.render_us += started.elapsed().as_micros() as u64;
-                Ok(CommitFile::raw(fallback))
-            }
+            timing.diff_us += started.elapsed().as_micros() as u64;
+            let started = Instant::now();
+            let mut fallback = vec![file_block(commit, &path, status)?];
+            fallback.push(BufferBlock {
+                id: BlockId(format!("commit:{commit}:fallback:{path}")),
+                text: BufferText::from_rows(
+                    format!("Unclassified source changes: {failure}").lines(),
+                )?,
+                metadata: BlockMetadata::default(),
+            });
+            fallback.extend(diff_blocks(commit, &path, &raw, navigation.as_ref())?);
+            timing.render_us += started.elapsed().as_micros() as u64;
+            Ok(CommitFile::raw(fallback))
         }
     }
+}
 
-    pub(super) async fn change_commit_source(
-        &self,
-        id: &DocumentId,
-        commit: String,
-        path: String,
-        change: super::file::FileViewChange,
-    ) -> Result<Option<forge_buffer::patch::BufferPatch>> {
-        let owner = self.owner(id)?;
-        let pool = self
-            .analysis
-            .clone()
-            .context("review analysis service is unavailable")?;
-        self.jobs
-            .run(async move {
-                let _section_render = owner.section_render.lock().await;
-                let mut view = owner
-                    .document
-                    .lock()
-                    .expect("review document poisoned")
-                    .commit_view
-                    .get(&commit)
-                    .cloned()
-                    .context("commit diff is no longer retained")?;
-                let selected = view
-                    .file
-                    .iter_mut()
-                    .find_map(|entry| match entry {
-                        CommitFile::Source { file, status } if file.summary.path == path => {
-                            Some((file, status))
-                        }
-                        _ => None,
-                    })
-                    .context("commit source is no longer retained")?;
-                let (selected, status) = selected;
-                let mut changed =
-                    super::file::prepare_file_view(pool, (**selected).clone(), change).await?;
-                render_commit_file(&mut changed, status)?;
-                **selected = changed;
-                let mut document = owner.document.lock().expect("review document poisoned");
-                publish_commit(&mut document, commit, view)
-            })
-            .await
-    }
+pub(super) async fn change_commit_source(
+    reviews: &ReviewService,
+    id: &DocumentId,
+    commit: String,
+    path: String,
+    change: super::file::FileViewChange,
+) -> Result<Option<forge_buffer::patch::BufferPatch>> {
+    let owner = reviews.owner(id)?;
+    let pool = reviews
+        .analysis
+        .clone()
+        .context("review analysis service is unavailable")?;
+    reviews.jobs
+        .run(async move {
+            let _section_render = owner.section_render.lock().await;
+            let mut view = owner
+                .document
+                .lock()
+                .expect("review document poisoned")
+                .commit_view
+                .get(&commit)
+                .cloned()
+                .context("commit diff is no longer retained")?;
+            let selected = view
+                .file
+                .iter_mut()
+                .find_map(|entry| match entry {
+                    CommitFile::Source { file, status } if file.summary.path == path => {
+                        Some((file, status))
+                    }
+                    _ => None,
+                })
+                .context("commit source is no longer retained")?;
+            let (selected, status) = selected;
+            let mut changed =
+                super::file::prepare_file_view(pool, (**selected).clone(), change).await?;
+            render_commit_file(&mut changed, status)?;
+            **selected = changed;
+            let mut document = owner.document.lock().expect("review document poisoned");
+            publish_commit(&mut document, commit, view)
+        })
+        .await
 }
 
 pub(super) async fn prepare_commit_view(

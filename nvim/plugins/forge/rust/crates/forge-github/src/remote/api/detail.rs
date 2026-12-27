@@ -153,161 +153,148 @@ struct ConnectionVariables<'a> {
     cursor: &'a str,
 }
 
-impl GithubClient {
-    /// Read the latest top-level comment directly from GitHub, bypassing document caches.
-    /// Missing or inconsistent identities fail the read even if the conversation looks empty.
-    pub async fn conversation_head(
-        &self,
-        repository: &GithubRepositoryId,
-        number: u64,
-    ) -> Result<ConversationHead, RemoteError> {
-        if number == 0 || i32::try_from(number).is_err() {
-            return Err(invalid_response(
-                "Invalid GitHub issue or pull request number",
-            ));
-        }
-        let query = super::GraphQuery {
-            query: CONVERSATION_HEAD_QUERY,
-            variables: DetailVariables {
-                owner: repository.owner(),
-                name: repository.name(),
-                number,
-            },
-        };
-        let request = ApiRequest::graphql(repository.hostname(), &query);
-        remote_result(
-            self.send(request, |response| {
-                decode_conversation_head(response, repository, number)
-            })
-            .await,
-        )
-    }
+pub(super) async fn read_conversation_head(client: &GithubClient, repository: &GithubRepositoryId, number: u64) -> Result<ConversationHead, RemoteError> {
+    let query = super::GraphQuery {
+        query: CONVERSATION_HEAD_QUERY,
+        variables: DetailVariables {
+            owner: repository.owner(),
+            name: repository.name(),
+            number,
+        },
+    };
+    let request = ApiRequest::graphql(repository.hostname(), &query);
+    remote_result(
+        client.send(request, |response| {
+            decode_conversation_head(response, repository, number)
+        })
+        .await,
+    )
+}
 
-    pub(super) async fn read_detail(
-        &self,
-        request: IssueDetailRequest,
-    ) -> Result<std::result::Result<IssueDetail, RemoteError>> {
-        ensure!(
-            request.number > 0 && request.number <= i32::MAX as u64,
-            "invalid GitHub issue number"
+pub(super) async fn read_detail(
+    client: &GithubClient,
+    request: IssueDetailRequest,
+) -> Result<std::result::Result<IssueDetail, RemoteError>> {
+    ensure!(
+        request.number > 0 && request.number <= i32::MAX as u64,
+        "invalid GitHub issue number"
+    );
+    let hostname = request.repository.hostname();
+    let payload = super::GraphQuery {
+        query: DETAIL_QUERY,
+        variables: DetailVariables {
+            owner: request.repository.owner(),
+            name: request.repository.name(),
+            number: request.number,
+        },
+    };
+    let result = client
+        .send(ApiRequest::graphql(hostname, &payload), |response| {
+            response
+                .into_json::<super::GraphResponse<IssueData>>()?
+                .data
+                .and_then(|data| data.repository)
+                .and_then(|repository| repository.issue)
+                .ok_or_else(|| RemoteError {
+                    source: None,
+                    kind: RemoteFailureKind::NotFound,
+                    message: format!("GitHub returned no issue #{}", request.number),
+                })
+        })
+        .await?;
+    let mut issue = match result {
+        Ok(issue) => issue,
+        Err(failure) => return Ok(Err(failure)),
+    };
+    if let Err(failure) = complete_issue(client, hostname, &mut issue).await {
+        return Ok(Err(failure));
+    }
+    Ok(decode_detail(issue, &request))
+}
+
+async fn complete_issue(
+    client: &GithubClient,
+    hostname: &str,
+    issue: &mut DetailResponse,
+) -> Result<(), RemoteError> {
+    complete_connection(client,
+        hostname,
+        &issue.id,
+        "Issue",
+        "labels",
+        "name",
+        &mut issue.labels,
+    )
+    .await?;
+    complete_connection(client,
+        hostname,
+        &issue.id,
+        "Issue",
+        "assignees",
+        "login",
+        &mut issue.assignees,
+    )
+    .await?;
+    complete_connection(client,
+        hostname,
+        &issue.id,
+        "Issue",
+        "projectItems",
+        "project{title} status:fieldValueByName(name:\"Status\"){... on ProjectV2ItemFieldSingleSelectValue{name}}",
+        &mut issue.project_items,
+    ).await?;
+    complete_connection(client,
+        hostname,
+        &issue.id,
+        "Issue",
+        "comments",
+        "databaseId viewerDidAuthor body createdAt lastEditedAt url author{login}",
+        &mut issue.comments,
+    )
+    .await
+}
+
+/// Read the remaining pages of this connection using the shared GraphQL page alias.
+pub(super) async fn complete_connection<Node: serde::de::DeserializeOwned>(
+    client: &GithubClient,
+    hostname: &str,
+    id: &str,
+    object: &str,
+    connection: &str,
+    selection: &str,
+    collection: &mut Connection<Node>,
+) -> Result<(), RemoteError> {
+    while collection.page_info.has_next_page {
+        let cursor = collection
+            .page_info
+            .end_cursor
+            .as_deref()
+            .filter(|cursor| !cursor.is_empty())
+            .ok_or_else(|| invalid_response("GitHub incomplete issue page has no cursor"))?;
+        let query = format!(
+            "query($id:ID!,$cursor:String){{node(id:$id){{... on {object}{{page:{connection}(first:100,after:$cursor){{pageInfo{{hasNextPage endCursor}} nodes{{{selection}}}}}}}}}}}"
         );
-        let hostname = request.repository.hostname();
         let payload = super::GraphQuery {
-            query: DETAIL_QUERY,
-            variables: DetailVariables {
-                owner: request.repository.owner(),
-                name: request.repository.name(),
-                number: request.number,
-            },
+            query: &query,
+            variables: ConnectionVariables { id, cursor },
         };
-        let result = self
-            .send(ApiRequest::graphql(hostname, &payload), |response| {
+        let page = remote_result(
+            client.send(ApiRequest::graphql(hostname, &payload), |response| {
                 response
-                    .into_json::<super::GraphResponse<IssueData>>()?
+                    .into_json::<super::GraphResponse<ConnectionPageData<Node>>>()?
                     .data
-                    .and_then(|data| data.repository)
-                    .and_then(|repository| repository.issue)
-                    .ok_or_else(|| RemoteError {
-                        source: None,
-                        kind: RemoteFailureKind::NotFound,
-                        message: format!("GitHub returned no issue #{}", request.number),
+                    .and_then(|data| data.node)
+                    .and_then(|node| node.page)
+                    .ok_or_else(|| {
+                        invalid_response("GitHub issue continuation page is missing")
                     })
             })
-            .await?;
-        let mut issue = match result {
-            Ok(issue) => issue,
-            Err(failure) => return Ok(Err(failure)),
-        };
-        if let Err(failure) = self.complete_issue(hostname, &mut issue).await {
-            return Ok(Err(failure));
-        }
-        Ok(decode_detail(issue, &request))
+            .await,
+        )?;
+        collection.nodes.extend(page.nodes);
+        collection.page_info = page.page_info;
     }
-
-    async fn complete_issue(
-        &self,
-        hostname: &str,
-        issue: &mut DetailResponse,
-    ) -> Result<(), RemoteError> {
-        self.complete_connection(
-            hostname,
-            &issue.id,
-            "Issue",
-            "labels",
-            "name",
-            &mut issue.labels,
-        )
-        .await?;
-        self.complete_connection(
-            hostname,
-            &issue.id,
-            "Issue",
-            "assignees",
-            "login",
-            &mut issue.assignees,
-        )
-        .await?;
-        self.complete_connection(
-            hostname,
-            &issue.id,
-            "Issue",
-            "projectItems",
-            "project{title} status:fieldValueByName(name:\"Status\"){... on ProjectV2ItemFieldSingleSelectValue{name}}",
-            &mut issue.project_items,
-        ).await?;
-        self.complete_connection(
-            hostname,
-            &issue.id,
-            "Issue",
-            "comments",
-            "databaseId viewerDidAuthor body createdAt lastEditedAt url author{login}",
-            &mut issue.comments,
-        )
-        .await
-    }
-
-    /// Read the remaining pages of this connection using the shared GraphQL page alias.
-    pub(super) async fn complete_connection<Node: serde::de::DeserializeOwned>(
-        &self,
-        hostname: &str,
-        id: &str,
-        object: &str,
-        connection: &str,
-        selection: &str,
-        collection: &mut Connection<Node>,
-    ) -> Result<(), RemoteError> {
-        while collection.page_info.has_next_page {
-            let cursor = collection
-                .page_info
-                .end_cursor
-                .as_deref()
-                .filter(|cursor| !cursor.is_empty())
-                .ok_or_else(|| invalid_response("GitHub incomplete issue page has no cursor"))?;
-            let query = format!(
-                "query($id:ID!,$cursor:String){{node(id:$id){{... on {object}{{page:{connection}(first:100,after:$cursor){{pageInfo{{hasNextPage endCursor}} nodes{{{selection}}}}}}}}}}}"
-            );
-            let payload = super::GraphQuery {
-                query: &query,
-                variables: ConnectionVariables { id, cursor },
-            };
-            let page = remote_result(
-                self.send(ApiRequest::graphql(hostname, &payload), |response| {
-                    response
-                        .into_json::<super::GraphResponse<ConnectionPageData<Node>>>()?
-                        .data
-                        .and_then(|data| data.node)
-                        .and_then(|node| node.page)
-                        .ok_or_else(|| {
-                            invalid_response("GitHub issue continuation page is missing")
-                        })
-                })
-                .await,
-            )?;
-            collection.nodes.extend(page.nodes);
-            collection.page_info = page.page_info;
-        }
-        Ok(())
-    }
+    Ok(())
 }
 
 /// Accept only a complete response for the requested conversation.
@@ -464,7 +451,7 @@ fn decode_detail(
     })
 }
 
-fn invalid_response(message: &str) -> RemoteError {
+pub(super) fn invalid_response(message: &str) -> RemoteError {
     RemoteError {
         source: None,
         kind: RemoteFailureKind::InvalidResponse,

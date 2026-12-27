@@ -173,7 +173,7 @@ async fn context_inspection_server_catalog_requires_sampled_binding()
         .lock()
         .await
         .set_provider_for_test(provider.clone());
-    let request = handle.session.lock().await.provider_request(
+    let request = crate::session::provider_request::provider_request(&*handle.session.lock().await,
         crate::session::provider::ProviderInput::from_user_text(""),
         crate::session::provider::PromptMode::Chat,
     )?;

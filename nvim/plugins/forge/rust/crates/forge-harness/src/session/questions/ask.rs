@@ -1,12 +1,11 @@
 //! Add questions to the current exchange and recover their IDs on a retry.
 
 use crate::error::{Result, ensure};
-use crate::session::provider::ThreadScope;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    AskingTool, QuestionContent, QuestionId, QuestionOption, QuestionRecord, QuestionReplayError,
-    QuestionRequirement, QuestionResolution, SessionQuestions, next_revision,
+    QuestionContent, QuestionId, QuestionOption, QuestionRecord,
+    QuestionRequirement, QuestionResolution,
 };
 
 /// Describe model input before Harness assigns canonical identities.
@@ -28,127 +27,8 @@ pub(crate) enum QuestionOrigin<'task> {
     Tool(Option<&'task crate::task::Task>),
 }
 
-impl SessionQuestions {
-    /// Set up fixture questions without an associated native tool call.
-    #[cfg(test)]
-    pub(crate) fn ask(
-        &self,
-        operation_id: &str,
-        exchange_id: &str,
-        origin: QuestionOrigin<'_>,
-        drafts: Vec<QuestionDraft>,
-    ) -> Result<Vec<QuestionId>> {
-        self.ask_with_tool(operation_id, exchange_id, origin, drafts, None)
-    }
-
-    /// Save the new questions before exposing them to the waiting tool and editor.
-    pub(crate) fn ask_with_tool(
-        &self,
-        operation_id: &str,
-        exchange_id: &str,
-        origin: QuestionOrigin<'_>,
-        drafts: Vec<QuestionDraft>,
-        call: Option<&crate::session::QuestionToolCall>,
-    ) -> Result<Vec<QuestionId>> {
-        ensure!(
-            !operation_id.trim().is_empty() && !exchange_id.trim().is_empty(),
-            "question operation and exchange identities are required"
-        );
-        ensure!(!drafts.is_empty(), "at least one question is required");
-        let digest = creation_digest(exchange_id, &origin, &drafts)?;
-        let mut history = self.writer.lease()?;
-        let transaction = history.edit_questions(&self.session_id)?;
-        if let Some(task) = origin.task() {
-            ensure!(
-                transaction.task_revision_matches(&task.id, &task.revision)?,
-                "question task changed before persistence"
-            );
-        }
-        ensure!(
-            !self.runtime().cancelled_exchanges.contains(exchange_id),
-            "question execution was cancelled"
-        );
-        if let Some(saved) = transaction.operation(operation_id)? {
-            ensure!(
-                saved.matches_digest(&digest),
-                "question operation identity was reused"
-            );
-            let ids = transaction.created_questions(exchange_id, operation_id, drafts.len())?;
-            ensure!(ids.len() == drafts.len(), QuestionReplayError::Incomplete);
-            return Ok(ids);
-        }
-
-        let questions = origin.questions(operation_id, exchange_id, drafts)?;
-        let revision = next_revision(self.committed().snapshot.revision)?;
-        transaction.set_next_revision(revision)?;
-        let tool = call.and_then(|call| call.item_id().map(|item| (call, item)));
-        if let Some((call, _)) = tool {
-            let scope = call.scope();
-            ensure!(
-                scope.thread().session_id().as_str() == self.session_id
-                    && scope.exchange_id.as_str() == exchange_id,
-                "question tool changed its original exchange"
-            );
-        }
-        let now = crate::clock::now_ms();
-        for question in &questions {
-            transaction.add_question(question, now)?;
-            if let Some((call, item)) = tool {
-                transaction.attach_tool(
-                    &question.id,
-                    &call.scope().turn_id,
-                    item,
-                    call.saved_tool_id(),
-                )?;
-            }
-        }
-        transaction.commit_operation(operation_id, &digest, revision)?;
-
-        let ids: Vec<_> = questions
-            .iter()
-            .map(|question| question.id.clone())
-            .collect();
-        if let Some((call, item)) = tool {
-            let asking = AskingTool {
-                exchange_id: exchange_id.into(),
-                turn_id: call.scope().turn_id.as_str().into(),
-                item_id: item.as_str().into(),
-            };
-            self.runtime()
-                .asking_tools
-                .extend(ids.iter().map(|id| (id.clone(), asking.clone())));
-        }
-        self.committed().append(revision, questions);
-        self.changed.send_replace(revision);
-        Ok(ids)
-    }
-
-    /// Replay a creation without requiring the original invocation to remain live.
-    pub(crate) fn replay_creation(
-        &self,
-        operation_id: &str,
-        exchange_id: &str,
-        origin: QuestionOrigin<'_>,
-        drafts: &[QuestionDraft],
-    ) -> std::result::Result<Option<Vec<QuestionId>>, QuestionReplayError> {
-        let history = self.writer.lease()?;
-        let transaction = history.read_questions(&self.session_id)?;
-        let Some(saved) = transaction.operation(operation_id)? else {
-            return Ok(None);
-        };
-        if !saved.matches_digest(&creation_digest(exchange_id, &origin, drafts)?) {
-            return Err(QuestionReplayError::IdentityConflict);
-        }
-        let ids = transaction.created_questions(exchange_id, operation_id, drafts.len())?;
-        if ids.len() != drafts.len() {
-            return Err(QuestionReplayError::Incomplete);
-        }
-        Ok(Some(ids))
-    }
-}
-
 /// Hash the original creation fields in their persisted order.
-fn creation_digest(
+pub(super) fn creation_digest(
     exchange_id: &str,
     origin: &QuestionOrigin<'_>,
     drafts: &[QuestionDraft],
@@ -170,7 +50,8 @@ fn creation_digest(
 }
 
 impl QuestionOrigin<'_> {
-    fn questions(
+    /// Assign stable identities and task attribution to new questions.
+    pub(super) fn questions(
         &self,
         operation_id: &str,
         exchange_id: &str,
@@ -195,7 +76,7 @@ impl QuestionOrigin<'_> {
     }
 
     /// Get task attribution without allowing a follow-up for discussion.
-    fn task(&self) -> Option<&crate::task::Task> {
+    pub(super) fn task(&self) -> Option<&crate::task::Task> {
         match self {
             Self::Chat => None,
             Self::Task(task) => Some(task),

@@ -26,7 +26,7 @@ A path alone cannot identify who wrote each part of a file. Undo compares each e
 
 ## Comparison
 
-The shared [diff engine](diff-presentation.md) compares file contents and modes. A commit that merely changes where identical content is stored produces no edit. The display can summarize line-ending conversions separately while restoration retains the captured representation. Submodule comparisons track commit pointers, leaving changes inside the submodule outside the comparison.
+To build an exchange patch, the checkpoint service compares file modes and schedules exact text comparisons on the shared [diff engine](diff-presentation.md). The engine computes raw edits without parsing the source. A commit that merely changes where identical content is stored produces no edit. The display can summarize line-ending conversions separately while restoration retains the captured representation. Submodule comparisons track commit pointers, leaving changes inside the submodule outside the comparison. [Checkpoint comparison](../../rust/crates/forge-checkpoint/src/capture.rs)
 
 Harness commits the closing checkpoint and summary with the exchange. A completed empty comparison has zero changes. If capture fails, the exchange can still close with a diagnostic, but a missing checkpoint leaves the comparison unavailable.
 

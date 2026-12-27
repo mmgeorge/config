@@ -1,4 +1,6 @@
 local M = {}
+local buffer_position = require("forge.buffer_position")
+local content_layout = require("forge.content_layout")
 local blank_keys = vim.api.nvim_create_namespace("forge.diff.blank_cursor")
 ---@type {session: table, window: integer, virtualedit: string}?
 local blank_cursor
@@ -10,7 +12,7 @@ local blank_cursor
 ---@return boolean? omitted
 ---@return table? removals
 function M.bounds(session, row)
-  local location = require("forge.buffer").display_location(session, row - 1, 0)
+  local location = buffer_position.display_location(session, row - 1, 0)
   local node = location and session.sequence.node[location.block]
   if not node then return nil end
   local relative = location.position.row
@@ -272,13 +274,13 @@ function M.highlight(session, window, row, namespace, preview)
       })
     end
   end
-  local location = require("forge.buffer").display_location(session, row, 0)
+  local location = buffer_position.display_location(session, row, 0)
   local node = location and session.sequence.node[location.block]
   if not location or not node then return end
   if location.position.row ~= 0 then return end
   ---@type ForgeContentLayout?
   local layout = node.entry.metadata.layout
-  local marker = layout and require("forge.content_layout").marker(node.entry)
+  local marker = layout and content_layout.marker(node.entry)
   if layout and marker and layout.indent > 2 then
     vim.api.nvim_buf_set_extmark(session.buffer, namespace, row, 0, {
       virt_text = { { marker.text, "Visual" } }, virt_text_win_col = layout.indent - 4,

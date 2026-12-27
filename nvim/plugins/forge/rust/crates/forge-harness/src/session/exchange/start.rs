@@ -1,14 +1,14 @@
 //! Open an exchange, send its first editor update and start the provider.
 
-mod approval_timeout;
-mod provider_prompt;
-mod question;
+pub(in crate::session) mod approval_timeout;
+pub(super) mod provider_prompt;
+pub(super) mod question;
 mod queued_input;
-mod resume;
+pub(in crate::session) mod resume;
 mod task;
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 use super::*;
 use crate::session::{input::InputKind, provider::submission::Submission};
@@ -42,7 +42,7 @@ pub(in crate::session) struct Opening<'a> {
 
 impl ExchangeDraft {
     pub(in crate::session) fn new(session: &Session, text: String) -> Result<Self> {
-        session.require_restore_recovered()?;
+        crate::session::rollback_job::require_restore_recovered(session)?;
         Ok(Self {
             text,
             input_submission: None,
@@ -57,25 +57,6 @@ impl ExchangeDraft {
             local_interaction: None,
             stop: None,
         })
-    }
-}
-
-impl SessionChanges {
-    async fn open<T: Send + 'static>(
-        &self,
-        change: impl FnOnce(&mut Session, &mut Opening<'_>) -> Result<T> + Send + 'static,
-    ) -> Result<T> {
-        self.apply(move |session, request| change(session, &mut request.opening()?))
-            .await
-    }
-
-    /// Save a captured checkpoint even if Stop arrived during the capture.
-    async fn save_opening<T: Send + 'static>(
-        &self,
-        change: impl FnOnce(&mut Session, &mut Opening<'_>) -> Result<T> + Send + 'static,
-    ) -> Result<T> {
-        self.save(move |session, request| change(session, &mut request.opening()?))
-            .await
     }
 }
 
@@ -94,7 +75,7 @@ impl Opening<'_> {
         if !self.is_question_message() && !live.view.questions.snapshot().required_pending() {
             return Ok(false);
         }
-        Ok(live.read_question_model()?.model.is_some())
+        Ok(question::read_question_model(live)?.model.is_some())
     }
 
     fn is_question_message(&self) -> bool {
@@ -105,143 +86,141 @@ impl Opening<'_> {
     }
 }
 
-/// Open an exchange for the input and leave its provider turn ready to send.
-///
-/// An input that needs no provider turn leaves its result on the request instead.
-pub(super) async fn open_exchange(session: &SessionChanges) -> Result<()> {
-    let skipped = session
-        .open(|session, opening| session.skip_finished_check_setup(opening))
-        .await?;
-    if let Some(snapshot) = skipped {
-        return reply_without_turn(session, Ok(snapshot)).await;
-    }
-    verify_models(session).await?;
-    task::configure_task_entry(session).await?;
+/// Resume opening with the result of a catalog, editor write, checkpoint or thread open.
+pub(in crate::session) enum OpeningStep {
+    Begin,
+    Models(provider_settings::ModelCatalogResult),
+    Executor(task::EntrySettings, Option<Vec<provider::ProviderModel>>),
+    Approved(task::EntrySettings),
+    Admitted,
+    EarlierBaseline(Result<checkpoints::CheckpointRecord>),
+    EarlierClose(Result<checkpoint_settlement::FinalCheckpointResult>),
+    Presented,
+    Checkpoint(opening_checkpoint::OpeningCheckpoint),
+    Thread(Arc<provider::threads::ThreadHandle>),
+    Skipped(Result<(), PromptFailure>),
+}
 
-    let opening = match session
-        .open(|session, opening| session.admit_input(opening))
-        .await
-    {
-        // No turn ran. Return the refusal without restarting the provider.
+impl OpeningStep {
+    fn load(job: impl Future<Output = Result<Self>> + Send + 'static) -> ExchangeAction {
+        ExchangeAction::Run(ExchangeJob::Open(Box::pin(job)))
+    }
+
+    fn publish(self, updates: PendingUpdates) -> ExchangeAction {
+        ExchangeAction::publish(updates, ExchangeStep::Open(self))
+    }
+}
+
+/// Open the exchange in input order. A captured checkpoint still belongs to a stopped opening.
+pub(super) fn advance_opening(
+    session: &mut Session,
+    request: &mut InputRequest,
+    step: OpeningStep,
+) -> Result<ExchangeAction> {
+    use OpeningStep::*;
+    let ended = request.ended();
+    let opening = &mut request.opening()?;
+    match step {
+        EarlierBaseline(result) => {
+            let exchange = opening.draft.closing_exchange.as_mut().context("closing exchange is missing")?;
+            if let Err(error) = super::pending_close::save_pending_baseline(session, exchange, result) {
+                finish_earlier_step(session, opening, Err(error))?;
+            }
+        }
+        EarlierClose(result) => {
+            let exchange = opening.draft.closing_exchange.as_mut().context("closing exchange is missing")?;
+            let step = super::pending_close::save_closing_checkpoint(session, exchange, result, &mut opening.input.events);
+            finish_earlier_step(session, opening, step)?;
+        }
+        Checkpoint(result) => {
+            super::opening_checkpoint::save_opening_checkpoint(session, opening, result)?;
+            if !ended {
+                return prepare_provider_turn(session, opening);
+            }
+        }
+        _ if ended => return Ok(ExchangeAction::Wait),
+        Begin => return prepare_opening(session, opening),
+        Models(catalog) => {
+            apply_model_catalog(session, opening, catalog)?;
+            return task::configure_task_entry(session, opening);
+        }
+        Executor(entry, models) => return task::configure_executor(session, opening, entry, models),
+        Approved(entry) => return task::admit_task_entry(session, opening, entry),
+        Admitted => {}
+        Presented => {
+            start_prepared_exchange(session, opening)?;
+            return prepare_provider_turn(session, opening);
+        }
+        Thread(thread) => {
+            provider_prompt::start_turn(session, request, thread)?;
+            return Ok(ExchangeAction::Wait);
+        }
+        Skipped(response) => return Ok(ExchangeAction::Finish(Box::new(ExchangeResult {
+            response,
+            events: std::mem::take(&mut opening.input.events),
+        }))),
+    }
+    if ended {
+        return Ok(ExchangeAction::Wait);
+    }
+    close_earlier_exchanges(session, opening)
+}
+
+fn prepare_opening(session: &mut Session, opening: &mut Opening<'_>) -> Result<ExchangeAction> {
+    if skip_finished_check_setup(session, opening)? {
+        return Ok(OpeningStep::Skipped(Ok(())).publish(finish_without_turn(session)?));
+    }
+    if let Some(catalog) = unverified_model_catalog(session, opening)? {
+        return Ok(OpeningStep::load(async move {
+            Ok(OpeningStep::Models(catalog.run().await?))
+        }));
+    }
+    task::configure_task_entry(session, opening)
+}
+
+fn admit_prompt(session: &mut Session, opening: &mut Opening<'_>) -> Result<ExchangeAction> {
+    match admit_input(session, opening) {
+        Ok(updates) => Ok(OpeningStep::Admitted.publish(updates)),
         Err(error) if matches!(error.kind(), crate::HarnessError::PromptRejectedError(_)) => {
-            return reply_without_turn(session, Err(error)).await;
+            let refusal = PromptFailure::Refused(error.display_message());
+            Ok(OpeningStep::Skipped(Err(refusal)).publish(finish_without_turn(session)?))
         }
-        opening => opening?,
-    };
-    session.send(opening).await?;
-    close_earlier_exchanges(session).await?;
-    send_opening_events(session).await?;
-
-    session
-        .open(|session, opening| session.start_prepared_exchange(opening))
-        .await?;
-    while let Some(capture) = session
-        .open(|session, opening| session.opening_checkpoint(opening))
-        .await?
-    {
-        let checkpoint = capture.run().await;
-        session
-            .save_opening(move |session, opening| {
-                session.save_opening_checkpoint(opening, checkpoint)
-            })
-            .await?;
+        Err(error) => Err(error),
     }
-
-    let opening = session
-        .open(|session, opening| session.prepare_thread_opening(opening.draft))
-        .await?;
-    let thread = opening.run().await?;
-    session
-        .apply(move |session, request| session.start_turn(request, thread))
-        .await
 }
 
-async fn verify_models(session: &SessionChanges) -> Result<()> {
-    let catalog = session
-        .open(|session, opening| session.unverified_model_catalog(opening))
-        .await?;
-    let Some(catalog) = catalog else {
-        return Ok(());
-    };
-    let catalog = catalog.run().await?;
-    session
-        .open(move |session, opening| session.apply_model_catalog(opening, catalog))
-        .await
-}
-
-/// Finish every exchange that an interruption or a failed checkpoint left open.
-async fn close_earlier_exchanges(session: &SessionChanges) -> Result<()> {
+/// Finish each interrupted exchange before the prompt takes ownership of the workspace.
+fn close_earlier_exchanges(session: &mut Session, opening: &mut Opening<'_>) -> Result<ExchangeAction> {
     use pending_close::PendingClose;
-    while let Some(step) = session
-        .open(|session, opening| session.advance_earlier_close(opening))
-        .await?
-    {
+    while let Some(step) = advance_earlier_close(session, opening)? {
         match step {
-            PendingClose::Closed => {}
-            PendingClose::Baseline(capture) => {
-                let checkpoint = capture.finish().await;
-                session
-                    .save_opening(move |session, opening| {
-                        let exchange = opening
-                            .draft
-                            .closing_exchange
-                            .as_mut()
-                            .context("closing exchange is missing")?;
-                        session
-                            .save_pending_baseline(exchange, checkpoint)
-                            .or_else(|error| {
-                                session.finish_earlier_step(opening, Err(error)).map(drop)
-                            })
-                    })
-                    .await?;
-            }
-            PendingClose::Capture(capture) => {
-                let checkpoint = capture.run().await;
-                session
-                    .save_opening(move |session, opening| {
-                        let exchange = opening
-                            .draft
-                            .closing_exchange
-                            .as_mut()
-                            .context("closing exchange is missing")?;
-                        let step = session.save_closing_checkpoint(
-                            exchange,
-                            checkpoint,
-                            &mut opening.input.events,
-                        );
-                        session.finish_earlier_step(opening, step).map(drop)
-                    })
-                    .await?;
-            }
+            PendingClose::Closed => continue,
+            PendingClose::Baseline(capture) => return Ok(OpeningStep::load(async move {
+                Ok(OpeningStep::EarlierBaseline(capture.finish().await))
+            })),
+            PendingClose::Capture(capture) => return Ok(OpeningStep::load(async move {
+                Ok(OpeningStep::EarlierClose(capture.run().await))
+            })),
         }
     }
-    Ok(())
+    let events = std::mem::take(&mut opening.input.events);
+    if events.is_empty() {
+        start_prepared_exchange(session, opening)?;
+        return prepare_provider_turn(session, opening);
+    }
+    Ok(OpeningStep::Presented.publish(PendingUpdates::from_events(events)))
 }
 
-async fn send_opening_events(session: &SessionChanges) -> Result<()> {
-    let events = session
-        .apply(|_, request| Ok(std::mem::take(&mut request.input.events)))
-        .await?;
-    session.send(PendingUpdates::from_events(events)).await
-}
-
-async fn reply_without_turn(session: &SessionChanges, result: Result<CommandReply>) -> Result<()> {
-    let (result, updates) = session
-        .apply(move |session, _| Ok((result, session.finish_without_turn()?)))
-        .await?;
-    session.send(updates).await?;
-    let response = result
-        .map_err(|error| ProtocolError::new(error.request_failure_code(), error.display_message()));
-    session
-        .apply(move |_, request| {
-            let event = std::mem::take(&mut request.input.events);
-            request.ending = Some(InputEnding::Reply(Box::new(ExchangeResult {
-                response,
-                event,
-            })));
-            Ok(())
-        })
-        .await
+fn prepare_provider_turn(session: &mut Session, opening: &mut Opening<'_>) -> Result<ExchangeAction> {
+    if let Some(capture) = super::opening_checkpoint::opening_checkpoint(session, opening)? {
+        return Ok(OpeningStep::load(async move {
+            Ok(OpeningStep::Checkpoint(capture.run().await))
+        }));
+    }
+    let thread = provider_prompt::prepare_thread_opening(session, opening.draft)?;
+    Ok(OpeningStep::load(async move {
+        Ok(OpeningStep::Thread(thread.run().await?))
+    }))
 }
 
 /// A prompt whose exchange is saved and shown, ready to start its provider turn.
@@ -258,202 +237,199 @@ pub(crate) struct PreparedPrompt {
     pub(crate) updates: Vec<SessionUpdate>,
 }
 
-impl Session {
-    /// Capture validated queued input and its attachments for the next turn.
-    pub(crate) fn begin_queued_turn(
-        &mut self,
-        message: crate::session::input::InputMessage,
-        submission: Arc<crate::session::provider::submission::Submission>,
-        attachments: Vec<crate::attachment::InputAttachment>,
-        sink: updates::SessionUpdateSink,
-        check_scope_id: Option<crate::session::provider::ExchangeId>,
-    ) -> Result<InputRequest> {
-        let turn = message.turn().cloned();
-        let mut draft = ExchangeDraft::new(self, message.text)?;
-        draft.turn = turn;
-        draft.attachments = attachments;
-        draft.input_submission = Some(submission);
-        draft.check_scope_id = check_scope_id;
-        Ok(InputRequest::new(Input::new(message.kind, sink), draft))
-    }
+/// Capture validated queued input and its attachments for the next turn.
+pub(in crate::session) fn begin_queued_turn(
+    session: &mut Session,
+    message: crate::session::input::InputMessage,
+    submission: Arc<crate::session::provider::submission::Submission>,
+    attachments: Vec<crate::attachment::InputAttachment>,
+    sink: updates::SessionUpdateSink,
+    check_scope_id: Option<crate::session::provider::ExchangeId>,
+) -> Result<InputRequest> {
+    let turn = message.turn().cloned();
+    let mut draft = ExchangeDraft::new(session, message.text)?;
+    draft.turn = turn;
+    draft.attachments = attachments;
+    draft.input_submission = Some(submission);
+    draft.check_scope_id = check_scope_id;
+    Ok(InputRequest::new(Input::new(message.kind, sink), draft))
+}
 
-    /// Skip the provider when a prompt only confirms that check setup is finished.
-    fn skip_finished_check_setup(&mut self, opening: &Opening<'_>) -> Result<Option<CommandReply>> {
-        if opening.is_staged()
-            || !matches!(&opening.input.kind, InputKind::User)
-            || !self.plan_is_configuring_checks()?
-            || self.view.questions.snapshot().required_pending()
-        {
-            return Ok(None);
-        }
-        let snapshot = CommandReply::snapshot(self.snapshot()?);
-        Ok(self.advance_configured_plan_now(None)?.then_some(snapshot))
+/// Skip the provider when a prompt only confirms that check setup is finished.
+fn skip_finished_check_setup(session: &mut Session, opening: &Opening<'_>) -> Result<bool> {
+    if opening.is_staged()
+        || !matches!(&opening.input.kind, InputKind::User)
+        || !crate::session::project_checks::plan_is_configuring_checks(session)?
+        || session.view.questions.snapshot().required_pending()
+    {
+        return Ok(false);
     }
+    session.view.cache_metadata(super::timeline_updates::snapshot_metadata(session))?;
+    crate::session::project_checks::advance_configured_plan_now(session, None)
+}
 
-    /// Load the catalog when the session's or the question's model is still unverified.
-    fn unverified_model_catalog(
-        &mut self,
-        opening: &Opening<'_>,
-    ) -> Result<Option<InheritedModelCatalog>> {
-        if opening.is_staged()
-            || self.new_session_model_verified && !opening.requires_question_catalog(self)?
-        {
-            return Ok(None);
-        }
-        self.prepare_model_catalog().map(Some)
+/// Load the catalog when the session's or the question's model is still unverified.
+fn unverified_model_catalog(
+    session: &mut Session,
+    opening: &Opening<'_>,
+) -> Result<Option<InheritedModelCatalog>> {
+    if opening.is_staged()
+        || session.new_session_model_verified && !opening.requires_question_catalog(session)?
+    {
+        return Ok(None);
     }
+    crate::session::provider_settings::prepare_model_catalog(session).map(Some)
+}
 
-    fn apply_model_catalog(
-        &mut self,
-        opening: &mut Opening<'_>,
-        catalog: provider_settings::ModelCatalogResult,
-    ) -> Result<()> {
-        if let Some(event) =
-            self.apply_inherited_model_settings(&catalog.inherited, catalog.models.as_deref())?
-        {
-            opening.input.events.push(event);
-        }
-        if opening.requires_question_catalog(self)? {
-            opening.draft.question_catalog = Some(
-                catalog
-                    .models
-                    .context("provider does not support model selection")?,
-            );
-        }
-        Ok(())
+fn apply_model_catalog(
+    session: &mut Session,
+    opening: &mut Opening<'_>,
+    catalog: provider_settings::ModelCatalogResult,
+) -> Result<()> {
+    if let Some(event) =
+        crate::session::provider_settings::apply_inherited_model_settings(session, &catalog.inherited, catalog.models.as_deref())?
+    {
+        opening.input.events.push(event);
     }
-
-    /// Save the input's exchange and collect the updates that show it.
-    fn admit_input(&mut self, opening: &mut Opening<'_>) -> Result<PendingUpdates> {
-        if opening.draft.prepared_prompt.is_none() {
-            opening.draft.prepared_prompt = Some(self.stage_input(opening)?);
-        }
-        let prepared = opening
-            .draft
-            .prepared_prompt
-            .as_mut()
-            .expect("prompt staged above");
-        self.pending_updates(std::mem::take(&mut prepared.updates))
-    }
-
-    /// Release an input that ends without a provider turn.
-    fn finish_without_turn(&mut self) -> Result<PendingUpdates> {
-        let patch = self.reconcile_timeline()?;
-        self.pending_updates(vec![SessionUpdate::DocumentChanged(patch)])
-    }
-
-    fn stage_input(&mut self, opening: &mut Opening<'_>) -> Result<PreparedPrompt> {
-        let previous = std::mem::replace(
-            &mut self.submitted_attachments,
-            std::mem::take(&mut opening.draft.attachments),
+    if opening.requires_question_catalog(session)? {
+        opening.draft.question_catalog = Some(
+            catalog
+                .models
+                .context("provider does not support model selection")?,
         );
-        let staged = self.stage_queued_input(opening);
-        opening.draft.attachments = std::mem::replace(&mut self.submitted_attachments, previous);
-        let mut staged = staged?;
-        if !opening.draft.attachments.is_empty() {
-            staged.input = staged
-                .input
-                .with_attachments(std::mem::take(&mut opening.draft.attachments));
-        }
-        staged.executor_model = opening.draft.executor_model.take();
-        Ok(staged)
     }
+    Ok(())
+}
 
-    /// Advance the oldest unfinished exchange. Return `None` once none remains.
-    fn advance_earlier_close(
-        &mut self,
-        opening: &mut Opening<'_>,
-    ) -> Result<Option<pending_close::PendingClose>> {
-        if opening.draft.closing_exchange.is_none() {
-            opening.draft.closing_exchange = self.finalizing_exchange()?;
-        }
-        let Some(exchange) = opening.draft.closing_exchange.as_mut() else {
-            return Ok(None);
-        };
-        let step = self.advance_pending_close(exchange, &mut opening.input.events);
-        self.finish_earlier_step(opening, step).map(Some)
+/// Save the input's exchange and collect the updates that show it.
+fn admit_input(session: &mut Session, opening: &mut Opening<'_>) -> Result<PendingUpdates> {
+    if opening.draft.prepared_prompt.is_none() {
+        opening.draft.prepared_prompt = Some(stage_input(session, opening)?);
     }
+    let prepared = opening
+        .draft
+        .prepared_prompt
+        .as_mut()
+        .expect("prompt staged above");
+    crate::session::pending_updates::pending_updates(session, std::mem::take(&mut prepared.updates))
+}
 
-    /// Record a failed close in history so a later prompt can retry it.
-    fn finish_earlier_step(
-        &mut self,
-        opening: &mut Opening<'_>,
-        step: Result<pending_close::PendingClose>,
-    ) -> Result<pending_close::PendingClose> {
-        match step {
-            Ok(step) => {
-                if matches!(step, pending_close::PendingClose::Closed) {
-                    opening.draft.closing_exchange = None;
-                }
-                Ok(step)
+/// Release an input that ends without a provider turn.
+fn finish_without_turn(session: &mut Session) -> Result<PendingUpdates> {
+    let patch = super::timeline_updates::reconcile_timeline(session)?;
+    crate::session::pending_updates::pending_updates(session, vec![SessionUpdate::DocumentChanged(patch)])
+}
+
+fn stage_input(session: &mut Session, opening: &mut Opening<'_>) -> Result<PreparedPrompt> {
+    let previous = std::mem::replace(
+        &mut session.submitted_attachments,
+        std::mem::take(&mut opening.draft.attachments),
+    );
+    let staged = queued_input::stage_queued_input(session, opening);
+    opening.draft.attachments = std::mem::replace(&mut session.submitted_attachments, previous);
+    let mut staged = staged?;
+    if !opening.draft.attachments.is_empty() {
+        staged.input = staged
+            .input
+            .with_attachments(std::mem::take(&mut opening.draft.attachments));
+    }
+    staged.executor_model = opening.draft.executor_model.take();
+    Ok(staged)
+}
+
+/// Advance the oldest unfinished exchange. Return `None` once none remains.
+fn advance_earlier_close(
+    session: &mut Session,
+    opening: &mut Opening<'_>,
+) -> Result<Option<pending_close::PendingClose>> {
+    if opening.draft.closing_exchange.is_none() {
+        opening.draft.closing_exchange = super::open_exchange::finalizing_exchange(session)?;
+    }
+    let Some(exchange) = opening.draft.closing_exchange.as_mut() else {
+        return Ok(None);
+    };
+    let step = super::pending_close::advance_pending_close(session, exchange, &mut opening.input.events);
+    finish_earlier_step(session, opening, step).map(Some)
+}
+
+/// Record a failed close in history so a later prompt can retry it.
+fn finish_earlier_step(
+    session: &mut Session,
+    opening: &mut Opening<'_>,
+    step: Result<pending_close::PendingClose>,
+) -> Result<pending_close::PendingClose> {
+    match step {
+        Ok(step) => {
+            if matches!(step, pending_close::PendingClose::Closed) {
+                opening.draft.closing_exchange = None;
             }
-            Err(error) => {
-                if let Some(mut earlier) = opening.draft.closing_exchange.take()
-                    && let Err(cleanup) = self.record_close_error(&mut earlier, &error)
-                {
-                    return Err(error.with_secondary(
-                        cleanup.context("could not record exchange close failure"),
-                    ));
-                }
-                Err(error)
+            Ok(step)
+        }
+        Err(error) => {
+            if let Some(mut earlier) = opening.draft.closing_exchange.take()
+                && let Err(cleanup) = super::pending_close::record_close_error(session, &mut earlier, &error)
+            {
+                return Err(error.with_secondary(
+                    cleanup.context("could not record exchange close failure"),
+                ));
             }
+            Err(error)
         }
     }
+}
 
-    /// Bind one native submission to its exchange before provider setup starts.
-    pub(in crate::session) fn stage_turn(
-        &mut self,
-        text: &str,
-        mode: PromptMode,
-        target: TurnTarget<'_>,
-        input: ProviderInput,
-        submission: Option<Arc<Submission>>,
-    ) -> Result<PreparedPrompt> {
-        let submission = match submission {
-            Some(submission) => submission,
-            None => self
-                .submission_store
-                .prepare(&self.provider_request(input.clone(), mode)?)?,
-        };
-        let opens_exchange = matches!(target, TurnTarget::Open(_));
-        let (exchange, updates) = self.admit_exchange(text, mode, target, &input, &submission)?;
-        Ok(PreparedPrompt {
-            exchange_id: exchange.id.as_str().into(),
-            opens_exchange,
-            mode,
-            input,
-            submission,
-            resumed_user_steer: false,
-            thread: None,
-            executor_model: None,
-            updates,
-        })
-    }
+/// Bind one native submission to its exchange before provider setup starts.
+pub(in crate::session) fn stage_turn(
+    session: &mut Session,
+    text: &str,
+    mode: PromptMode,
+    target: TurnTarget<'_>,
+    input: ProviderInput,
+    submission: Option<Arc<Submission>>,
+) -> Result<PreparedPrompt> {
+    let submission = match submission {
+        Some(submission) => submission,
+        None => session
+            .submission_store
+            .prepare(&crate::session::provider_request::provider_request(session, input.clone(), mode)?)?,
+    };
+    let opens_exchange = matches!(target, TurnTarget::Open(_));
+    let (exchange, updates) = super::turn_input::admit_exchange(session, text, mode, target, &input, &submission)?;
+    Ok(PreparedPrompt {
+        exchange_id: exchange.id.as_str().into(),
+        opens_exchange,
+        mode,
+        input,
+        submission,
+        resumed_user_steer: false,
+        thread: None,
+        executor_model: None,
+        updates,
+    })
+}
 
-    /// Open the exchange after the preceding exchange has finished.
-    fn start_prepared_exchange(&mut self, opening: &mut Opening<'_>) -> Result<()> {
-        if self
-            .turn_cancellation
-            .submission_flag()
-            .load(Ordering::Acquire)
-        {
-            return Err(TurnCancelledError.into());
-        }
-        let staged = opening
-            .draft
-            .prepared_prompt
-            .as_mut()
-            .context("staged turn is missing")?;
-        let opens_exchange = std::mem::take(&mut staged.opens_exchange);
-        if !opens_exchange && self.waiting_exchange_id() == Some(staged.exchange_id.as_str()) {
-            return Ok(());
-        }
-        let exchange = self
-            .live_exchange(staged.exchange_id.as_str())?
-            .context("the opened exchange is missing")?;
-        if opens_exchange {
-            return self.start_exchange(&exchange, self.clock.now_ms());
-        }
-        self.reopen_exchange(&exchange)
+/// Open the exchange after the preceding exchange has finished.
+fn start_prepared_exchange(session: &mut Session, opening: &mut Opening<'_>) -> Result<()> {
+    if session
+        .turn_cancellation
+        .submission_flag()
+        .load(Ordering::Acquire)
+    {
+        return Err(TurnCancelledError.into());
     }
+    let staged = opening
+        .draft
+        .prepared_prompt
+        .as_mut()
+        .context("staged turn is missing")?;
+    let opens_exchange = std::mem::take(&mut staged.opens_exchange);
+    if !opens_exchange && super::open_exchange::waiting_exchange_id(session) == Some(staged.exchange_id.as_str()) {
+        return Ok(());
+    }
+    let exchange = super::open_exchange::live_exchange(session, staged.exchange_id.as_str())?
+        .context("the opened exchange is missing")?;
+    if opens_exchange {
+        return super::open_exchange::start_exchange(session, &exchange, session.clock.now_ms());
+    }
+    super::open_exchange::reopen_exchange(session, &exchange)
 }

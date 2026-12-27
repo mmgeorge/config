@@ -172,7 +172,7 @@ pub(super) async fn settle_turn(
 /// Accept the clean cancellation that a forced termination leaves behind.
 pub(super) fn collection_result(
     session: &CodexBinding,
-    settled: Result<forge_provider_api::CompletedTurn, ProviderError>,
+    settled: Result<(), ProviderError>,
 ) -> Result<(), ProviderError> {
     match settled {
         Err(error) if !(session.reached(Revocation::Forced) && error.is_clean_cancellation()) => {

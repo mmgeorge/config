@@ -1,7 +1,5 @@
 #[cfg(test)]
 use super::DeclarationDesign;
-use super::PlanExecutionRecord;
-use super::comparison::FileDifference;
 use crate::error::Result;
 #[cfg(test)]
 use forge_checkpoint::CheckpointRecord;
@@ -14,44 +12,11 @@ pub(crate) use forge_plan_review::implementation_report::report_exchange;
 
 /// Bind frozen report data to the active execution and its object store.
 pub(crate) trait ReportStore: Sized {
-    fn new(
-        execution: &PlanExecutionRecord,
-        markdown: String,
-        differences: Vec<FileDifference>,
-        workspace_wide: bool,
-    ) -> Self;
     fn save(&self, objects: &ObjectStore, incomplete: bool) -> Result<ImplementationReportRef>;
     fn load(objects: &ObjectStore, reference: &ImplementationReportRef) -> Result<Self>;
 }
 
 impl ReportStore for ImplementationReport {
-    fn new(
-        execution: &PlanExecutionRecord,
-        markdown: String,
-        differences: Vec<FileDifference>,
-        workspace_wide: bool,
-    ) -> Self {
-        let (file, deviations) = report_files(differences);
-        let mut unavailable = Vec::new();
-        if !workspace_wide {
-            unavailable.push(
-                "Workspace-wide comparison unavailable without an execution baseline.".into(),
-            );
-        }
-        Self {
-            original_revision: execution.original_revision,
-            accepted_revision: execution.revision,
-            revisions: execution.revision_history.clone(),
-            file,
-            unavailable,
-            review: ExecutionReview {
-                markdown,
-                deviations,
-                ..ExecutionReview::default()
-            },
-        }
-    }
-
     /// Publish immutable report bytes before their reference joins the execution transaction.
     fn save(&self, objects: &ObjectStore, incomplete: bool) -> Result<ImplementationReportRef> {
         Ok(ImplementationReportRef {
@@ -65,20 +30,6 @@ impl ReportStore for ImplementationReport {
     fn load(objects: &ObjectStore, reference: &ImplementationReportRef) -> Result<Self> {
         serde_json::from_slice(&objects.get(&reference.object_id)?).map_err(Into::into)
     }
-}
-
-fn report_files(differences: Vec<FileDifference>) -> (Vec<ImplementationFile>, Vec<Deviation>) {
-    differences
-        .into_iter()
-        .map(|difference| {
-            let deviation = Deviation {
-                path: difference.file.path.clone(),
-                accepted: difference.accepted,
-                implemented: difference.implemented,
-            };
-            (difference.file, deviation)
-        })
-        .unzip()
 }
 
 #[cfg(test)]
@@ -145,7 +96,7 @@ mod tests {
             },
         )
         .unwrap();
-        let (files, _) = report_files(comparison.differences);
+        let files = comparison.differences.into_iter().map(|difference| difference.file).collect::<Vec<_>>();
         assert!(!files.iter().any(|file| file.path == "existing.rs"));
         assert!(
             files

@@ -75,13 +75,6 @@ impl LineComparison {
     pub const SPAN_LIMIT: usize = 256;
 }
 
-impl crate::engine::DiffEngine {
-    /// A declaration anchor already proves identity. Only the proposed text is visible.
-    pub fn paired_emphasis(old: &str, new: &str) -> Result<Vec<Range<usize>>, FallbackReason> {
-        proposed_emphasis(Default::default(), old, new)
-    }
-}
-
 impl Default for IntralinePolicy {
     fn default() -> Self {
         Self {
@@ -439,7 +432,7 @@ fn emphasize(
 
 /// Get new-side ranges for a pair already established by declaration identity.
 /// Apply the same input and two-sided output budgets as for inferred pairs.
-fn proposed_emphasis(
+pub(crate) fn proposed_emphasis(
     policy: IntralinePolicy,
     old: &str,
     new: &str,

@@ -31,147 +31,149 @@ pub(crate) struct IssueViewCapture {
     pub(crate) fields: Vec<forge_buffer::block::BufferBlock>,
 }
 
-impl IssueDocument {
-    pub(crate) fn prepare_view(
-        &mut self,
-        view: ViewId,
-        width: WidthProfile,
-    ) -> Result<Option<IssueViewCapture>> {
-        let change = self.views.prepare_open(view.clone(), width)?;
-        self.capture_view(change, view, false)
-    }
-    pub(crate) fn prepare_close_view(&mut self, view: &ViewId) -> Result<Option<IssueViewCapture>> {
-        let change = self.views.prepare_close(view);
-        self.capture_view(change, view.clone(), true)
-    }
-    fn capture_view(
-        &mut self,
-        change: DocumentViewChange,
-        view: ViewId,
-        close: bool,
-    ) -> Result<Option<IssueViewCapture>> {
-        let width = self.views.profile_after(&change);
-        if width.is_none_or(|width| width == &self.width) {
-            self.views.apply(change)?;
-            if close {
-                self.input.remove(&view);
-            } else {
-                self.input.entry(view).or_insert(InputSequence(0));
-            }
-            return Ok(None);
-        }
-        let width = width.expect("changed profile").clone();
-        let fields = ISSUE_FIELD
-            .iter()
-            .map(|name| field_block(&self.edits, name))
-            .collect::<Result<Vec<_>>>()?;
-        Ok(Some(IssueViewCapture {
-            change,
-            view,
-            close,
-            width,
-            source_generation: self.source_generation,
-            detail: self.detail.clone(),
-            fields,
-        }))
-    }
-    pub(crate) fn adopt_view(
-        &mut self,
-        capture: IssueViewCapture,
-        rows: crate::issues::render::IssueRows,
-    ) -> Result<Option<BufferPatch>> {
-        ensure!(
-            self.source_generation == capture.source_generation
-                && self.views.profile_after(&capture.change) == Some(&capture.width),
-            "issue source changed during view analysis"
-        );
-        let mut changes = Vec::new();
-        for block in rows.block {
-            let current = self
-                .buffer
-                .block(&block.id)
-                .context("issue reflow changed block identity")?;
-            if !current.metadata.editable_region.is_empty() {
-                ensure!(
-                    !block.metadata.editable_region.is_empty(),
-                    "issue reflow removed field identity"
-                );
-                continue;
-            }
-            ensure!(
-                block.metadata.editable_region.is_empty(),
-                "issue reflow introduced editable field"
-            );
-            if current != &block {
-                let index = self
-                    .buffer
-                    .block_index(&block.id)
-                    .context("issue reflow omitted block position")?;
-                changes.push(SequenceEdit {
-                    range: index..index + 1,
-                    block: vec![block],
-                });
-            }
-        }
-        let patch = if changes.is_empty() {
-            None
+pub(crate) fn prepare_view(
+    document: &mut IssueDocument,
+    view: ViewId,
+    width: WidthProfile,
+) -> Result<Option<IssueViewCapture>> {
+    let change = document.views.prepare_open(view.clone(), width)?;
+    capture_view(document, change, view, false)
+}
+
+pub(crate) fn prepare_close_view(document: &mut IssueDocument, view: &ViewId) -> Result<Option<IssueViewCapture>> {
+    let change = document.views.prepare_close(view);
+    capture_view(document, change, view.clone(), true)
+}
+
+fn capture_view(
+    document: &mut IssueDocument,
+    change: DocumentViewChange,
+    view: ViewId,
+    close: bool,
+) -> Result<Option<IssueViewCapture>> {
+    let width = document.views.profile_after(&change);
+    if width.is_none_or(|width| width == &document.width) {
+        document.views.apply(change)?;
+        if close {
+            document.input.remove(&view);
         } else {
-            self.buffer.edit_many(changes)?
-        };
-        self.target = rows.target;
-        self.width = capture.width;
-        self.views.apply(capture.change)?;
-        if capture.close {
-            self.input.remove(&capture.view);
-        } else {
-            self.input.entry(capture.view).or_insert(InputSequence(0));
+            document.input.entry(view).or_insert(InputSequence(0));
         }
-        Ok(patch)
+        return Ok(None);
     }
-    pub(crate) fn act(&mut self, input: DocumentInput) -> Result<IssueBrowserRequest> {
-        input.validate()?;
-        ensure!(
-            &input.document == self.edits.document_id() && input.revision == self.buffer.revision(),
-            "stale issue document input"
-        );
-        let previous = self.input.get(&input.view).context("unknown issue view")?;
-        ensure!(input.sequence > *previous, "replayed issue input");
-        ensure!(input.action == "browse", "unknown issue action");
-        let block = self
+    let width = width.expect("changed profile").clone();
+    let fields = ISSUE_FIELD
+        .iter()
+        .map(|name| field_block(&document.edits, name))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Some(IssueViewCapture {
+        change,
+        view,
+        close,
+        width,
+        source_generation: document.source_generation,
+        detail: document.detail.clone(),
+        fields,
+    }))
+}
+
+pub(crate) fn adopt_view(
+    document: &mut IssueDocument,
+    capture: IssueViewCapture,
+    rows: crate::issues::render::IssueRows,
+) -> Result<Option<BufferPatch>> {
+    ensure!(
+        document.source_generation == capture.source_generation
+            && document.views.profile_after(&capture.change) == Some(&capture.width),
+        "issue source changed during view analysis"
+    );
+    let mut changes = Vec::new();
+    for block in rows.block {
+        let current = document
             .buffer
-            .block(&input.block)
-            .context("unknown issue block")?;
-        TextRange {
-            start: input.position,
-            end: input.position,
-        }
-        .validate(&block.text)?;
-        let url = if let Some(target) = &input.target {
+            .block(&block.id)
+            .context("issue reflow changed block identity")?;
+        if !current.metadata.editable_region.is_empty() {
             ensure!(
-                block.target_at(input.position) == Some(target),
-                "issue target differs from captured position"
+                !block.metadata.editable_region.is_empty(),
+                "issue reflow removed field identity"
             );
-            self.target
-                .get(target)
-                .context("unknown issue source target")?
-                .clone()
-        } else {
-            self.detail.url.clone()
-        };
+            continue;
+        }
         ensure!(
-            url.starts_with("https://") || url.starts_with("http://"),
-            "issue source is not a browser URL"
+            block.metadata.editable_region.is_empty(),
+            "issue reflow introduced editable field"
         );
-        ensure!(
-            !url.chars().any(char::is_control),
-            "issue source URL contains control characters"
-        );
-        self.input.insert(input.view.clone(), input.sequence);
-        Ok(IssueBrowserRequest {
-            id: format!("issue:browse:{}", input.sequence.0),
-            input,
-            kind: "browser",
-            url,
-        })
+        if current != &block {
+            let index = document
+                .buffer
+                .block_index(&block.id)
+                .context("issue reflow omitted block position")?;
+            changes.push(SequenceEdit {
+                range: index..index + 1,
+                block: vec![block],
+            });
+        }
     }
+    let patch = if changes.is_empty() {
+        None
+    } else {
+        document.buffer.edit_many(changes)?
+    };
+    document.target = rows.target;
+    document.width = capture.width;
+    document.views.apply(capture.change)?;
+    if capture.close {
+        document.input.remove(&capture.view);
+    } else {
+        document.input.entry(capture.view).or_insert(InputSequence(0));
+    }
+    Ok(patch)
+}
+
+pub(crate) fn act(document: &mut IssueDocument, input: DocumentInput) -> Result<IssueBrowserRequest> {
+    input.validate()?;
+    ensure!(
+        &input.document == document.edits.document_id() && input.revision == document.buffer.revision(),
+        "stale issue document input"
+    );
+    let previous = document.input.get(&input.view).context("unknown issue view")?;
+    ensure!(input.sequence > *previous, "replayed issue input");
+    ensure!(input.action == "browse", "unknown issue action");
+    let block = document
+        .buffer
+        .block(&input.block)
+        .context("unknown issue block")?;
+    TextRange {
+        start: input.position,
+        end: input.position,
+    }
+    .validate(&block.text)?;
+    let url = if let Some(target) = &input.target {
+        ensure!(
+            block.target_at(input.position) == Some(target),
+            "issue target differs from captured position"
+        );
+        document.target
+            .get(target)
+            .context("unknown issue source target")?
+            .clone()
+    } else {
+        document.detail.url.clone()
+    };
+    ensure!(
+        url.starts_with("https://") || url.starts_with("http://"),
+        "issue source is not a browser URL"
+    );
+    ensure!(
+        !url.chars().any(char::is_control),
+        "issue source URL contains control characters"
+    );
+    document.input.insert(input.view.clone(), input.sequence);
+    Ok(IssueBrowserRequest {
+        id: format!("issue:browse:{}", input.sequence.0),
+        input,
+        kind: "browser",
+        url,
+    })
 }

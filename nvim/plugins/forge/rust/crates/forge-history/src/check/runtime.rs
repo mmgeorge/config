@@ -1,6 +1,6 @@
 use crate::ensure;
 use crate::{Context, Result};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, TransactionBehavior, params};
 
 use crate::{objects::ObjectStore, pending_messages::PendingMessage};
 use forge_checks::CheckState;
@@ -200,52 +200,6 @@ fn prepare_message(run: &CheckRun, exchange_id: &str) -> Result<PendingMessage> 
     )
 }
 
-impl CheckKey<'_> {
-    /// Load a saved exchange check of any live session by identity, for a handoff that cites it.
-    ///
-    /// `None` means no undeleted session owns the run, or, with `workspace`, none in that
-    /// workspace. The caller holds the read snapshot.
-    pub fn saved_by_id(
-        connection: &Connection,
-        objects: &ObjectStore,
-        run_id: &str,
-        workspace: Option<&str>,
-    ) -> Result<Option<CheckRun>> {
-        saved_run_by_id(connection, objects, run_id, workspace)
-    }
-}
-
-fn saved_run_by_id(
-    connection: &Connection,
-    objects: &ObjectStore,
-    run_id: &str,
-    workspace: Option<&str>,
-) -> Result<Option<CheckRun>> {
-    let run_ids: Option<(String, String)> = connection
-        .prepare_cached(
-            "SELECT CAST(run.exchange_id AS TEXT), exchange.session_id FROM \"check\" AS run
-             JOIN exchange ON exchange.id = run.exchange_id
-             JOIN session ON session.id = exchange.session_id
-             WHERE run.id = ?1 AND session.deleted = 0
-               AND (?2 IS NULL OR session.workspace_path = ?2)",
-        )?
-        .query_row(params![run_id, workspace], |row| {
-            Ok((row.get(0)?, row.get(1)?))
-        })
-        .optional()?;
-    let Some((exchange_id, session_id)) = run_ids else {
-        return Ok(None);
-    };
-    let key = CheckKey {
-        exchange: ExchangeKey {
-            session_id: &session_id,
-            exchange_id: &exchange_id,
-        },
-        check_id: run_id,
-    };
-    retained_run(connection, objects, key).map(Some)
-}
-
 /// Rebuild results from the committed artifacts and lifecycle of this session's runs.
 pub fn history(
     connection: &Connection,
@@ -286,7 +240,7 @@ pub fn history_since(
 }
 
 /// Load one retained attempt through its authenticated exchange owner.
-fn retained_run(
+pub(super) fn retained_run(
     connection: &Connection,
     objects: &ObjectStore,
     key: CheckKey<'_>,

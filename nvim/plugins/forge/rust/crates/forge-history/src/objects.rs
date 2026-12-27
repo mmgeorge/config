@@ -8,12 +8,6 @@ pub(crate) use forge_checkpoint::{read_immutable_file, verify_immutable_file};
 
 use super::state::{StateLease, VERSION};
 
-impl forge_checkpoint::ObjectLease for StateLease {
-    fn directory(&self) -> &Path {
-        self.directory()
-    }
-}
-
 /// Open the current version's objects under the same admission policy as history.
 pub fn open(data_root: &Path) -> Result<ObjectStore> {
     open_version(data_root, VERSION)

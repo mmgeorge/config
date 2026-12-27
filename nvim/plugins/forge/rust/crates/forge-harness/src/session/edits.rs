@@ -171,98 +171,96 @@ impl PendingEditPatch {
     }
 }
 
-impl Session {
-    /// Merge a native file change after its exact turn and item have been admitted.
-    pub(super) fn record_edit(
-        &mut self,
-        exchange: &Exchange,
-        change: &crate::session::ExchangeChange,
-    ) {
-        use crate::session::{ExchangeChange, ToolEdit};
-        let ExchangeChange::Tool(ToolEdit::Lifecycle(update)) = change else {
-            return;
-        };
-        let Some((_, tool, _)) = exchange.tool_history_record(&update.call) else {
-            return;
-        };
-        if tool.kind != "file_change" {
-            return;
-        }
-        let call = &update.call;
-        let root_id = if exchange.opening == crate::session::ExchangeOpening::NativeAgent {
-            call.turn.scope.exchange_id.as_str()
-        } else {
-            exchange.id.as_str()
-        };
-        let Some(root) = self
-            .edits
-            .as_mut()
-            .filter(|root| root.exchange_id.as_str() == root_id)
-        else {
-            return;
-        };
-        // Admission has already matched the native thread and turn to this scope.
-        let key = (call.turn.scope.clone(), call.item_id.clone());
-        if !matches!(update.lifecycle, ToolLifecycle::Completed) {
-            root.native_edits
-                .entry(key)
-                .or_insert(FileEdit::Started(root.revision));
-            return;
-        }
-        if tool.failed || tool.state() != ToolState::Completed {
-            if let Entry::Occupied(entry) = root.native_edits.entry(key)
-                && matches!(entry.get(), FileEdit::Started(_))
-            {
-                entry.remove();
-            }
-            return;
-        }
-        let started = match root.native_edits.insert(key, FileEdit::NativeCompleted) {
-            Some(FileEdit::Started(revision)) => revision,
-            None => root.revision,
-            Some(FileEdit::HostReported | FileEdit::NativeCompleted) => return,
-        };
-        root.enqueue(
-            self.store.objects.clone(),
-            self.runtime.repositories.clone(),
-            tool.change.clone(),
-            started,
-        );
+/// Merge a native file change after its exact turn and item have been admitted.
+pub(super) fn record_edit(
+    session: &mut Session,
+    exchange: &Exchange,
+    change: &crate::session::ExchangeChange,
+) {
+    use crate::session::{ExchangeChange, ToolEdit};
+    let ExchangeChange::Tool(ToolEdit::Lifecycle(update)) = change else {
+        return;
+    };
+    let Some((_, tool, _)) = exchange.tool_history_record(&update.call) else {
+        return;
+    };
+    if tool.kind != "file_change" {
+        return;
     }
-
-    /// Merge a committed host callback and record any native item it describes.
-    pub(super) fn record_lsp_edit(&mut self, change: &HostFileChange) {
-        let Some(root) = self
-            .edits
-            .as_mut()
-            .filter(|root| root.exchange_id == change.scope.exchange_id)
-        else {
-            return;
-        };
-        // A replay of an earlier callback can supply its correlation for the first time.
-        let already_native = change.native_item_id.as_ref().is_some_and(|item| {
-            let edit = root
-                .native_edits
-                .entry((change.scope.clone(), item.clone()))
-                .or_insert(FileEdit::HostReported);
-            if matches!(edit, FileEdit::NativeCompleted) {
-                return true;
-            }
-            *edit = FileEdit::HostReported;
-            false
-        });
-        if root
-            .host_callbacks
-            .insert((change.scope.clone(), change.call_id.clone()))
-            && !already_native
+    let call = &update.call;
+    let root_id = if exchange.opening == crate::session::ExchangeOpening::NativeAgent {
+        call.turn.scope.exchange_id.as_str()
+    } else {
+        exchange.id.as_str()
+    };
+    let Some(root) = session
+        .edits
+        .as_mut()
+        .filter(|root| root.exchange_id.as_str() == root_id)
+    else {
+        return;
+    };
+    // Admission has already matched the native thread and turn to this scope.
+    let key = (call.turn.scope.clone(), call.item_id.clone());
+    if !matches!(update.lifecycle, ToolLifecycle::Completed) {
+        root.native_edits
+            .entry(key)
+            .or_insert(FileEdit::Started(root.revision));
+        return;
+    }
+    if tool.failed || tool.state() != ToolState::Completed {
+        if let Entry::Occupied(entry) = root.native_edits.entry(key)
+            && matches!(entry.get(), FileEdit::Started(_))
         {
-            root.enqueue(
-                self.store.objects.clone(),
-                self.runtime.repositories.clone(),
-                change.changes.clone(),
-                root.revision,
-            );
+            entry.remove();
         }
+        return;
+    }
+    let started = match root.native_edits.insert(key, FileEdit::NativeCompleted) {
+        Some(FileEdit::Started(revision)) => revision,
+        None => root.revision,
+        Some(FileEdit::HostReported | FileEdit::NativeCompleted) => return,
+    };
+    root.enqueue(
+        session.store.objects.clone(),
+        session.runtime.repositories.clone(),
+        tool.change.clone(),
+        started,
+    );
+}
+
+/// Merge a committed host callback and record any native item it describes.
+pub(super) fn record_lsp_edit(session: &mut Session, change: &HostFileChange) {
+    let Some(root) = session
+        .edits
+        .as_mut()
+        .filter(|root| root.exchange_id == change.scope.exchange_id)
+    else {
+        return;
+    };
+    // A replay of an earlier callback can supply its correlation for the first time.
+    let already_native = change.native_item_id.as_ref().is_some_and(|item| {
+        let edit = root
+            .native_edits
+            .entry((change.scope.clone(), item.clone()))
+            .or_insert(FileEdit::HostReported);
+        if matches!(edit, FileEdit::NativeCompleted) {
+            return true;
+        }
+        *edit = FileEdit::HostReported;
+        false
+    });
+    if root
+        .host_callbacks
+        .insert((change.scope.clone(), change.call_id.clone()))
+        && !already_native
+    {
+        root.enqueue(
+            session.store.objects.clone(),
+            session.runtime.repositories.clone(),
+            change.changes.clone(),
+            root.revision,
+        );
     }
 }
 

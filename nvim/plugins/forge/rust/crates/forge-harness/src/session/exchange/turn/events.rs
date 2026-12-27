@@ -71,11 +71,11 @@ impl TurnEvents {
 
     /// Read what has already arrived. Keep the turn's events even if the session's queue fails.
     ///
-    /// A failing turn stops reading the session's queue once that queue closes.
-    pub(super) fn drain(&mut self, failing: bool) -> Result<()> {
+    /// A draining turn stops reading the session's queue once that queue closes.
+    pub(super) fn drain(&mut self, draining: bool) -> Result<()> {
         let mut failure = self.drain_provider().err();
         let room = LIMIT.saturating_sub(self.pending.len());
-        if room == 0 || (failing && !self.session_open) {
+        if room == 0 || (draining && !self.session_open) {
             return failure.map_or(Ok(()), Err);
         }
         match self.session.drain_up_to(room) {

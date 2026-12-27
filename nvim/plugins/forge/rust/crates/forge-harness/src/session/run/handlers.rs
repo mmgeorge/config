@@ -1,9 +1,9 @@
 //! Handle commands, input, provider events and shutdown.
 
-mod checks;
-mod command;
-mod exchange;
-mod input;
-mod restart;
-mod shutdown;
-mod stop;
+pub(super) mod checks;
+pub(super) mod command;
+pub(super) mod exchange;
+pub(super) mod input;
+pub(super) mod restart;
+pub(super) mod shutdown;
+pub(super) mod stop;

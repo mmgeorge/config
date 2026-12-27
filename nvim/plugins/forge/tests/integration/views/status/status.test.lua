@@ -3467,15 +3467,10 @@ local function worktree_picker(use_terminal)
   stub(require("forge.integrations.datetime"), "now", function() return 1700000120 end)
   local method = require("forge.rpc").repository_status_context
   local status_document = require("forge.rpc").repository_status_document
-  flow.closed = {}
+  flow.preview_count = 0
   host:handle(status_document, function(request)
-    local params = request.spec.params
-    if params.operation == "close" then
-      flow.closed[params.document] = true
-      request:reply({ closed = true })
-    else
-      eq(params.operation, "open")
-    end
+    eq(request.spec.params.operation, "worktree_preview")
+    flow.preview_count = flow.preview_count + 1
   end)
   function flow.preview() return host:take(status_document) end
   host:defer(method)
@@ -3968,7 +3963,7 @@ local function worktree_preview_window()
   end
 end
 
-T["worktree preview follows selection and releases late Status documents"] = function()
+T["worktree preview follows selection with one snapshot request per checkout"] = function()
   local fixture = dofile("nvim/plugins/forge/tests/support/status_fixture.lua")
   local flow = worktree_picker()
   flow.repository.source = flow.repository.root
@@ -3985,7 +3980,6 @@ T["worktree preview follows selection and releases late Status documents"] = fun
   keymap.invoke("<Down>")
   first:reply(fixture.snapshot(first.spec.params.document, { path = "stale.txt" }))
   local second = flow.preview()
-  eq(flow.closed[first.spec.params.document], true)
   eq(worktree_preview_window(), window)
   eq(vim.api.nvim_win_get_buf(window), loading)
   eq(second.spec.params.workspace, flow.repository.checkouts[2].path)
@@ -4001,14 +3995,14 @@ T["worktree preview follows selection and releases late Status documents"] = fun
   eq(vim.api.nvim_get_current_win(), flow.active.win)
   eq(vim.api.nvim_win_get_config(window).focusable, false)
   eq(vim.api.nvim_win_get_height(window), vim.api.nvim_win_get_config(flow.active.win).row)
-  eq(flow.closed[second.spec.params.document], true)
   keymap.invoke("<Up>")
   local last = flow.preview()
   eq(vim.api.nvim_win_get_buf(window), preview)
   flow.close()
   eq(vim.api.nvim_buf_is_valid(preview), false)
   last:reply(fixture.snapshot(last.spec.params.document))
-  eq(flow.closed[last.spec.params.document], true)
+  isolation.drain_scheduled_work()
+  eq(flow.preview_count, 3)
   eq(worktree_preview_window(), nil)
 end
 
@@ -4037,7 +4031,6 @@ T["returning to the current worktree uncovers the editor even with a pending pre
   eq(worktree_preview_window(), nil)
   request:reply(dofile("nvim/plugins/forge/tests/support/status_fixture.lua").snapshot(request.spec.params.document))
   isolation.drain_scheduled_work()
-  eq(flow.closed[request.spec.params.document], true)
   eq(worktree_preview_window(), nil)
   eq(buffer.text(vim.api.nvim_win_get_buf(origin)), "unsaved changes")
   eq(vim.api.nvim_get_current_win(), flow.active.win)
@@ -5101,6 +5094,24 @@ T["a no-op leaves the cursor and viewport in place and consumes the command"] = 
   wait_until(function() return not state.request_active end, "no-op did not settle")
   eq(vim.fn.winsaveview(), before)
   eq(state.replica.advance, {})
+end
+
+T["comparison section edits share base positions when rebuilding the file list"] = function()
+  local state = review_status("unstaged", nil, true)
+  local replica = state.replica
+  local update = { document = state.document, body = {}, delta = {
+    document = state.document, base = 0, next = 1, removed = { 1, 3 }, file = {}, pending = {},
+    section_edit = {
+      { kind = "unstaged", start = 0, removed = 1, file = {} },
+      { kind = "unstaged", start = 2, removed = 1, file = {} },
+    },
+  } }
+  local result = require("forge.views.status.render").apply_update(replica, update)
+  eq(result.kind, "Applied", { fail_reason = result.diagnostic })
+  eq(replica.inventory.section, { { kind = "unstaged", file = { 2, 4 } } })
+  eq(buffer.find_row(replica.buffer, "A.txt"), nil)
+  eq(buffer.find_row(replica.buffer, "C.txt"), nil)
+  eq(buffer.find_row(replica.buffer, "B.txt") < buffer.find_row(replica.buffer, "D.txt"), true)
 end
 
 T["queued updates retire a handle introduced by an earlier update in the same batch"] = function()

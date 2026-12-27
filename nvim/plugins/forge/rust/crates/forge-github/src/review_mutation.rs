@@ -3,10 +3,11 @@ use std::sync::Arc;
 use crate::error::{Context, GithubError, Result, ensure};
 use serde::{Deserialize, Serialize};
 
-use crate::queue::{RemoteIntent, RemoteResource, RemoteScope};
+use crate::draft::{DraftFields, ReviewPartition};
+use crate::queue::{RemoteOperation, RemoteResource};
 use crate::recovery::{
-    RecoveryCapture, RecoveryOperation, RecoveryPhase, RecoveryRecord, RecoveryResource,
-    RecoveryResourceKind,
+    RecoveryCapture, RecoveryLease, RecoveryOperation, RecoveryPhase, RecoveryRecord,
+    RecoveryResource, RecoveryResourceKind, RecoveryStore,
 };
 use crate::remote::{GithubRemote, RemoteError, ReviewReceipt};
 use crate::service::GithubService;
@@ -147,6 +148,30 @@ pub enum RecoveryResolution {
     Link { remote_id: u64 },
     CloseUnknown,
     NotDispatched,
+}
+
+/// Distinguish the current submission from a retained operation that blocked it.
+#[derive(Debug, Serialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum ReviewCreationResult {
+    /// Receipt for the submitted form, including a possible unknown outcome.
+    Submitted { record: RecoveryRecord },
+    /// The previous operation needs a user decision before a new write.
+    RecoveryRequired { record: RecoveryRecord },
+    /// The remote answer is durable, but the draft or record could not be settled.
+    SettlementFailed { record: RecoveryRecord, diagnostic: String },
+}
+
+/// User intent for a new PR or a PR conversation comment. The host assigns the capture identity.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewCreationRequest {
+    /// Repository for creation or pull request for a comment.
+    pub resource: RecoveryResource,
+    /// Parent identity approved in the conversation composer.
+    pub parent_node_id: Option<String>,
+    /// Submitted form or comment body.
+    pub mutation: ReviewMutation,
 }
 
 impl ReviewMutationRequest {
@@ -345,196 +370,202 @@ impl ReviewMutationRequest {
     }
 }
 
-impl GithubService {
-    pub async fn recovery_resolve(
-        &self,
-        remote: Arc<dyn GithubRemote>,
-        resource: RecoveryResource,
-        operation_id: String,
-        resolution: RecoveryResolution,
-    ) -> Result<RecoveryRecord> {
-        let store = self.recovery_store()?;
-        resource.validate()?;
-        let queue = queue_resource(&resource)?;
-        let service = self.clone();
-        self.run_mutation(
-            queue,
-            RemoteScope::PullRequest,
-            RemoteIntent::Reconcile,
-            move |operation| async move {
-                let mut lease = service
-                    .submit(move || store.resume(&resource, &operation_id))?
-                    .await
-                    .context("recovery ownership was not collected")??;
-                let linked = if let RecoveryResolution::Link { remote_id } = resolution {
-                    ensure!(remote_id > 0, "invalid recovery remote identity");
-                    let request = lease.record().capture.submitted.clone();
-                    Some(remote.read_review_write_result(request, remote_id).await?)
-                } else {
-                    None
-                };
-                let record = service
-                    .submit(move || {
-                        match resolution {
-                            RecoveryResolution::Link { .. } => lease
-                                .user_linked(linked.context("verified remote result missing")?)?,
-                            RecoveryResolution::CloseUnknown => lease.user_closed_unknown()?,
-                            RecoveryResolution::NotDispatched => {
-                                ensure!(
-                                    matches!(lease.record().state, RecoveryPhase::Prepared),
-                                    "possible dispatch cannot be resolved as not dispatched"
-                                );
-                                lease.settle(RecoveryPhase::Rejected {
-                                    diagnostic:
-                                        "operation was prepared but never reached possible dispatch"
-                                            .into(),
-                                })?;
-                            }
-                        }
-                        Ok(lease.into_record())
-                    })?
-                    .await
-                    .context("recovery resolution was not collected")??;
-                operation.reconcile()?;
-                Ok(record)
-            },
-        )
-        .await
-    }
-
-    /// Retains immutable intent and resource ownership through durable outcome publication.
-    pub async fn review_mutation(
-        &self,
-        remote: Arc<dyn GithubRemote>,
-        request: ReviewMutationRequest,
-    ) -> Result<RecoveryRecord> {
-        request.validate()?;
-        let store = self.recovery_store()?;
-        let resource = queue_resource(&request.resource)?;
-        let service = self.clone();
-        self.run_mutation(
+pub(crate) async fn settle_creation<Review: ReviewPartition>(service: &GithubService, record: &RecoveryRecord) -> Result<()> {
+    let resource = record.resource.clone();
+    let operation_id = record.capture.operation_id.clone();
+    if record.capture.operation == RecoveryOperation::PullRequestCreate {
+        let request = record.capture.submitted.clone();
+        service.recovery_settle_draft_update(
             resource,
-            RemoteScope::PullRequest,
-            RemoteIntent::Mutation,
-            move |mut operation| async move {
-                let write_resource = request.resource.clone();
-                let capture = request.capture();
-                let mut lease = service
-                    .submit(move || store.prepare(write_resource, capture))?
-                    .await
-                    .context("GitHub recovery record write ended without a result")??;
-                let preflight = async {
-                    let actor = remote
-                        .read_actor(request.resource.repository.clone())
-                        .await?;
-                    ensure!(
-                        actor.node_id == request.actor_node_id,
-                        "authenticated actor changed after mutation capture"
-                    );
-                    remote.validate_review_write(request.clone()).await?;
-                    let plan = remote.plan_review_write(request.clone()).await?;
-                    ensure!(
-                        !plan.is_empty() && plan.len() <= 4,
-                        "remote write plan exceeds four steps"
-                    );
-                    Ok::<_, GithubError>(plan)
-                }
-                .await;
-                let plan = match preflight {
-                    Ok(plan) => plan,
-                    Err(failure) => {
-                        let diagnostic = bounded_diagnostic(failure.to_string());
-                        let record = service
-                            .submit(move || {
-                                lease.settle(RecoveryPhase::Rejected { diagnostic })?;
-                                Ok(lease.into_record())
-                            })?
-                            .await
-                            .context("preflight rejection was not collected")??;
-                        operation.finish_known();
-                        return Ok(record);
-                    }
-                };
-                lease = service
-                    .submit(move || {
-                        lease.dispatch_possible()?;
-                        Ok(lease)
-                    })?
-                    .await
-                    .context("GitHub write admission record was not collected")??;
-                operation.begin_mutation()?;
-                let mut steps = plan.into_iter().enumerate().peekable();
-                let phase = loop {
-                    let (index, mutation) = steps.next().context("remote write plan is empty")?;
-                    let step = ReviewMutationRequest {
-                        parent_node_id: request.parent_node_id.clone(),
-                        resource: request.resource.clone(),
-                        operation_id: request.operation_id.clone(),
-                        actor_node_id: request.actor_node_id.clone(),
-                        edit_sequence: request.edit_sequence,
-                        draft_target: request.draft_target.clone(),
-                        mutation,
-                    };
-                    if index > 0 {
-                        let checked = async {
-                            let actor = remote.read_actor(step.resource.repository.clone()).await?;
-                            ensure!(
-                                actor.node_id == step.actor_node_id,
-                                "authenticated actor changed between confirmed mutation steps"
-                            );
-                            remote.validate_review_write(step.clone()).await?;
-                            Ok::<_, GithubError>(())
-                        }
-                        .await;
-                        if let Err(failure) = checked {
-                            break RecoveryPhase::Rejected {
-                                diagnostic: bounded_diagnostic(failure.to_string()),
-                            };
-                        }
-                    }
-                    match remote.mutate_review(step).await {
-                        ReviewMutationOutcome::Confirmed(result) => {
-                            if steps.peek().is_some() {
-                                lease = service
-                                    .submit(move || {
-                                        lease.confirmed_step(result)?;
-                                        Ok(lease)
-                                    })?
-                                    .await
-                                    .context("confirmed mutation step was not collected")??;
-                                continue;
-                            }
-                            break RecoveryPhase::Confirmed { result };
-                        }
-                        ReviewMutationOutcome::Rejected(failure) => {
-                            break RecoveryPhase::Rejected {
-                                diagnostic: bounded_diagnostic(failure.to_string()),
-                            };
-                        }
-                        ReviewMutationOutcome::OutcomeUnknown(failure) => {
-                            break RecoveryPhase::OutcomeUnknown {
-                                diagnostic: bounded_diagnostic(failure.to_string()),
-                            };
-                        }
-                    }
-                };
-                let uncertain = matches!(phase, RecoveryPhase::OutcomeUnknown { .. });
-                let record = service
-                    .submit(move || {
-                        lease.settle(phase)?;
-                        Ok(lease.into_record())
-                    })?
-                    .await
-                    .context("remote outcome publication was not collected")??;
-                if uncertain {
-                    operation.finish_uncertain()?;
-                } else {
-                    operation.finish_known();
-                }
-                Ok(record)
-            },
-        )
+            operation_id,
+            move |fields: &mut DraftFields<Review>| fields.settle_creation(request),
+        ).await
+    } else {
+        service.recovery_acknowledge(resource, operation_id).await
+    }
+}
+
+pub(crate) async fn resume_review(
+    service: &GithubService,
+    store: RecoveryStore,
+    resource: RecoveryResource,
+    operation_id: String,
+) -> Result<RecoveryLease> {
+    service.submit(move || store.resume(&resource, &operation_id))?
         .await
+        .context("recovery ownership was not collected")?
+}
+
+pub(crate) async fn resolve_review(
+    service: &GithubService,
+    remote: Arc<dyn GithubRemote>,
+    mut lease: RecoveryLease,
+    resolution: RecoveryResolution,
+) -> Result<RecoveryRecord> {
+    let linked = if let RecoveryResolution::Link { remote_id } = resolution {
+        ensure!(remote_id > 0, "invalid recovery remote identity");
+        let request = lease.record().capture.submitted.clone();
+        Some(remote.read_review_write_result(request, remote_id).await?)
+    } else {
+        None
+    };
+    let record = service
+        .submit(move || {
+            match resolution {
+                RecoveryResolution::Link { .. } => lease
+                    .user_linked(linked.context("verified remote result missing")?)?,
+                RecoveryResolution::CloseUnknown => lease.user_closed_unknown()?,
+                RecoveryResolution::NotDispatched => {
+                    ensure!(
+                        matches!(lease.record().state, RecoveryPhase::Prepared),
+                        "possible dispatch cannot be resolved as not dispatched"
+                    );
+                    lease.settle(RecoveryPhase::Rejected {
+                        diagnostic:
+                            "operation was prepared but never reached possible dispatch"
+                                .into(),
+                    })?;
+                }
+            }
+            Ok(lease.into_record())
+        })?
+        .await
+        .context("recovery resolution was not collected")??;
+    Ok(record)
+}
+
+pub(crate) async fn write_review(
+    service: &GithubService,
+    remote: Arc<dyn GithubRemote>,
+    store: RecoveryStore,
+    mut operation: RemoteOperation,
+    request: ReviewMutationRequest,
+) -> Result<RecoveryRecord> {
+    let write_resource = request.resource.clone();
+    let capture = request.capture();
+    let mut lease = service
+        .submit(move || store.prepare(write_resource, capture))?
+        .await
+        .context("GitHub recovery record write ended without a result")??;
+    let preflight = async {
+        let actor = remote
+            .read_actor(request.resource.repository.clone())
+            .await?;
+        ensure!(
+            actor.node_id == request.actor_node_id,
+            "authenticated actor changed after mutation capture"
+        );
+        remote.validate_review_write(request.clone()).await?;
+        let plan = remote.plan_review_write(request.clone()).await?;
+        ensure!(
+            !plan.is_empty() && plan.len() <= 4,
+            "remote write plan exceeds four steps"
+        );
+        Ok::<_, GithubError>(plan)
+    }
+    .await;
+    let plan = match preflight {
+        Ok(plan) => plan,
+        Err(failure) => {
+            let diagnostic = bounded_diagnostic(failure.to_string());
+            let record = service
+                .submit(move || {
+                    lease.settle(RecoveryPhase::Rejected { diagnostic })?;
+                    Ok(lease.into_record())
+                })?
+                .await
+                .context("preflight rejection was not collected")??;
+            operation.finish_known();
+            return Ok(record);
+        }
+    };
+    lease = service
+        .submit(move || {
+            lease.dispatch_possible()?;
+            Ok(lease)
+        })?
+        .await
+        .context("GitHub write admission record was not collected")??;
+    operation.begin_mutation()?;
+    let mut steps = plan.into_iter().enumerate().peekable();
+    let phase = loop {
+        let (index, mutation) = steps.next().context("remote write plan is empty")?;
+        let step = ReviewMutationRequest {
+            parent_node_id: request.parent_node_id.clone(),
+            resource: request.resource.clone(),
+            operation_id: request.operation_id.clone(),
+            actor_node_id: request.actor_node_id.clone(),
+            edit_sequence: request.edit_sequence,
+            draft_target: request.draft_target.clone(),
+            mutation,
+        };
+        if index > 0 {
+            let checked = async {
+                let actor = remote.read_actor(step.resource.repository.clone()).await?;
+                ensure!(
+                    actor.node_id == step.actor_node_id,
+                    "authenticated actor changed between confirmed mutation steps"
+                );
+                remote.validate_review_write(step.clone()).await?;
+                Ok::<_, GithubError>(())
+            }
+            .await;
+            if let Err(failure) = checked {
+                break RecoveryPhase::Rejected {
+                    diagnostic: bounded_diagnostic(failure.to_string()),
+                };
+            }
+        }
+        match remote.mutate_review(step).await {
+            ReviewMutationOutcome::Confirmed(result) => {
+                if steps.peek().is_some() {
+                    lease = service
+                        .submit(move || {
+                            lease.confirmed_step(result)?;
+                            Ok(lease)
+                        })?
+                        .await
+                        .context("confirmed mutation step was not collected")??;
+                    continue;
+                }
+                break RecoveryPhase::Confirmed { result };
+            }
+            ReviewMutationOutcome::Rejected(failure) => {
+                break RecoveryPhase::Rejected {
+                    diagnostic: bounded_diagnostic(failure.to_string()),
+                };
+            }
+            ReviewMutationOutcome::OutcomeUnknown(failure) => {
+                break RecoveryPhase::OutcomeUnknown {
+                    diagnostic: bounded_diagnostic(failure.to_string()),
+                };
+            }
+        }
+    };
+    let uncertain = matches!(phase, RecoveryPhase::OutcomeUnknown { .. });
+    let record = service
+        .submit(move || {
+            lease.settle(phase)?;
+            Ok(lease.into_record())
+        })?
+        .await
+        .context("remote outcome publication was not collected")??;
+    if uncertain {
+        operation.finish_uncertain()?;
+    } else {
+        operation.finish_known();
+    }
+    Ok(record)
+}
+
+pub(crate) fn is_creation(record: &RecoveryRecord) -> bool {
+    match record.capture.operation {
+        RecoveryOperation::PullRequestCreate => record.resource.kind == RecoveryResourceKind::Repository,
+        RecoveryOperation::ConversationCreate => {
+            record.resource.kind == RecoveryResourceKind::PullRequest
+                && record.capture.edit_sequence.is_none()
+        }
+        _ => false,
     }
 }
 
@@ -566,7 +597,7 @@ fn bounded_diagnostic(mut diagnostic: String) -> String {
     diagnostic
 }
 
-fn queue_resource(resource: &RecoveryResource) -> Result<RemoteResource> {
+pub(crate) fn queue_resource(resource: &RecoveryResource) -> Result<RemoteResource> {
     let repository = resource.repository.clone();
     Ok(match resource.kind {
         RecoveryResourceKind::Repository => RemoteResource::repository(repository),

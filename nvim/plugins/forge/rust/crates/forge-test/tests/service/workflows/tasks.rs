@@ -64,6 +64,47 @@ async fn compaction_restarts_the_interrupted_turn_even_when_declined() -> Result
     Ok(())
 }
 
+#[tokio::test]
+async fn late_compaction_finishes_before_the_next_prompt() -> Result<()> {
+    let providers = crate::MockProvider::default();
+    let (peer, _turns) = forge_test::provider::recording_provider(crate::descriptor());
+    let started = peer.hold_compaction();
+    providers.session(crate::with_models(peer));
+    let mut test = SessionFixture::builder().provider(providers).open().await?;
+    test.chat("Count the incoming parcels").await?;
+    let compact = forge_test::protocol::input::CompactContext {
+        operation_id: "summarize-deliveries".into(),
+    };
+    let (reply, release) = tokio::join!(
+        test.client.rpc_response(Some(&test.session), compact),
+        async {
+            let release = started.await.expect("provider received compaction");
+            // The provider is the only outstanding work. Advance the command deadline.
+            tokio::time::pause();
+            release
+        },
+    );
+    tokio::time::resume();
+    let reply = reply?;
+    assert_eq!(reply.error().context("held compaction succeeded")?.code, "compaction_timeout");
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "check the persisted attempt before and after provider completion"
+    )]
+    let history = HistoryConnection::read_only(&test.state.path().join("data"))?;
+    let pending = compaction::list(&history, &test.session)?;
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].state, CompactionState::Running);
+    let next = test.submit("Sort the outgoing parcels").await?;
+    release.send(()).expect("timed-out compaction still has an owner");
+    assert_eq!(test.settled(&next).await?.state(), ExchangeState::Complete);
+    let saved = compaction::list(&history, &test.session)?;
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].state, CompactionState::Completed);
+    test.shutdown().await
+}
+
 async fn active_task(test: &mut SessionFixture) -> Result<Task> {
     test.client
         .state(&test.session)

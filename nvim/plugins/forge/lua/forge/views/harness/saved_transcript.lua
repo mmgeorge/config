@@ -33,8 +33,8 @@ local session_open = require("forge.views.harness.session_open")
 ---@field transcript table
 ---@field transcript_view HarnessTranscriptView
 ---@field destination ForgeHarnessOpenDestination
+---@field pending_presentation? ForgeHarnessPresentationReplacement
 ---@field actions ForgeSavedTranscriptActions
----@field composer integer Hidden buffer standing in for the composer a read-only view lacks.
 ---@field on_provider_opened? fun(ready: boolean, failure?: string) Report the result of opening the provider after a retry.
 ---@field commands ForgeViewCommandSet
 ---@field group integer
@@ -238,14 +238,14 @@ function M.open(result, window, actions)
   local buffer = layout.create_transcript_buffer(result.attachment.request.document_id)
   vim.b[buffer].forge_transcript_guides = result.show_transcript_guides
   ---@type ForgeSavedTranscriptView
-  local view = { session = result.session, actions = actions, composer = vim.api.nvim_create_buf(false, true),
+  local view = { session = result.session, actions = actions,
     destination = { tab = vim.api.nvim_win_get_tabpage(window), window = window, buffer = buffer } }
   local function notice(message) notifications.error(message, "Saved transcript") end
   vim.api.nvim_win_set_buf(window, buffer)
   layout.configure_transcript_window(window)
   view.transcript_view = require("forge.views.harness.transcript_view").open({
-    read_only = true, session_id = result.session.id, attachment = result.attachment,
-    transcript_buffer = buffer, transcript_window = window, composer_buffer = view.composer,
+    session_id = result.session.id, attachment = result.attachment,
+    transcript_buffer = buffer, transcript_window = window,
     show_exchange_timestamps = result.show_exchange_timestamps, show_sticky_prompt = result.show_sticky_prompt,
     is_alive = function() return not view.closed and vim.api.nvim_buf_is_valid(buffer) end,
     notice = notice,
@@ -304,6 +304,7 @@ end
 ---@param preserve_buffer? boolean
 function M.release(view, preserve_buffer)
   if view.closed then return end
+  if view.pending_presentation then view.pending_presentation:abandon() end
   view.closed = true
   vim.api.nvim_del_augroup_by_id(view.group)
   close_popups(view)
@@ -314,8 +315,8 @@ function M.release(view, preserve_buffer)
     vim.wo[destination.window].winbar = view.previous_winbar
   end
   view.transcript_view.close({ preserve_buffer = true })
-  for _, buffer in ipairs({ view.composer, not preserve_buffer and destination.buffer or nil }) do
-    if vim.api.nvim_buf_is_valid(buffer) then vim.api.nvim_buf_delete(buffer, { force = true }) end
+  if not preserve_buffer and vim.api.nvim_buf_is_valid(destination.buffer) then
+    vim.api.nvim_buf_delete(destination.buffer, { force = true })
   end
   require("forge.views.harness.tabline").refresh()
 end

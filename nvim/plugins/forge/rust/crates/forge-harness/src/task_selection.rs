@@ -11,21 +11,6 @@ pub(crate) use forge_exchange::input::TaskSelection;
 pub(crate) use crate::error::TaskCommandError;
 use crate::task::Task;
 
-impl TaskCommandError {
-    /// Report the underlying cause of a rejected task operation, preserving stale plan paths.
-    pub(crate) fn rejected_with_cause(error: &crate::error::HarnessError) -> Self {
-        if let crate::error::HarnessError::TaskCommandError(refused) = error.kind()
-            && let Self::CommandRejected { .. } = refused.as_ref()
-        {
-            return refused.as_ref().clone();
-        }
-        Self::CommandRejected {
-            reason: format!("{error:#}"),
-            stale_paths: Vec::new(),
-        }
-    }
-}
-
 /// Require the revision the caller selected.
 pub(crate) fn validate(
     selected: &TaskSelection,

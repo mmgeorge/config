@@ -5,7 +5,7 @@ use std::time::Instant;
 use crate::profile::{Outcome, Profile};
 use crate::source::{SourceIdentity, SourceVersion};
 use crate::workers::{
-    Admission, AnalysisPool, JobError, JobRequest, SharedJobs, WorkBudget, WorkPriority, WorkStop,
+    Admission, AnalysisPool, JobRequest, SharedJobs, WorkBudget, WorkPriority, WorkStop,
 };
 
 use super::tree::{ParsedSource, parse};
@@ -359,17 +359,6 @@ impl SourceAnalysis {
         let active = self.jobs.active();
         let state = self.state.lock().expect("syntax state poisoned");
         state.cache.usage(active)
-    }
-}
-
-impl From<JobError> for SyntaxError {
-    fn from(error: JobError) -> Self {
-        match error {
-            JobError::Closed => Self::Closed,
-            JobError::Stopped(reason) => stop_error(reason),
-            JobError::WorkerFailed => Self::WorkerFailed,
-            JobError::Pool(error) => Self::Pool(error),
-        }
     }
 }
 

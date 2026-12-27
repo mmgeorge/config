@@ -1,4 +1,5 @@
 local M = {}
+local node_display = require("forge.node_display")
 
 ---@class ForgeContentLayout
 ---@field indent integer
@@ -182,11 +183,7 @@ function M.marker(entry)
   if marker.text ~= "▸" then
     return capture == marker.capture and marker or { text = marker.text, capture = capture }
   end
-  local display = require("forge.nodes").display(entry)
-  return {
-    text = (display.display == "heading" or display.kind == "message" and display.display == "preview") and "▸" or "▾",
-    capture = capture,
-  }
+  return { text = node_display.fold_icon(entry), capture = capture }
 end
 
 ---@param buffer integer
@@ -247,13 +244,13 @@ function M.install(buffer, namespace, start_row, entry, physical_row, materializ
   return marks
 end
 
-function M.draw_fold(window, buffer, namespace, row, layout, state)
+function M.draw_fold(buffer, namespace, row, entry)
+  local layout = entry.metadata.layout
   local marker = layout and layout.marker
   if not marker or marker.text ~= "▸" or layout.indent == 2 then return end
-  local icon = state and (state.display == "heading" or state.kind == "message" and state.display == "preview") and "▸" or "▾"
   vim.api.nvim_buf_set_extmark(buffer, namespace, row, 0, {
     ephemeral = true, priority = 201,
-    virt_text = { { icon, marker.capture } }, virt_text_win_col = layout.indent - 4,
+    virt_text = { { node_display.fold_icon(entry), marker.capture } }, virt_text_win_col = layout.indent - 4,
   })
 end
 

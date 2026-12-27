@@ -39,6 +39,11 @@ pub enum SourceDeclarationRole {
 }
 
 impl SourceDeclarationRole {
+    /// Identify types and interfaces that supply plan review anchors.
+    pub(super) fn is_review_type(self) -> bool {
+        matches!(self, Self::Type | Self::Interface)
+    }
+
     fn from_query(role: &str) -> Option<Self> {
         Some(match role {
             "function" => Self::Function,

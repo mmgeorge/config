@@ -49,9 +49,13 @@ Forge can recover some missing replies while reading the provider's events. Code
 
 Saved inspection reads Forge's recorded evidence from history. It keeps provider processes and native transcript directories outside the inspection path.
 
-At settlement, Session supplies child metadata and borrows the child's exchange records for the History writer. When a reader selects a saved child, History returns the addressed rows and Session rebuilds the child record used by the view. [Settlement writer](../../rust/crates/forge-harness/src/history/settlement.rs) · [Saved child reader](../../rust/crates/forge-harness/src/history/agents.rs) · [Child restoration](../../rust/crates/forge-harness/src/session/agents/agent.rs)
+At settlement, Session supplies child metadata and borrows the child's exchange records for the History writer. When a reader selects a saved child, History returns the addressed rows and Session rebuilds the child record used by the view. [Settlement writer](../../rust/crates/forge-harness/src/history/settlement.rs) · [Saved child reader](../../rust/crates/forge-harness/src/history/mod.rs) · [Child restoration](../../rust/crates/forge-harness/src/session/agents/agent.rs)
 
-Each parent exchange renders a collapsed `Agents` fold from child summaries, counting each identity once across names and turns. Selecting a child from the expanded fold or the agent picker opens that child's transcript. The view uses the session's live child record when available and loads addressed history otherwise. An open live child view receives incremental updates. The model and thinking level reported by the child take precedence over role preferences. Missing measurements stay unknown.
+Each parent exchange renders a collapsed `Agents` fold from child summaries, counting each identity once across names and turns. Live and saved folds use the same labels and child links. Children with a matching profile and model share a group when at least one of those settings is known. Group headings carry no action. [Child summaries](../../rust/crates/forge-transcript/src/agent/summary.rs)
+
+When only summary text changes, the live transcript checks the existing row identities and order before refreshing the labels and fold endpoint. A change in membership, grouping or spawn activity rebuilds the entry. [Summary updates](../../rust/crates/forge-transcript/src/render/agent_summary.rs) · [Entry updates](../../rust/crates/forge-transcript/src/update.rs)
+
+Selecting a child from the expanded fold or the agent picker opens that child's transcript. The view uses the session's live child record when available and loads addressed history otherwise. An open live child view receives incremental updates. The model and thinking level reported by the child take precedence over role preferences. Missing measurements stay unknown.
 
 When a session forks, the picker lists saved native children from the exchanges the fork inherited. The timeline keeps the same read-only `Agents` summary rows. Selecting a child checks its original exchange against that history before opening the transcript. Later work in the source session stays outside the fork.
 

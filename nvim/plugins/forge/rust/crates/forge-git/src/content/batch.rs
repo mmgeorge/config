@@ -1,4 +1,5 @@
 use super::*;
+use std::time::Instant;
 
 /// Reuse Git's conversion setup across file reads and verify it before returning results.
 pub(crate) struct ContentBatch {

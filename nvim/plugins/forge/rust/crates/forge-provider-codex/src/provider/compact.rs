@@ -13,85 +13,83 @@ use forge_provider_api::{AdapterActivity, ProviderError, ProviderOperationError}
 use forge_provider_runtime::running_operation;
 use std::sync::Arc;
 
-impl CodexProvider {
-    pub(super) async fn compact_binding(
-        &self,
-        binding: &BindingId,
-        request: forge_provider_api::CompactionRequest,
-    ) -> Result<forge_provider_api::CompactionResult, ProviderError> {
-        let operation =
-            running_operation::current().expect("compaction retains its operation owner");
-        request.validate_context(&operation.context)?;
-        let session = self.binding(binding).await?;
-        let admission = session.admission.lock().await;
-        session.check_input_admission(ProviderOperation::ThreadCompact)?;
-        if request.scope.thread_id() != &session.owner {
-            return Err(failure(
-                ProviderOperation::ThreadCompact,
-                ProviderErrorKind::WrongInvocation,
-            ));
-        }
-        // A terminal event can arrive before its reader returns. Join only a
-        // settled execution; compaction must never interrupt an active turn.
-        collect_settled_execution(&session).await?;
-        if session.active.lock().await.is_some() {
-            return Err(failure(
-                ProviderOperation::ThreadCompact,
-                ProviderErrorKind::ExecutionActive,
-            ));
-        }
-        // Transfer exclusive notification consumption from the idle reader.
-        running_operation::check()?;
-        stop_background_reader(&session).await?;
-        let result = compact_session(&session, operation.context.id(), request).await;
-        if matches!(&result, Err(ProviderError::Failure { failure, .. })
-            if matches!(failure.kind(), ProviderErrorKind::Timeout | ProviderErrorKind::Transport | ProviderErrorKind::Protocol | ProviderErrorKind::Cancelled)
-                && failure.disposition() != forge_provider_api::FailureDisposition::Unchanged)
-        {
-            // Unknown native completion cannot authorize another prompt on this binding.
-            session.revoke(Revocation::Fenced);
-            if let Err(error) = &result {
-                let mut cause = session.close_failure.lock().await;
-                if cause.is_none() {
-                    *cause = Some(error.clone());
-                }
+pub(super) async fn compact_binding(
+    adapter: &CodexProvider,
+    binding: &BindingId,
+    request: forge_provider_api::CompactionRequest,
+) -> Result<forge_provider_api::CompactionResult, ProviderError> {
+    let operation =
+        running_operation::current().expect("compaction retains its operation owner");
+    request.validate_context(&operation.context)?;
+    let session = super::session::binding(adapter, binding).await?;
+    let admission = session.admission.lock().await;
+    session.check_input_admission(ProviderOperation::ThreadCompact)?;
+    if request.scope.thread_id() != &session.owner {
+        return Err(failure(
+            ProviderOperation::ThreadCompact,
+            ProviderErrorKind::WrongInvocation,
+        ));
+    }
+    // A terminal event can arrive before its reader returns. Join only a
+    // settled execution; compaction must never interrupt an active turn.
+    collect_settled_execution(&session).await?;
+    if session.active.lock().await.is_some() {
+        return Err(failure(
+            ProviderOperation::ThreadCompact,
+            ProviderErrorKind::ExecutionActive,
+        ));
+    }
+    // Transfer exclusive notification consumption from the idle reader.
+    running_operation::check()?;
+    stop_background_reader(&session).await?;
+    let result = compact_session(&session, operation.context.id(), request).await;
+    if matches!(&result, Err(ProviderError::Failure { failure, .. })
+        if matches!(failure.kind(), ProviderErrorKind::Timeout | ProviderErrorKind::Transport | ProviderErrorKind::Protocol | ProviderErrorKind::Cancelled)
+            && failure.disposition() != forge_provider_api::FailureDisposition::Unchanged)
+    {
+        // Unknown native completion cannot authorize another prompt on this binding.
+        session.revoke(Revocation::Fenced);
+        if let Err(error) = &result {
+            let mut cause = session.close_failure.lock().await;
+            if cause.is_none() {
+                *cause = Some(error.clone());
             }
-            session.sink.fail(events::EventSendError::Execution(
-                forge_provider_api::lifecycle::ExecutionError::ResultUnconfirmed.with_cause(
-                    "Codex compaction could not be collected",
-                    result
-                        .as_ref()
-                        .expect_err("failure branch retains its error")
-                        .clone(),
-                ),
-            ));
-            // The native reader can return interruption before the retained supervisor
-            // selects its cleanup hook. Collect this binding's exclusive runtime here too.
-            drop(admission);
-            let cleanup = running_operation::scope(None, self.close_binding(binding)).await;
-            return match (result, cleanup) {
-                (Err(primary), Err(secondary)) => Err(primary.with_secondary(secondary)),
-                (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
-                (Ok(compaction), Ok(())) => Ok(forge_provider_api::CompactionResult {
-                    compaction,
-                    watermark: session.sink.watermark(),
-                }),
-            };
         }
-        let restarted = start_background_reader(&session).await;
-        match (result, restarted) {
-            (result, Ok(start)) => {
-                if let Some(start) = start {
-                    let _ = start.send(());
-                }
-                result.map(|compaction| forge_provider_api::CompactionResult {
-                    compaction,
-                    watermark: session.sink.watermark(),
-                })
-            }
-            (Ok(_), Err(error)) => Err(error),
+        session.sink.fail(events::EventSendError::Execution(
+            forge_provider_api::lifecycle::ExecutionError::ResultUnconfirmed.with_cause(
+                "Codex compaction could not be collected",
+                result
+                    .as_ref()
+                    .expect_err("failure branch retains its error")
+                    .clone(),
+            ),
+        ));
+        // The native reader can return interruption before the retained supervisor
+        // selects its cleanup hook. Collect this binding's exclusive runtime here too.
+        drop(admission);
+        let cleanup = running_operation::scope(None, super::close::close_binding(adapter, binding)).await;
+        return match (result, cleanup) {
             (Err(primary), Err(secondary)) => Err(primary.with_secondary(secondary)),
+            (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
+            (Ok(compaction), Ok(())) => Ok(forge_provider_api::CompactionResult {
+                compaction,
+                watermark: session.sink.watermark(),
+            }),
+        };
+    }
+    let restarted = start_background_reader(&session).await;
+    match (result, restarted) {
+        (result, Ok(start)) => {
+            if let Some(start) = start {
+                let _ = start.send(());
+            }
+            result.map(|compaction| forge_provider_api::CompactionResult {
+                compaction,
+                watermark: session.sink.watermark(),
+            })
         }
+        (Ok(_), Err(error)) => Err(error),
+        (Err(primary), Err(secondary)) => Err(primary.with_secondary(secondary)),
     }
 }
 

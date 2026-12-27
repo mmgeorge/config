@@ -415,6 +415,39 @@ fn splice_moves_changed_blocks_and_rebases_the_enclosing_fold() {
 }
 
 #[test]
+fn source_edits_rebase_folds_and_preserve_the_revision_on_rejection() -> Result<(), forge_buffer::ContractError> {
+    let mut heading = block(1, &["Pantry"]);
+    let body = block(2, &["Oats"]);
+    heading.metadata.fold.push(FoldRange {
+        id: FoldId("ingredients".into()),
+        start: TextPosition { row: 0, column: 0 },
+        end: BlockAnchor {
+            block: body.id.clone(),
+            position: TextPosition { row: 1, column: 0 },
+        },
+        closed: true,
+        heading_start: None,
+        collapsed_suffix: None,
+        collapse_children: false,
+        expand_children: false,
+        heading_marker: false,
+    });
+    let mut document = BufferDocument::new(DocumentId("recipe".into()), vec![heading, body])?;
+    let edits = document.replacement_edits(block(2, &["Oats", "Milk"]))?;
+    assert!(document.apply_source_edits(edits)?);
+    let after = document.snapshot();
+    assert_eq!(after.revision, DocumentRevision(1));
+    assert_eq!(after.block[0].metadata.fold[0].end.position.row, 2);
+
+    let unchanged = document.replacement_edits(block(2, &["Oats", "Milk"]))?;
+    assert!(!document.apply_source_edits(unchanged)?);
+    let duplicate = document.splice_edits(1..2, vec![block(1, &["Flour"])])?;
+    assert!(document.apply_source_edits(duplicate).is_err());
+    assert_eq!(document.snapshot(), after);
+    Ok(())
+}
+
+#[test]
 fn retained_block_tail_replacement_publishes_only_changed_rows() {
     let mut source = block(2, &[]);
     source.text =

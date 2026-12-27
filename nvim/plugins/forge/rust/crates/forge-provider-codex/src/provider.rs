@@ -113,6 +113,22 @@ impl CodexProvider {
             operations: Default::default(),
         }
     }
+
+    /// Run a change that closes the binding when an interruption leaves its state unknown.
+    async fn change_binding<Output: Send + 'static>(
+        &self,
+        context: OperationContext,
+        operation: ProviderOperation,
+        binding: &BindingId,
+        work: impl Future<Output = Result<Output, ProviderError>> + Send + 'static,
+    ) -> Result<Output, ProviderError> {
+        let provider = self.clone();
+        let binding = binding.clone();
+        let cleanup = async move { close::close_binding(&provider, &binding).await };
+        self.operations
+            .run_change(context, operation, work, cleanup)
+            .await
+    }
 }
 
 #[async_trait]
@@ -124,7 +140,7 @@ impl Provider for CodexProvider {
         let mut native_agents = false;
         let manifest = match binding {
             Some(id) => {
-                let session = self.binding(id).await?;
+                let session = session::binding(self, id).await?;
                 if session.is_fenced() {
                     return Err(failure(
                         ProviderOperation::Inspect,
@@ -170,9 +186,9 @@ impl Provider for CodexProvider {
         let provider = self.clone();
         let on_interrupt = running
             .clone()
-            .on_interrupt(async move { provider.collect_open_operation(&id).await });
+            .on_interrupt(async move { open::collect_open_operation(&provider, &id).await });
         let provider = self.clone();
-        let work = running.run(async move { provider.open_session(request).await });
+        let work = running.run(async move { open::open_session(&provider, request).await });
         self.operations.open(context, work, on_interrupt).await
     }
 
@@ -188,7 +204,7 @@ impl Provider for CodexProvider {
             context,
             ProviderOperation::ThreadConfigure,
             binding,
-            async move { provider.configure_binding(&target, configuration).await },
+            async move { configure::configure_binding(&provider, &target, configuration).await },
         )
         .await
     }
@@ -201,7 +217,7 @@ impl Provider for CodexProvider {
         let running = RunningOperation::new(context.clone(), ProviderOperation::ThreadFork);
         let on_interrupt = running.clone().on_interrupt(ready(Ok(())));
         let provider = self.clone();
-        let work = running.run(async move { provider.fork_history(request).await });
+        let work = running.run(async move { fork::fork_history(&provider, request).await });
         self.operations.fork(context, work, on_interrupt).await
     }
 
@@ -217,7 +233,7 @@ impl Provider for CodexProvider {
             context,
             ProviderOperation::ThreadCompact,
             binding,
-            async move { provider.compact_binding(&target, request).await },
+            async move { compact::compact_binding(&provider, &target, request).await },
         )
         .await
     }
@@ -233,7 +249,7 @@ impl Provider for CodexProvider {
             .run(
                 context,
                 ProviderOperation::ThreadClose,
-                async move { provider.close_binding(&binding).await },
+                async move { close::close_binding(&provider, &binding).await },
                 without_cleanup(
                     ProviderOperation::ThreadClose,
                     ProviderPhase::Close,
@@ -255,7 +271,7 @@ impl Provider for CodexProvider {
             .run(
                 context,
                 ProviderOperation::TurnInterrupt,
-                async move { provider.cancel_invocation(&binding, &request.scope).await },
+                async move { interrupt::cancel_invocation(&provider, &binding, &request.scope).await },
                 without_cleanup(
                     ProviderOperation::TurnInterrupt,
                     ProviderPhase::Collection,
@@ -277,14 +293,14 @@ impl Provider for CodexProvider {
         let scope = request.scope.clone();
         let target = binding.clone();
         let provider = self.clone();
-        let cleanup = async move { provider.collect_interrupted_input(&target, &scope).await };
+        let cleanup = async move { interrupt::collect_interrupted_input(&provider, &target, &scope).await };
         let provider = self.clone();
         let binding = binding.clone();
         self.operations
             .run_change(
                 context,
                 ProviderOperation::TurnStart,
-                async move { provider.submit_input(&binding, request, pending).await },
+                async move { prompt::submit_input(&provider, &binding, request, pending).await },
                 cleanup,
             )
             .await
@@ -300,7 +316,7 @@ impl Provider for CodexProvider {
         let binding = binding.clone();
         self.operations
             .run_native(context, ProviderOperation::TurnSteer, async move {
-                provider.steer_input(&binding, request).await
+                steer::steer_input(&provider, &binding, request).await
             })
             .await
     }
@@ -317,7 +333,7 @@ impl Provider for CodexProvider {
             context,
             ProviderOperation::ThreadRewind,
             binding,
-            async move { provider.rewind_binding(&target, request).await },
+            async move { history::rewind_binding(&provider, &target, request).await },
         )
         .await
     }
@@ -328,14 +344,14 @@ impl Provider for CodexProvider {
 
     async fn terminate(&self, context: OperationContext) -> Result<(), ProviderError> {
         context.check_admission(ProviderOperation::Shutdown)?;
-        self.terminate_native().await
+        close::terminate_native(self).await
     }
 
     async fn shutdown(&self, context: OperationContext) -> Result<(), ProviderError> {
         let provider = self.clone();
         self.operations
             .run_native(context, ProviderOperation::Shutdown, async move {
-                provider.shutdown_native().await
+                close::shutdown_native(&provider).await
             })
             .await
     }
@@ -349,7 +365,7 @@ impl Provider for CodexProvider {
         let binding = binding.clone();
         self.operations
             .run_native(context, ProviderOperation::UsageRead, async move {
-                provider.read_codex_usage(&binding).await
+                usage::read_codex_usage(&provider, &binding).await
             })
             .await
     }
@@ -362,7 +378,7 @@ impl Provider for CodexProvider {
         let provider = self.clone();
         self.operations
             .run_native(context, ProviderOperation::ModelList, async move {
-                provider.read_models(query).await
+                catalog::read_models(&provider, query).await
             })
             .await
     }
@@ -376,7 +392,7 @@ impl Provider for CodexProvider {
         let (workspace, binding) = match query {
             QueryContext::Workspace(target) => (target.workspace, None),
             QueryContext::Binding(id) => {
-                let session = self.binding(&id).await?;
+                let session = session::binding(self, &id).await?;
                 if session.is_fenced() {
                     return Err(failure(
                         ProviderOperation::Inspect,
@@ -425,7 +441,7 @@ impl Provider for CodexProvider {
         let provider = self.clone();
         self.operations
             .run_native(context, ProviderOperation::SkillList, async move {
-                provider.read_skills(query).await
+                catalog::read_skills(&provider, query).await
             })
             .await
     }
@@ -438,7 +454,7 @@ impl Provider for CodexProvider {
         let provider = self.clone();
         self.operations
             .run_native(context, ProviderOperation::McpList, async move {
-                provider.read_mcp(query).await
+                catalog::read_mcp(&provider, query).await
             })
             .await
     }
@@ -452,7 +468,7 @@ impl Provider for CodexProvider {
         let binding = binding.clone();
         self.operations
             .run_native(context, ProviderOperation::TerminalList, async move {
-                provider.read_terminals(&binding).await
+                terminal::read_terminals(&provider, &binding).await
             })
             .await
     }
@@ -468,28 +484,9 @@ impl Provider for CodexProvider {
         let terminal = terminal.clone();
         self.operations
             .run_native(context, ProviderOperation::TerminalTerminate, async move {
-                provider
-                    .terminate_binding_terminal(&binding, &terminal)
+                terminal::terminate_binding_terminal(&provider, &binding, &terminal)
                     .await
             })
-            .await
-    }
-}
-
-impl CodexProvider {
-    /// Run a change that closes the binding when an interruption leaves its state unknown.
-    async fn change_binding<Output: Send + 'static>(
-        &self,
-        context: OperationContext,
-        operation: ProviderOperation,
-        binding: &BindingId,
-        work: impl Future<Output = Result<Output, ProviderError>> + Send + 'static,
-    ) -> Result<Output, ProviderError> {
-        let provider = self.clone();
-        let binding = binding.clone();
-        let cleanup = async move { provider.close_binding(&binding).await };
-        self.operations
-            .run_change(context, operation, work, cleanup)
             .await
     }
 }

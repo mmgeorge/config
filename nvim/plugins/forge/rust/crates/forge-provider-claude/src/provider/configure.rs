@@ -11,121 +11,118 @@ use forge_provider_runtime::dedicated::{validate_configuration, validate_model};
 use forge_provider_runtime::error::{failure, operation_failure};
 use std::sync::Arc;
 
-impl ClaudeProvider {
-    pub(super) fn queue_thread_name(&self, binding: &BindingId, name: &str) {
-        let Ok(bound) = self
-            .bindings
-            .get(binding, ProviderOperation::ThreadConfigure)
-        else {
-            return;
-        };
-        let target = Arc::downgrade(&bound);
-        bound.name.request(name, move |title| async move {
-            if let Some(bound) = target.upgrade()
-                && bound.gate().is_admitting()
-            {
-                let request = OutboundControl::RenameSession {
-                    title,
-                    source: "host",
-                };
-                let _ = bound
-                    .native
-                    .thread
-                    .acknowledge(ProviderOperation::ThreadConfigure, request)
-                    .await;
-            }
-        });
-    }
+pub(super) fn queue_thread_name(adapter: &ClaudeProvider, binding: &BindingId, name: &str) {
+    let Ok(bound) = adapter
+        .bindings
+        .get(binding, ProviderOperation::ThreadConfigure)
+    else {
+        return;
+    };
+    let target = Arc::downgrade(&bound);
+    bound.name.request(name, move |title| async move {
+        if let Some(bound) = target.upgrade()
+            && bound.gate().is_admitting()
+        {
+            let request = OutboundControl::RenameSession {
+                title,
+                source: "host",
+            };
+            let _ = bound
+                .native
+                .thread
+                .acknowledge(ProviderOperation::ThreadConfigure, request)
+                .await;
+        }
+    });
+}
 
-    pub(super) async fn configure_thread(
-        &self,
-        context: OperationContext,
-        binding: &BindingId,
-        configuration: forge_provider_api::SessionConfiguration,
-    ) -> Result<forge_provider_api::ConfiguredSession, ProviderError> {
-        let provider = self.clone();
-        let target = binding.clone();
-        let worker_context = context.clone();
-        self.bindings
-            .change(
-                context,
-                ProviderOperation::ThreadConfigure,
-                binding,
-                async move {
-                    provider
-                        .apply_thread_configuration(worker_context, &target, configuration)
-                        .await
-                },
+pub(super) async fn configure_thread(
+    adapter: &ClaudeProvider,
+    context: OperationContext,
+    binding: &BindingId,
+    configuration: forge_provider_api::SessionConfiguration,
+) -> Result<forge_provider_api::ConfiguredSession, ProviderError> {
+    let provider = adapter.clone();
+    let target = binding.clone();
+    let worker_context = context.clone();
+    adapter.bindings
+        .change(
+            context,
+            ProviderOperation::ThreadConfigure,
+            binding,
+            async move {
+                apply_thread_configuration(&provider, worker_context, &target, configuration)
+                    .await
+            },
+        )
+        .await
+}
+
+/// Apply complete defaults to settled history while preserving its public binding.
+async fn apply_thread_configuration(
+    adapter: &ClaudeProvider,
+    context: OperationContext,
+    binding: &BindingId,
+    configuration: forge_provider_api::SessionConfiguration,
+) -> Result<forge_provider_api::ConfiguredSession, ProviderError> {
+    let bound = adapter
+        .bindings
+        .get(binding, ProviderOperation::ThreadConfigure)?;
+    let mut configuration = configuration;
+    configuration.resources.native_agents &= bound.native.interactive;
+    let _operation = bound
+        .lock_idle(&context, ProviderOperation::ThreadConfigure)
+        .await?;
+    validate_configuration(&configuration.model, &configuration.access)?;
+    if bound.binding.provider_session_id.is_none()
+        && configuration.resources != Default::default()
+    {
+        return Err(failure(
+            ProviderOperation::ThreadConfigure,
+            ProviderErrorKind::Policy,
+        ));
+    }
+    let resources = &configuration.resources;
+    let selection = bound.native.selection.lock().await;
+    let restart = selection.native_agents != resources.native_agents
+        || selection.skill_overrides != resources.skill_overrides
+        || selection.mcp_overrides != resources.mcp_overrides;
+    drop(selection);
+    let model = configuration.model.model.as_deref().unwrap_or("default");
+    let effort = resolve_effort(&bound, &configuration.model).await?;
+    let result = if restart {
+        bound
+            .native
+            .thread
+            .reconfigure(
+                model,
+                effort,
+                crate::process::ResourceSettings::new(resources),
+                &bound.cleanup,
             )
             .await
-    }
-
-    /// Apply complete defaults to settled history while preserving its public binding.
-    async fn apply_thread_configuration(
-        &self,
-        context: OperationContext,
-        binding: &BindingId,
-        configuration: forge_provider_api::SessionConfiguration,
-    ) -> Result<forge_provider_api::ConfiguredSession, ProviderError> {
-        let bound = self
-            .bindings
-            .get(binding, ProviderOperation::ThreadConfigure)?;
-        let mut configuration = configuration;
-        configuration.resources.native_agents &= bound.native.interactive;
-        let _operation = bound
-            .lock_idle(&context, ProviderOperation::ThreadConfigure)
-            .await?;
-        validate_configuration(&configuration.model, &configuration.access)?;
-        if bound.binding.provider_session_id.is_none()
-            && configuration.resources != Default::default()
-        {
-            return Err(failure(
-                ProviderOperation::ThreadConfigure,
-                ProviderErrorKind::Policy,
-            ));
-        }
-        let resources = &configuration.resources;
-        let selection = bound.native.selection.lock().await;
-        let restart = selection.native_agents != resources.native_agents
-            || selection.skill_overrides != resources.skill_overrides
-            || selection.mcp_overrides != resources.mcp_overrides;
-        drop(selection);
-        let model = configuration.model.model.as_deref().unwrap_or("default");
-        let effort = resolve_effort(&bound, &configuration.model).await?;
-        let result = if restart {
-            bound
-                .native
-                .thread
-                .reconfigure(
-                    model,
-                    effort,
-                    crate::process::ResourceSettings::new(resources),
-                    &bound.cleanup,
-                )
-                .await
-        } else {
-            bound
-                .native
-                .thread
-                .configure(model, effort.as_deref(), false)
-                .await
-        };
-        if let Err(error) = result {
-            let error = operation_failure(
-                ProviderOperation::ThreadConfigure,
-                &error,
-                ProviderPhase::TransportSetup,
-                FailureDisposition::Invalidated,
-            );
-            bound.invalidate(error.clone()).await;
-            return Err(error);
-        }
-        *bound.native.selection.lock().await = configuration.resources.clone();
-        let capabilities = bound.native.capabilities().await;
+    } else {
         bound
-            .finish_configuration(&context, configuration, capabilities)
+            .native
+            .thread
+            .configure(model, effort.as_deref(), false)
             .await
+    };
+    if let Err(error) = result {
+        let error = operation_failure(
+            ProviderOperation::ThreadConfigure,
+            &error,
+            ProviderPhase::TransportSetup,
+            FailureDisposition::Invalidated,
+        );
+        bound.invalidate(error.clone()).await;
+        return Err(error);
     }
+    *bound.native.selection.lock().await = configuration.resources.clone();
+    let capabilities = bound.native.capabilities().await;
+    bound
+        .finish_configuration(&context, configuration, capabilities)
+        .await
 }
 
 /// Get the CLI effort level for a reasoning selection.

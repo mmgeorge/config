@@ -31,8 +31,8 @@ const SHOWN: HeadingDisplay = HeadingDisplay {
 fn collapsed_local_history_uses_indexed_rows_and_addressed_details() -> Result<()> {
     let (_history, store) = saved_history()?;
     let width = WidthProfile::default();
-    let page = store.saved_transcript_summaries_with_usage("session", &width, SHOWN)?;
-    let preview = store.saved_preview_window("session", &width, SHOWN, 8)?;
+    let page = super::summaries_with_usage(&store, "session", &width, SHOWN)?;
+    let preview = super::preview_window(&store, "session", &width, SHOWN, 8)?;
     assert_eq!(page.entries.len(), preview.entries.len());
     assert_eq!(
         page.entries
@@ -78,8 +78,8 @@ fn collapsed_local_history_uses_indexed_rows_and_addressed_details() -> Result<(
     assert!(thought.metadata.fold[0].closed);
     for hidden in ["3", "4"] {
         assert!(
-            store
-                .saved_exchange(
+            super::exchange(
+                    &store,
                     HistoryView {
                         session_id: "session",
                         width: &width,
@@ -111,7 +111,8 @@ fn collapsed_root_history_skips_detail_tables() -> Result<()> {
         } => Authorization::Deny,
         _ => Authorization::Allow,
     }))?;
-    let page = store.history_window(
+    let page = super::window(
+        &store,
         HistoryView {
             session_id: "session",
             width: &WidthProfile::default(),
@@ -153,7 +154,8 @@ fn timeline_window_preserves_tied_standalone_rows_and_attached_headers() -> Resu
     let mut before = None;
     let mut entries = Vec::new();
     loop {
-        let page = store.history_window(
+        let page = super::window(
+            &store,
             HistoryView {
                 session_id: "session",
                 width: &width,
@@ -177,7 +179,8 @@ fn timeline_window_preserves_tied_standalone_rows_and_attached_headers() -> Resu
             .collect::<Vec<_>>(),
         ["2", "compaction:4", "notice:20", "notice:21", "1"]
     );
-    let full = store.history_window(
+    let full = super::window(
+        &store,
         HistoryView {
             session_id: "session",
             width: &width,
@@ -561,8 +564,8 @@ fn abandoned_exchanges_stay_visible_and_settle_only_in_display() -> Result<()> {
     let store = crate::history::ReadStore::current(history.path())?;
     deny_event_replay(&store)?;
     let width = WidthProfile::default();
-    let saved = store.saved_transcript_summaries_with_usage("session", &width, SHOWN)?;
-    let preview = store.saved_preview_window("session", &width, SHOWN, 8)?;
+    let saved = super::summaries_with_usage(&store, "session", &width, SHOWN)?;
+    let preview = super::preview_window(&store, "session", &width, SHOWN, 8)?;
     let opened = open_headings(&store, "session", &[])?;
     assert_eq!(
         saved
@@ -621,7 +624,8 @@ fn expanded(store: &HistoryStore, session: &str) -> Result<Option<super::Rendere
         FoldId("1:question-set:fixture-set".into()),
         FoldId("1:agents".into()),
     ]);
-    store.saved_exchange(
+    super::exchange(
+        &store,
         HistoryView {
             session_id: session,
             width: &WidthProfile::default(),
@@ -679,10 +683,11 @@ fn paged_refresh_keeps_timeouts_beside_their_tool() -> Result<()> {
         width: &width,
         heading_display: SHOWN,
     };
-    let page = store.history_window(view, HistorySource::Root, None, Some(1))?;
+    let page = super::window(&store, view, HistorySource::Root, None, Some(1))?;
     let cursor = page.before.context("missing older history")?;
     let open = expanded(&store, "session")?.context("missing saved exchange")?;
-    let refreshed = store.refresh_history(
+    let refreshed = super::refresh(
+        &store,
         view,
         HistorySource::Root,
         Some(cursor),
@@ -969,8 +974,8 @@ fn saved_revision_expands_into_addressed_comments() -> Result<()> {
             .iter()
             .any(|row| row.contains("Is the hall open?"))
     );
-    let opened = store
-        .saved_exchange(
+    let opened = super::exchange(
+            &store,
             HistoryView {
                 session_id: "session",
                 width: &WidthProfile::default(),
@@ -1031,7 +1036,7 @@ fn expanded_history_preserves_local_action_targets() -> Result<()> {
             if session_id == "fixture-child" && exchange_id == "1"
     ));
     assert_eq!(
-        store.saved_question_set("session", 1, "fixture-set")?.len(),
+        super::question_set(&store, "session", 1, "fixture-set")?.len(),
         1
     );
     assert!(matches!(
@@ -1057,12 +1062,12 @@ fn saved_check_run_expands_under_its_category() -> Result<()> {
     command.started_at_ms = Some(1);
     run.commands.push(command);
     run.state = CheckState::Running;
-    store.admit_check(&run)?;
+    crate::history::check::admit(&mut store, &run)?;
     run.commands[0].state = CheckState::Failed;
     run.commands[0].completed_at_ms = Some(11);
     run.state = CheckState::Failed;
     run.completed_at_ms = Some(11);
-    store.finish_check(&run, false)?;
+    crate::history::check::finish(&mut store, &run, false)?;
     store.connection.execute(
         "UPDATE exchange_summary SET check_has_detail=1, check_run_count=1,
             check_definition_count=1 WHERE exchange_id=1",
@@ -1118,8 +1123,8 @@ fn saved_agents_expand_typed_outcomes() -> Result<()> {
         [],
     )?;
     let width = WidthProfile::default();
-    let entry = store
-        .saved_exchange(
+    let entry = super::exchange(
+            &store,
             HistoryView {
                 session_id: "session",
                 width: &width,
@@ -1166,8 +1171,8 @@ fn saved_agents_show_only_complete_line_counts() -> Result<()> {
                               file_deleted_line_count = ?2 WHERE id = 'fixture-child'",
             rusqlite::params![counts.0, counts.1],
         )?;
-        let entry = store
-            .saved_exchange(
+        let entry = super::exchange(
+                &store,
                 HistoryView {
                     session_id: "session",
                     width: &width,
@@ -1280,7 +1285,7 @@ fn saved_edits_heading_needs_only_its_summary() -> Result<()> {
         }))?;
     // Inspect the interactive transcript. The read-only preview removes empty fold ranges.
     let saved =
-        store.saved_transcript_summaries_with_usage("session", &WidthProfile::default(), SHOWN)?;
+        super::summaries_with_usage(&store, "session", &WidthProfile::default(), SHOWN)?;
     let blocks = saved.entries.iter().flat_map(|entry| &entry.entry.block);
     let heading = blocks
         .clone()
@@ -1409,15 +1414,14 @@ fn fork_visibility_respects_the_last_turn_and_strips_source_actions() -> Result<
         .context("missing inherited opening")?;
     assert!(prompt.metadata.prompt_input_id.is_none());
     assert_eq!(
-        store
-            .saved_preview_window("fork-full", &width, SHOWN, 8)?
+        super::preview_window(&store, "fork-full", &width, SHOWN, 8)?
             .entries
             .len(),
         3
     );
     assert!(
-        store
-            .saved_exchange(
+        super::exchange(
+                &store,
                 HistoryView {
                     session_id: "fork-full",
                     width: &width,
@@ -1454,7 +1458,7 @@ fn local_and_inherited_history_respect_the_rollback_time() -> Result<()> {
          VALUES ('nested', 'workspace', 'Nursery', 5, 'fork-full', 'mock', '{}', 0, 19, 19, 13);
          COMMIT;",
     )?;
-    let mixed = store.saved_preview_window("fork-full", &width, SHOWN, 8)?;
+    let mixed = super::preview_window(&store, "fork-full", &width, SHOWN, 8)?;
     assert_eq!(
         mixed
             .entries
@@ -1463,7 +1467,7 @@ fn local_and_inherited_history_respect_the_rollback_time() -> Result<()> {
             .collect::<Vec<_>>(),
         ["2", "1", "fork-notice:fork-full", "13"],
     );
-    let nested = store.saved_preview_window("nested", &width, SHOWN, 8)?;
+    let nested = super::preview_window(&store, "nested", &width, SHOWN, 8)?;
     assert_eq!(
         nested
             .entries
@@ -1479,8 +1483,8 @@ fn local_and_inherited_history_respect_the_rollback_time() -> Result<()> {
     {
         let id = &row.entry.id;
         let folds = HashSet::from([FoldId(format!("{id}:exchange"))]);
-        let expanded = store
-            .saved_exchange(
+        let expanded = super::exchange(
+                &store,
                 HistoryView {
                     session_id: "fork-full",
                     width: &width,
@@ -1511,12 +1515,12 @@ fn local_and_inherited_history_respect_the_rollback_time() -> Result<()> {
     let saved = open_headings(&store, "fork", &[])?;
     assert_eq!(saved.len(), 1);
     assert_eq!(saved[0].id.0, "fork-notice:fork");
-    let preview = store.saved_preview_window("fork", &width, SHOWN, 8)?;
+    let preview = super::preview_window(&store, "fork", &width, SHOWN, 8)?;
     assert_eq!(preview.entries.len(), 1);
     assert_eq!(preview.entries[0].entry.id, "fork-notice:fork");
     assert!(
-        store
-            .saved_exchange(
+        super::exchange(
+                &store,
                 HistoryView {
                     session_id: "fork",
                     width: &width,
@@ -1529,7 +1533,7 @@ fn local_and_inherited_history_respect_the_rollback_time() -> Result<()> {
             .is_none()
     );
     assert!(expanded(&store, "fork")?.is_none());
-    assert!(store.saved_question_set("fork", 1, "fixture-set").is_err());
+    assert!(super::question_set(&store, "fork", 1, "fixture-set").is_err());
     assert!(
         DocumentBodyPage::load(
             &HistoryReader::new(connection),
@@ -1559,7 +1563,8 @@ fn fork_notice_survives_single_entry_pages() -> Result<()> {
     let width = WidthProfile::default();
     let mut before = None;
     for expected in ["13", "fork-notice:fork-full", "1", "2"] {
-        let page = store.history_window(
+        let page = super::window(
+            &store,
             HistoryView {
                 session_id: "fork-full",
                 width: &width,
@@ -1588,7 +1593,7 @@ fn nested_fork_preview_links_to_the_renamed_immediate_source() -> Result<()> {
          VALUES ('nested', 'workspace', 'Nursery', 5, 'fork-full', 'mock', '{}', 0, 20, 20, 11);
          UPDATE session SET name = 'Renamed garden' WHERE id = 'fork-full';",
     )?;
-    let preview = store.saved_preview_window("nested", &WidthProfile::default(), SHOWN, 1)?;
+    let preview = super::preview_window(&store, "nested", &WidthProfile::default(), SHOWN, 1)?;
     let entry = &preview.entries[0];
     assert_eq!(entry.entry.id, "fork-notice:nested");
     let divider = entry.entry.block.last().context("missing divider")?;
@@ -1606,7 +1611,7 @@ fn nested_fork_preview_links_to_the_renamed_immediate_source() -> Result<()> {
             columns,
             ..WidthProfile::default()
         };
-        let narrow = store.saved_preview_window("nested", &width, SHOWN, 1)?;
+        let narrow = super::preview_window(&store, "nested", &width, SHOWN, 1)?;
         let blocks = &narrow.entries[0].entry.block;
         let divider = blocks.last().context("missing divider")?;
         assert_eq!(divider.text.row_count(), 1);
@@ -1634,7 +1639,7 @@ fn fork_notice_adds_no_sql_statements_on_saved_load() -> Result<()> {
     for session_id in ["aside-full", "fork-full", "session"] {
         let preview = measure_saved_read(&store, session_id, "preview", || {
             let page =
-                store.saved_preview_window(session_id, &WidthProfile::default(), SHOWN, 8)?;
+                super::preview_window(&store, session_id, &WidthProfile::default(), SHOWN, 8)?;
             assert_eq!(page.entries.len(), 8);
             Ok(())
         })?;
@@ -1688,7 +1693,7 @@ fn root_window_statement_count_does_not_grow_with_saved_history() -> Result<()> 
         heading_display: SHOWN,
     };
     let read_page = || {
-        let page = store.history_window(view, HistorySource::Root, None, Some(2))?;
+        let page = super::window(&store, view, HistorySource::Root, None, Some(2))?;
         assert_eq!(page.entries.len(), 2);
         assert!(page.before.is_some());
         Ok(())

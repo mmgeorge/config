@@ -177,13 +177,7 @@ impl PolicyRecheck {
 /// Explain that a saved rule now denies a request the user was asked about.
 #[derive(Debug, thiserror::Error)]
 #[error("the saved permission policy now denies this request")]
-struct PolicyDeniedError;
-
-impl From<PolicyDeniedError> for crate::error::HarnessError {
-    fn from(error: PolicyDeniedError) -> Self {
-        Self::External(Box::new(error))
-    }
-}
+pub(crate) struct PolicyDeniedError;
 
 struct PendingApproval {
     request: PermissionApprovalRequest,

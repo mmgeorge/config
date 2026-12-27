@@ -15,28 +15,26 @@ pub(crate) fn review_action(exchange_id: &str) -> TranscriptAction {
     }
 }
 
-impl EntryRenderer<'_> {
-    pub(super) fn implementation_report(
-        &mut self,
-        id: &str,
-        reference: &ImplementationReportRef,
-        report: Option<&ImplementationReport>,
-    ) -> Result<()> {
-        let action = id.strip_suffix(":implementation-report").map(review_action);
-        self.literal(id, reference.summary(), action)?;
-        let section = self.blocks.begin_section(2);
-        if let Some(report) = report {
-            report_body(&mut self.blocks, id, report)?;
-        } else {
-            self.blocks.markdown(
-                &format!("{id}:unavailable"),
-                "Report content is unavailable. The saved summary is retained.",
-                MarkdownRole::Detail,
-            )?;
-        }
-        self.blocks.finish_section(section, id, false);
-        Ok(())
+pub(super) fn render(
+    renderer: &mut EntryRenderer<'_>,
+    id: &str,
+    reference: &ImplementationReportRef,
+    report: Option<&ImplementationReport>,
+) -> Result<()> {
+    let action = id.strip_suffix(":implementation-report").map(review_action);
+    renderer.literal(id, reference.summary(), action)?;
+    let section = renderer.blocks.begin_section(2);
+    if let Some(report) = report {
+        report_body(&mut renderer.blocks, id, report)?;
+    } else {
+        renderer.blocks.markdown(
+            &format!("{id}:unavailable"),
+            "Report content is unavailable. The saved summary is retained.",
+            MarkdownRole::Detail,
+        )?;
     }
+    renderer.blocks.finish_section(section, id, false);
+    Ok(())
 }
 
 /// Draw the implementation summary, verification, and known deviations.

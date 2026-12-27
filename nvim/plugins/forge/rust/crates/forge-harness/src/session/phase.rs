@@ -73,80 +73,7 @@ impl SessionPhase {
             (phase, _) => phase,
         }
     }
-}
 
-/// Represents the authoritative workflow phase exposed to one session timeline.
-#[derive(Clone, Debug, Deserialize, Default, Eq, PartialEq, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum SessionPhase {
-    #[default]
-    Idle,
-    /// The task is paused; `waiting` names a decision that still waits for the user, so the
-    /// status can say what resuming leads to.
-    Paused {
-        #[serde(skip_serializing_if = "Option::is_none")]
-        waiting: Option<PausedWait>,
-    },
-    /// A Goal or Execute task stopped continuing on its own; `reason` says why, so the status
-    /// can name it beside the commands that resume or end the task.
-    Blocked {
-        reason: String,
-    },
-    /// The owner is collecting the exchange's turn. The status never names this interval:
-    /// it reads as stopped when the turn was cancelled and as work when the turn runs again.
-    Stopping {
-        collection: crate::session::ExchangeCollection,
-        /// The turn was cancelled, as opposed to stopped so that it can run again.
-        cancelled: bool,
-    },
-    Compacting {
-        started_at_ms: i64,
-        /// A turn of an unfinished exchange waits for this compaction: the turn it stopped runs
-        /// again, or a running turn continues, once it ends. A compaction between turns, such as
-        /// one while a plan waits in review, holds no turn.
-        turn_waiting: bool,
-    },
-    Finalizing {
-        exchange_id: String,
-        outcome: Option<crate::session::ExchangeOutcome>,
-        error: Option<String>,
-    },
-    Working {
-        /// Accumulated execution intervals, excluding user waits.
-        duration_ms: u64,
-        /// Current execution interval, absent while processing a settled provider result.
-        started_at_ms: Option<i64>,
-        /// A finished turn's queued successor is about to start. Status shows the work continuing,
-        /// and the editor reads the hand-off to leave the finished exchange where it is.
-        handing_off: bool,
-        reasoning_summary: Option<String>,
-        /// The newest running root tool, with a count when other calls overlap it.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        running_tool: Option<String>,
-    },
-    AwaitingInput {
-        plan_id: Option<String>,
-        exchange_id: Option<String>,
-    },
-    AwaitingPlanReview {
-        plan_id: String,
-        revision: u32,
-    },
-    AwaitingApproval {
-        /// Exchange whose permission request owns the wait.
-        exchange_id: String,
-    },
-    RetryingProvider {
-        retry: crate::session::provider::retry::ProviderRetry,
-    },
-    PlanningFailed {
-        plan_id: String,
-        turn_count: u32,
-        reason: String,
-    },
-}
-
-impl SessionPhase {
     /// Resolve the session status from its current plan and exchange.
     pub(crate) fn resolve(active_plan: Option<&PlanRecord>, exchange: Option<&Exchange>) -> Self {
         if let Some((collection, cancelled)) = exchange.and_then(|exchange| {
@@ -284,4 +211,75 @@ impl SessionPhase {
                 if *outcome != Some(crate::session::ExchangeOutcome::Cancelled)
         )
     }
+}
+
+/// Represents the authoritative workflow phase exposed to one session timeline.
+#[derive(Clone, Debug, Deserialize, Default, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SessionPhase {
+    #[default]
+    Idle,
+    /// The task is paused; `waiting` names a decision that still waits for the user, so the
+    /// status can say what resuming leads to.
+    Paused {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        waiting: Option<PausedWait>,
+    },
+    /// A Goal or Execute task stopped continuing on its own; `reason` says why, so the status
+    /// can name it beside the commands that resume or end the task.
+    Blocked {
+        reason: String,
+    },
+    /// The owner is collecting the exchange's turn. The status never names this interval:
+    /// it reads as stopped when the turn was cancelled and as work when the turn runs again.
+    Stopping {
+        collection: crate::session::ExchangeCollection,
+        /// The turn was cancelled, as opposed to stopped so that it can run again.
+        cancelled: bool,
+    },
+    Compacting {
+        started_at_ms: i64,
+        /// A turn of an unfinished exchange waits for this compaction: the turn it stopped runs
+        /// again, or a running turn continues, once it ends. A compaction between turns, such as
+        /// one while a plan waits in review, holds no turn.
+        turn_waiting: bool,
+    },
+    Finalizing {
+        exchange_id: String,
+        outcome: Option<crate::session::ExchangeOutcome>,
+        error: Option<String>,
+    },
+    Working {
+        /// Accumulated execution intervals, excluding user waits.
+        duration_ms: u64,
+        /// Current execution interval, absent while processing a settled provider result.
+        started_at_ms: Option<i64>,
+        /// A finished turn's queued successor is about to start. Status shows the work continuing,
+        /// and the editor reads the hand-off to leave the finished exchange where it is.
+        handing_off: bool,
+        reasoning_summary: Option<String>,
+        /// The newest running root tool, with a count when other calls overlap it.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        running_tool: Option<String>,
+    },
+    AwaitingInput {
+        plan_id: Option<String>,
+        exchange_id: Option<String>,
+    },
+    AwaitingPlanReview {
+        plan_id: String,
+        revision: u32,
+    },
+    AwaitingApproval {
+        /// Exchange whose permission request owns the wait.
+        exchange_id: String,
+    },
+    RetryingProvider {
+        retry: crate::session::provider::retry::ProviderRetry,
+    },
+    PlanningFailed {
+        plan_id: String,
+        turn_count: u32,
+        reason: String,
+    },
 }

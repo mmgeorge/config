@@ -11,7 +11,7 @@ use forge_harness::markdown_math::MarkdownMath;
 
 pub(crate) const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(2);
 
-mod cache;
+pub(crate) mod cache;
 
 /// Owns shared repository resources for one host without opening a repository at construction.
 pub(crate) struct Services {
@@ -29,25 +29,6 @@ pub(crate) struct Services {
     pub(crate) github: GithubService,
     pub(crate) review: ReviewService,
     pub(crate) github_remote: Arc<GithubClient>,
-}
-
-struct DiffProfiler;
-
-impl forge_syntax::profile::ProfileSink for DiffProfiler {
-    fn enabled(&self) -> bool {
-        tracing::enabled!(target: "forge::diff::profile", tracing::Level::TRACE)
-    }
-
-    fn time_rules(&self) -> bool {
-        tracing::enabled!(target: "forge::diff::rule_timing", tracing::Level::TRACE)
-    }
-
-    fn record(&self, sample: forge_syntax::profile::Measurement) {
-        tracing::trace!(target: "forge::diff::profile",
-            operation = sample.operation, parent = sample.parent, phase = sample.phase,
-            outcome = ?sample.outcome, elapsed_ns = sample.elapsed.as_nanos() as u64,
-            items = sample.items, bytes = sample.bytes, calls = sample.invocations);
-    }
 }
 
 impl Services {
@@ -274,5 +255,24 @@ impl Services {
             return Err(error);
         }
         Ok(())
+    }
+}
+
+struct DiffProfiler;
+
+impl forge_syntax::profile::ProfileSink for DiffProfiler {
+    fn enabled(&self) -> bool {
+        tracing::enabled!(target: "forge::diff::profile", tracing::Level::TRACE)
+    }
+
+    fn time_rules(&self) -> bool {
+        tracing::enabled!(target: "forge::diff::rule_timing", tracing::Level::TRACE)
+    }
+
+    fn record(&self, sample: forge_syntax::profile::Measurement) {
+        tracing::trace!(target: "forge::diff::profile",
+            operation = sample.operation, parent = sample.parent, phase = sample.phase,
+            outcome = ?sample.outcome, elapsed_ns = sample.elapsed.as_nanos() as u64,
+            items = sample.items, bytes = sample.bytes, calls = sample.invocations);
     }
 }

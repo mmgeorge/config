@@ -51,18 +51,13 @@ impl PreparedPhaseClose {
         if !exchange.has_content_node(self.report.id()) {
             anchor.node_count += 1;
         }
-        forge_plan::PlanExecutionLifecycleRecord {
-            anchor: Some(anchor),
-            sequence: self
-                .execution
-                .lifecycle
-                .last()
-                .map_or(1, |record| record.sequence + 1),
-            occurred_at_ms: now_ms,
-            event: crate::plan::PlanExecutionLifecycleEvent::Completed {
+        self.execution.next_lifecycle(
+            anchor,
+            now_ms,
+            crate::plan::PlanExecutionLifecycleEvent::Completed {
                 title: self.title.clone(),
             },
-        }
+        )
     }
 }
 

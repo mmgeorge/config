@@ -1,6 +1,6 @@
 use crate::Result;
 use crate::ensure;
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension, params};
 
 use super::{artifact::record::ArtifactId, exchange::ExchangeKey};
 use forge_checks::CheckState;
@@ -88,6 +88,41 @@ impl CheckKey<'_> {
             "check execution identity is empty"
         );
         Ok(())
+    }
+
+    /// Load a saved exchange check of any live session by identity, for a handoff that cites it.
+    ///
+    /// `None` means no undeleted session owns the run, or, with `workspace`, none in that
+    /// workspace. The caller holds the read snapshot.
+    pub fn saved_by_id(
+        connection: &Connection,
+        objects: &crate::objects::ObjectStore,
+        run_id: &str,
+        workspace: Option<&str>,
+    ) -> Result<Option<forge_exchange::checks::CheckRun>> {
+        let run_ids: Option<(String, String)> = connection
+            .prepare_cached(
+                "SELECT CAST(run.exchange_id AS TEXT), exchange.session_id FROM \"check\" AS run
+                 JOIN exchange ON exchange.id = run.exchange_id
+                 JOIN session ON session.id = exchange.session_id
+                 WHERE run.id = ?1 AND session.deleted = 0
+                   AND (?2 IS NULL OR session.workspace_path = ?2)",
+            )?
+            .query_row(params![run_id, workspace], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .optional()?;
+        let Some((exchange_id, session_id)) = run_ids else {
+            return Ok(None);
+        };
+        let key = CheckKey {
+            exchange: ExchangeKey {
+                session_id: &session_id,
+                exchange_id: &exchange_id,
+            },
+            check_id: run_id,
+        };
+        runtime::retained_run(connection, objects, key).map(Some)
     }
 }
 

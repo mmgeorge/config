@@ -3,8 +3,6 @@ use std::{
     fs::OpenOptions,
     io,
     path::Path,
-    sync::Arc,
-    time::{Duration, Instant},
 };
 
 use crate::error::{Context, Result, ensure};
@@ -14,11 +12,7 @@ use forge_syntax::source::{Representation, SourceIdentity, SourceVersion};
 use super::{
     ContentRequest, ContentResult, ContentSource, WorktreeConversion, conversion::ConversionSession,
 };
-use crate::{
-    RepositoryPath,
-    repository::{RepositoryRead, RepositoryState},
-    store::RepositoryStore,
-};
+use crate::{RepositoryPath, repository::RepositoryState};
 
 struct LfsPointer {
     object: gix::ObjectId,
@@ -150,114 +144,78 @@ impl LfsPointer {
     }
 }
 
-impl RepositoryState {
-    /// Read a display comparison, expanding verified LFS pointers only from local storage.
-    pub async fn diff_content(
-        self: &Arc<Self>,
-        store: &RepositoryStore,
-        paths: [RepositoryPath; 2],
-        sources: [Option<ContentSource>; 2],
-    ) -> Result<RepositoryRead<DiffContent>> {
-        let worker = Arc::clone(self);
-        let generation = self.generation();
-        store
-            .read(Arc::clone(self), move |mut local, cancellation| {
-                let started = Instant::now();
-                let mut check = || {
-                    cancellation.check()?;
-                    if worker.generation() != generation {
-                        return Err(crate::GitError::ContentAcquisitionInvalidated);
-                    }
-                    ensure!(
-                        started.elapsed() < Duration::from_secs(30),
-                        "diff content acquisition exceeded 30-second deadline"
-                    );
-                    Ok(())
-                };
-                let mut session = ConversionSession::new(&mut local, &worker.identity, &mut check)?;
-                let old_lfs = session.is_lfs(&local, &worker.identity, &paths[0], &mut check)?;
-                let new_lfs = if paths[0] == paths[1] {
-                    old_lfs
-                } else {
-                    session.is_lfs(&local, &worker.identity, &paths[1], &mut check)?
-                };
-                let configured = local
-                    .config_snapshot()
-                    .string("lfs.storage")
-                    .map(|value| gix::path::from_bstr(value).into_owned());
-                let storage = worker.identity.common_directory.join(
-                    configured
-                        .filter(|path| !path.as_os_str().is_empty())
-                        .unwrap_or_else(|| "lfs".into()),
-                );
-                let [old, new] = sources;
-                let old = read_side(
-                    &mut local,
-                    &worker,
-                    &mut session,
-                    old,
-                    old_lfs.then_some(storage.as_path()),
-                    &mut check,
-                )?;
-                let new = read_side(
-                    &mut local,
-                    &worker,
-                    &mut session,
-                    new,
-                    new_lfs.then_some(storage.as_path()),
-                    &mut check,
-                )?;
-                session.verify(&mut local, &worker.identity, &mut check)?;
-                let (before, after) = (old.size(), new.size());
-                Ok(match (old, new) {
-                    (Side::Binary(_), _) | (_, Side::Binary(_)) => {
-                        DiffContent::Binary { before, after }
-                    }
-                    (Side::MissingPayload(_), _) | (_, Side::MissingPayload(_)) => {
-                        DiffContent::MissingPayload { before, after }
-                    }
-                    (Side::Text(old), Side::Text(new)) => {
-                        DiffContent::Text(DocumentPair::Both(old, new))
-                    }
-                })
-            })
-            .await
-    }
+/// Load both sides under one verified checkout attribute snapshot.
+pub(crate) fn read_diff(
+    local: &mut gix::Repository,
+    worker: &RepositoryState,
+    paths: [RepositoryPath; 2],
+    sources: [Option<ContentSource>; 2],
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<DiffContent> {
+    let mut session = ConversionSession::new(local, &worker.identity, check)?;
+    let old_lfs = session.is_lfs(local, &worker.identity, &paths[0], check)?;
+    let new_lfs = if paths[0] == paths[1] {
+        old_lfs
+    } else {
+        session.is_lfs(local, &worker.identity, &paths[1], check)?
+    };
+    let configured = local
+        .config_snapshot()
+        .string("lfs.storage")
+        .map(|value| gix::path::from_bstr(value).into_owned());
+    let storage = worker.identity.common_directory.join(
+        configured
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| "lfs".into()),
+    );
+    let [old, new] = sources;
+    let old = read_side(
+        local,
+        worker,
+        &mut session,
+        old,
+        old_lfs.then_some(storage.as_path()),
+        check,
+    )?;
+    let new = read_side(
+        local,
+        worker,
+        &mut session,
+        new,
+        new_lfs.then_some(storage.as_path()),
+        check,
+    )?;
+    session.verify(local, &worker.identity, check)?;
+    let (before, after) = (old.size(), new.size());
+    Ok(match (old, new) {
+        (Side::Binary(_), _) | (_, Side::Binary(_)) => {
+            DiffContent::Binary { before, after }
+        }
+        (Side::MissingPayload(_), _) | (_, Side::MissingPayload(_)) => {
+            DiffContent::MissingPayload { before, after }
+        }
+        (Side::Text(old), Side::Text(new)) => {
+            DiffContent::Text(DocumentPair::Both(old, new))
+        }
+    })
+}
 
-    /// Identify LFS paths under one verified attribute snapshot without reading payloads.
-    pub async fn lfs_paths(
-        self: &Arc<Self>,
-        store: &RepositoryStore,
-        paths: Vec<RepositoryPath>,
-    ) -> Result<RepositoryRead<Vec<RepositoryPath>>> {
-        let worker = Arc::clone(self);
-        let generation = self.generation();
-        store
-            .read(Arc::clone(self), move |mut local, cancellation| {
-                let started = Instant::now();
-                let mut check = || {
-                    cancellation.check()?;
-                    if worker.generation() != generation {
-                        return Err(crate::GitError::ContentAcquisitionInvalidated);
-                    }
-                    ensure!(
-                        started.elapsed() < Duration::from_secs(30),
-                        "LFS attribute read exceeded 30-second deadline"
-                    );
-                    Ok(())
-                };
-                let mut session = ConversionSession::new(&mut local, &worker.identity, &mut check)?;
-                let mut selected = Vec::new();
-                for path in paths {
-                    if session.is_lfs(&local, &worker.identity, &path, &mut check)? {
-                        selected.push(path);
-                    }
-                }
-                session.verify(&mut local, &worker.identity, &mut check)?;
-                Ok(selected)
-            })
-            .await
+/// Select paths assigned to Git LFS without reading object contents.
+pub(crate) fn read_lfs_paths(
+    local: &mut gix::Repository,
+    worker: &RepositoryState,
+    paths: Vec<RepositoryPath>,
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<Vec<RepositoryPath>> {
+    let mut session = ConversionSession::new(local, &worker.identity, check)?;
+    let mut selected = Vec::new();
+    for path in paths {
+        if session.is_lfs(local, &worker.identity, &path, check)? {
+            selected.push(path);
+        }
     }
+    session.verify(local, &worker.identity, check)?;
+    Ok(selected)
 }
 
 /// Identify the saved side of a branch comparison without executing clean filters.

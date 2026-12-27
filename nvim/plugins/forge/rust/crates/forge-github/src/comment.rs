@@ -1,13 +1,7 @@
-use crate::service::not_started;
-use std::sync::Arc;
-
 use crate::error::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::pull_request::PullRequestTarget;
-use crate::queue::{RemoteIntent, RemoteResource, RemoteScope};
-use crate::remote::GithubRemote;
-use crate::service::GithubService;
 
 /// Identity of one PR conversation comment.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -82,37 +76,6 @@ impl CommentState {
         );
         ensure!(!self.body.contains('\0'), "comment body contains NUL");
         Ok(())
-    }
-}
-
-impl GithubService {
-    /// Read one comment after earlier writes to its pull request settle.
-    pub async fn reconcile_comment(
-        &self,
-        remote: Arc<dyn GithubRemote>,
-        target: CommentTarget,
-    ) -> Result<CommentResult> {
-        target.validate().map_err(not_started)?;
-        let resource = RemoteResource::new(
-            target.pull_request.repository.clone(),
-            target.pull_request.number,
-        )
-        .map_err(not_started)?;
-        let scope = RemoteScope::Comment(target.node_id.clone().into_boxed_str());
-        self.run_mutation(
-            resource,
-            scope,
-            RemoteIntent::Reconcile,
-            move |operation| async move {
-                let state = remote.read_comment(target.clone()).await?;
-                if let Some(state) = &state {
-                    state.validate(&target)?;
-                }
-                operation.reconcile()?;
-                Ok(CommentResult::Reconciled { state })
-            },
-        )
-        .await
     }
 }
 

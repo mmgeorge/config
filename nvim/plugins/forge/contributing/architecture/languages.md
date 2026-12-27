@@ -12,7 +12,7 @@ For example, JSON exposes fields and arrays for structural comparison. The diff 
 
 The syntax layer translates grammar-specific nodes into common roles such as owners, fields and call targets. It captures each subject with its enclosing unit. In a nested call, this keeps each argument list attached to the correct target.
 
-The [diff engine](diff-presentation.md) compares those units across snapshots. The syntax layer describes each side independently. When a query is missing or a damaged part of the tree makes a match uncertain, the engine can still compare the original lines and tokens.
+The [diff engine](diff-presentation.md) requests syntax for each changed side of a document pair in automatic mode. The syntax layer describes each side independently. When a query is missing or a damaged part of the tree makes a match uncertain, the engine can still compare the original lines and tokens. Exact checkpoint comparisons need only the source bytes.
 
 ## Definition lookup
 

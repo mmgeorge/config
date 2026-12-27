@@ -1,14 +1,10 @@
-use std::sync::Arc;
-
-use crate::error::{GithubError, Result, ensure};
+use crate::error::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
 mod record;
 pub use record::*;
 
 use crate::model::GithubRepositoryId;
-use crate::remote::GithubRemote;
-use crate::service::GithubService;
 
 pub(crate) const REVIEW_PAGE_SIZE: usize = 100;
 
@@ -68,21 +64,5 @@ impl ReviewReadRequest {
             "invalid GitHub document cursor"
         );
         Ok(())
-    }
-}
-
-impl GithubService {
-    /// Reads one bounded native page. Failed reads never become empty successful documents.
-    pub async fn review_page(
-        &self,
-        directory: std::path::PathBuf,
-        remote: Arc<dyn GithubRemote>,
-        request: ReviewReadRequest,
-    ) -> Result<ReviewPage> {
-        request.validate()?;
-        self.run_remote(directory, "review read", move |_| async move {
-            remote.read_review(request).await.map_err(GithubError::from)
-        })
-        .await
     }
 }

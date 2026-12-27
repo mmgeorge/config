@@ -1,5 +1,6 @@
 local M = {}
 local kinds = { "unstaged", "staged", "conflicted", "ignored" }
+local fields = { "pending", "diff_view", "head", "context" }
 local function key(id) return "file:" .. string.format("%.0f", id) end
 local function group(kind) return kind == "untracked" and "unstaged" or kind end
 
@@ -93,22 +94,101 @@ function M.snapshot(session, fields)
   end })
 end
 
+local function validate_revision(delta, document, base, next_revision)
+  assert(delta.document == document and delta.base == base and delta.next == next_revision
+    and delta.next <= 9007199254740991, "status delta revision differs")
+end
+
+---Resolve a single revision against its own source records.
+---@param document string
+---@param revision integer
+---@param delta table
+---@param lookup fun(id: integer): ForgeStatusFileRecord?
+---@return table
+function M.step(document, revision, delta, lookup)
+  validate_revision(delta, document, revision, revision + 1)
+  return M.expand_moves(delta, lookup)
+end
+
+local function section_changes(delta)
+  local replacement, edits = {}, {}
+  for _, section in ipairs(delta.section or {}) do
+    assert(not replacement[section.kind], "duplicate section replacement")
+    replacement[section.kind] = section.file
+  end
+  for _, edit in ipairs(delta.section_edit or {}) do
+    assert(not replacement[edit.kind], "overlapping section replacement")
+    local list = edits[edit.kind] or {}
+    local previous = list[#list]
+    local consumed = previous and previous.start + previous.removed or 0
+    assert(edit.start % 1 == 0 and edit.removed % 1 == 0 and edit.start >= consumed and edit.removed >= 0,
+      "invalid section splice")
+    list[#list + 1], edits[edit.kind] = edit, list
+  end
+  return replacement, edits
+end
+
+-- Each edit uses positions in the same base section. Copy each retained run once.
+local function apply_sections(delta, membership, members)
+  local replacement, edits = section_changes(delta)
+  for kind, ids in pairs(replacement) do membership[kind] = ids end
+  for kind, list in pairs(edits) do
+    local ids = membership[kind] or members(kind)
+    local next_ids, consumed = {}, 0
+    for _, edit in ipairs(list) do
+      assert(edit.start + edit.removed <= #ids, "invalid section splice")
+      vim.list_extend(next_ids, ids, consumed + 1, edit.start)
+      vim.list_extend(next_ids, edit.file)
+      consumed = edit.start + edit.removed
+    end
+    vim.list_extend(next_ids, ids, consumed + 1)
+    membership[kind] = next_ids
+  end
+end
+
+---Update a complete inventory for filtered views and historical comparisons.
+---@param previous table
+---@param delta table
+---@return table, table<integer, ForgeStatusFileRecord>
+function M.apply_delta(previous, delta)
+  local record, membership = {}, {}
+  for _, file in ipairs(previous.file) do record[file.id] = file end
+  for _, section in ipairs(previous.section) do membership[section.kind] = section.file end
+  delta = M.step(previous.document, previous.revision, delta, function(id) return record[id] end)
+  for _, id in ipairs(delta.removed) do record[id] = nil end
+  for _, file in ipairs(delta.file) do record[file.id] = file end
+  apply_sections(delta, membership, function() return {} end)
+  local snapshot = vim.tbl_extend("force", previous, { revision = delta.next, file = {}, section = {} })
+  for _, name in ipairs(fields) do snapshot[name] = delta[name] or previous[name] end
+  for _, kind in ipairs(kinds) do
+    local ids = membership[kind]
+    if ids and #ids > 0 then
+      snapshot.section[#snapshot.section + 1] = { kind = kind, file = ids }
+      for _, id in ipairs(ids) do
+        snapshot.file[#snapshot.file + 1] = assert(record[id], "delta section has missing file")
+      end
+    end
+    membership[kind] = nil
+  end
+  assert(not next(membership), "unknown status section")
+  return snapshot, record
+end
+
 -- Represent each consecutive run of unchanged files by its final file. The
 -- renderer uses its actual fold endpoint while the splice skips the entire run.
 function M.plan(session, delta, bodies, validated_revision)
   local previous = session.inventory
-  assert(delta.document == session.document and delta.base == previous.revision and delta.next == (validated_revision or delta.base + 1),
-    "status delta revision differs")
-  local fields = {}
+  validate_revision(delta, session.document, previous.revision, validated_revision or previous.revision + 1)
+  local next_fields = {}
   for name, value in pairs(previous) do
-    if name ~= "file" and name ~= "section" then fields[name] = value end
+    if name ~= "file" and name ~= "section" then next_fields[name] = value end
   end
-  fields.revision = delta.next
-  for _, name in ipairs({ "pending", "diff_view", "head", "context" }) do
-    if delta[name] then fields[name] = delta[name] end
+  next_fields.revision = delta.next
+  for _, name in ipairs(fields) do
+    if delta[name] then next_fields[name] = delta[name] end
   end
-  local mini = vim.tbl_extend("force", fields, { file = {}, section = {} })
-  local old, changed, removed, replacement, edits = M.groups(session), {}, {}, {}, {}
+  local mini = vim.tbl_extend("force", next_fields, { file = {}, section = {} })
+  local old, changed, removed = M.groups(session), {}, {}
   for _, id in ipairs(delta.removed) do
     assert(session.file[id] and not removed[id], "unknown or duplicate removed file")
     removed[id] = true
@@ -134,15 +214,7 @@ function M.plan(session, delta, bodies, validated_revision)
   for id in pairs(bodies) do
     changed[id] = changed[id] or assert(session.file[id], "status update body has no file").record
   end
-  for _, s in ipairs(delta.section or {}) do
-    assert(not replacement[s.kind], "duplicate section replacement")
-    replacement[s.kind] = s.file
-  end
-  for _, edit in ipairs(delta.section_edit or {}) do
-    assert(not replacement[edit.kind], "overlapping section replacement")
-    edits[edit.kind] = edits[edit.kind] or {}
-    table.insert(edits[edit.kind], edit)
-  end
+  local replacement, edits = section_changes(delta)
   local bands, totals, seen, detached, attached = {}, {}, {}, {}, {}
   for _, kind in ipairs(kinds) do
     local g = old[kind] or { count = 0, first = 0 }
@@ -206,8 +278,7 @@ function M.plan(session, delta, bodies, validated_revision)
         consumed = finish
       end
       for _, edit in ipairs(list) do
-        assert(edit.start % 1 == 0 and edit.removed % 1 == 0 and edit.start >= consumed and edit.removed >= 0
-          and edit.start + edit.removed <= g.count, "invalid section splice")
+        assert(edit.start + edit.removed <= g.count, "invalid section splice")
         retain_until(edit.start)
         consumed = edit.start + edit.removed
         for i = edit.start, consumed - 1 do detached[at(i)] = true end
@@ -228,7 +299,7 @@ function M.plan(session, delta, bodies, validated_revision)
   for id in pairs(removed) do assert(detached[id] and not attached[id], "removed file retained by section") end
   for id in pairs(detached) do assert(removed[id] or attached[id], "section dropped a live file") end
   for id in pairs(attached) do assert(not session.file[id] or detached[id], "duplicate live file in section") end
-  return { mini = mini, fields = fields, bands = bands, totals = totals, removed = removed, changed = changed,
+  return { mini = mini, fields = next_fields, bands = bands, totals = totals, removed = removed, changed = changed,
     confirmed = confirmed }
 end
 
@@ -252,24 +323,20 @@ function M.combine(session, updates, close_moved_headings)
   local record, retired, membership = {}, {}, {}
   local groups = M.groups(session)
   local function members(kind)
-    if not membership[kind] then
-      local old, ids = groups[kind], {}
-      for i = 0, old and old.count - 1 or -1 do ids[#ids + 1] = session.root:at(old.first + i).entry.file end
-      membership[kind] = ids
-    end
-    return membership[kind]
+    local old, ids = groups[kind], {}
+    for i = 0, old and old.count - 1 or -1 do ids[#ids + 1] = session.root:at(old.first + i).entry.file end
+    return ids
   end
   for _, update in ipairs(updates) do
     local step = update.delta
     assert(step.document == session.document, "status update identity differs")
     if step.next > delta.next then
-      assert(step.base == delta.next and step.next == step.base + 1, "status delta revision differs")
-      step = M.expand_moves(step, function(id)
+      step = M.step(session.document, delta.next, step, function(id)
         if not retired[id] then return record[id] or (session.file[id] and session.file[id].record) end
       end)
       close_moved_headings(session, update)
       delta.next = step.next
-      local touched, replaced, limit = {}, {}, {}
+      local touched = {}
       for _, id in ipairs(step.removed) do
         assert(not retired[id] and (record[id] or session.file[id]), "unknown or duplicate removed file")
         retired[id], record[id], touched[id] = true, nil, true
@@ -278,22 +345,8 @@ function M.combine(session, updates, close_moved_headings)
         assert(not touched[value.id] and not retired[value.id], "conflicting file delta")
         touched[value.id], record[value.id] = true, value
       end
-      for _, section in ipairs(step.section or {}) do
-        assert(not replaced[section.kind], "duplicate section replacement")
-        membership[section.kind], replaced[section.kind] = vim.list_slice(section.file), true
-      end
-      for i = #(step.section_edit or {}), 1, -1 do
-        local edit = step.section_edit[i]
-        local ids = members(edit.kind)
-        assert(not replaced[edit.kind] and edit.start >= 0 and edit.start % 1 == 0 and edit.removed >= 0
-          and edit.removed % 1 == 0 and edit.start + edit.removed <= (limit[edit.kind] or #ids), "invalid section splice")
-        limit[edit.kind] = edit.start
-        local next_ids = vim.list_slice(ids, 1, edit.start)
-        vim.list_extend(next_ids, edit.file)
-        vim.list_extend(next_ids, ids, edit.start + edit.removed + 1)
-        membership[edit.kind] = next_ids
-      end
-      for _, name in ipairs({ "pending", "diff_view", "head", "context" }) do
+      apply_sections(step, membership, members)
+      for _, name in ipairs(fields) do
         if step[name] then delta[name] = step[name] end
       end
     end

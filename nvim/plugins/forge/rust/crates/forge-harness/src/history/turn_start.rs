@@ -11,68 +11,66 @@ use rusqlite::TransactionBehavior;
 
 use super::{DeferredSteerRow, HistoryStore, writer::HistoryWriter};
 
-impl HistoryStore {
-    /// Allocate the initial turn ID in an immediate transaction before starting native work.
-    pub(crate) fn record_provider_turn(
-        &mut self,
-        exchange_id: &ExchangeId,
-        provider: &str,
-        reasoning_effort: Option<&str>,
-        requested_at_ms: i64,
-        input: &TurnInput,
-    ) -> Result<TurnId> {
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let turn_id = allocate_turn(
-            &transaction,
-            exchange_id,
-            provider,
-            reasoning_effort,
-            requested_at_ms,
-            input,
-        )?;
-        transaction.commit()?;
-        Ok(turn_id)
-    }
+/// Allocate the initial turn ID in an immediate transaction before starting native work.
+pub(crate) fn record_provider_turn(
+    store: &mut HistoryStore,
+    exchange_id: &ExchangeId,
+    provider: &str,
+    reasoning_effort: Option<&str>,
+    requested_at_ms: i64,
+    input: &TurnInput,
+) -> Result<TurnId> {
+    let transaction = store
+        .connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let turn_id = allocate_turn(
+        &transaction,
+        exchange_id,
+        provider,
+        reasoning_effort,
+        requested_at_ms,
+        input,
+    )?;
+    transaction.commit()?;
+    Ok(turn_id)
+}
 
-    /// Allocate a continuation's turn ID through the session writer.
-    pub(crate) fn record_provider_follow_up(
-        root: &std::path::Path,
-        exchange_id: &ExchangeId,
-        provider: &str,
-        reasoning_effort: Option<&str>,
-        requested_at_ms: i64,
-        input: &TurnInput,
-    ) -> Result<TurnId> {
-        HistoryWriter::for_root(root)?
-            .commit(|transaction| {
-                allocate_turn(
-                    transaction,
-                    exchange_id,
-                    provider,
-                    reasoning_effort,
-                    requested_at_ms,
-                    input,
-                )
-            })
-            .map_err(crate::HarnessError::from)
-    }
+/// Allocate a continuation's turn ID through the session writer.
+pub(crate) fn record_provider_follow_up(
+    root: &std::path::Path,
+    exchange_id: &ExchangeId,
+    provider: &str,
+    reasoning_effort: Option<&str>,
+    requested_at_ms: i64,
+    input: &TurnInput,
+) -> Result<TurnId> {
+    HistoryWriter::for_root(root)?
+        .commit(|transaction| {
+            allocate_turn(
+                transaction,
+                exchange_id,
+                provider,
+                reasoning_effort,
+                requested_at_ms,
+                input,
+            )
+        })
+        .map_err(crate::HarnessError::from)
+}
 
-    /// Queue the new turn's steering and compaction evidence for settlement.
-    pub(crate) fn stage_started_turn(
-        &mut self,
-        exchange_id: &str,
-        started_at_ms: i64,
-        steers: impl IntoIterator<Item = DeferredSteerRow>,
-    ) {
-        let pending = self
-            .pending_settlements
-            .entry(exchange_id.to_owned())
-            .or_default();
-        pending.steers.extend(steers);
-        pending.restarted_compaction_at = Some(started_at_ms);
-    }
+/// Queue the new turn's steering and compaction evidence for settlement.
+pub(crate) fn stage_started_turn(
+    store: &mut HistoryStore,
+    exchange_id: &str,
+    started_at_ms: i64,
+    steers: impl IntoIterator<Item = DeferredSteerRow>,
+) {
+    let pending = store
+        .pending_settlements
+        .entry(exchange_id.to_owned())
+        .or_default();
+    pending.steers.extend(steers);
+    pending.restarted_compaction_at = Some(started_at_ms);
 }
 
 /// Seed the exact turn described by a fixture's scope.

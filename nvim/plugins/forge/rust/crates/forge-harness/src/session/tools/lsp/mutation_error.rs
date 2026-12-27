@@ -43,12 +43,6 @@ pub(crate) enum MutationError {
     Poisoned,
 }
 
-impl From<MutationError> for crate::session::tools::error::ToolError {
-    fn from(error: MutationError) -> Self {
-        Self::Operation(Box::new(error))
-    }
-}
-
 pub(super) type Result<T> = std::result::Result<T, MutationError>;
 
 impl From<forge_tools::lsp::rename::RenameError> for MutationError {

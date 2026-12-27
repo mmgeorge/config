@@ -5,6 +5,7 @@ use std::{
 };
 
 use crate::error::{Result, ensure};
+use crate::identity::repository_identity;
 use gix::bstr::ByteSlice;
 use serde::{Deserialize, Serialize};
 
@@ -90,9 +91,11 @@ pub struct CheckpointSignature {
     listed: Vec<crate::RepositoryPath>,
     attributes: Vec<crate::snapshot::WorktreeStamp>,
     config: Vec<u8>,
-    checkout: BTreeMap<String, [gix::attrs::State; 6]>,
+    checkout: CheckoutAttributes,
     checkout_size: BTreeMap<String, u32>,
 }
+
+type CheckoutAttributes = BTreeMap<String, [gix::attrs::State; 6]>;
 
 /// Checks checkpoint reuse without enumerating committed trees or creating checkpoint objects.
 ///
@@ -191,14 +194,15 @@ pub fn signature(
     }
     let mut config = Vec::new();
     repository.config_snapshot().write_to(&mut config)?;
-    let identity = crate::discover_identity(root)?
-        .ok_or_else(|| crate::error::rejected!("checkpoint repository disappeared"))?;
-    config.extend(crate::content::conversion::read_info(&identity, check)?.unwrap_or_default());
-    let checkout = checkout_attributes(
-        root,
+    let (checkout, info) = checkout_attributes(
+        &repository,
+        &repository_identity(&repository)?,
         &listed.iter().map(|path| path_key(path.raw())).collect(),
         check,
     )?;
+    if let Some(info) = info {
+        config.extend(info);
+    }
     let refreshed = gix::index::File::at_or_default(
         &temporary_index,
         repository.object_hash(),
@@ -233,7 +237,10 @@ pub fn sources(
     let head = repository.head()?.id().map(|id| id.to_string());
     let tree = repository.head_tree_id_or_empty()?;
     let tree_id = head.as_ref().map(|_| tree.to_string());
-    let mut base = tree_files(root, tree_id.as_deref())?;
+    let mut base = match &tree_id {
+        Some(_) => read_tree(&repository, tree.detach())?,
+        None => BTreeMap::new(),
+    };
     let mut capture_paths = signature
         .paths
         .iter()
@@ -264,11 +271,10 @@ pub fn sources(
             })
         })
         .collect::<BTreeMap<_, _>>();
-    let paths = base
+    let mut paths = base
         .keys()
         .chain(capture_paths.iter())
         .cloned()
-        .chain(signature.listed.iter().map(|path| path_key(path.raw())))
         .collect::<BTreeSet<_>>();
     let listed = signature
         .listed
@@ -276,10 +282,11 @@ pub fn sources(
         .map(|path| path_key(path.raw()))
         .collect::<BTreeSet<_>>();
     let missing = paths.difference(&listed).cloned().collect::<BTreeSet<_>>();
+    paths.extend(listed);
     let additional = if missing.is_empty() {
         BTreeMap::new()
     } else {
-        checkout_attributes(root, &missing, check)?
+        checkout_attributes(&repository, &repository_identity(&repository)?, &missing, check)?.0
     };
     let empty = std::array::from_fn(|_| gix::attrs::State::Unspecified);
     let mut excluded = BTreeSet::new();
@@ -376,10 +383,11 @@ pub fn sources(
 
 /// Resolve LFS exclusions from attributes without opening asset contents or invoking filters.
 pub fn lfs_paths(root: &Path, paths: &BTreeSet<String>) -> Result<BTreeSet<String>> {
-    if crate::discover_identity(root)?.is_none() {
+    let Some(identity) = crate::discover_identity(root)? else {
         return Ok(BTreeSet::new());
-    }
-    Ok(checkout_attributes(root, paths, &mut || Ok(()))?
+    };
+    let (attributes, _) = checkout_attributes(&gix::open(root)?, &identity, paths, &mut || Ok(()))?;
+    Ok(attributes
         .into_iter()
         .filter_map(|(path, state)| {
             matches!(&state[2], gix::attrs::State::Value(value)
@@ -389,22 +397,21 @@ pub fn lfs_paths(root: &Path, paths: &BTreeSet<String>) -> Result<BTreeSet<Strin
         .collect())
 }
 
+/// Resolve checkout rules and keep the exact info attributes that contributed to them.
 fn checkout_attributes(
-    root: &Path,
+    repository: &gix::Repository,
+    identity: &crate::RepositoryIdentity,
     paths: &BTreeSet<String>,
     check: &mut dyn FnMut() -> Result<()>,
-) -> Result<BTreeMap<String, [gix::attrs::State; 6]>> {
-    let identity = crate::discover_identity(root)?
-        .ok_or_else(|| crate::error::rejected!("checkpoint repository disappeared"))?;
-    let repository = gix::open(root)?;
-    let info = crate::content::conversion::read_info(&identity, check)?;
+) -> Result<(CheckoutAttributes, Option<Vec<u8>>)> {
+    let info = crate::content::conversion::read_info(identity, check)?;
     let (pipeline, _) = repository.filter_pipeline(None)?;
     let (_, mut attributes) = pipeline.into_parts();
     let mut result = BTreeMap::new();
     for path in paths {
         let state = crate::content::conversion::resolve_attribute_states(
-            &repository,
-            &identity,
+            repository,
+            identity,
             &crate::RepositoryPath::new(path_bytes(path)?)?,
             &mut attributes,
             info.as_deref(),
@@ -422,7 +429,7 @@ fn checkout_attributes(
             );
         }
     }
-    Ok(result)
+    Ok((result, info))
 }
 
 /// Reads a Git tree without consulting the current index or worktree.
@@ -430,8 +437,11 @@ pub fn tree_files(root: &Path, tree: Option<&str>) -> Result<BTreeMap<String, Ba
     let Some(tree) = tree else {
         return Ok(BTreeMap::new());
     };
-    let repository = gix::open(root)?;
-    let tree = repository.find_tree(gix::ObjectId::from_hex(tree.as_bytes())?)?;
+    read_tree(&gix::open(root)?, gix::ObjectId::from_hex(tree.as_bytes())?)
+}
+
+fn read_tree(repository: &gix::Repository, tree: gix::ObjectId) -> Result<BTreeMap<String, BaseFile>> {
+    let tree = repository.find_tree(tree)?;
     let mut files = BTreeMap::new();
     for entry in tree.traverse().breadthfirst.files()? {
         if entry.mode.is_tree() {

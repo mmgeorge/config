@@ -8,7 +8,7 @@ use crate::session::{
     },
     command_records::{CommandRecordError, CommandRecords},
 };
-use crate::task::progress::TaskTurnEvidence;
+use crate::task::TaskTurnEvidence;
 use crate::task::{TaskSnapshot, suspension_reason};
 
 use crate::{
@@ -20,7 +20,9 @@ use crate::{
     session::timeline::TimelinePlacement,
 };
 
-use super::{ReviewTask, ReviewedPlan};
+use super::{ExecutionAmendment, ReviewTask, ReviewedPlan};
+use crate::plan::{ExchangeAnchor, PlanExecutionLifecycleEvent, PlanExecutionRecord};
+use crate::task::validate_execution_update;
 use crate::task::{
     Task, TaskFollowUp, TaskInputId, TaskInputKind, TaskKind, TaskPermit, TaskRevision, TaskStatus,
     WorkflowSnapshot,
@@ -143,7 +145,7 @@ impl SessionTasks {
                 plan.state != crate::plan::PlanState::Cancelled && !keeps(plan.created_at_ms)
             })
             .collect::<Vec<_>>();
-        let rollback = store.prepare_rollback(replacement, roots)?;
+        let rollback = crate::history::rollback::prepare(&store, replacement, roots)?;
         store.commit_task(
             self.session_cache.session_id(),
             TaskFence::Revision(expected),
@@ -185,19 +187,6 @@ impl SessionTasks {
                 Ok(((), records))
             },
         )
-    }
-
-    /// Applies a task-specific mutation atomically against its admitted contract.
-    fn mutate<Output>(
-        &self,
-        store: &mut HistoryStore,
-        permit: &TaskPermit,
-        now_ms: i64,
-        change: impl FnOnce(&mut TaskSnapshot) -> Result<Output>,
-    ) -> Result<Output> {
-        self.update_with_records(store, permit, now_ms, |task| {
-            Ok((change(task)?, TaskRecords::default()))
-        })
     }
 
     /// Withdraw the recorded acceptance of `plan_id` after execution refused it, so the review
@@ -664,33 +653,6 @@ impl SessionTasks {
         })
     }
 
-    /// Commit the task change, then publish its checkpoint as the command's state.
-    fn commit_task_command<'exchange>(
-        &self,
-        store: &mut HistoryStore,
-        context: TaskCommitContext<'_>,
-        change: impl FnOnce(
-            &mut Option<Task>,
-        ) -> Result<(TaskCommandCheckpoint, TaskRecords<'exchange>)>,
-    ) -> std::result::Result<TaskCommandCheckpoint, TaskCommandError> {
-        store
-            .commit_task_and_publish(
-                self.session_cache.session_id(),
-                context.permit.into(),
-                context.now_ms,
-                |active| {
-                    let (checkpoint, records) = change(active)?;
-                    let command = self.commands.stage_checkpoint(context.id, &checkpoint)?;
-                    Ok(((checkpoint, command), records))
-                },
-                |(checkpoint, command)| {
-                    command.publish();
-                    checkpoint
-                },
-            )
-            .map_err(task_commit_failure)
-    }
-
     /// Apply a turn failure while its task revision is still current.
     pub(crate) fn record_exchange_failure(
         &self,
@@ -748,6 +710,150 @@ impl SessionTasks {
                 Ok(task.clone())
             },
         )
+    }
+
+    /// Submit a revision under the current task's acceptance policy.
+    pub(crate) fn submit_execution_amendment(
+        &self,
+        store: &mut HistoryStore,
+        permit: &TaskPermit,
+        amendment: ExecutionAmendment<'_>,
+        now_ms: i64,
+    ) -> Result<(PlanExecutionRecord, bool)> {
+        let ExecutionAmendment {
+            mut record,
+            plan,
+            plan_files,
+            exchange,
+            scope,
+            artifact,
+            approval,
+        } = amendment;
+        self.update_with_records(store, permit, now_ms, |task| {
+            let WorkflowSnapshot::Implement { execution } = &mut task.workflow else {
+                crate::error::bail!("execution amendment requires the current execution task");
+            };
+            validate_execution_update(&execution.record, &record)?;
+            let automatic = task.auto_accept_plan;
+            task.submitted_approval = approval.filter(|_| automatic);
+            record.append_lifecycle(
+                ExchangeAnchor::capture(exchange),
+                now_ms,
+                PlanExecutionLifecycleEvent::Review {
+                    title: "Plan revision awaiting review".into(),
+                    revision: plan.model_revision,
+                    state: record.state,
+                },
+            );
+            execution.record = record.clone();
+            let records = crate::history::TaskRecords {
+                plan: vec![plan],
+                plan_files: Some(plan_files),
+                plan_amendment: Some(crate::history::PlanAmendmentHistory {
+                    turn_id: scope.turn_id.as_str(),
+                    artifact,
+                    execution_id: record.id.clone(),
+                    lifecycle: record
+                        .lifecycle
+                        .last()
+                        .cloned()
+                        .expect("appended review lifecycle"),
+                }),
+                exchange: Some(std::borrow::Cow::Borrowed(exchange)),
+                ..Default::default()
+            };
+            Ok(((record, task.submitted_approval.is_some()), records))
+        })
+    }
+
+    /// Create an isolated task store with a running goal.
+    #[cfg(test)]
+    pub(crate) fn test_goal() -> (tempfile::TempDir, HistoryStore, Arc<Self>) {
+        let root = tempfile::tempdir().unwrap();
+        let mut store = HistoryStore::open(root.path()).unwrap();
+        let session = crate::session::SessionInfo {
+            name: "Test".into(),
+            provider: "mock".into(),
+            provider_label: String::new(),
+            model: "mock".into(),
+            effort: String::new(),
+            created_at_ms: 0,
+            updated_at_ms: 0,
+            ..crate::history::test::session("session", "workspace")
+        };
+        store.save_session(&session).unwrap();
+        let tasks = Arc::new(
+            Self::new(
+                store.session_cache(&session.id).unwrap(),
+                Default::default(),
+            )
+            .unwrap(),
+        );
+        tasks
+            .start_test_task(
+                &mut store,
+                Task::goal("Finish".into(), Default::default(), 1),
+                1,
+            )
+            .unwrap();
+        (root, store, tasks)
+    }
+
+    /// Replace the fixture task under its current revision.
+    #[cfg(test)]
+    pub(crate) fn start_test_task(
+        &self,
+        store: &mut HistoryStore,
+        next: Task,
+        now_ms: i64,
+    ) -> Result<Task> {
+        let current = self.current()?;
+        let fence = TaskFence::Revision(current.as_ref().map(|task| &task.revision));
+        store.commit_task(self.session_cache.session_id(), fence, now_ms, |active| {
+            let mut records = TaskRecords::default();
+            let task = self.replace_task(active, next, now_ms, None, &mut records)?;
+            Ok((task.clone(), records))
+        })
+    }
+
+    /// Applies a task-specific mutation atomically against its admitted contract.
+    fn mutate<Output>(
+        &self,
+        store: &mut HistoryStore,
+        permit: &TaskPermit,
+        now_ms: i64,
+        change: impl FnOnce(&mut TaskSnapshot) -> Result<Output>,
+    ) -> Result<Output> {
+        self.update_with_records(store, permit, now_ms, |task| {
+            Ok((change(task)?, TaskRecords::default()))
+        })
+    }
+
+    /// Commit the task change, then publish its checkpoint as the command's state.
+    fn commit_task_command<'exchange>(
+        &self,
+        store: &mut HistoryStore,
+        context: TaskCommitContext<'_>,
+        change: impl FnOnce(
+            &mut Option<Task>,
+        ) -> Result<(TaskCommandCheckpoint, TaskRecords<'exchange>)>,
+    ) -> std::result::Result<TaskCommandCheckpoint, TaskCommandError> {
+        store
+            .commit_task_and_publish(
+                self.session_cache.session_id(),
+                context.permit.into(),
+                context.now_ms,
+                |active| {
+                    let (checkpoint, records) = change(active)?;
+                    let command = self.commands.stage_checkpoint(context.id, &checkpoint)?;
+                    Ok(((checkpoint, command), records))
+                },
+                |(checkpoint, command)| {
+                    command.publish();
+                    checkpoint
+                },
+            )
+            .map_err(task_commit_failure)
     }
 
     /// Start the next task and save the displaced task's outcome with it.

@@ -255,7 +255,6 @@ impl WalkthroughStep {
 
 pub struct ReadOnlyPlanReview {
     reference: HashMap<bool, super::references::PlanReferenceIndex>,
-    reference_context: HashMap<bool, super::reference_context::ReferenceContext>,
     annotation: Box<dyn AnnotationSession>,
     width: WidthProfile,
     view_width: DocumentViews,
@@ -315,7 +314,6 @@ impl ReadOnlyPlanReview {
         let walkthrough = WalkthroughStep::index(&source);
         Ok(Self {
             reference: Default::default(),
-            reference_context: Default::default(),
             id,
             source,
             document,

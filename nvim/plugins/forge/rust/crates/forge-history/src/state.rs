@@ -112,6 +112,12 @@ impl StateLease {
     }
 }
 
+impl forge_checkpoint::ObjectLease for StateLease {
+    fn directory(&self) -> &Path {
+        self.directory()
+    }
+}
+
 /// Own an idle version for storage maintenance without admitting new storage handles.
 pub struct IdleVersion {
     directory: PathBuf,

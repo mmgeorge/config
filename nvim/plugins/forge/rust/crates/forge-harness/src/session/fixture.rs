@@ -30,7 +30,7 @@ pub(crate) fn start(
         exchange
             .edit(invocation)?
             .apply_start(&address, start, None, |record, edit| {
-                store.stage_started_turn(&record.id, edit.started_at_ms, std::iter::empty());
+                crate::history::turn_start::stage_started_turn(store, &record.id, edit.started_at_ms, std::iter::empty());
                 Ok::<_, crate::HarnessError>((true, false))
             })?;
     ensure!(
@@ -54,7 +54,8 @@ pub(crate) fn allocate_turn(
         .as_ref()
         .map(|submission| submission.record())
         .transpose()?;
-    let turn_id = store.record_provider_turn(
+    let turn_id = crate::history::turn_start::record_provider_turn(
+        store,
         &exchange_id,
         provider,
         (!request.effort.is_empty()).then_some(request.effort.as_str()),

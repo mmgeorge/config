@@ -1,4 +1,4 @@
-//! Decide which failures invalidate execution, independently of how an adapter stops work.
+//! Decide how to recover after a session operation ends unexpectedly.
 use crate::error::HarnessError;
 use forge_provider_api::{
     FailureDisposition, ProviderError, ProviderErrorKind, ProviderOperationError,
@@ -6,7 +6,7 @@ use forge_provider_api::{
 
 /// Select the smallest scope that can settle the failed operation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum FailureAction {
+pub(crate) enum RecoveryAction {
     /// The provider finished the attempt or positively refused it.
     Keep,
     /// Collect only the selected exchange and commit its settlement ticket.
@@ -26,7 +26,7 @@ pub(crate) enum BlockReason {
     Host,
 }
 
-impl FailureAction {
+impl RecoveryAction {
     /// Classify a native failure whose invocation has a settlement result.
     pub(crate) fn settled_native_failure(
         error: &ProviderError,
@@ -99,7 +99,7 @@ impl FailureAction {
             HarnessError::StorageError(_) | HarnessError::CommandRecordError(_) => {
                 Self::Block(BlockReason::Storage)
             }
-            _ if super::failure::storage_failure(error) => Self::Block(BlockReason::Storage),
+            _ if super::error::storage_failure(error) => Self::Block(BlockReason::Storage),
             _ => Self::ReplaceSession,
         }
     }
@@ -220,15 +220,15 @@ mod tests {
         let read = std::io::Error::from(std::io::ErrorKind::NotFound).into();
         let secondary = &[read];
         assert_eq!(
-            FailureAction::Interrupt.settled(None, secondary),
-            FailureAction::Keep
+            RecoveryAction::Interrupt.settled(None, secondary),
+            RecoveryAction::Keep
         );
-        let lost = FailureAction::ReplaceSession;
+        let lost = RecoveryAction::ReplaceSession;
         assert_eq!(lost.settled(None, secondary), lost);
         assert_eq!(
-            FailureAction::Block(BlockReason::Host)
+            RecoveryAction::Block(BlockReason::Host)
                 .settled(Some(&ProviderError::MutationUnconfirmed), secondary),
-            FailureAction::Block(BlockReason::Host)
+            RecoveryAction::Block(BlockReason::Host)
         );
     }
 }

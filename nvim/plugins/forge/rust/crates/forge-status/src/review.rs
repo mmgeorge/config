@@ -119,288 +119,277 @@ impl ReviewFile {
     }
 }
 
-impl StatusService {
-    /// Move captured changes between review sections without updating the Git index.
-    ///
-    /// Whole-file targets move the file. Normal body targets expand to their raw
-    /// hunks, while a Visual selection uses only the addressed changed lines.
-    /// Persist progress for the resolved base and checkout. Reject obsolete
-    /// inputs, changed source versions, and conflicting updates from another view.
-    pub async fn review(
-        &self,
-        input: StatusInput,
-        selection: Option<StatusSelection>,
-    ) -> Result<StatusDelta> {
-        let destination = match input.action.as_str() {
-            "viewed" => StatusSection::Staged,
-            "unviewed" => StatusSection::Unstaged,
-            _ => bail!("invalid branch review action"),
-        };
-        let document_handle = self.get(&input.document)?;
-        let mut document = document_handle.lock().await;
+/// Apply a viewed-state change to the captured comparison.
+pub(crate) async fn apply(
+    service: &StatusService,
+    input: StatusInput,
+    selection: Option<StatusSelection>,
+    destination: StatusSection,
+) -> Result<StatusDelta> {
+    let document_handle = service.get(&input.document)?;
+    let mut document = document_handle.lock().await;
+    ensure!(
+        document
+            .comparison
+            .as_ref()
+            .is_some_and(|view| view.worktree),
+        "viewed state requires a branch index comparison"
+    );
+    resolve_position(&document, &input)?;
+    let forge_git::snapshot::HeadState::Detached { target: base } = &document.displayed_head
+    else {
+        bail!("comparison has no resolved base");
+    };
+    let repository = Arc::clone(&document.repository);
+    let generation = repository.generation();
+    let checkout = document
+        .comparison_checkout
+        .as_deref()
+        .context("comparison has no checkout")?;
+    let destination_file = storage_path(&repository, *base, checkout);
+    ensure!(
+        current_checkout(&repository)? == checkout,
+        "checkout changed; refresh the comparison"
+    );
+    let mut selected = HashMap::<_, crate::selection::ChangeSelection>::new();
+    if let (crate::StatusLocation::File { id }, None) = (&input.location, &selection) {
+        // A file heading doesn't need a copy of the loaded body's row and hunk targets.
         ensure!(
-            document
-                .comparison
-                .as_ref()
-                .is_some_and(|view| view.worktree),
-            "viewed state requires a branch index comparison"
+            document.file.contains_key(&file_target(*id)),
+            "selected file expired"
         );
-        resolve_position(&document, &input)?;
-        let forge_git::snapshot::HeadState::Detached { target: base } = &document.displayed_head
-        else {
-            bail!("comparison has no resolved base");
-        };
-        let repository = Arc::clone(&document.repository);
-        let generation = repository.generation();
-        let checkout = document
-            .comparison_checkout
-            .as_deref()
-            .context("comparison has no checkout")?;
-        let destination_file = storage_path(&repository, *base, checkout);
-        ensure!(
-            current_checkout(&repository)? == checkout,
-            "checkout changed; refresh the comparison"
-        );
-        let mut selected = HashMap::<_, crate::selection::ChangeSelection>::new();
-        if let (crate::StatusLocation::File { id }, None) = (&input.location, &selection) {
-            // A file heading doesn't need a copy of the loaded body's row and hunk targets.
-            ensure!(
-                document.file.contains_key(&file_target(*id)),
-                "selected file expired"
-            );
-            selected.entry(*id).or_default().whole = true;
-        } else {
-            let version = SelectionVersion::for_input(&document, &input, selection.as_ref());
-            if let Some(selection) = &selection {
-                for location in &selection.target {
-                    version.select(location, SelectionUnit::Line, &mut selected)?;
-                }
-            } else {
-                version.select(&input.location, SelectionUnit::DisplayedHunk, &mut selected)?;
+        selected.entry(*id).or_default().whole = true;
+    } else {
+        let version = SelectionVersion::for_input(&document, &input, selection.as_ref());
+        if let Some(selection) = &selection {
+            for location in &selection.target {
+                version.select(location, SelectionUnit::Line, &mut selected)?;
             }
+        } else {
+            version.select(&input.location, SelectionUnit::DisplayedHunk, &mut selected)?;
         }
+    }
 
-        let mut changes = HashMap::new();
-        let mut expected = BTreeMap::new();
-        for (id, selected) in selected {
-            let file = &document.file[&file_target(id)];
-            if file.section == destination {
+    let mut changes = HashMap::new();
+    let mut expected = BTreeMap::new();
+    for (id, selected) in selected {
+        let file = &document.file[&file_target(id)];
+        if file.section == destination {
+            continue;
+        }
+        let path = &file.record.path;
+        let key = STANDARD.encode(path.raw());
+        let current = file
+            .review
+            .as_ref()
+            .context("missing captured review file")?;
+        let original = &current.original;
+        let identity = ReviewIdentity::new(&original.change)?;
+        expected.insert(key, (identity.clone(), current.saved.clone()));
+        let (mark, partial) = if selected.whole {
+            (
+                (destination == StatusSection::Staged).then_some(SavedMark {
+                    identity,
+                    intermediate: None,
+                }),
+                None,
+            )
+        } else {
+            // Apply the existing status selection to the virtual index, not the Git index.
+            let analysis = file
+                .source_state
+                .analysis()
+                .context("selected diff is no longer loaded")?;
+            let (source, _) = crate::source::sources(
+                &service.store,
+                &repository,
+                current.worktree_source(),
+                StatusSection::Unstaged,
+            )
+            .await?;
+            let visible_endpoint = if file.section == StatusSection::Staged {
+                (analysis.source().old(), source.old())
+            } else {
+                (analysis.source().new_side(), source.new_side())
+            };
+            ensure!(
+                visible_endpoint.0.identity() == visible_endpoint.1.identity(),
+                "selected source changed; refresh the comparison"
+            );
+            let direction = if destination == StatusSection::Staged {
+                EditDirection::Forward
+            } else {
+                EditDirection::Reverse
+            };
+            let comparison = file.source_view.as_ref().and_then(|view| view.comparison());
+            let edit = selected
+                .capture(
+                    analysis,
+                    comparison.map(Arc::as_ref),
+                    DiffVisibility::All,
+                    direction,
+                )?
+                .context("selected review scope expired")?;
+            if edit.is_empty() {
                 continue;
             }
-            let path = &file.record.path;
-            let key = STANDARD.encode(path.raw());
-            let current = file
-                .review
-                .as_ref()
-                .context("missing captured review file")?;
-            let original = &current.original;
-            let identity = ReviewIdentity::new(&original.change)?;
-            expected.insert(key, (identity.clone(), current.saved.clone()));
-            let (mark, partial) = if selected.whole {
-                (
-                    (destination == StatusSection::Staged).then_some(SavedMark {
-                        identity,
-                        intermediate: None,
-                    }),
-                    None,
-                )
+            let cursor = edit.apply()?.after().clone();
+            if cursor.identity() == source.old().identity() {
+                (None, None)
             } else {
-                // Apply the existing status selection to the virtual index, not the Git index.
-                let analysis = file
-                    .source_state
-                    .analysis()
-                    .context("selected diff is no longer loaded")?;
+                let intermediate = (cursor.identity() != source.new_side().identity())
+                    .then(|| Arc::from(cursor.text()));
+                let partial = intermediate
+                    .is_some()
+                    .then(|| Arc::new(IndexPreview::review(original.clone(), source, cursor)));
+                (
+                    Some(SavedMark {
+                        identity,
+                        intermediate,
+                    }),
+                    partial,
+                )
+            }
+        };
+        let next = Arc::new(ReviewFile {
+            worktree_source: current.worktree_source.clone(),
+            original: original.clone(),
+            saved: mark,
+            partial,
+        });
+        let index_preview = next.index_snapshot(repository.object_hash())?;
+        changes.insert(path.clone(), (next, index_preview));
+    }
+
+    // Publish only after the sources have loaded and the changes have been prepared.
+    document._admission.check()?;
+    ensure!(
+        repository.generation() == generation,
+        "review source was invalidated"
+    );
+    let mut delta = document.empty_delta();
+    if !changes.is_empty() {
+        let revision = document.revision.next()?;
+        let touched: Vec<_> = changes
+            .iter()
+            .map(|(path, (review, _))| (STANDARD.encode(path.raw()), Arc::clone(review)))
+            .collect();
+        let checkout = checkout.to_owned();
+        tokio::task::spawn_blocking(move || {
+            save(
+                &destination_file,
+                &expected,
+                touched
+                    .iter()
+                    .map(|(key, review)| (key.clone(), review.saved.clone())),
+                || {
+                    verify_checkout_and_worktree(
+                        &repository,
+                        &checkout,
+                        &touched,
+                        &input.action,
+                    )
+                },
+            )
+        })
+        .await
+        .map_err(|error| {
+            crate::StatusError::external("save branch review progress", error)
+        })??;
+        let paths = changes.keys().collect::<std::collections::HashSet<_>>();
+        let previous = document.affected_targets(&paths);
+        if previous.len() == changes.len()
+            && previous.iter().all(|id| {
+                let f = &document.file[id];
+                f.index_preview.is_none() && changes[&f.record.path].0.partial.is_none()
+            })
+        {
+            move_complete(&mut document, &previous, &changes, destination, &mut delta);
+        } else {
+            let snapshot = changes
+                .values()
+                .map(|(_, path)| path.clone())
+                .collect::<Vec<_>>();
+            let old_ids: Vec<_> = previous.iter().map(|id| document.file[id].id).collect();
+            let (edits, targets) =
+                crate::reconcile::paths(&mut document, &previous, &snapshot)?;
+            delta.section_edit = edits;
+            delta.removed = old_ids
+                .into_iter()
+                .filter(|id| !document.file.contains_key(&file_target(*id)))
+                .collect();
+            for target in targets {
+                let file = document
+                    .file
+                    .get_mut(&target)
+                    .expect("reconciled review target");
+                let review = &changes[&file.record.path].0;
+                file.review = Some(Arc::clone(review));
+                file.index_preview = review.partial.clone();
+                delta.file.push(file.semantic());
+            }
+        }
+        document.revision = revision;
+        delta.next = revision;
+    }
+    document.input.insert(input.view, input.sequence);
+    Ok(delta)
+}
+
+/// Restore saved progress for paths whose content still matches the comparison.
+pub(crate) async fn restore_review(
+    service: &StatusService,
+    repository: &Arc<RepositoryState>,
+    snapshot: &mut ComparisonSnapshot,
+) -> Result<ReviewPaths> {
+    let checkout = snapshot
+        .checkout
+        .as_deref()
+        .context("comparison has no checkout")?;
+    let marks = load(&storage_path(repository, snapshot.commit, checkout))?;
+    let mut published = HashMap::new();
+    for path_snapshot in &mut snapshot.path {
+        let path = path_snapshot.change.path.clone();
+        let mut mark = marks.get(&STANDARD.encode(path.raw()));
+        if let Some(saved) = mark
+            && saved.identity != ReviewIdentity::new(&path_snapshot.change)?
+        {
+            mark = None;
+        }
+        let partial =
+            if let Some(intermediate) = mark.and_then(|mark| mark.intermediate.as_ref()) {
                 let (source, _) = crate::source::sources(
-                    &self.store,
-                    &repository,
-                    current.worktree_source(),
+                    &service.store,
+                    repository,
+                    &ReviewFile::source_record(&path_snapshot.change),
                     StatusSection::Unstaged,
                 )
                 .await?;
-                let visible_endpoint = if file.section == StatusSection::Staged {
-                    (analysis.source().old(), source.old())
-                } else {
-                    (analysis.source().new_side(), source.new_side())
-                };
-                ensure!(
-                    visible_endpoint.0.identity() == visible_endpoint.1.identity(),
-                    "selected source changed; refresh the comparison"
-                );
-                let direction = if destination == StatusSection::Staged {
-                    EditDirection::Forward
-                } else {
-                    EditDirection::Reverse
-                };
-                let comparison = file.source_view.as_ref().and_then(|view| view.comparison());
-                let edit = selected
-                    .capture(
-                        analysis,
-                        comparison.map(Arc::as_ref),
-                        DiffVisibility::All,
-                        direction,
-                    )?
-                    .context("selected review scope expired")?;
-                if edit.is_empty() {
-                    continue;
-                }
-                let cursor = edit.apply()?.after().clone();
-                if cursor.identity() == source.old().identity() {
-                    (None, None)
-                } else {
-                    let intermediate = (cursor.identity() != source.new_side().identity())
-                        .then(|| Arc::from(cursor.text()));
-                    let partial = intermediate
-                        .is_some()
-                        .then(|| Arc::new(IndexPreview::review(original.clone(), source, cursor)));
-                    (
-                        Some(SavedMark {
-                            identity,
-                            intermediate,
-                        }),
-                        partial,
-                    )
-                }
-            };
-            let next = Arc::new(ReviewFile {
-                worktree_source: current.worktree_source.clone(),
-                original: original.clone(),
-                saved: mark,
-                partial,
-            });
-            let index_preview = next.index_snapshot(repository.object_hash())?;
-            changes.insert(path.clone(), (next, index_preview));
-        }
-
-        // Publish only after the sources have loaded and the changes have been prepared.
-        document._admission.check()?;
-        ensure!(
-            repository.generation() == generation,
-            "review source was invalidated"
-        );
-        let mut delta = document.empty_delta();
-        if !changes.is_empty() {
-            let revision = document.revision.next()?;
-            let touched: Vec<_> = changes
-                .iter()
-                .map(|(path, (review, _))| (STANDARD.encode(path.raw()), Arc::clone(review)))
-                .collect();
-            let checkout = checkout.to_owned();
-            tokio::task::spawn_blocking(move || {
-                save(
-                    &destination_file,
-                    &expected,
-                    touched
-                        .iter()
-                        .map(|(key, review)| (key.clone(), review.saved.clone())),
-                    || {
-                        verify_checkout_and_worktree(
-                            &repository,
-                            &checkout,
-                            &touched,
-                            &input.action,
-                        )
-                    },
+                let cursor = SourceVersion::new(
+                    intermediate.as_bytes().to_vec(),
+                    source.old().identity().representation,
                 )
-            })
-            .await
-            .map_err(|error| {
-                crate::StatusError::external("save branch review progress", error)
-            })??;
-            let paths = changes.keys().collect::<std::collections::HashSet<_>>();
-            let previous = document.affected_targets(&paths);
-            if previous.len() == changes.len()
-                && previous.iter().all(|id| {
-                    let f = &document.file[id];
-                    f.index_preview.is_none() && changes[&f.record.path].0.partial.is_none()
-                })
-            {
-                move_complete(&mut document, &previous, &changes, destination, &mut delta);
+                .map_err(|error| {
+                    crate::StatusError::external("load branch review source", error)
+                })?;
+                Some(Arc::new(IndexPreview::review(
+                    path_snapshot.clone(),
+                    source,
+                    cursor,
+                )))
             } else {
-                let snapshot = changes
-                    .values()
-                    .map(|(_, path)| path.clone())
-                    .collect::<Vec<_>>();
-                let old_ids: Vec<_> = previous.iter().map(|id| document.file[id].id).collect();
-                let (edits, targets) =
-                    crate::reconcile::paths(&mut document, &previous, &snapshot)?;
-                delta.section_edit = edits;
-                delta.removed = old_ids
-                    .into_iter()
-                    .filter(|id| !document.file.contains_key(&file_target(*id)))
-                    .collect();
-                for target in targets {
-                    let file = document
-                        .file
-                        .get_mut(&target)
-                        .expect("reconciled review target");
-                    let review = &changes[&file.record.path].0;
-                    file.review = Some(Arc::clone(review));
-                    file.index_preview = review.partial.clone();
-                    delta.file.push(file.semantic());
-                }
-            }
-            document.revision = revision;
-            delta.next = revision;
-        }
-        document.input.insert(input.view, input.sequence);
-        Ok(delta)
+                None
+            };
+        let mark = Arc::new(ReviewFile {
+            worktree_source: ReviewFile::source_record(&path_snapshot.change),
+            original: path_snapshot.clone(),
+            saved: mark.cloned(),
+            partial,
+        });
+        *path_snapshot = mark.index_snapshot(repository.object_hash())?;
+        published.insert(path, mark);
     }
-
-    /// Restore saved progress for paths whose content still matches the comparison.
-    pub(crate) async fn restore_review(
-        &self,
-        repository: &Arc<RepositoryState>,
-        snapshot: &mut ComparisonSnapshot,
-    ) -> Result<ReviewPaths> {
-        let checkout = snapshot
-            .checkout
-            .as_deref()
-            .context("comparison has no checkout")?;
-        let marks = load(&storage_path(repository, snapshot.commit, checkout))?;
-        let mut published = HashMap::new();
-        for path_snapshot in &mut snapshot.path {
-            let path = path_snapshot.change.path.clone();
-            let mut mark = marks.get(&STANDARD.encode(path.raw()));
-            if let Some(saved) = mark
-                && saved.identity != ReviewIdentity::new(&path_snapshot.change)?
-            {
-                mark = None;
-            }
-            let partial =
-                if let Some(intermediate) = mark.and_then(|mark| mark.intermediate.as_ref()) {
-                    let (source, _) = crate::source::sources(
-                        &self.store,
-                        repository,
-                        &ReviewFile::source_record(&path_snapshot.change),
-                        StatusSection::Unstaged,
-                    )
-                    .await?;
-                    let cursor = SourceVersion::new(
-                        intermediate.as_bytes().to_vec(),
-                        source.old().identity().representation,
-                    )
-                    .map_err(|error| {
-                        crate::StatusError::external("load branch review source", error)
-                    })?;
-                    Some(Arc::new(IndexPreview::review(
-                        path_snapshot.clone(),
-                        source,
-                        cursor,
-                    )))
-                } else {
-                    None
-                };
-            let mark = Arc::new(ReviewFile {
-                worktree_source: ReviewFile::source_record(&path_snapshot.change),
-                original: path_snapshot.clone(),
-                saved: mark.cloned(),
-                partial,
-            });
-            *path_snapshot = mark.index_snapshot(repository.object_hash())?;
-            published.insert(path, mark);
-        }
-        Ok(published)
-    }
+    Ok(published)
 }
 
 /// Attach restored source versions to the headings that represent them.

@@ -741,11 +741,13 @@ impl<V, E> JobWaiter<V, E> {
     pub fn profile(&self) -> &crate::profile::Profile {
         &self.job.profile
     }
-}
 
-impl<V: Clone, E: Clone + From<JobError>> JobWaiter<V, E> {
     /// Wait for the shared result and, unless the jobs were aborted, for the worker's release.
-    pub async fn result(self) -> Result<V, E> {
+    pub async fn result(self) -> Result<V, E>
+    where
+        V: Clone,
+        E: Clone + From<JobError>,
+    {
         let mut state = self.job.state.subscribe();
         loop {
             let current = state.borrow_and_update().clone();

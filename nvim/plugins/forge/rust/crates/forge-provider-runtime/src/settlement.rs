@@ -11,9 +11,9 @@ use std::{
 };
 use tokio::sync::Notify;
 
-type Outcome = Result<CompletedTurn, ProviderError>;
+type Outcome = Result<(), ProviderError>;
 
-/// Retain each admitted prompt under its original scope until the binding closes.
+/// Retain each admitted scope's collection evidence until the binding closes.
 #[derive(Default)]
 pub struct Settlements {
     records: Mutex<HashMap<InvocationScope, Arc<Settlement>>>,
@@ -36,9 +36,8 @@ impl Settlements {
         let record = Arc::new(Settlement {
             state: Mutex::new(State {
                 coverage,
-                result: None,
+                collection: Collection::Pending(Arc::new(Notify::new())),
             }),
-            ready: Notify::new(),
         });
         slot.insert(record.clone());
         Ok(record)
@@ -89,56 +88,70 @@ impl Settlements {
     }
 }
 
-/// Keep the immutable collection result available even when observers drop their waits.
+/// Preserve the collection status and watermark across dropped and repeated waits.
 pub struct Settlement {
     state: Mutex<State>,
-    ready: Notify,
 }
 
 impl Settlement {
     /// Publish native collection evidence after the matching active slot is released.
-    pub fn complete(&self, result: Outcome, watermark: EventSequence) {
-        self.state.lock_unpoisoned().result = Some((result, watermark));
-        self.ready.notify_waiters();
+    ///
+    /// The turn publisher owns the full native result. Interrupt and close need only
+    /// the collection status, including the original error when collection failed.
+    pub fn complete(&self, result: Result<CompletedTurn, ProviderError>, watermark: EventSequence) {
+        let collected = Collection::Collected {
+            result: result.map(drop),
+            watermark,
+        };
+        let previous = std::mem::replace(&mut self.state.lock_unpoisoned().collection, collected);
+        if let Collection::Pending(ready) = previous {
+            ready.notify_waiters();
+        }
     }
 
     /// Get the collected result, or report that collection is pending.
     pub fn result(&self) -> Option<Outcome> {
-        self.state
-            .lock_unpoisoned()
-            .result
-            .as_ref()
-            .map(|(result, _)| result.clone())
+        match &self.state.lock_unpoisoned().collection {
+            Collection::Pending(_) => None,
+            Collection::Collected { result, .. } => Some(result.clone()),
+        }
     }
 
     /// Get the event watermark captured when the native collector completed.
     pub fn watermark(&self) -> Result<EventSequence, ProviderError> {
-        self.state
-            .lock_unpoisoned()
-            .result
-            .as_ref()
-            .map(|(_, watermark)| *watermark)
-            .ok_or_else(|| {
-                failure(
-                    ProviderOperation::TurnInterrupt,
-                    ProviderErrorKind::Protocol,
-                )
-            })
+        match &self.state.lock_unpoisoned().collection {
+            Collection::Collected { watermark, .. } => Ok(*watermark),
+            Collection::Pending(_) => Err(failure(
+                ProviderOperation::TurnInterrupt,
+                ProviderErrorKind::Protocol,
+            )),
+        }
     }
 
     /// Wait for the retained collector without taking ownership from it.
     pub async fn wait(&self) -> Outcome {
         loop {
-            let ready = self.ready.notified();
-            if let Some(result) = self.result() {
-                return result;
-            }
+            // Register under the lock so completion cannot race the first poll.
+            let ready = match &self.state.lock_unpoisoned().collection {
+                Collection::Pending(ready) => ready.clone().notified_owned(),
+                Collection::Collected { result, .. } => return result.clone(),
+            };
             ready.await;
         }
     }
 }
 
 struct State {
+    // An admitted steer can acknowledge after the terminal snapshot. Keep one list
+    // for exact attempt checks without altering the coverage already published.
     coverage: Vec<CoveredInput>,
-    result: Option<(Outcome, EventSequence)>,
+    collection: Collection,
+}
+
+enum Collection {
+    Pending(Arc<Notify>),
+    Collected {
+        result: Outcome,
+        watermark: EventSequence,
+    },
 }

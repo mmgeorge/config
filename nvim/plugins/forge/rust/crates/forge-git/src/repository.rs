@@ -9,8 +9,9 @@ use std::{
 use crate::error::{Context, Result, ensure};
 
 use crate::{
-    RepositoryIdentity,
-    revision::branches::BranchCache,
+    RepositoryIdentity, RepositoryPath,
+    content::{self, ContentRequest, ContentResult, ContentSource, DiffContent},
+    revision::branches::{BranchCache, BranchList, BranchListId},
     snapshot::{SnapshotTiming, collect_status},
     store::RepositoryStore,
 };
@@ -59,22 +60,144 @@ pub struct RepositoryState {
     pub(crate) line_stats: crate::snapshot::LineStatsCache,
 }
 
-struct RepositoryHandle {
-    repository: gix::ThreadSafeRepository,
-    generation: RepositoryGeneration,
-}
-
-/// Repository state and timings from one worktree scan.
-#[derive(Clone, Debug)]
-pub struct RepositorySnapshot {
-    pub generation: RepositoryGeneration,
-    pub worktree: crate::WorktreeId,
-    pub head: crate::snapshot::HeadState,
-    pub path: Vec<crate::snapshot::PathSnapshot>,
-    pub timing: SnapshotTiming,
-}
-
 impl RepositoryState {
+    /// Refresh the branch list on the shared read pool.
+    ///
+    /// Two equal complete enumerations fence detected ref changes. A newer request or repository
+    /// invalidation rejects adoption. Failed refreshes preserve the previous accepted snapshot.
+    /// Native filesystem waits can outlive the 30-second cooperative deadline.
+    pub async fn refresh_branches(
+        self: &Arc<Self>,
+        store: &RepositoryStore,
+    ) -> Result<Arc<BranchList>> {
+        let (id, generation) = {
+            let mut cache = self.branches.lock().expect("branch cache lock");
+            let next = cache
+                .requested
+                .0
+                .checked_add(1)
+                .context("branch list sequence exhausted")?;
+            cache.requested = BranchListId(next);
+            (cache.requested, self.generation())
+        };
+        let worker = Arc::clone(self);
+        let result = store
+            .read(Arc::clone(self), move |local, cancellation| {
+                let started = Instant::now();
+                let mut check = || {
+                    cancellation.check()?;
+                    ensure!(
+                        worker.generation() == generation,
+                        "revision refresh was invalidated"
+                    );
+                    ensure!(
+                        started.elapsed() < Duration::from_secs(30),
+                        "revision refresh exceeded 30-second deadline"
+                    );
+                    Ok(())
+                };
+                let list = BranchList::read(&local, id, generation, &mut check)?;
+                check()?;
+                Ok(list)
+            })
+            .await?;
+        let mut cache = self.branches.lock().expect("branch cache lock");
+        ensure!(
+            result.generation == generation && generation == self.generation(),
+            "branch list was invalidated"
+        );
+        ensure!(id == cache.requested, "branch list request was superseded");
+        let list = Arc::new(result.value);
+        let previous = cache.current.replace(Arc::clone(&list));
+        drop(cache);
+        drop(previous);
+        Ok(list)
+    }
+
+    /// Get the last successful refresh without reading Git again.
+    pub fn branches(&self) -> Option<Arc<BranchList>> {
+        self.branches
+            .lock()
+            .expect("branch cache lock")
+            .current
+            .clone()
+    }
+
+    /// Acquire complete source bytes on the shared read pool and reject invalidation.
+    ///
+    /// Object bytes use immutable object identity, index reads verify the selected stage before
+    /// and after acquisition, and worktree reads verify metadata without following leaf symlinks.
+    /// Worktree requests select raw bytes or canonical built-in conversion. Failures remain distinct from missing,
+    /// binary, and unsupported content. Admission and cancellation fail the outer read.
+    pub async fn content(
+        self: &Arc<Self>,
+        store: &RepositoryStore,
+        request: ContentRequest,
+    ) -> Result<RepositoryRead<ContentResult>> {
+        self.read_content(store, "content acquisition", move |local, worker, check| {
+            local.objects.ignore_replacements = true;
+            check()?;
+            let result = content::acquire(local, worker, request, check)
+                .unwrap_or_else(ContentResult::Failed);
+            check()?;
+            Ok(result)
+        })
+        .await
+    }
+
+    /// Read a display comparison, expanding verified LFS pointers only from local storage.
+    pub async fn diff_content(
+        self: &Arc<Self>,
+        store: &RepositoryStore,
+        paths: [RepositoryPath; 2],
+        sources: [Option<ContentSource>; 2],
+    ) -> Result<RepositoryRead<DiffContent>> {
+        self.read_content(store, "diff content acquisition", move |local, worker, check| {
+            content::read_diff(local, worker, paths, sources, check)
+        })
+        .await
+    }
+
+    /// Identify LFS paths under one verified attribute snapshot without reading payloads.
+    pub async fn lfs_paths(
+        self: &Arc<Self>,
+        store: &RepositoryStore,
+        paths: Vec<RepositoryPath>,
+    ) -> Result<RepositoryRead<Vec<RepositoryPath>>> {
+        self.read_content(store, "LFS attribute read", move |local, worker, check| {
+            content::read_lfs_paths(local, worker, paths, check)
+        })
+        .await
+    }
+
+    async fn read_content<T: Send + 'static>(
+        self: &Arc<Self>,
+        store: &RepositoryStore,
+        operation: &'static str,
+        read: impl FnOnce(&mut gix::Repository, &Self, &mut dyn FnMut() -> Result<()>) -> Result<T>
+            + Send
+            + 'static,
+    ) -> Result<RepositoryRead<T>> {
+        let worker = Arc::clone(self);
+        let generation = self.generation();
+        store
+            .read(Arc::clone(self), move |mut local, cancellation| {
+                let started = Instant::now();
+                read(&mut local, &worker, &mut || {
+                    cancellation.check()?;
+                    if worker.generation() != generation {
+                        return Err(crate::GitError::ContentAcquisitionInvalidated);
+                    }
+                    ensure!(
+                        started.elapsed() < Duration::from_secs(30),
+                        "{operation} exceeded 30-second deadline"
+                    );
+                    Ok(())
+                })
+            })
+            .await
+    }
+
     /// Serialize document refreshes so subscribers to one watch event cannot
     /// invalidate each other's repository generation mid-read.
     pub async fn begin_status_refresh(&self) -> tokio::sync::MutexGuard<'_, ()> {
@@ -339,6 +462,21 @@ impl RepositoryState {
             .await?;
         Ok(result.value)
     }
+}
+
+struct RepositoryHandle {
+    repository: gix::ThreadSafeRepository,
+    generation: RepositoryGeneration,
+}
+
+/// Repository state and timings from one worktree scan.
+#[derive(Clone, Debug)]
+pub struct RepositorySnapshot {
+    pub generation: RepositoryGeneration,
+    pub worktree: crate::WorktreeId,
+    pub head: crate::snapshot::HeadState,
+    pub path: Vec<crate::snapshot::PathSnapshot>,
+    pub timing: SnapshotTiming,
 }
 
 /// Tags a read with its repository generation for the caller's final generation check.

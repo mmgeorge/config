@@ -149,6 +149,22 @@ impl Client {
         Ok(())
     }
 
+    /// Wait for a single-session workflow to finish before loading its exchanges.
+    /// An earlier idle event can still be buffered, so check the saved count and states.
+    pub async fn idle_exchanges(
+        &mut self,
+        store: &HistoryStore,
+        session: &str,
+        count: usize,
+    ) -> Result<Vec<forge_harness::session::Exchange>> {
+        loop {
+            self.wait_for_idle_event().await?;
+            if let Some(exchanges) = crate::finished_exchanges(store, session, count)? {
+                return Ok(exchanges);
+            }
+        }
+    }
+
     pub async fn response(&mut self, id: u64) -> Result<Response> {
         self.wait_for_frame(|frame| match frame {
             Message::Response(response) if response.id == id => Some(response.clone()),

@@ -31,7 +31,7 @@ fn transcript_repository() -> Result<tempfile::TempDir> {
 #[tokio::test]
 async fn linked_diff_pins_commit_and_branch_comparisons() -> Result<()> {
     use forge_git::test_support::{
-        set_reference, stage_and_commit, write_commit, write_index_tree,
+        set_reference, stage, stage_and_commit, write_commit, write_index_tree,
     };
     use forge_test::prelude::*;
     let root = transcript_repository()?;
@@ -42,7 +42,7 @@ async fn linked_diff_pins_commit_and_branch_comparisons() -> Result<()> {
     let parent_tree = write_index_tree(&workspace);
     let first = write_commit(&workspace, parent_tree, &[], "Independent root");
     std::fs::write(&file, "const alternate = 3\n")?;
-    stage_and_commit(&workspace, &["sample.ts"], "Alternate version");
+    stage(&workspace, &["sample.ts"]);
     let alternate_tree = write_index_tree(&workspace);
     let alternate = write_commit(&workspace, alternate_tree, &[parent], "Alternate tip");
     let base = write_commit(&workspace, alternate_tree, &[parent], "Separate branch tip");

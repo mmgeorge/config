@@ -2,7 +2,7 @@
 use crate::{
     AgentId, BindingId, EventSequence, InvocationScope, ItemId, OperationId, ProviderErrorKind,
     ProviderOperationError, ProviderSessionId, SanitizedMessage, SubmissionId, ThreadId, TurnId,
-    TurnUsageReport,
+    TextUpdate, TurnUsageReport,
 };
 use serde::{Deserialize, Serialize};
 
@@ -368,7 +368,99 @@ pub struct ProviderUnavailable {
     pub cause: Option<Box<crate::ProviderError>>,
 }
 
+/// The most text that merged output deltas can carry in one event.
+const OUTPUT_BYTES: usize = 64 * 1024;
+
+/// Report whether later output for the same item can still join this event.
+pub(crate) fn can_extend(event: &ProviderEvent) -> bool {
+    output_text(event).is_some_and(|text| text.len() < OUTPUT_BYTES)
+}
+
+pub(crate) fn output_text(event: &ProviderEvent) -> Option<&str> {
+    match event {
+        ProviderEvent::Item {
+            event:
+                crate::message::ItemEvent::Message {
+                    event: crate::message::MessageItemEvent::Delta(text),
+                },
+            ..
+        }
+        | ProviderEvent::Item {
+            event:
+                crate::message::ItemEvent::Tool {
+                    event: crate::tool::ToolItemEvent::Output(TextUpdate::Append(text)),
+                },
+            ..
+        } => Some(text),
+        ProviderEvent::Provider { .. }
+        | ProviderEvent::Thread { .. }
+        | ProviderEvent::Turn { .. }
+        | ProviderEvent::Item { .. }
+        | ProviderEvent::Agent { .. } => None,
+    }
+}
+
+fn output_bytes(event: &ProviderEvent) -> usize {
+    output_text(event).map_or(0, str::len)
+}
+
 impl ProviderEvent {
+    /// Append `following` to this output delta when both extend the same item.
+    ///
+    /// Returns `false` and leaves both events unchanged when they are not adjacent output for one
+    /// thread, turn, and item, or when the merged text would pass the 64 KiB merge boundary.
+    pub fn coalesce_output(&mut self, following: &ProviderEvent) -> bool {
+        if output_bytes(self).saturating_add(output_bytes(following)) > OUTPUT_BYTES {
+            return false;
+        }
+        match (self, following) {
+            (
+                ProviderEvent::Item {
+                    thread_id: prior_thread,
+                    turn_id: prior_turn,
+                    item_id: prior_item,
+                    event:
+                        crate::message::ItemEvent::Message {
+                            event: crate::message::MessageItemEvent::Delta(previous),
+                        },
+                },
+                ProviderEvent::Item {
+                    thread_id,
+                    turn_id,
+                    item_id,
+                    event:
+                        crate::message::ItemEvent::Message {
+                            event: crate::message::MessageItemEvent::Delta(text),
+                        },
+                },
+            )
+            | (
+                ProviderEvent::Item {
+                    thread_id: prior_thread,
+                    turn_id: prior_turn,
+                    item_id: prior_item,
+                    event:
+                        crate::message::ItemEvent::Tool {
+                            event: crate::tool::ToolItemEvent::Output(TextUpdate::Append(previous)),
+                        },
+                },
+                ProviderEvent::Item {
+                    thread_id,
+                    turn_id,
+                    item_id,
+                    event:
+                        crate::message::ItemEvent::Tool {
+                            event: crate::tool::ToolItemEvent::Output(TextUpdate::Append(text)),
+                        },
+                },
+            ) if prior_thread == thread_id && prior_turn == turn_id && prior_item == item_id => {
+                previous.push_str(text);
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Get a native timestamp when this observation carries one.
     pub fn event_time_ms(&self, fallback: i64) -> i64 {
         match self {

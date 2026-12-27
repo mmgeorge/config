@@ -10,7 +10,7 @@ When the published patch validates against both sources, Forge checks its remove
 
 ## Creating a pull request
 
-The host pins the selected base and head, checks for merge conflicts and rejects an empty comparison before pushing. The earliest commit in the range supplies the initial title and the workspace template supplies the body when present. The creation capture keeps both fields for confirmation and recovery.
+The host pins the selected base and head, checks for merge conflicts and rejects an empty comparison before pushing. The earliest commit in the range supplies the initial title and the workspace template supplies the body when present. Neovim submits the chosen base and edited form to the [GitHub service](github-and-review.md#remote-mutations). The host saves the form under the repository and records its sequence with the creation request. Settlement restores the captured form unless a newer form has been saved. [Creation drafts](../../rust/crates/forge-github/src/draft.rs)
 
 ## Lifecycle and fields
 
@@ -28,7 +28,9 @@ Overview shares [issue field editing](github-and-review.md#issue-details-and-met
 
 A comment has one identity even when it appears in several places. Each occurrence keeps its own navigation target. Removing a displayed copy leaves the underlying body intact.
 
-The host captures one pending operation per comment. A save confirms only the submitted text, preserving later edits. A conflicting remote update keeps both versions for resolution. An identical body alone cannot prove that an uncertain creation succeeded.
+For a new conversation comment, Neovim sends the body and parent identity. The host records the operation against the pull request and acknowledges the journal entry after settlement. An identical body alone cannot prove that an uncertain creation succeeded. The editor lets the user choose how to resolve a retained operation. [Conversation publication](../../lua/forge/views/review/document.lua)
+
+The host captures one pending operation per comment. A save confirms only the submitted text, preserving later edits. A conflicting remote update keeps both versions for resolution.
 
 ## Batched review
 

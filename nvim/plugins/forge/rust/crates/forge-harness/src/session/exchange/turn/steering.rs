@@ -56,11 +56,61 @@ impl TurnSteering {
             .map(Some)
     }
 
-    pub(super) fn close(&mut self) {
+    /// Track this send until the session applies its result or drops the job.
+    pub(super) fn send(
+        &mut self,
+        mut input: SteerCommand,
+        thread: Arc<ThreadHandle>,
+        scope: provider::InvocationScope,
+    ) -> ExchangeAction {
+        let sent = SendTracker::default();
+        self.sent = Some(sent.subscribe());
+        let flight = self.pending.retain(sent);
+        ExchangeAction::Run(ExchangeJob::UserSteering(Box::pin(async move {
+            let result = match input.bind_invocation(&scope) {
+                Ok(()) => thread
+                    .steer(scope, input.submission.clone(), flight.sent.clone())
+                    .await
+                    .map_err(crate::HarnessError::from),
+                Err(error) => Err(error),
+            };
+            Ok(match input.settle_send(result) {
+                Ok(input) => ExchangeEvent::SteeringFinished(input, flight),
+                Err(error) => ExchangeEvent::JobFailed(error),
+            })
+        })))
+    }
+
+    pub(super) fn defer(&mut self, input: SteerCommand) {
+        self.deferred.push_back(input);
+    }
+
+    /// Keep a steer the provider refused. Only sent messages can extend the turn.
+    pub(in crate::session::exchange) fn finish(
+        &mut self,
+        refused: Option<SteerCommand>,
+    ) {
+        match refused {
+            Some(input) => self.defer(input),
+            None => self.refresh_reply = true,
+        }
+    }
+
+    pub(super) fn take_reply_refresh(&mut self) -> bool {
+        std::mem::take(&mut self.refresh_reply)
+    }
+
+    pub(in crate::session::exchange) fn close(&mut self) {
         self.active.retire();
     }
 
-    fn take_unsent(&mut self) -> Vec<SteerCommand> {
+    /// Drop unsent steering so its senders can requeue it before the provider restarts.
+    pub(in crate::session) fn discard_unsent(&mut self) {
+        drop(self.take_unsent());
+    }
+
+    /// Stop accepting steering and return what the provider never received.
+    pub(in crate::session::exchange) fn take_unsent(&mut self) -> Vec<SteerCommand> {
         self.active.retire();
         let mut unsent: Vec<_> = self.deferred.drain(..).collect();
         while let Some(input) = self.active.try_receive() {
@@ -69,7 +119,7 @@ impl TurnSteering {
         unsent
     }
 
-    fn next_deferred(&mut self) -> Result<Option<SteerCommand>> {
+    pub(super) fn next_deferred(&mut self) -> Result<Option<SteerCommand>> {
         while let Some(input) = self.active.try_receive() {
             self.deferred.push_back(input);
         }
@@ -81,100 +131,6 @@ impl TurnSteering {
             }
         }
         Ok(self.deferred.pop_front())
-    }
-}
-
-impl Turn {
-    /// Send the input to the running turn, or keep it if the provider cannot steer.
-    pub(in crate::session::exchange) fn steer(
-        &mut self,
-        input: SteerCommand,
-        native_steer: bool,
-    ) -> ExchangeAction {
-        if !native_steer {
-            self.steering.deferred.push_back(input);
-            return ExchangeAction::Wait;
-        }
-        let sent = SendTracker::default();
-        self.steering.sent = Some(sent.subscribe());
-        ExchangeAction::Run(ExchangeJob::UserSteering {
-            flight: self.steering.pending.retain(sent),
-            thread: self.thread.clone(),
-            scope: self.scope.clone(),
-            input,
-        })
-    }
-
-    /// Keep a steer the provider refused. Only sent messages can extend the turn.
-    pub(in crate::session::exchange) fn steering_finished(
-        &mut self,
-        refused: Option<SteerCommand>,
-    ) {
-        match refused {
-            Some(input) => self.steering.deferred.push_back(input),
-            None => self.steering.refresh_reply = true,
-        }
-    }
-
-    /// Read the reply again if steering extended the turn. Return whether it is being read.
-    pub(in crate::session::exchange) fn refresh_steered_reply(&mut self) -> Result<bool> {
-        if !std::mem::take(&mut self.steering.refresh_reply) {
-            return Ok(false);
-        }
-        let mut checkout = self.settlement.checkout()?;
-        drop(checkout.take());
-        let thread = self.thread.clone();
-        let scope = self.scope.clone();
-        let settlement = self.settlement.clone();
-        self.state.spawn(async move {
-            let refreshed = thread.wait_ready(scope).await?;
-            settlement.set_batches(refreshed.batches)?;
-            checkout.replace(refreshed.ticket);
-            Ok(ProviderAttempt::Ready(Box::new(refreshed.outcome)))
-        });
-        Ok(true)
-    }
-
-    /// Continue the exchange with steering that the finished turn did not take.
-    pub(in crate::session::exchange) fn continue_with_steering(
-        &mut self,
-        report: &TurnReport,
-        is_queued: impl Fn(&str) -> bool,
-    ) -> Result<bool> {
-        if let Some(id) = &report.provider_session_id {
-            self.prompt.request.provider_session_id = Some(id.clone());
-        }
-        let Some(command) = self.steering.next_deferred()? else {
-            return Ok(false);
-        };
-        let request = &mut self.prompt.request;
-        let record = command.submission.record()?;
-        request.submission = Some(command.submission.clone());
-        request.input = record.request.input.clone();
-        request.pending_inputs = Default::default();
-        request.pending_message_ids = match record.input_message_id.as_ref() {
-            Some(id) if is_queued(id) => [id.clone()].into(),
-            _ => Default::default(),
-        };
-        self.state = PromptState::Pending {
-            command: Some(command),
-            retry: RetryState::default(),
-        };
-        Ok(true)
-    }
-
-    pub(in crate::session::exchange) fn close_steering(&mut self) {
-        self.steering.close();
-    }
-
-    /// Stop accepting steering and return what the provider never received.
-    pub(in crate::session::exchange) fn take_unsent_steering(&mut self) -> Vec<SteerCommand> {
-        self.steering.take_unsent()
-    }
-
-    /// Drop unsent steering so its senders can requeue it before the provider restarts.
-    pub(in crate::session) fn discard_unsent_steering(&mut self) {
-        drop(self.steering.take_unsent());
     }
 }
 
@@ -203,7 +159,7 @@ impl PendingSteering {
 /// Release a request even if its task never ran.
 pub(crate) struct SteeringGuard {
     pending: Arc<PendingSteering>,
-    pub(in crate::session::exchange) sent: SendTracker,
+    sent: SendTracker,
 }
 
 impl SteeringGuard {

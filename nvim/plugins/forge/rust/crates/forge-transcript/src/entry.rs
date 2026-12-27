@@ -1,8 +1,13 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use forge_buffer::identity::{BlockId, TargetId};
 
+use crate::Transcript;
+use crate::action::TranscriptAction;
+use crate::identity::DisplayId;
 use crate::render::RenderedEntry;
+use crate::source_excerpt::MarkdownSyntax;
+use crate::tool_output::ToolOutputView;
 
 /// Display resources for a single entry, retired when its blocks are replaced.
 pub struct EntryState {
@@ -18,8 +23,8 @@ pub struct EntryState {
 }
 
 impl EntryState {
-    /// Take display resources before the caller installs the entry blocks and action maps.
-    pub(crate) fn take(rendered: &mut RenderedEntry) -> Self {
+    /// Collect the addresses owned by this entry before its blocks move into the document.
+    fn take(rendered: &mut RenderedEntry) -> Self {
         Self {
             streams: crate::streaming::MessageStreams::new(std::mem::take(
                 &mut rendered.message_tail,
@@ -48,5 +53,50 @@ impl EntryState {
                 exchange: std::mem::take(&mut rendered.exchange_headings),
             },
         }
+    }
+}
+
+/// Stage an entry's display resources until its source blocks have been committed.
+pub(crate) struct EntryResources {
+    pub(crate) id: String,
+    pub(crate) state: EntryState,
+    pub(crate) action: HashMap<TargetId, TranscriptAction>,
+    syntax: HashMap<TargetId, MarkdownSyntax>,
+    pub(crate) tool: HashMap<DisplayId, ToolOutputView>,
+}
+
+impl EntryResources {
+    /// Split the display resources from the blocks and saved body addresses.
+    pub(crate) fn take(rendered: &mut RenderedEntry) -> Self {
+        let id = rendered.entry.id.clone();
+        for output in rendered.tool.values_mut() {
+            output.set_entry(&id);
+        }
+        Self {
+            id,
+            state: EntryState::take(rendered),
+            action: std::mem::take(&mut rendered.action),
+            syntax: std::mem::take(&mut rendered.syntax),
+            tool: std::mem::take(&mut rendered.tool),
+        }
+    }
+
+    /// Install the committed entry and reuse output cursors for unchanged captures.
+    pub(crate) fn install(
+        mut self,
+        open: &mut Transcript,
+        retained: &mut HashMap<DisplayId, ToolOutputView>,
+    ) {
+        for (call, output) in &mut self.tool {
+            if let Some(mut previous) = retained.remove(call)
+                && previous.retain(output)
+            {
+                *output = previous;
+            }
+        }
+        open.entry.insert(self.id, self.state);
+        open.action.extend(self.action);
+        open.syntax.extend(self.syntax);
+        open.sections.nodes.tool.extend(self.tool);
     }
 }

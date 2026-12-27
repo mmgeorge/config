@@ -28,7 +28,6 @@ T["open_pr"] = function()
   local prepared_body
   local fetch_failure
   local notices = {}
-  local creation_draft
   local creation_capture
   local opened_pull_request
   local function command_key(command)
@@ -43,7 +42,7 @@ T["open_pr"] = function()
     captured_picker = nil
     system_calls = {}
     prepare_failure, prepare_calls, push_calls, prepared_body = nil, 0, 0, ""
-    creation_draft, creation_capture = nil, nil
+    creation_capture = nil
     fetch_failure = nil
     notices = {}
     opened_pull_request = nil
@@ -126,22 +125,14 @@ T["open_pr"] = function()
       assert(params.directory == root, "creation context lost workspace")
       callback({ repository = { hostname = require("github.repo_cache").hostname(), owner = "org", name = "repo" },
         repository_node_id = "R_test", branch = "feature/current", head_commit = captured_head })
-    elseif method == "github.review.draft.get" then callback(creation_draft)
-    elseif method == "github.review.draft.save" then creation_draft = vim.deepcopy(params.draft) callback(true)
-    elseif method == "github.recovery.inspect" then callback(nil)
-    elseif method == "github.actor.get" then callback({ node_id = "ACTOR_test", login = "viewer" })
     elseif method == "github.review.mutate" then
-      creation_capture = vim.deepcopy(params.request)
+      creation_capture = vim.deepcopy(params.creation)
       assert(creation_capture.resource.number == 0 and creation_capture.resource.kind == "repository", "creation used a PR-number scope")
       assert(creation_capture.mutation.head_commit == captured_head and creation_capture.mutation.body == prepared_body,
         "creation lost prepared body or head")
-      callback({ version = 1, resource = params.request.resource,
-        capture = { operation_id = params.request.operation_id, actor = params.request.actor_node_id },
-        state = { phase = "confirmed", result = { html_url = created_pr_url, number = 42 } } })
-    elseif method == "github.recovery.draft.settle" then
-      assert(creation_capture ~= nil and params.operation_id == creation_capture.operation_id, "creation settlement lost operation identity")
-      creation_draft = vim.deepcopy(params.draft)
-      callback(true)
+      callback({ outcome = "submitted", record = { version = 1, resource = params.creation.resource,
+        capture = { operation_id = "creation", actor = "ACTOR_test", operation = "pull_request_create" },
+        state = { phase = "confirmed", result = { html_url = created_pr_url, number = 42 } } } })
     else callback(nil, "unavailable fixture route " .. method) end
   end
   require("forge.client").request = function(request, callback)

@@ -75,20 +75,6 @@ pub struct SourceDocumentService {
     closed: AtomicBool,
 }
 
-struct SourceDocument {
-    saved: Option<saved::SavedDocument>,
-    saved_diagnostic: Option<String>,
-    diff_view: Option<forge_diff_view::view::DiffViewState>,
-    buffer: BufferDocument,
-    source: Option<SourceVersion>,
-    syntax: Option<HighlightedSource>,
-    offset: usize,
-    row: usize,
-    state: BodyState,
-    input: HashMap<ViewId, InputSequence>,
-    _admission: DocumentAdmission,
-}
-
 impl SourceDocumentService {
     pub fn new(
         store: Arc<RepositoryStore>,
@@ -103,6 +89,35 @@ impl SourceDocumentService {
             admitted: Arc::new(DocumentAdmissionStore::default()),
             closed: AtomicBool::new(false),
         }
+    }
+
+    pub async fn open_saved_diff(
+        &self,
+        id: DocumentId,
+        title: String,
+        source: forge_diff::saved_source::SavedDiffSource,
+    ) -> Result<SourceOpen> {
+        saved::open(self, id, title, saved::SavedInput::Patch(source)).await
+    }
+
+    /// Open all matching before and after snapshots underneath the selected directory.
+    pub async fn open_before_after(
+        &self,
+        id: DocumentId,
+        directory: PathBuf,
+        hide_rename_references: bool,
+    ) -> Result<SourceOpen> {
+        ensure!(
+            directory.is_absolute(),
+            "comparison directory must be absolute"
+        );
+        saved::open(
+            self,
+            id,
+            "Before / After".into(),
+            saved::SavedInput::Directory(directory, hide_rename_references),
+        )
+        .await
     }
 
     pub fn open_text(&self, id: DocumentId, title: String, text: Vec<u8>) -> Result<SourceOpen> {
@@ -329,7 +344,7 @@ impl SourceDocumentService {
         );
         let owner = self.get(&input.document)?;
         if owner.lock().await.saved.is_some() {
-            return self.saved_input(owner, input).await;
+            return saved::saved_input(self, owner, input).await;
         }
         ensure!(
             !matches!(
@@ -427,6 +442,20 @@ impl SourceDocumentService {
             .cloned()
             .context("unknown source document")
     }
+}
+
+struct SourceDocument {
+    saved: Option<saved::SavedDocument>,
+    saved_diagnostic: Option<String>,
+    diff_view: Option<forge_diff_view::view::DiffViewState>,
+    buffer: BufferDocument,
+    source: Option<SourceVersion>,
+    syntax: Option<HighlightedSource>,
+    offset: usize,
+    row: usize,
+    state: BodyState,
+    input: HashMap<ViewId, InputSequence>,
+    _admission: DocumentAdmission,
 }
 
 impl SourceDocument {

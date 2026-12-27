@@ -2,12 +2,10 @@
 
 use super::Turn;
 use crate::error::Result;
-use crate::exchange::InputOrigin;
-use crate::input::UserInputContent;
-use crate::{Exchange, ExchangeInput, PreparedInput};
+use crate::Exchange;
 use forge_provider_api::{
     AgentMessageRole, AgentMessageStart, EventScope, FinishedItem, InvocationScope, ItemEvent,
-    ItemId, ItemStart, MessageClassification, ProviderEvent, SubmissionId, ToolItemEvent,
+    ItemId, ItemStart, MessageClassification, ProviderEvent, ToolItemEvent,
     ToolSnapshot, TurnAddress, TurnEvent,
 };
 use forge_thread_identity::{ThreadIdentity, ThreadScope};
@@ -15,44 +13,6 @@ use forge_thread_identity::{ThreadIdentity, ThreadScope};
 pub struct NativeEvent {
     pub scope: EventScope,
     pub event: ProviderEvent,
-}
-
-impl Exchange {
-    /// Apply a fixture event and report whether it changed the exchange.
-    pub fn apply_event(&mut self, event: &NativeEvent, now_ms: i64) -> Result<bool> {
-        Ok(!matches!(
-            self.update(&event.scope, &event.event, now_ms, Vec::new())?,
-            crate::ExchangeChange::Unchanged
-        ))
-    }
-
-    /// Record steering the provider acknowledged, optionally without a submission to track.
-    pub fn append_acknowledged_input(
-        &mut self,
-        invocation: &InvocationScope,
-        id: Option<String>,
-        submission_id: Option<SubmissionId>,
-        content: UserInputContent,
-        now_ms: i64,
-    ) -> Result<ExchangeInput> {
-        let origin = InputOrigin::Steering(invocation);
-        let input = PreparedInput::new(self, origin, id, submission_id, content, now_ms)?;
-        Ok(self.apply_prepared_input(input).clone())
-    }
-
-    /// Record input the provider accepted as the prompt of `invocation`.
-    pub fn append_fallback_prompt(
-        &mut self,
-        invocation: &InvocationScope,
-        id: Option<String>,
-        submission_id: Option<SubmissionId>,
-        content: UserInputContent,
-        now_ms: i64,
-    ) -> Result<ExchangeInput> {
-        let origin = InputOrigin::TurnPrompt(invocation);
-        let input = PreparedInput::new(self, origin, id, submission_id, content, now_ms)?;
-        Ok(self.apply_prepared_input(input).clone())
-    }
 }
 
 pub fn turn_event(address: &TurnAddress, event: TurnEvent) -> NativeEvent {

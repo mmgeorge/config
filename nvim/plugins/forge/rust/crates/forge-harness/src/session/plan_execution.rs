@@ -89,13 +89,7 @@ pub(crate) struct PendingExecutionPhase {
 /// Reject a completion whose captured inputs no longer describe the workspace.
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
-pub(super) struct PlanVerificationError(pub(super) String);
-
-impl From<PlanVerificationError> for crate::error::HarnessError {
-    fn from(error: PlanVerificationError) -> Self {
-        Self::External(Box::new(error))
-    }
-}
+pub(crate) struct PlanVerificationError(pub(super) String);
 
 impl PendingExecutionPhase {
     /// Get the task revision that requested implementation completion.
@@ -317,538 +311,501 @@ impl ExecutionConformanceJob {
     }
 }
 
-impl Session {
-    /// Capture the resources and timestamp needed by an unlocked workspace scan.
-    pub(super) fn prepare_workspace_capture(&self) -> WorkspaceCaptureJob {
-        WorkspaceCaptureJob {
-            workspace: PathBuf::from(&self.info.workspace),
-            data_root: self.view.data_root.clone(),
-            objects: self.store.objects.clone(),
-            repositories: self.runtime.repositories.clone(),
-            session_id: self.info.id.clone(),
-            captured_at_ms: self.clock.now_ms(),
-        }
+/// Capture the resources and timestamp needed by an unlocked workspace scan.
+pub(super) fn prepare_workspace_capture(session: &Session) -> WorkspaceCaptureJob {
+    WorkspaceCaptureJob {
+        workspace: PathBuf::from(&session.info.workspace),
+        data_root: session.view.data_root.clone(),
+        objects: session.store.objects.clone(),
+        repositories: session.runtime.repositories.clone(),
+        session_id: session.info.id.clone(),
+        captured_at_ms: session.clock.now_ms(),
     }
+}
 
-    /// Borrow the execution record from this session's task.
-    pub(super) fn execution_record<'task>(
-        &self,
-        task: &'task crate::task::Task,
-    ) -> Result<Option<&'task PlanExecutionRecord>> {
-        let crate::task::WorkflowSnapshot::Implement { execution } = &task.workflow else {
-            return Ok(None);
-        };
+/// Borrow the execution record from this session's task.
+pub(super) fn execution_record<'task>(
+    session: &Session,
+    task: &'task crate::task::Task,
+) -> Result<Option<&'task PlanExecutionRecord>> {
+    let crate::task::WorkflowSnapshot::Implement { execution } = &task.workflow else {
+        return Ok(None);
+    };
+    crate::error::ensure!(
+        execution.record.session_id == session.info.id,
+        "execution belongs to another session"
+    );
+    Ok(Some(&execution.record))
+}
+
+/// Capture conformance inputs for a scan that runs outside session state ownership.
+fn prepare_execution_conformance(
+    session: &Session,
+    execution: &PlanExecutionRecord,
+    design: crate::plan::DeclarationDesign,
+) -> Result<ExecutionConformanceJob> {
+    let initial = execution_baseline(session, execution)?.cloned();
+    Ok(ExecutionConformanceJob {
+        analysis: session.view.plan_file.analysis.clone(),
+        design,
+        initial,
+        workspace: PathBuf::from(&session.info.workspace),
+        data_root: session.view.data_root.clone(),
+        objects: session.store.objects.clone(),
+    })
+}
+
+/// Capture the inputs for a plan tool before releasing the session lock.
+pub(super) fn plan_tool_job(
+    session: &Session,
+    task_permit: &crate::task::TaskPermit,
+    operation: PlanToolOperation,
+    interaction: &Exchange,
+    scope: &crate::session::provider::InvocationScope,
+) -> Result<PlanToolJob> {
+    let runtime = session.view.session_cache.runtime()?;
+    let (execution, plan) = validate_execution_plan(session, &runtime, task_permit)?;
+    crate::error::ensure!(
+        !session.turn_cancellation.is_requested(),
+        "execution interrupted"
+    );
+    let evidence = if matches!(&operation, PlanToolOperation::Complete { .. }) {
+        execution.require_completion(plan.state)?;
+        let document = session.view.plan_file.read_submitted_document(
+            &session.info.id,
+            &plan.id,
+            execution.revision,
+        )?;
         crate::error::ensure!(
-            execution.record.session_id == self.info.id,
-            "execution belongs to another session"
+            plan.matches_accepted(execution.revision, &document)?,
+            "accepted plan revision changed outside the revision workflow"
         );
-        Ok(Some(&execution.record))
-    }
+        let design = document.design;
+        Some(prepare_execution_conformance(session, execution, design)?)
+    } else {
+        None
+    };
+    Ok(PlanToolJob {
+        permit: task_permit.clone(),
+        operation: Box::new(operation),
+        exchange: PlanToolScope::capture(interaction, scope),
+        execution_digest: forge_plan::digest_serialized(execution)?,
+        plan_digest: forge_plan::digest_serialized(plan)?,
+        evidence,
+    })
+}
 
-    /// Capture conformance inputs for a scan that runs outside session state ownership.
-    pub(super) fn prepare_execution_conformance(
-        &self,
-        execution: &PlanExecutionRecord,
-        design: crate::plan::DeclarationDesign,
-    ) -> Result<ExecutionConformanceJob> {
-        let initial = self.execution_baseline(execution)?.cloned();
-        Ok(ExecutionConformanceJob {
-            analysis: self.view.plan_file.analysis.clone(),
-            design,
-            initial,
-            workspace: PathBuf::from(&self.info.workspace),
-            data_root: self.view.data_root.clone(),
-            objects: self.store.objects.clone(),
-        })
-    }
-
-    /// Capture the inputs for a plan tool before releasing the session lock.
-    pub(super) fn plan_tool_job(
-        &self,
-        task_permit: &crate::task::TaskPermit,
-        operation: PlanToolOperation,
-        interaction: &Exchange,
-        scope: &crate::session::provider::InvocationScope,
-    ) -> Result<PlanToolJob> {
-        let runtime = self.view.session_cache.runtime()?;
-        let (execution, plan) = self.validate_execution_plan(&runtime, task_permit)?;
-        crate::error::ensure!(
-            !self.turn_cancellation.is_requested(),
-            "execution interrupted"
-        );
-        let evidence = if matches!(&operation, PlanToolOperation::Complete { .. }) {
-            crate::error::ensure!(
-                execution.pending_revision_reason.is_none()
-                    && plan.state != PlanState::AwaitingReview,
-                "review_pending: decide the submitted amendment before requesting completion"
-            );
-            let document = self.view.plan_file.read_submitted_document(
-                &self.info.id,
+pub(super) fn apply_plan_tool(
+    session: &mut Session,
+    evidence: PlanToolEvidence,
+    current_interaction: &mut Exchange,
+) -> Result<PlanToolStage> {
+    let PlanToolEvidence {
+        job,
+        comparison,
+        baseline,
+    } = evidence;
+    let PlanToolJob {
+        permit,
+        operation,
+        exchange,
+        execution_digest,
+        plan_digest,
+        ..
+    } = job;
+    crate::error::ensure!(
+        exchange.still_current(current_interaction),
+        "exchange changed while the plan tool was running"
+    );
+    let runtime = session.view.session_cache.runtime()?;
+    let (current, current_plan) = validate_execution_plan(session, &runtime, &permit)?;
+    crate::error::ensure!(
+        forge_plan::digest_serialized(current)? == execution_digest
+            && forge_plan::digest_serialized(current_plan)? == plan_digest,
+        "execution or accepted plan changed while validating the plan tool request"
+    );
+    crate::error::ensure!(
+        !session.turn_cancellation.is_requested(),
+        "execution interrupted"
+    );
+    let now_ms = session.clock.now_ms();
+    let mut proposal = PlanToolProposal {
+        permit,
+        exchange,
+        execution_digest,
+        plan_digest,
+        execution: current.clone(),
+        plan: current_plan.clone(),
+        files: FileVersions::default(),
+        baseline,
+        now_ms,
+    };
+    drop(runtime);
+    let execution = &mut proposal.execution;
+    let plan = &mut proposal.plan;
+    plan.updated_at_ms = now_ms;
+    match *operation {
+        PlanToolOperation::Submit {
+            baseline,
+            document,
+            reason,
+            resolution_remaining,
+        } => {
+            let previous = session.view.plan_file.read_submitted_document(
+                &session.info.id,
                 &plan.id,
                 execution.revision,
             )?;
-            crate::error::ensure!(
-                plan.accepted_revision == Some(execution.revision)
-                    && plan.accepted_digest.as_deref()
-                        == Some(forge_plan::digest_serialized(&document)?.as_str()),
-                "accepted plan revision changed outside the revision workflow"
-            );
-            let design = document.design;
-            Some(self.prepare_execution_conformance(execution, design)?)
-        } else {
-            None
-        };
-        Ok(PlanToolJob {
-            permit: task_permit.clone(),
-            operation: Box::new(operation),
-            exchange: PlanToolScope::capture(interaction, scope),
-            execution_digest: forge_plan::digest_serialized(execution)?,
-            plan_digest: forge_plan::digest_serialized(plan)?,
-            evidence,
-        })
-    }
-
-    pub(crate) fn apply_plan_tool(
-        &mut self,
-        evidence: PlanToolEvidence,
-        current_interaction: &mut Exchange,
-    ) -> Result<PlanToolStage> {
-        let PlanToolEvidence {
-            job,
-            comparison,
-            baseline,
-        } = evidence;
-        let PlanToolJob {
-            permit,
-            operation,
-            exchange,
-            execution_digest,
-            plan_digest,
-            ..
-        } = job;
-        crate::error::ensure!(
-            exchange.still_current(current_interaction),
-            "exchange changed while the plan tool was running"
-        );
-        let runtime = self.view.session_cache.runtime()?;
-        let (current, current_plan) = self.validate_execution_plan(&runtime, &permit)?;
-        crate::error::ensure!(
-            forge_plan::digest_serialized(current)? == execution_digest
-                && forge_plan::digest_serialized(current_plan)? == plan_digest,
-            "execution or accepted plan changed while validating the plan tool request"
-        );
-        crate::error::ensure!(
-            !self.turn_cancellation.is_requested(),
-            "execution interrupted"
-        );
-        let now_ms = self.clock.now_ms();
-        let mut proposal = PlanToolProposal {
-            permit,
-            exchange,
-            execution_digest,
-            plan_digest,
-            execution: current.clone(),
-            plan: current_plan.clone(),
-            files: FileVersions::default(),
-            baseline,
-            now_ms,
-        };
-        drop(runtime);
-        let execution = &mut proposal.execution;
-        let plan = &mut proposal.plan;
-        plan.updated_at_ms = now_ms;
-        match *operation {
-            PlanToolOperation::Submit {
-                baseline,
-                document,
-                reason,
-                resolution_remaining,
-            } => {
-                crate::error::ensure!(
-                    !reason.trim().is_empty(),
-                    "execution revision requires a reason"
-                );
-                crate::error::ensure!(
-                    matches!(plan.state, PlanState::Accepted | PlanState::Revising)
-                        && execution.pending_revision_reason.is_none(),
-                    "revision submission is stale"
-                );
-                let previous = self.view.plan_file.read_submitted_document(
-                    &self.info.id,
-                    &plan.id,
-                    execution.revision,
-                )?;
-                crate::error::ensure!(
-                    *baseline == previous,
-                    "amendment base differs from the accepted revision. Preserve the draft and reconcile it before submitting"
-                );
-                let current = self
-                    .view
-                    .plan_file
-                    .read_working_document(&self.info.id, &plan.id)?;
-                let revision = plan.model_revision + 1;
-                let deadline =
-                    crate::plan::resolution_deadline::ResolutionDeadline::new(resolution_remaining);
-                let mut submitted = deadline.scope(|| {
-                    self.view.plan_file.submit_execution_revision(
-                        &self.info.id,
-                        revision,
-                        &current,
-                        *document,
-                    )
-                })?;
-                let approval = self.replace_reviewed_revision(
-                    plan,
-                    &mut submitted,
-                    revision,
-                    &proposal.exchange.scope,
-                )?;
-                let delta = crate::plan::revision::DeclarationDelta::between(
-                    Some(&previous),
-                    &submitted.document.design,
-                )?;
-                let artifact = crate::session::ArtifactChange {
-                    id: format!(
-                        "{}:artifact:{}",
-                        current_interaction.id, plan.model_revision
-                    ),
-                    path: plan.working_path.clone(),
-                    diff_text: delta.files,
-                    declaration: crate::session::DeclarationRevision {
-                        reason: Some(reason.clone()),
-                        plan_id: plan.id.clone(),
-                        revision: plan.model_revision,
-                        document_diff: delta.document,
-                        baseline_paths: delta.baseline_paths,
-                    },
-                    created_at_ms: now_ms,
-                    revision_request: true,
-                };
-                plan.state = PlanState::AwaitingReview;
-                execution.pending_revision_reason = Some(reason);
-                execution.resume_after_review = true;
-                execution.state = PlanExecutionState::Active;
-                execution.generation += 1;
-                let amendment = self.commit_execution_amendment(
-                    proposal,
-                    current_interaction,
-                    artifact,
-                    submitted.files,
-                    approval,
-                )?;
-                Ok(PlanToolStage::Amendment(amendment))
-            }
-            PlanToolOperation::Complete { markdown } => {
-                crate::error::ensure!(!markdown.trim().is_empty(), "implementation.md is empty");
-                let evidence = comparison.context("missing completion evidence")?;
-                proposal.files = evidence.files;
-                let comparison = evidence.comparison;
-                let progress = comparison.progress;
-                if !progress.unverified.is_empty() {
-                    let detail = progress.unverified.join("\n");
-                    execution.findings = progress.unverified;
-                    self.tasks.apply(
-                        &mut self.store,
-                        &proposal.permit,
-                        crate::task::TaskEvent::ExecutionUpdated(Box::new(proposal.execution)),
-                        now_ms,
-                    )?;
-                    crate::error::bail!("Comparison unavailable. {detail}");
-                }
-                let report = ImplementationReportResult {
-                    report: ImplementationReport::new(
-                        execution,
-                        markdown,
-                        comparison.differences,
-                        comparison.workspace_wide,
-                    ),
-                    digests: comparison.digests,
-                };
-                execution.progress = progress;
-                execution.findings.clear();
-                execution.completed_at_ms = Some(now_ms);
-                execution.state = PlanExecutionState::Complete;
-                execution.generation += 1;
-                Ok(PlanToolStage::FinishRequested(Box::new(
-                    PendingExecutionPhase {
-                        proposal: Box::new(proposal),
-                        report,
-                    },
-                )))
-            }
-        }
-    }
-
-    /// Check the requested result and prepare its report without changing task state.
-    pub(super) fn validate_phase_report(
-        &self,
-        pending: &PendingExecutionPhase,
-        interaction: &Exchange,
-    ) -> Result<(
-        crate::session::tasks::PreparedPhaseClose,
-        crate::session::checks::CheckReservation,
-    )> {
-        let proposal = &pending.proposal;
-        let workspace = Path::new(&self.info.workspace);
-        let reservation = crate::session::checks::CheckReservation::acquire(
-            &self.view.data_root,
-            workspace,
-            crate::workspace_lock::RepositoryAccess::Read,
-        )?;
-        let current = FileVersions::read(
-            proposal.baseline.as_deref(),
-            workspace,
-            &self.view.data_root,
-        )?;
-        if proposal.files != current {
-            return Err(PlanVerificationError(proposal.files.changed_since(&current)).into());
-        }
-        let runtime = self.view.session_cache.runtime()?;
-        let (current, plan) = self.validate_execution_plan(&runtime, &proposal.permit)?;
-        let invalid =
-            || PlanVerificationError("The implementation changed before exchange close.".into());
-        if plan.accepted_revision != Some(current.revision)
-            || forge_plan::digest_serialized(current)? != proposal.execution_digest
-            || forge_plan::digest_serialized(plan)? != proposal.plan_digest
-            || self.turn_cancellation.is_requested()
-            || !interaction.turn.iter().any(|turn| {
-                turn.provider().scope == proposal.exchange.scope
-                    && crate::session::tasks::turn_completed_normally(turn)
-            })
-        {
-            return Err(invalid().into());
-        }
-        let document = self.view.plan_file.read_submitted_document(
-            &self.info.id,
-            &plan.id,
-            current.revision,
-        )?;
-        if plan.accepted_digest.as_deref()
-            != Some(forge_plan::digest_serialized(&document)?.as_str())
-        {
-            return Err(invalid().into());
-        }
-        let ImplementationReportResult { report, digests } = &pending.report;
-        verify_sources(workspace, digests)?;
-        let mut execution = proposal.execution.clone();
-        let report = self.prepare_implementation_report_node(
-            &mut execution,
-            &interaction.id,
-            report.clone(),
-        )?;
-        Ok((
-            crate::session::tasks::PreparedPhaseClose {
-                permit: proposal.permit.clone(),
-                scope: proposal.exchange.scope.clone(),
-                execution,
-                title: plan.title.clone(),
-                report,
-            },
-            reservation,
-        ))
-    }
-
-    /// Commit the amendment and its review row under the captured execution permit.
-    fn commit_execution_amendment(
-        &mut self,
-        proposal: PlanToolProposal,
-        current_interaction: &mut Exchange,
-        artifact: crate::session::ArtifactChange,
-        plan_files: crate::plan::PlanFileWrite,
-        approval: Option<crate::task::SubmittedApproval>,
-    ) -> Result<PlanToolReply> {
-        let PlanToolProposal {
-            permit,
-            exchange,
-            execution,
-            plan,
-            now_ms,
-            ..
-        } = proposal;
-        // A Stop can arrive while the revision is validated.
-        crate::error::ensure!(
-            !self.turn_cancellation.is_requested(),
-            "execution interrupted during validation"
-        );
-        let revision = plan.model_revision;
-        let (execution, approved_for_close) =
-            current_interaction.commit_amendment(artifact, |record, change| {
-                self.tasks.submit_execution_amendment(
-                    &mut self.store,
-                    &permit,
-                    crate::session::tasks::ExecutionAmendment {
-                        record: execution,
-                        plan,
-                        plan_files,
-                        exchange: record,
-                        scope: &exchange.scope,
-                        artifact: change,
-                        approval,
-                    },
-                    now_ms,
-                )
-            })?;
-        let review = execution
-            .lifecycle
-            .last()
-            .expect("committed amendment review");
-        let (_, event) = crate::session::timeline::execution_event(&execution.id, review.clone())
-            .expect("the amendment was anchored to the active exchange");
-        current_interaction.append_plan_event(Arc::new(event));
-        Ok(PlanToolReply::Submitted {
-            revision,
-            approved_for_close,
-        })
-    }
-
-    /// Validate execution and accepted plan ownership against one published task revision.
-    fn validate_execution_plan<'snapshot>(
-        &self,
-        runtime: &'snapshot crate::history::session_cache::RuntimeSnapshot,
-        permit: &crate::task::TaskPermit,
-    ) -> Result<(
-        &'snapshot PlanExecutionRecord,
-        &'snapshot crate::plan::PlanRecord,
-    )> {
-        permit.validate(runtime.active_task.as_ref())?;
-        let task = runtime
-            .active_task
-            .as_ref()
-            .context("execution has no active task")?;
-        let execution = self
-            .execution_record(task)?
-            .context("the active task does not own an execution")?;
-        let plan = runtime
-            .active_plan()
-            .filter(|plan| plan.id == execution.plan_id)
-            .context("execution plan is missing")?;
-        Ok((execution, plan))
-    }
-
-    /// Validate and store captured content before staging its exchange reference.
-    fn prepare_implementation_report_node(
-        &self,
-        execution: &mut PlanExecutionRecord,
-        exchange_id: &str,
-        mut report: ImplementationReport,
-    ) -> Result<ExchangeNode> {
-        crate::error::ensure!(
-            execution.state != PlanExecutionState::Complete
-                || !self.turn_cancellation.is_requested(),
-            "execution interrupted while capturing implementation report"
-        );
-        let runs = self
-            .store
-            .execution_checks(&self.info.id, execution.created_at_ms)?;
-        for run in runs {
-            for command in &run.commands {
-                let label = command.context.label();
-                report.review.checks.push(format!(
-                    "- `{label}` · {:?} (run `{}`)",
-                    command.state, run.id
-                ));
-            }
-        }
-        let reference = report.save(
-            &self.store.objects,
-            execution.state != PlanExecutionState::Complete,
-        )?;
-        execution.implementation_report = Some(reference.clone());
-        Ok(ExchangeNode::ImplementationReport {
-            id: format!("{exchange_id}:implementation-report"),
-            reference,
-            report: Some(std::sync::Arc::new(report)),
-        })
-    }
-
-    /// Restrict plan edits to the amendment directory for the accepted revision.
-    pub(super) fn amendment_scope(
-        &self,
-        execution: &PlanExecutionRecord,
-    ) -> Result<crate::plan::PlanAuthoringScope> {
-        let baseline = self
-            .execution_baseline(execution)?
-            .map(|checkpoint| (checkpoint.as_ref().clone(), self.store.objects.clone()));
-        crate::plan::PlanAuthoringScope::amendment(
-            self.view.plan_file.clone(),
-            &self.info.id,
-            &execution.plan_id,
-            execution.revision,
-            &execution.id,
-            baseline,
-            self.info.access.write_access,
-        )
-    }
-
-    pub(super) fn execution_baseline(
-        &self,
-        execution: &PlanExecutionRecord,
-    ) -> Result<Option<&Arc<crate::session::checkpoints::CheckpointRecord>>> {
-        execution
-            .baseline_checkpoint
-            .as_ref()
-            .map(|id| {
-                self.task_checkpoint
-                    .as_ref()
-                    .filter(|checkpoint| checkpoint.id == *id)
-                    .context("implementation baseline is unavailable")
-            })
-            .transpose()
-    }
-
-    /// Build the standing task from the accepted revision.
-    pub(super) fn execution_task(
-        &self,
-        runtime: &crate::history::session_cache::RuntimeSnapshot,
-    ) -> Result<Option<forge_provider_api::forge::ExecuteTask>> {
-        let Some(crate::task::WorkflowSnapshot::Implement { execution }) =
-            runtime.active_task.as_ref().map(|task| &task.workflow)
-        else {
-            return Ok(None);
-        };
-        let execution = &execution.record;
-        let plan = runtime
-            .active_plan()
-            .filter(|plan| plan.id == execution.plan_id)
-            .context("accepted plan record is missing")?;
-        let accepted_revision = plan
-            .accepted_revision
-            .context("accepted plan revision is missing")?;
-        let accepted = self.view.plan_file.read_submitted_document(
-            &self.info.id,
-            &plan.id,
-            accepted_revision,
-        )?;
-        if self.previous_workspace.is_some() {
-            accepted
-                .design
-                .check_workspace(std::path::Path::new(&self.info.workspace))?;
-        }
-        Ok(Some(forge_provider_api::forge::ExecuteTask {
-            execution_id: execution.id.clone(),
-            plan_id: execution.plan_id.clone(),
-            directory: self
+            execution.validate_amendment(plan.state, &reason, &baseline, &previous)?;
+            let current = session
                 .view
                 .plan_file
-                .authoring_directory(
-                    &format!("{}/amendments/{}", self.info.id, accepted_revision),
-                    &plan.id,
+                .read_working_document(&session.info.id, &plan.id)?;
+            let revision = plan.model_revision + 1;
+            let deadline =
+                crate::plan::resolution_deadline::ResolutionDeadline::new(resolution_remaining);
+            let mut submitted = deadline.scope(|| {
+                session.view.plan_file.submit_execution_revision(
+                    &session.info.id,
+                    revision,
+                    &current,
+                    *document,
                 )
-                .display()
-                .to_string(),
-            revision: execution.revision.into(),
-            instructions: format!(
-                "{}\nWrite the editable Markdown execution report to {}. Describe what changed, important decisions, manual verification and limitations. Harness adds recorded checks and the plan deviations. End with a brief completion notice.",
-                execution.instructions(),
-                self.view
-                    .plan_file
-                    .report_directory(&self.info.id, &execution.id)
-                    .join("implementation.md")
-                    .display()
-            ),
-            findings: execution.findings.clone(),
-            approval_comments: execution.approval_comments.clone(),
-            design: accepted.execution_json()?,
-        }))
+            })?;
+            let approval = super::plan_entry::replace_reviewed_revision(session,
+                plan,
+                &mut submitted,
+                revision,
+                &proposal.exchange.scope,
+            )?;
+            let delta = crate::plan::revision::DeclarationDelta::between(
+                Some(&previous),
+                &submitted.document.design,
+            )?;
+            let artifact = crate::session::ArtifactChange {
+                id: format!(
+                    "{}:artifact:{}",
+                    current_interaction.id, plan.model_revision
+                ),
+                path: plan.working_path.clone(),
+                diff_text: delta.files,
+                declaration: crate::session::DeclarationRevision {
+                    reason: Some(reason.clone()),
+                    plan_id: plan.id.clone(),
+                    revision: plan.model_revision,
+                    document_diff: delta.document,
+                    baseline_paths: delta.baseline_paths,
+                },
+                created_at_ms: now_ms,
+                revision_request: true,
+            };
+            plan.state = PlanState::AwaitingReview;
+            execution.submit_amendment(reason);
+            let amendment = commit_execution_amendment(session,
+                proposal,
+                current_interaction,
+                artifact,
+                submitted.files,
+                approval,
+            )?;
+            Ok(PlanToolStage::Amendment(amendment))
+        }
+        PlanToolOperation::Complete { markdown } => {
+            crate::error::ensure!(!markdown.trim().is_empty(), "implementation.md is empty");
+            let evidence = comparison.context("missing completion evidence")?;
+            proposal.files = evidence.files;
+            let comparison = evidence.comparison;
+            if let Err(error) = execution.stage_completion(comparison.progress, now_ms) {
+                session.tasks.apply(
+                    &mut session.store,
+                    &proposal.permit,
+                    crate::task::TaskEvent::ExecutionUpdated(Box::new(proposal.execution)),
+                    now_ms,
+                )?;
+                return Err(error.into());
+            }
+            let report = ImplementationReportResult {
+                report: ImplementationReport::new(
+                    execution,
+                    markdown,
+                    comparison.differences,
+                    comparison.workspace_wide,
+                ),
+                digests: comparison.digests,
+            };
+            Ok(PlanToolStage::FinishRequested(Box::new(
+                PendingExecutionPhase {
+                    proposal: Box::new(proposal),
+                    report,
+                },
+            )))
+        }
     }
+}
+
+/// Check the requested result and prepare its report without changing task state.
+pub(super) fn validate_phase_report(
+    session: &Session,
+    pending: &PendingExecutionPhase,
+    interaction: &Exchange,
+) -> Result<(
+    crate::session::tasks::PreparedPhaseClose,
+    crate::session::checks::CheckReservation,
+)> {
+    let proposal = &pending.proposal;
+    let workspace = Path::new(&session.info.workspace);
+    let reservation = crate::session::checks::CheckReservation::acquire(
+        &session.view.data_root,
+        workspace,
+        crate::workspace_lock::RepositoryAccess::Read,
+    )?;
+    let current = FileVersions::read(
+        proposal.baseline.as_deref(),
+        workspace,
+        &session.view.data_root,
+    )?;
+    if proposal.files != current {
+        return Err(PlanVerificationError(proposal.files.changed_since(&current)).into());
+    }
+    let runtime = session.view.session_cache.runtime()?;
+    let (current, plan) = validate_execution_plan(session, &runtime, &proposal.permit)?;
+    let invalid =
+        || PlanVerificationError("The implementation changed before exchange close.".into());
+    if plan.accepted_revision != Some(current.revision)
+        || forge_plan::digest_serialized(current)? != proposal.execution_digest
+        || forge_plan::digest_serialized(plan)? != proposal.plan_digest
+        || session.turn_cancellation.is_requested()
+        || !interaction.turn.iter().any(|turn| {
+            turn.provider().scope == proposal.exchange.scope
+                && crate::session::tasks::turn_completed_normally(turn)
+        })
+    {
+        return Err(invalid().into());
+    }
+    let document = session.view.plan_file.read_submitted_document(
+        &session.info.id,
+        &plan.id,
+        current.revision,
+    )?;
+    if !plan.matches_accepted(current.revision, &document)? {
+        return Err(invalid().into());
+    }
+    let ImplementationReportResult { report, digests } = &pending.report;
+    verify_sources(workspace, digests)?;
+    let mut execution = proposal.execution.clone();
+    let report = prepare_implementation_report_node(session,
+        &mut execution,
+        &interaction.id,
+        report.clone(),
+    )?;
+    Ok((
+        crate::session::tasks::PreparedPhaseClose {
+            permit: proposal.permit.clone(),
+            scope: proposal.exchange.scope.clone(),
+            execution,
+            title: plan.title.clone(),
+            report,
+        },
+        reservation,
+    ))
+}
+
+/// Commit the amendment and its review row under the captured execution permit.
+fn commit_execution_amendment(
+    session: &mut Session,
+    proposal: PlanToolProposal,
+    current_interaction: &mut Exchange,
+    artifact: crate::session::ArtifactChange,
+    plan_files: crate::plan::PlanFileWrite,
+    approval: Option<crate::task::SubmittedApproval>,
+) -> Result<PlanToolReply> {
+    let PlanToolProposal {
+        permit,
+        exchange,
+        execution,
+        plan,
+        now_ms,
+        ..
+    } = proposal;
+    // A Stop can arrive while the revision is validated.
+    crate::error::ensure!(
+        !session.turn_cancellation.is_requested(),
+        "execution interrupted during validation"
+    );
+    let revision = plan.model_revision;
+    let (execution, approved_for_close) =
+        current_interaction.commit_amendment(artifact, |record, change| {
+            session.tasks.submit_execution_amendment(
+                &mut session.store,
+                &permit,
+                crate::session::tasks::ExecutionAmendment {
+                    record: execution,
+                    plan,
+                    plan_files,
+                    exchange: record,
+                    scope: &exchange.scope,
+                    artifact: change,
+                    approval,
+                },
+                now_ms,
+            )
+        })?;
+    let review = execution
+        .lifecycle
+        .last()
+        .expect("committed amendment review");
+    let (_, event) = crate::session::timeline::execution_event(&execution.id, review.clone())
+        .expect("the amendment was anchored to the active exchange");
+    current_interaction.append_plan_event(Arc::new(event));
+    Ok(PlanToolReply::Submitted {
+        revision,
+        approved_for_close,
+    })
+}
+
+/// Validate execution and accepted plan ownership against one published task revision.
+fn validate_execution_plan<'snapshot>(
+    session: &Session,
+    runtime: &'snapshot crate::history::session_cache::RuntimeSnapshot,
+    permit: &crate::task::TaskPermit,
+) -> Result<(
+    &'snapshot PlanExecutionRecord,
+    &'snapshot crate::plan::PlanRecord,
+)> {
+    permit.validate(runtime.active_task.as_ref())?;
+    let task = runtime
+        .active_task
+        .as_ref()
+        .context("execution has no active task")?;
+    let execution = execution_record(session, task)?
+        .context("the active task does not own an execution")?;
+    let plan = runtime
+        .active_plan()
+        .filter(|plan| plan.id == execution.plan_id)
+        .context("execution plan is missing")?;
+    Ok((execution, plan))
+}
+
+/// Validate and store captured content before staging its exchange reference.
+fn prepare_implementation_report_node(
+    session: &Session,
+    execution: &mut PlanExecutionRecord,
+    exchange_id: &str,
+    mut report: ImplementationReport,
+) -> Result<ExchangeNode> {
+    crate::error::ensure!(
+        execution.state != PlanExecutionState::Complete
+            || !session.turn_cancellation.is_requested(),
+        "execution interrupted while capturing implementation report"
+    );
+    let runs = crate::history::check::for_execution(&session.store, &session.info.id, execution.created_at_ms)?;
+    for run in runs {
+        for command in &run.commands {
+            let label = command.context.label();
+            report.review.checks.push(format!(
+                "- `{label}` · {:?} (run `{}`)",
+                command.state, run.id
+            ));
+        }
+    }
+    let reference = report.save(
+        &session.store.objects,
+        execution.state != PlanExecutionState::Complete,
+    )?;
+    execution.implementation_report = Some(reference.clone());
+    Ok(ExchangeNode::ImplementationReport {
+        id: format!("{exchange_id}:implementation-report"),
+        reference,
+        report: Some(std::sync::Arc::new(report)),
+    })
+}
+
+/// Restrict plan edits to the amendment directory for the accepted revision.
+pub(super) fn amendment_scope(
+    session: &Session,
+    execution: &PlanExecutionRecord,
+) -> Result<crate::plan::PlanAuthoringScope> {
+    let baseline = execution_baseline(session, execution)?
+        .map(|checkpoint| (checkpoint.as_ref().clone(), session.store.objects.clone()));
+    crate::plan::PlanAuthoringScope::amendment(
+        session.view.plan_file.clone(),
+        &session.info.id,
+        &execution.plan_id,
+        execution.revision,
+        &execution.id,
+        baseline,
+        session.info.access.write_access,
+    )
+}
+
+pub(super) fn execution_baseline<'session>(
+    session: &'session Session,
+    execution: &PlanExecutionRecord,
+) -> Result<Option<&'session Arc<crate::session::checkpoints::CheckpointRecord>>> {
+    execution
+        .baseline_checkpoint
+        .as_ref()
+        .map(|id| {
+            session.task_checkpoint
+                .as_ref()
+                .filter(|checkpoint| checkpoint.id == *id)
+                .context("implementation baseline is unavailable")
+        })
+        .transpose()
+}
+
+/// Build the standing task from the accepted revision.
+pub(super) fn execution_task(
+    session: &Session,
+    runtime: &crate::history::session_cache::RuntimeSnapshot,
+) -> Result<Option<forge_provider_api::forge::ExecuteTask>> {
+    let Some(crate::task::WorkflowSnapshot::Implement { execution }) =
+        runtime.active_task.as_ref().map(|task| &task.workflow)
+    else {
+        return Ok(None);
+    };
+    let execution = &execution.record;
+    let plan = runtime
+        .active_plan()
+        .filter(|plan| plan.id == execution.plan_id)
+        .context("accepted plan record is missing")?;
+    let accepted_revision = plan
+        .accepted_revision
+        .context("accepted plan revision is missing")?;
+    let accepted = session.view.plan_file.read_submitted_document(
+        &session.info.id,
+        &plan.id,
+        accepted_revision,
+    )?;
+    if session.previous_workspace.is_some() {
+        accepted
+            .design
+            .check_workspace(std::path::Path::new(&session.info.workspace))?;
+    }
+    Ok(Some(forge_provider_api::forge::ExecuteTask {
+        execution_id: execution.id.clone(),
+        plan_id: execution.plan_id.clone(),
+        directory: session
+            .view
+            .plan_file
+            .authoring_directory(
+                &format!("{}/amendments/{}", session.info.id, accepted_revision),
+                &plan.id,
+            )
+            .display()
+            .to_string(),
+        revision: execution.revision.into(),
+        instructions: format!(
+            "{}\nWrite the editable Markdown execution report to {}. Describe what changed, important decisions, manual verification and limitations. Harness adds recorded checks and the plan deviations. End with a brief completion notice.",
+            execution.instructions(),
+            session.view
+                .plan_file
+                .report_directory(&session.info.id, &execution.id)
+                .join("implementation.md")
+                .display()
+        ),
+        findings: execution.findings.clone(),
+        approval_comments: execution.approval_comments.clone(),
+        design: accepted.execution_json()?,
+    }))
 }

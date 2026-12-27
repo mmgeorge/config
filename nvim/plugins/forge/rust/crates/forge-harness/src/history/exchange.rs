@@ -13,11 +13,8 @@ use forge_history::identity::row_id;
 use rusqlite::{Connection, params};
 
 pub(in crate::history) mod file_changes;
-pub(super) mod read;
-pub(in crate::history) mod report;
-pub(super) mod resume;
-pub(super) mod stop;
-pub(super) mod writes;
+pub(crate) mod stop;
+pub(crate) mod writes;
 
 #[cfg(test)]
 pub(super) trait ExchangeFixture {

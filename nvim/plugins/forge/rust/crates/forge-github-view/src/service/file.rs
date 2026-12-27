@@ -22,7 +22,7 @@ use forge_syntax::{
     workers::WorkPriority,
 };
 
-use super::{ReviewComparisonIdentity, ReviewSectionKind, ReviewService};
+use super::{ReviewComparisonIdentity, ReviewService};
 
 pub(super) struct LocalMergeBase {
     directory: PathBuf,
@@ -228,260 +228,229 @@ pub(super) fn file_anchor(path: &str) -> BlockId {
     BlockId(format!("{}:title", section_prefix(path)))
 }
 
-impl ReviewService {
-    pub async fn read_file_more(&self, id: &DocumentId, path: String) -> Result<ReviewFileDiff> {
-        self.change_file_view(id, path, FileViewChange::Continuation)
-            .await
-    }
-
-    pub(super) async fn change_file_view(
-        &self,
-        id: &DocumentId,
-        path: String,
-        change: FileViewChange,
-    ) -> Result<ReviewFileDiff> {
-        let owner = self.owner(id)?;
-        let pool = self
-            .analysis
-            .clone()
-            .context("review analysis service is unavailable")?;
-        self.jobs
-            .run(async move {
-                let _section_render = owner.section_render.lock().await;
-                let (work, revision) = {
-                    let document = owner.document.lock().expect("review document poisoned");
-                    ensure!(
-                        !document.file_loading.contains(&path),
-                        "review file acquisition is already running"
-                    );
-                    let file = document
-                        .file
-                        .get(&path)
-                        .context("review file is not acquired")?;
-                    (file.clone(), file.view_revision)
-                };
-                let work = prepare_file_view(pool, work, change).await?;
-                let mut document = owner.document.lock().expect("review document poisoned");
+pub(super) async fn change_file_view(
+    reviews: &ReviewService,
+    id: &DocumentId,
+    path: String,
+    change: FileViewChange,
+) -> Result<ReviewFileDiff> {
+    let owner = reviews.owner(id)?;
+    let pool = reviews
+        .analysis
+        .clone()
+        .context("review analysis service is unavailable")?;
+    reviews.jobs
+        .run(async move {
+            let _section_render = owner.section_render.lock().await;
+            let (work, revision) = {
+                let document = owner.document.lock().expect("review document poisoned");
                 ensure!(
-                    document
-                        .file
-                        .get(&path)
-                        .is_some_and(|file| file.view_revision == revision),
-                    "review source presentation was superseded"
+                    !document.file_loading.contains(&path),
+                    "review file acquisition is already running"
                 );
-                publish_file(&mut document, work)
-            })
-            .await
-    }
-
-    /// Expand a PR file from the local objects for the published comparison.
-    pub async fn read_file(
-        &self,
-        id: &DocumentId,
-        directory: PathBuf,
-        path: String,
-    ) -> Result<ReviewFileDiff> {
-        let owner = self.owner(id)?;
-        owner.validate_directory(&directory)?;
-        let diff = self
-            .diff
-            .clone()
-            .context("review diff service is unavailable")?;
-        let syntax = self
-            .syntax
-            .clone()
-            .context("review syntax service is unavailable")?;
-        let (identity, source) = {
+                let file = document
+                    .file
+                    .get(&path)
+                    .context("review file is not acquired")?;
+                (file.clone(), file.view_revision)
+            };
+            let work = prepare_file_view(pool, work, change).await?;
             let mut document = owner.document.lock().expect("review document poisoned");
             ensure!(
-                !document.file_loading.contains(&path),
-                "review file acquisition is already running"
+                document
+                    .file
+                    .get(&path)
+                    .is_some_and(|file| file.view_revision == revision),
+                "review source presentation was superseded"
             );
-            let identity = document
-                .comparison()
-                .cloned()
-                .context("PR overview omitted immutable comparison identity")?;
-            let source = document
-                .file_source(&path)
-                .cloned()
-                .context("file is not in the loaded PR page")?;
-            document.file_loading.insert(path.clone());
-            (identity, Arc::new(source))
+            publish_file(&mut document, work)
+        })
+        .await
+}
+
+pub(super) async fn read_file(
+    owner: std::sync::Arc<super::RetainedReview>,
+    reviews: &ReviewService,
+    directory: PathBuf,
+    path: String,
+) -> Result<ReviewFileDiff> {
+    let diff = reviews
+        .diff
+        .clone()
+        .context("review diff service is unavailable")?;
+    let syntax = reviews
+        .syntax
+        .clone()
+        .context("review syntax service is unavailable")?;
+    let (identity, source) = {
+        let mut document = owner.document.lock().expect("review document poisoned");
+        ensure!(
+            !document.file_loading.contains(&path),
+            "review file acquisition is already running"
+        );
+        let identity = document
+            .comparison()
+            .cloned()
+            .context("PR overview omitted immutable comparison identity")?;
+        let source = document
+            .file_source(&path)
+            .cloned()
+            .context("file is not in the loaded PR page")?;
+        document.file_loading.insert(path.clone());
+        (identity, Arc::new(source))
+    };
+    let service = reviews.clone();
+    let rollback = owner.clone();
+    let rollback_path = path.clone();
+    let started_job = reviews.jobs.start(async move {
+        let mut timing = ReviewDiffTiming {
+            path: Some(path.clone()),
+            ..Default::default()
         };
-        let service = self.clone();
-        let rollback = owner.clone();
-        let rollback_path = path.clone();
-        let started_job = self.jobs.start(async move {
-            let mut timing = ReviewDiffTiming {
-                path: Some(path.clone()),
-                ..Default::default()
-            };
-            let loaded_file: Result<RetainedFile> = async {
-                let source_started = Instant::now();
-                let repository = service
-                    .repositories
-                    .open(directory.clone())
-                    .await?
-                    .context("Open a local checkout containing the published PR commits")?;
-                let merge_base = {
-                    let mut cached = owner.merge_base.lock().await;
-                    if let Some(ancestor) = cached.as_ref()
-                        && ancestor.directory == directory
-                        && ancestor.comparison == identity
-                    {
-                        ancestor.commit.clone()
-                    } else {
-                        let ancestor = pinned::merge_base(
-                            &service.repositories,
-                            Arc::clone(&repository),
-                            identity.base_commit.clone(),
-                            identity.head_commit.clone(),
-                        )
-                        .await?;
-                        *cached = Some(LocalMergeBase {
-                            directory,
-                            comparison: identity.clone(),
-                            commit: ancestor.clone(),
-                        });
-                        ancestor
-                    }
-                };
-                let [old, new] = pinned::blobs(
-                    &service.repositories,
-                    repository,
-                    merge_base,
-                    identity.head_commit.clone(),
-                    RepositoryPath::new(
-                        source
-                            .previous_path
-                            .as_deref()
-                            .unwrap_or(&path)
-                            .as_bytes()
-                            .to_vec(),
-                    )?,
-                    RepositoryPath::new(path.as_bytes().to_vec())?,
-                )
-                .await?;
-                timing.source_us = source_started.elapsed().as_micros() as u64;
-                ensure!(
-                    old.is_none() == (source.status == "added")
-                        && new.is_none() == (source.status == "removed"),
-                    "Local file presence disagrees with the PR file list. Refresh the pull request"
-                );
-                let expected = if source.status == "removed" {
-                    old.as_ref()
-                } else {
-                    new.as_ref()
-                };
-                ensure!(
-                    expected.is_some_and(|blob| blob.id == source.blob),
-                    "Local file identity disagrees with the PR file list. Refresh the pull request"
-                );
-                let summary = ReviewFileAnalysis {
-                    path: path.clone(),
-                    new_blob: new.as_ref().map(|blob| blob.id.clone()),
-                    syntax_diagnostic: None,
-                    more: false,
-                };
-                let navigation = owner
-                    .workspace
-                    .as_ref()
-                    .map(|_| FileNavigation::from_paths(path.clone(), path.clone()));
-                analyze_with_patch(
-                    &diff,
-                    &syntax,
-                    identity,
-                    summary,
-                    [
-                        old.map_or_else(Vec::new, |blob| blob.bytes),
-                        new.map_or_else(Vec::new, |blob| blob.bytes),
-                    ],
-                    None,
-                    Some(source.clone()),
-                    navigation,
-                    &mut timing,
-                )
-                .await
-            }
-            .await;
-            let _section_render = owner.section_render.lock().await;
-            let result = async {
-                let mut file = loaded_file?;
-                let render_started = Instant::now();
-                let options = owner
-                    .document
-                    .lock()
-                    .expect("review document poisoned")
-                    .diff_view
-                    .committed();
-                if file
-                    .source_view
-                    .as_ref()
-                    .is_some_and(|view| view.options() != options)
+        let loaded_file: Result<RetainedFile> = async {
+            let source_started = Instant::now();
+            let repository = service
+                .repositories
+                .open(directory.clone())
+                .await?
+                .context("Open a local checkout containing the published PR commits")?;
+            let merge_base = {
+                let mut cached = owner.merge_base.lock().await;
+                if let Some(ancestor) = cached.as_ref()
+                    && ancestor.directory == directory
+                    && ancestor.comparison == identity
                 {
-                    file = prepare_file_view(
-                        service
-                            .analysis
-                            .clone()
-                            .context("review analysis unavailable")?,
-                        file,
-                        FileViewChange::Options(options),
+                    ancestor.commit.clone()
+                } else {
+                    let ancestor = pinned::merge_base(
+                        &service.repositories,
+                        Arc::clone(&repository),
+                        identity.base_commit.clone(),
+                        identity.head_commit.clone(),
                     )
                     .await?;
+                    *cached = Some(LocalMergeBase {
+                        directory,
+                        comparison: identity.clone(),
+                        commit: ancestor.clone(),
+                    });
+                    ancestor
                 }
-                let mut document = owner.document.lock().expect("review document poisoned");
-                document.file_loading.remove(&path);
-                ensure!(
-                    document.file_source(&path) == Some(source.as_ref()),
-                    "PR file list changed while rendering the diff"
-                );
-                let mut reply = publish_file(&mut document, file)?;
-                timing.render_us += render_started.elapsed().as_micros() as u64;
-                reply.timing = Some(timing);
-                Ok(reply)
+            };
+            let [old, new] = pinned::blobs(
+                &service.repositories,
+                repository,
+                merge_base,
+                identity.head_commit.clone(),
+                RepositoryPath::new(
+                    source
+                        .previous_path
+                        .as_deref()
+                        .unwrap_or(&path)
+                        .as_bytes()
+                        .to_vec(),
+                )?,
+                RepositoryPath::new(path.as_bytes().to_vec())?,
+            )
+            .await?;
+            timing.source_us = source_started.elapsed().as_micros() as u64;
+            ensure!(
+                old.is_none() == (source.status == "added")
+                    && new.is_none() == (source.status == "removed"),
+                "Local file presence disagrees with the PR file list. Refresh the pull request"
+            );
+            let expected = if source.status == "removed" {
+                old.as_ref()
+            } else {
+                new.as_ref()
+            };
+            ensure!(
+                expected.is_some_and(|blob| blob.id == source.blob),
+                "Local file identity disagrees with the PR file list. Refresh the pull request"
+            );
+            let summary = ReviewFileAnalysis {
+                path: path.clone(),
+                new_blob: new.as_ref().map(|blob| blob.id.clone()),
+                syntax_diagnostic: None,
+                more: false,
+            };
+            let navigation = owner
+                .workspace
+                .as_ref()
+                .map(|_| FileNavigation::from_paths(path.clone(), path.clone()));
+            analyze_with_patch(
+                &diff,
+                &syntax,
+                identity,
+                summary,
+                [
+                    old.map_or_else(Vec::new, |blob| blob.bytes),
+                    new.map_or_else(Vec::new, |blob| blob.bytes),
+                ],
+                None,
+                Some(source.clone()),
+                navigation,
+                &mut timing,
+            )
+            .await
+        }
+        .await;
+        let _section_render = owner.section_render.lock().await;
+        let result = async {
+            let mut file = loaded_file?;
+            let render_started = Instant::now();
+            let options = owner
+                .document
+                .lock()
+                .expect("review document poisoned")
+                .diff_view
+                .committed();
+            if file
+                .source_view
+                .as_ref()
+                .is_some_and(|view| view.options() != options)
+            {
+                file = prepare_file_view(
+                    service
+                        .analysis
+                        .clone()
+                        .context("review analysis unavailable")?,
+                    file,
+                    FileViewChange::Options(options),
+                )
+                .await?;
             }
-            .await;
-            if result.is_err() {
-                owner
-                    .document
-                    .lock()
-                    .expect("review document poisoned")
-                    .file_loading
-                    .remove(&path);
-            }
-            result
-        });
-        let receiver = started_job.inspect_err(|_| {
-            rollback
+            let mut document = owner.document.lock().expect("review document poisoned");
+            document.file_loading.remove(&path);
+            ensure!(
+                document.file_source(&path) == Some(source.as_ref()),
+                "PR file list changed while rendering the diff"
+            );
+            let mut reply = publish_file(&mut document, file)?;
+            timing.render_us += render_started.elapsed().as_micros() as u64;
+            reply.timing = Some(timing);
+            Ok(reply)
+        }
+        .await;
+        if result.is_err() {
+            owner
                 .document
                 .lock()
                 .expect("review document poisoned")
                 .file_loading
-                .remove(&rollback_path);
-        })?;
-        receiver.await.context("review file worker ended")?
-    }
-}
-
-impl crate::review::ReviewDocument {
-    pub(crate) fn comparison(&self) -> Option<&ReviewComparisonIdentity> {
-        self.section
-            .get(&ReviewSectionKind::Overview)?
-            .item
-            .first()?
-            .comparison
-            .as_ref()
-    }
-
-    pub(super) fn file_source(&self, path: &str) -> Option<&super::ReviewFileSource> {
-        self.section
-            .get(&ReviewSectionKind::Files)?
-            .item
-            .iter()
-            .find(|item| item.identity == path)?
-            .source
-            .as_ref()
-    }
+                .remove(&path);
+        }
+        result
+    });
+    let receiver = started_job.inspect_err(|_| {
+        rollback
+            .document
+            .lock()
+            .expect("review document poisoned")
+            .file_loading
+            .remove(&rollback_path);
+    })?;
+    receiver.await.context("review file worker ended")?
 }
 
 pub(super) async fn analyze_file(

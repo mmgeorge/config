@@ -145,7 +145,8 @@ fn lifecycle_annotations(
     lifecycle: &PlanLifecycleRecord,
 ) -> Result<()> {
     if lifecycle.kind == PlanLifecycleKind::ChangesRequested {
-        renderer.review_comments(
+        super::review::review_comments(
+            renderer,
             id,
             &lifecycle.plan_id,
             lifecycle.model_revision,

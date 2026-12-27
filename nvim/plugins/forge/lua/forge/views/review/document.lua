@@ -1527,19 +1527,17 @@ local function compose_conversation(state)
     if publication_unavailable(state) or state.pending_operation or state.conversation_recovery or state.mode ~= "overview" then
       return done("Finish the pending PR update or recovery before posting.")
     end
-    if repository.hostname ~= require("github.repo_cache").hostname() then
-      return done("The GitHub host changed. Reopen this pull request.")
-    end
     local publication = { kind = "comment" }
     state.publishing = publication
     require("github.mutation").run({
-      repo = repository.owner .. "/" .. repository.name, number = state.number, parent_node_id = parent,
+      resource = { repository = repository, kind = "pull_request", number = state.number },
+      parent_node_id = parent,
       mutation = { operation = "conversation_create", body = text },
-    }, function(record, failure)
+    }, function(record, failure, recovery)
       if state.publishing == publication then state.publishing = nil end
       local phase = record and record.state.phase
-      if failure and record and phase ~= "rejected" then state.conversation_recovery = record end
-      if phase == "confirmed" then
+      if recovery then state.conversation_recovery = record end
+      if not failure and phase == "confirmed" then
         done()
         M.read_section(state, "conversation")
       else
@@ -2144,7 +2142,7 @@ function M.open(options)
     state.bind_commands()
     local function recover()
       if state.conversation_recovery then
-        require("github.mutation").resolve(state.conversation_recovery, nil, function(_, failure)
+        require("github.mutation").resolve(state.conversation_recovery, function(_, failure)
           if failure then state.notice(failure) return end
           state.conversation_recovery = nil
           M.read_section(state, "conversation")

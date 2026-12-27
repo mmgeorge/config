@@ -16,9 +16,6 @@ local harness_selection = 0
 ---@field turn_status? string Provider status text for the current turn.
 ---@field runtime_epoch? string Host session owner that produced the current view.
 ---@field transcript_view? HarnessTranscriptView
----@field startup_attachment? table
----@field input_baseline? ForgeInputSnapshot
----@field startup_event_cursor? {epoch: string, sequence: integer}
 ---@field attachment_request_id? string
 ---@field new_session_attempt? table Identity of the latest new-session request.
 ---@field provider_ready? boolean
@@ -28,9 +25,7 @@ local harness_selection = 0
 ---@field switching_provider? boolean
 ---@field provider_usage_panel? ForgeProviderUsagePanel
 ---@field switch_notice? string Status text while a provider switch or reconnect replaces this view's host.
----@field pending_switch? table A switch of this view's panes to another session, prepared out of sight.
----@field pending_rebuild? ForgeHarnessTranscriptRebuild The new host's transcript for this view's
----  session, rendering out of sight while the previous transcript stays on screen.
+---@field pending_presentation? ForgeHarnessPresentationReplacement Hidden transcript awaiting placement.
 ---@field state_sync_pending? table Identity of the one active snapshot read.
 ---@field state_sync_retry? {session_id: string, attempt: integer}
 ---@field state_sync_callback? (fun(result?: table, failure?: string))[]

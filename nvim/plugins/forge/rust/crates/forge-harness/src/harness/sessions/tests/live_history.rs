@@ -852,8 +852,8 @@ impl LiveHistoryFixture {
                 _ => Authorization::Allow,
             },
         ))?;
-        let page = store
-            .saved_exchange(
+        let page = crate::history::saved_timeline::exchange(
+                &store,
                 forge_transcript::history::entry::HistoryView {
                     session_id: &self.session,
                     width: &WidthProfile::default(),

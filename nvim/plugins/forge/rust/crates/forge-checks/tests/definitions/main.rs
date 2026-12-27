@@ -3,7 +3,7 @@ mod discovery;
 
 use forge_checks::error::Result;
 use forge_checks::explicit::{
-    Builtin, CaseAddress, Command, Definition, Invocation, Mapping, Mappings, Operation, Selector,
+    BoundInvocation, Builtin, CaseAddress, Command, Definition, Invocation, Mapping, Mappings, Operation, Selector,
     SelectorType,
 };
 use forge_checks::{
@@ -557,7 +557,9 @@ fn checks_capabilities_and_keeps_paths_as_one_argument() -> Result<()> {
             path: "two words".into(),
         }),
     };
-    let operation = definition.bind(root.path(), &request)?.unwrap();
+    let BoundInvocation::Command(operation) = definition.bind(root.path(), &request)? else {
+        panic!("expected a configured command");
+    };
     let args = operation.args;
     assert_eq!(args[0], "--");
     assert_eq!(Path::new(&args[1]).file_name().unwrap(), "two words");
@@ -589,7 +591,10 @@ fn case_ids_and_check_specific_filters_bind_literal_arguments() -> Result<()> {
             operation: Operation::Run,
             select,
         };
-        Ok(definition.bind(Path::new("."), &request)?.unwrap().args)
+        let BoundInvocation::Command(command) = definition.bind(Path::new("."), &request)? else {
+            panic!("expected a configured command");
+        };
+        Ok(command.args)
     };
     let cases = |ids| Selector::Case(CaseAddress::Ids { ids });
     let filter = |text: &str| {
@@ -626,8 +631,54 @@ fn custom_filter_batches_preserve_argument_boundaries() -> Result<()> {
         operation: Operation::Run,
         select: serde_json::from_str(r#"{"type":"filter","filters":["two words","a|b"]}"#)?,
     };
-    let command = definition.bind(Path::new("."), &request)?.unwrap();
+    let BoundInvocation::Command(command) = definition.bind(Path::new("."), &request)? else {
+        panic!("expected a configured command");
+    };
     assert_eq!(command.args, ["match", "two words", "a|b"]);
+    Ok(())
+}
+
+/// Keep the selected package and fix policy through binding and review.
+#[test]
+fn package_fix_keeps_the_reviewed_scope() -> Result<()> {
+    let definition = configuration::builtin_check("inspect", Builtin::RustClippy)?;
+    let request = Invocation {
+        check: "inspect".into(),
+        operation: Operation::Fix,
+        select: Selector::Package { package: "charts".into() },
+    };
+    let bound = definition.bind(Path::new("."), &request)?;
+    assert_eq!(bound.display(), definition.template(&request)?);
+    let BoundInvocation::RustClippy { options, operation } = bound else {
+        panic!("expected a Clippy invocation");
+    };
+    assert_eq!(operation, Operation::Fix);
+    assert_eq!(options.package.as_deref(), Some("charts"));
+    assert!(!options.workspace);
+    Ok(())
+}
+
+/// Preserve exact test IDs and reject an address from another runner before admission.
+#[test]
+fn vitest_binding_preserves_exact_cases() -> Result<()> {
+    let definition = configuration::builtin_check("samples", Builtin::Vitest)?;
+    let mut request = Invocation {
+        check: "samples".into(),
+        operation: Operation::Run,
+        select: Selector::Case(CaseAddress::Ids {
+            ids: vec!["case:plots".into(), "case:axes".into(), "case:plots".into()],
+        }),
+    };
+    let BoundInvocation::Vitest(selection) = definition.bind(Path::new("."), &request)? else {
+        panic!("expected a Vitest invocation");
+    };
+    assert_eq!(
+        selection.ids.iter().map(|id| id.as_str()).collect::<Vec<_>>(),
+        ["case:axes", "case:plots"]
+    );
+    request.select = Selector::Case(CaseAddress::Ids { ids: vec!["plot axis".into()] });
+    assert!(definition.template(&request).is_err());
+    assert!(definition.bind(Path::new("."), &request).is_err());
     Ok(())
 }
 

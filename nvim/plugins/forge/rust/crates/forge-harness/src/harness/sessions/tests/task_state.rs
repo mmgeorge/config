@@ -1,3 +1,4 @@
+use crate::history::terminal as terminal_history;
 use super::bootstrap::{initialize, service};
 use super::input::InputSession;
 use crate::error::{Context, Result};
@@ -151,7 +152,7 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
             if matches!(
-                store.terminal_disposition(&session_id, terminal_id)?,
+                terminal_history::terminal_disposition(&store, &session_id, terminal_id)?,
                 Some(crate::history::TerminalDisposition::Pending)
             ) {
                 break Ok::<(), crate::error::HarnessError>(());
@@ -190,7 +191,7 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
             crate::task::TaskKind::Plan
         );
         assert!(matches!(
-            store.terminal_disposition(&session_id, terminal_id)?,
+            terminal_history::terminal_disposition(&store, &session_id, terminal_id)?,
             Some(crate::history::TerminalDisposition::Rejected { .. })
         ));
         // Stop acknowledges before native collection releases the provider for shutdown.
@@ -283,8 +284,7 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
         for request in [changed_settings, changed_review] {
             let different = PlanExecutionSelection::capture(&accepted, Some(&before), request)?;
             assert!(
-                store
-                    .committed_plan_acceptance(&session_id, &different)?
+                terminal_history::committed_plan_acceptance(&store, &session_id, &different)?
                     .is_none()
             );
         }
@@ -308,7 +308,7 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
             crate::session::ExchangeState::Complete
         );
         assert!(matches!(
-            store.terminal_disposition(&session_id, terminal_id)?,
+            terminal_history::terminal_disposition(&store, &session_id, terminal_id)?,
             Some(crate::history::TerminalDisposition::Committed { .. })
         ));
         std::fs::create_dir_all(root.path().join("src"))?;
@@ -614,8 +614,7 @@ async fn goal_budget_waits_for_its_exchange_to_close() -> Result<()> {
     );
     let mut store = HistoryStore::open(&handle.services.view.data_root)?;
     assert!(
-        store
-            .close_exchange(&closed, None, &[], |active, workspace_changed| {
+        crate::history::task::close_exchange(&mut store, &closed, None, &[], |active, workspace_changed| {
                 crate::session::tasks::task_outcome_apply(
                     active,
                     &closed,

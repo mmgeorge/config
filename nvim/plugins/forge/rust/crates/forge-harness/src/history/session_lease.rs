@@ -2,8 +2,7 @@
 
 use std::fs;
 
-use crate::clock::{Clock as _, SystemClock};
-use crate::error::{Context, Result, ensure};
+use crate::error::{Context, Result};
 
 use super::{HistoryStore, state};
 use crate::session_info::SessionInfo;
@@ -70,7 +69,8 @@ impl SessionMetadataWriter {
         let mut store = HistoryStore::open(&self.data_root)?;
         let client_id = lease.client_id.clone();
         store.session_leases.insert(self.session_id.clone(), lease);
-        store.rename_session(
+        super::session::repository::rename_session(
+            &mut store,
             &self.session_id,
             &client_id,
             name,
@@ -81,137 +81,94 @@ impl SessionMetadataWriter {
     }
 }
 
-impl HistoryStore {
-    /// Hold the file lock until this session releases its lease.
-    pub(crate) fn lock_session(&mut self, session_id: &str, client_id: &str) -> Result<()> {
-        if let Some(lease) = self.acquire_new_session_lease(session_id, client_id)? {
-            self.session_leases
-                .insert(session_id.to_owned(), std::sync::Arc::new(lease));
-        }
-        Ok(())
+/// Check whether this or another process holds the session lock.
+///
+/// Release the lock immediately if acquired. A missing file means the session is unlocked.
+pub(crate) fn session_locked(store: &HistoryStore, session_id: &str) -> Result<bool> {
+    let probe = match fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(session_lock_path(store, session_id))
+    {
+        Ok(probe) => probe,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    match probe.try_lock() {
+        Ok(()) => Ok(false),
+        Err(fs::TryLockError::WouldBlock) => Ok(true),
+        Err(fs::TryLockError::Error(error)) => Err(error.into()),
     }
+}
 
-    /// Release one session lease only when the requesting client still owns it.
-    pub(crate) fn release_session_lease(&mut self, id: &str, client_id: &str) -> Result<()> {
-        if self.session_leases.contains_key(id) {
-            self.session_lease(id, client_id)?;
-            self.session_leases.remove(id);
-        }
-        Ok(())
-    }
+/// Allow metadata updates without keeping the session lease alive.
+pub(crate) fn session_metadata_writer(
+    store: &HistoryStore,
+    session_id: &str,
+    client_id: &str,
+) -> Result<SessionMetadataWriter> {
+    let lease = store.session_lease(session_id, client_id)?;
+    Ok(SessionMetadataWriter {
+        data_root: store.data_root.clone(),
+        session_id: session_id.to_owned(),
+        lease: std::sync::Arc::downgrade(lease),
+    })
+}
 
-    /// Check whether this or another process holds the session lock.
-    ///
-    /// Release the lock immediately if acquired. A missing file means the session is unlocked.
-    pub(crate) fn session_locked(&self, session_id: &str) -> Result<bool> {
-        let probe = match fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(self.session_lock_path(session_id))
-        {
-            Ok(probe) => probe,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(error) => return Err(error.into()),
-        };
-        match probe.try_lock() {
-            Ok(()) => Ok(false),
-            Err(fs::TryLockError::WouldBlock) => Ok(true),
-            Err(fs::TryLockError::Error(error)) => Err(error.into()),
-        }
-    }
-
-    /// Allow metadata updates without keeping the session lease alive.
-    pub(crate) fn session_metadata_writer(
-        &self,
-        session_id: &str,
-        client_id: &str,
-    ) -> Result<SessionMetadataWriter> {
-        let lease = self.session_lease(session_id, client_id)?;
-        Ok(SessionMetadataWriter {
-            data_root: self.data_root.clone(),
-            session_id: session_id.to_owned(),
-            lease: std::sync::Arc::downgrade(lease),
-        })
-    }
-
-    /// Hide the session and its history from ordinary reads. Physical pruning is explicit.
-    pub fn delete_session(&mut self, session_id: &str) -> Result<()> {
-        let now_ms = SystemClock.now_ms();
-        ensure!(
-            !self.session_leases.contains_key(session_id),
-            "cannot delete an owned session"
+/// Lock a session without changing this store until the caller is ready to attach it.
+/// Return `None` if the same client already holds the lease.
+pub(super) fn acquire_new_session_lease(
+    store: &HistoryStore,
+    session_id: &str,
+    client_id: &str,
+) -> Result<Option<SessionLease>> {
+    if let Some(lease) = store.session_leases.get(session_id) {
+        crate::error::ensure!(
+            lease.client_id == client_id,
+            "Harness session lease ownership changed"
         );
-        let _lock = self.lock_session_file(session_id)?;
-        self.mark_session_deleted(session_id, now_ms)
+        return Ok(None);
     }
+    let lock = lock_session_file(store, session_id)?;
+    Ok(Some(SessionLease {
+        client_id: client_id.to_owned(),
+        name: std::sync::Mutex::new(None),
+        _lock: lock,
+    }))
+}
 
-    /// Lock a session without changing this store until the caller is ready to attach it.
-    /// Return `None` if the same client already holds the lease.
-    pub(super) fn acquire_new_session_lease(
-        &self,
-        session_id: &str,
-        client_id: &str,
-    ) -> Result<Option<SessionLease>> {
-        if let Some(lease) = self.session_leases.get(session_id) {
-            crate::error::ensure!(
-                lease.client_id == client_id,
-                "Harness session lease ownership changed"
-            );
-            return Ok(None);
-        }
-        let lock = self.lock_session_file(session_id)?;
-        Ok(Some(SessionLease {
-            client_id: client_id.to_owned(),
-            name: std::sync::Mutex::new(None),
-            _lock: lock,
-        }))
+/// Acquire the file lock for a session lease or deletion.
+pub(super) fn lock_session_file(store: &HistoryStore, session_id: &str) -> Result<fs::File> {
+    let path = session_lock_path(store, session_id);
+    if let Some(directory) = path.parent() {
+        fs::create_dir_all(directory)?;
     }
-
-    /// Get the session lease held by the requesting client.
-    pub(super) fn session_lease(
-        &self,
-        session_id: &str,
-        client_id: &str,
-    ) -> Result<&std::sync::Arc<SessionLease>> {
-        self.session_leases
-            .get(session_id)
-            .filter(|lease| lease.client_id == client_id)
-            .context("session requires current runtime ownership")
-    }
-
-    /// Acquire the file lock for a session lease or deletion.
-    pub(super) fn lock_session_file(&self, session_id: &str) -> Result<fs::File> {
-        let path = self.session_lock_path(session_id);
-        if let Some(directory) = path.parent() {
-            fs::create_dir_all(directory)?;
-        }
-        let lock = fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(&path)?;
-        match lock.try_lock() {
-            Ok(()) => {}
-            Err(fs::TryLockError::WouldBlock) => {
-                return Err(crate::session_info::SessionLeaseConflictError {
-                    session_id: session_id.to_owned(),
-                }
-                .into());
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&path)?;
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => {
+            return Err(crate::session_info::SessionLeaseConflictError {
+                session_id: session_id.to_owned(),
             }
-            Err(fs::TryLockError::Error(error)) => return Err(error.into()),
+            .into());
         }
-        Ok(lock)
+        Err(fs::TryLockError::Error(error)) => return Err(error.into()),
     }
+    Ok(lock)
+}
 
-    /// Locate the session lock file shared by host processes.
-    fn session_lock_path(&self, session_id: &str) -> std::path::PathBuf {
-        state::version_directory(&self.data_root, state::VERSION)
-            // Hosts must agree on the existing lock directory.
-            .join("session-owner")
-            .join(format!(
-                "{}.lock",
-                forge_plan::digest(session_id.as_bytes())
-            ))
-    }
+/// Locate the session lock file shared by host processes.
+fn session_lock_path(store: &HistoryStore, session_id: &str) -> std::path::PathBuf {
+    state::version_directory(&store.data_root, state::VERSION)
+        // Hosts must agree on the existing lock directory.
+        .join("session-owner")
+        .join(format!(
+            "{}.lock",
+            forge_plan::digest(session_id.as_bytes())
+        ))
 }

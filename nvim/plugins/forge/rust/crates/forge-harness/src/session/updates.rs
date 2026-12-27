@@ -269,69 +269,7 @@ impl SessionUpdate {
     pub(super) fn changes_input_readiness(&self) -> bool {
         matches!(self, Self::SessionChanged { .. } | Self::TurnStarted { .. })
     }
-}
 
-/// The body of a `provider_event`, whose kind selects its fields.
-#[derive(Serialize)]
-struct EventText<'a, Data> {
-    kind: &'static str,
-    text: Option<&'a str>,
-    data: Data,
-}
-
-#[derive(Serialize)]
-struct Approval<'a, Request> {
-    #[serde(rename = "execution_owner")]
-    thread: &'a crate::session::provider::ThreadIdentity,
-    #[serde(rename = "execution_kind")]
-    approval_source: crate::session::provider::ApprovalSource,
-    #[serde(flatten)]
-    request: &'a Request,
-}
-
-#[derive(Serialize)]
-struct ConfigurationApplied<'a> {
-    snapshot: &'a super::LiveSessionSnapshot,
-    operation_id: &'a Option<String>,
-}
-
-#[derive(Serialize)]
-struct ResolvedRuntime<'a> {
-    session_id: &'a str,
-    provider: &'a str,
-    model: &'a Option<String>,
-}
-
-#[derive(Serialize)]
-struct CleanupNotice<'a> {
-    operation_id: &'a str,
-    policy: &'static str,
-    state: &'static str,
-    message: &'a str,
-}
-
-#[derive(Serialize)]
-struct DiagnosticDetails<'a> {
-    kind: forge_provider_api::ProviderErrorKind,
-    severity: DiagnosticSeverity,
-    scope: &'a crate::session::provider::EventScope,
-}
-
-#[derive(Serialize)]
-struct CheckFailure<'a> {
-    run_id: &'a str,
-    error: &'a str,
-}
-
-#[derive(Serialize)]
-struct InteractionRolledBack<'a> {
-    id: &'a str,
-}
-
-#[derive(Serialize)]
-struct ChecksChanged {}
-
-impl SessionUpdate {
     /// Encode everything except a document change, which can still merge before it is sent.
     pub(crate) fn editor_update(&self, session: &str) -> Result<EditorUpdate, serde_json::Error> {
         use forge_protocol::contract::SessionEventName;
@@ -492,6 +430,66 @@ impl SessionUpdate {
         }
     }
 }
+
+/// The body of a `provider_event`, whose kind selects its fields.
+#[derive(Serialize)]
+struct EventText<'a, Data> {
+    kind: &'static str,
+    text: Option<&'a str>,
+    data: Data,
+}
+
+#[derive(Serialize)]
+struct Approval<'a, Request> {
+    #[serde(rename = "execution_owner")]
+    thread: &'a crate::session::provider::ThreadIdentity,
+    #[serde(rename = "execution_kind")]
+    approval_source: crate::session::provider::ApprovalSource,
+    #[serde(flatten)]
+    request: &'a Request,
+}
+
+#[derive(Serialize)]
+struct ConfigurationApplied<'a> {
+    snapshot: &'a super::LiveSessionSnapshot,
+    operation_id: &'a Option<String>,
+}
+
+#[derive(Serialize)]
+struct ResolvedRuntime<'a> {
+    session_id: &'a str,
+    provider: &'a str,
+    model: &'a Option<String>,
+}
+
+#[derive(Serialize)]
+struct CleanupNotice<'a> {
+    operation_id: &'a str,
+    policy: &'static str,
+    state: &'static str,
+    message: &'a str,
+}
+
+#[derive(Serialize)]
+struct DiagnosticDetails<'a> {
+    kind: forge_provider_api::ProviderErrorKind,
+    severity: DiagnosticSeverity,
+    scope: &'a crate::session::provider::EventScope,
+}
+
+#[derive(Serialize)]
+struct CheckFailure<'a> {
+    run_id: &'a str,
+    error: &'a str,
+}
+
+#[derive(Serialize)]
+struct InteractionRolledBack<'a> {
+    id: &'a str,
+}
+
+#[derive(Serialize)]
+struct ChecksChanged {}
 
 /// Describe the provider and model that a turn runs with.
 pub(crate) fn runtime_resolved<'a>(

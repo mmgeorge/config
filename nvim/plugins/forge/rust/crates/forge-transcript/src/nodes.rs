@@ -46,6 +46,16 @@ pub struct NodeRequest {
     pub width: WidthProfile,
 }
 
+impl NodeRequest {
+    pub(crate) fn intent(&self) -> (bool, bool) {
+        match self.action {
+            NodeAction::SetExpansion { expanded } => (expanded, false),
+            NodeAction::LoadMore => (true, true),
+            NodeAction::RetryLoading => (true, false),
+        }
+    }
+}
+
 #[derive(Default)]
 /// Owns expansion choices and node incarnations for one open timeline presentation.
 pub struct NodeMap {

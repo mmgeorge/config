@@ -1,21 +1,37 @@
 //! Track the native operation that the current task is running.
 
 use crate::error::LockUnpoisoned;
-use crate::operations::{Interruption, Operations};
 use forge_provider_api::{
     FailureDisposition, OperationContext, OperationInterruption, ProviderError, ProviderErrorKind,
     ProviderOperation, ProviderOperationError, ProviderPhase,
 };
-use std::{
-    future::ready,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+use futures_util::future::BoxFuture;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
 };
 use tokio::sync::watch;
 
 tokio::task_local! { static CURRENT: Option<Arc<RunningOperation>>; }
+
+/// Report an interrupted operation while its worker and `cleanup` continue.
+pub struct Interruption {
+    pub(crate) failure: ProviderError,
+    pub(crate) cleanup: BoxFuture<'static, Result<(), ProviderError>>,
+}
+
+impl Interruption {
+    /// Describe what the operation may have changed and how to clean it up.
+    pub fn new(
+        failure: ProviderError,
+        cleanup: impl Future<Output = Result<(), ProviderError>> + Send + 'static,
+    ) -> Self {
+        Self {
+            failure,
+            cleanup: Box::pin(cleanup),
+        }
+    }
+}
 
 /// Record whether one operation has changed native state yet.
 ///
@@ -123,33 +139,6 @@ fn changed_state(operation: ProviderOperation) -> (ProviderPhase, FailureDisposi
         | ProviderOperation::McpList
         | ProviderOperation::GetTodos
         | ProviderOperation::TerminalList => (ProviderPhase::ReadingResult, Unchanged),
-    }
-}
-
-impl Operations {
-    /// Run `work` as the [`current`] operation.
-    pub async fn run_native<Output: Send + 'static>(
-        &self,
-        context: OperationContext,
-        operation: ProviderOperation,
-        work: impl Future<Output = Result<Output, ProviderError>> + Send + 'static,
-    ) -> Result<Output, ProviderError> {
-        self.run_change(context, operation, work, ready(Ok(())))
-            .await
-    }
-
-    /// Run `work` as the [`current`] operation, and `cleanup` if it is interrupted after a change.
-    pub async fn run_change<Output: Send + 'static>(
-        &self,
-        context: OperationContext,
-        operation: ProviderOperation,
-        work: impl Future<Output = Result<Output, ProviderError>> + Send + 'static,
-        cleanup: impl Future<Output = Result<(), ProviderError>> + Send + 'static,
-    ) -> Result<Output, ProviderError> {
-        let running = RunningOperation::new(context.clone(), operation);
-        let on_interrupt = running.clone().on_interrupt(cleanup);
-        self.run(context, operation, running.run(work), on_interrupt)
-            .await
     }
 }
 

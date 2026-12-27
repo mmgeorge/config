@@ -1,24 +1,21 @@
 //! Events and results exchanged between an input send and the session loop.
 
 use crate::session::EditorUpdate;
-use tokio::sync::oneshot;
 
 use crate::session::{
-    ExchangeResult, InputRequest,
+    ExchangeResult,
+    exchange::QueuedTurn,
     command::InputRevision,
-    failure::OperationError,
+    error::OperationError,
     provider::ProviderError,
     provider_slot::ProviderPermit,
     turn_stop::{StopEvent, StoppedWork},
-    updates::{SessionUpdate, SessionUpdateStream},
+    updates::SessionUpdate,
 };
 
 use super::super::{InputUpdate, submissions::InputSubmissionError};
-use super::prepare::PreparedInput;
+use super::prepare::InputClaim;
 
-/// Prompt reply or the loss of its response channel.
-pub(in crate::session) type TurnResult =
-    Result<crate::error::Result<ExchangeResult>, oneshot::error::RecvError>;
 /// Native steering reply or the loss of its worker.
 pub(in crate::session) type SteeringResult =
     Result<Result<(), ProviderError>, tokio::task::JoinError>;
@@ -34,18 +31,6 @@ pub(in crate::session) struct InputCleanup {
     pub(in crate::session) terminal_events: Vec<EditorUpdate>,
 }
 
-/// Transfer a prepared request with its output and exclusive execution lifetime.
-pub(in crate::session) struct PromptStart {
-    pub(in crate::session) id: uuid::Uuid,
-    /// Native receipt for a new input. A prompt resumed after compaction has no new input.
-    pub(in crate::session) receipt: Option<forge_provider_api::SubmissionId>,
-    pub(in crate::session) request: InputRequest,
-    pub(in crate::session) updates: SessionUpdateStream,
-    pub(in crate::session) provider_permit: ProviderPermit,
-    pub(in crate::session) reply: oneshot::Sender<crate::error::Result<ExchangeResult>>,
-    pub(in crate::session) input: Option<InputUpdate>,
-}
-
 /// Describe the committed editor updates, request handoff, or terminal result of one update.
 pub(in crate::session) enum InputSendProgress {
     Waiting {
@@ -53,7 +38,12 @@ pub(in crate::session) enum InputSendProgress {
         updates: Vec<SessionUpdate>,
         input: Option<InputUpdate>,
     },
-    Prompt(PromptStart),
+    /// Start a turn. A continuation after compaction has no new receipt.
+    Prompt {
+        turn: QueuedTurn,
+        receipt: Option<forge_provider_api::SubmissionId>,
+        input: Option<InputUpdate>,
+    },
     Finished {
         events: Vec<EditorUpdate>,
         input: Option<InputUpdate>,
@@ -79,11 +69,13 @@ pub(in crate::session) struct InputPermissions {
 
 /// Report the next fact from a send, its session changes, or its receipt.
 pub(in crate::session) enum InputSendEvent {
-    Prepared(StopEvent<PreparedInput>),
-    Prompt(TurnResult),
+    Claimed(Result<InputClaim, OperationError>),
+    Prepared(StopEvent),
+    Prompt(crate::error::Result<Box<ExchangeResult>>),
     /// Collect the steering result separately from the earlier handoff.
     Steered(SteeringResult),
     /// Release serial admission once the captured queue owns this steering input.
     SteeringQueued(Result<(), tokio::sync::watch::error::RecvError>),
-    Ready,
+    /// A compaction continuation has no new receipt and settles on send confirmation.
+    ContinuationSent,
 }

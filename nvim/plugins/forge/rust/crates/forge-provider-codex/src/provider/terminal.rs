@@ -16,65 +16,63 @@ use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-impl CodexProvider {
-    pub(super) async fn terminate_binding_terminal(
-        &self,
-        binding: &BindingId,
-        terminal: &TerminalId,
-    ) -> Result<(), ProviderError> {
-        let identity: Option<[String; 2]> = serde_json::from_str(terminal.as_str()).ok();
-        let Some([terminal_binding, terminal_id]) = identity else {
-            return Err(failure(
-                ProviderOperation::TerminalTerminate,
-                ProviderErrorKind::Rejected,
-            ));
-        };
-        if terminal_binding != binding.as_str() {
-            return Err(failure(
-                ProviderOperation::TerminalTerminate,
-                ProviderErrorKind::Rejected,
-            ));
-        }
-        let session = self.binding(binding).await?;
-        let _admission = session.admission.lock().await;
-        running_operation::check()?;
-        if session.is_fenced() {
-            return Err(failure(
-                ProviderOperation::TerminalTerminate,
-                ProviderErrorKind::BindingClosed,
-            ));
-        }
-        let thread_id = session.history_id();
-        let result = session
-            .rpc
-            .lock()
-            .await
-            .request::<TerminalTermination>(
-                "thread/backgroundTerminals/terminate",
-                requests::Terminate {
-                    thread_id: thread_id.as_str(),
-                    process_id: &terminal_id,
-                },
-                ProviderOperation::TerminalTerminate,
-            )
-            .await?;
-        if !matches!(result, Ok(TerminalTermination { terminated: true })) {
-            return Err(failure(
-                ProviderOperation::TerminalTerminate,
-                ProviderErrorKind::Rejected,
-            ));
-        }
-        Ok(())
+pub(super) async fn terminate_binding_terminal(
+    adapter: &CodexProvider,
+    binding: &BindingId,
+    terminal: &TerminalId,
+) -> Result<(), ProviderError> {
+    let identity: Option<[String; 2]> = serde_json::from_str(terminal.as_str()).ok();
+    let Some([terminal_binding, terminal_id]) = identity else {
+        return Err(failure(
+            ProviderOperation::TerminalTerminate,
+            ProviderErrorKind::Rejected,
+        ));
+    };
+    if terminal_binding != binding.as_str() {
+        return Err(failure(
+            ProviderOperation::TerminalTerminate,
+            ProviderErrorKind::Rejected,
+        ));
     }
+    let session = super::session::binding(adapter, binding).await?;
+    let _admission = session.admission.lock().await;
+    running_operation::check()?;
+    if session.is_fenced() {
+        return Err(failure(
+            ProviderOperation::TerminalTerminate,
+            ProviderErrorKind::BindingClosed,
+        ));
+    }
+    let thread_id = session.history_id();
+    let result = session
+        .rpc
+        .lock()
+        .await
+        .request::<TerminalTermination>(
+            "thread/backgroundTerminals/terminate",
+            requests::Terminate {
+                thread_id: thread_id.as_str(),
+                process_id: &terminal_id,
+            },
+            ProviderOperation::TerminalTerminate,
+        )
+        .await?;
+    if !matches!(result, Ok(TerminalTermination { terminated: true })) {
+        return Err(failure(
+            ProviderOperation::TerminalTerminate,
+            ProviderErrorKind::Rejected,
+        ));
+    }
+    Ok(())
+}
 
-    /// Observe the exact binding's shells under a retained read lease and bounded operation context.
-    pub(super) async fn read_terminals(
-        &self,
-        binding: &BindingId,
-    ) -> Result<TerminalInventory, ProviderError> {
-        let session = self.binding(binding).await?;
-        read_binding_terminals(&session).await
-    }
+/// Observe the exact binding's shells under a retained read lease and bounded operation context.
+pub(super) async fn read_terminals(
+    adapter: &CodexProvider,
+    binding: &BindingId,
+) -> Result<TerminalInventory, ProviderError> {
+    let session = super::session::binding(adapter, binding).await?;
+    read_binding_terminals(&session).await
 }
 
 #[derive(Deserialize)]

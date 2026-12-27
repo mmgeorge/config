@@ -1,10 +1,10 @@
 //! Build provider input from a queued draft or a saved prompt.
 
 use crate::{
-    attachment::InputAttachment,
+    attachment::resolve_selections,
     history::pending_messages::PendingMessage,
     session::{
-        failure::OperationError,
+        error::OperationError,
         provider::{ProviderInput, ProviderRequest},
     },
 };
@@ -15,7 +15,7 @@ use super::super::{InputKind, InputMessage};
 pub(super) fn provider_input(
     message: &InputMessage,
     pending: Option<&PendingMessage>,
-    attachments: Vec<InputAttachment>,
+    workspace: &std::path::Path,
 ) -> Result<ProviderInput, OperationError> {
     if let Some(pending) = pending {
         return Ok(pending.input.clone());
@@ -34,6 +34,9 @@ pub(super) fn provider_input(
         | InputKind::TaskEntry { .. }
         | InputKind::TaskFollowUp { .. } => ProviderInput::from_message(message),
     };
+    let attachments = resolve_selections(workspace, &message.attachments)
+        .map_err(|error| error.context(crate::session::command::CommandError::AttachmentUnavailable))
+        .map_err(OperationError::Validation)?;
     Ok(input.with_attachments(attachments))
 }
 

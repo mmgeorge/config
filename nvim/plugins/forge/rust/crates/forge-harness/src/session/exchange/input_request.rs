@@ -2,16 +2,17 @@
 
 use super::*;
 use crate::session::input::InputKind;
-use finish::FinishedTurn;
+use finish_turn::FinishedTurn;
+use super::end_input::{EndingInput, EndStep};
 use start::{ExchangeDraft, Opening, PlanningContext, QuestionDiscussion};
 
 /// One admitted input, from opening its exchange until its caller gets an answer.
 pub(crate) struct InputRequest {
     pub(in crate::session) stage: InputStage,
     pub(super) input: Input,
-    pub(super) failure: Option<failure::ExchangeFailure>,
-    /// The answer to give once the last job ends.
-    pub(super) ending: Option<InputEnding>,
+    pub(super) reason: Option<end_input::InputEnd>,
+    /// Operation waiting for earlier events, an answer, or a terminal to finish.
+    pub(super) deferred: Option<Box<ExchangeStep>>,
 }
 
 pub(crate) enum InputStage {
@@ -31,14 +32,6 @@ pub(crate) struct Input {
     pub(super) events: Vec<EditorUpdate>,
     pub(super) question_discussion: Option<QuestionDiscussion>,
     pub(super) planning: Option<PlanningContext>,
-}
-
-pub(super) enum InputEnding {
-    Reply(Box<ExchangeResult>),
-    Error(
-        crate::HarnessError,
-        crate::session::failure_action::FailureAction,
-    ),
 }
 
 /// Track whether Stop can still prevent the provider from receiving the input.
@@ -71,8 +64,8 @@ impl InputRequest {
         Self {
             stage: InputStage::Opening(Box::new(draft)),
             input,
-            failure: None,
-            ending: None,
+            reason: None,
+            deferred: None,
         }
     }
 
@@ -107,16 +100,6 @@ impl InputRequest {
         }
     }
 
-    pub(super) fn take_reply(&mut self) -> Option<Box<ExchangeResult>> {
-        match self.ending.take() {
-            Some(InputEnding::Reply(result)) => Some(result),
-            ending => {
-                self.ending = ending;
-                None
-            }
-        }
-    }
-
     /// Refuse the turn's tool calls.
     pub(crate) fn reject_callbacks(&mut self) {
         if let Some(running) = self.running_mut() {
@@ -147,7 +130,7 @@ impl InputRequest {
 
     /// Check whether Stop or a failure has ended the input.
     pub(in crate::session) fn ended(&self) -> bool {
-        self.stop_requested() || self.failure.is_some()
+        self.stop_requested() || self.reason.is_some()
     }
 
     /// Select the thread and its current invocation together when interrupting a turn.
@@ -181,7 +164,7 @@ impl InputRequest {
         }
     }
 
-    pub(super) fn update_sink(&self) -> updates::SessionUpdateSink {
+    pub(in crate::session) fn update_sink(&self) -> updates::SessionUpdateSink {
         self.input.sink.clone()
     }
 
@@ -298,13 +281,34 @@ impl InputRequest {
     }
 
     /// Wait for one event without holding the session lock.
-    pub(crate) async fn next(&mut self) -> Result<ExchangeEvent> {
-        if matches!(self.ending, Some(InputEnding::Reply(_))) {
-            return Ok(ExchangeEvent::JobDone);
-        }
+    pub(in crate::session) async fn next(&mut self) -> Result<ExchangeEvent> {
         match self.running_mut() {
             Some(running) => running.next().await,
             None => std::future::pending().await,
         }
+    }
+
+    /// Record each failed write while preserving the original cause and the remaining cleanup.
+    pub(super) fn record_publication_error(&mut self, step: &EndStep, error: crate::HarnessError) -> Result<()> {
+        let during = match step {
+            EndStep::EarlierPublished(_) => "publish opening events",
+            EndStep::ReportPublished => "send editor updates after failure",
+            _ => return Err(error),
+        };
+        self.reason.as_mut().context("input end reason missing")?.secondary.push(error.context(during));
+        Ok(())
+    }
+
+    pub(super) fn ending(&mut self) -> Result<EndingInput<'_>> {
+        let (draft, running) = match &mut self.stage {
+            InputStage::Opening(draft) => (Some(&mut **draft), None),
+            InputStage::Turn { running, .. } => (None, Some(&mut **running)),
+        };
+        Ok(EndingInput {
+            reason: self.reason.as_mut().context("input end reason missing")?,
+            input: &mut self.input,
+            draft,
+            running,
+        })
     }
 }

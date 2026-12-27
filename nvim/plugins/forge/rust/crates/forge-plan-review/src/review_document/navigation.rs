@@ -77,16 +77,8 @@ pub(super) fn references(
             ReviewAction::Message("No references in this plan snapshot.".into()),
         )));
     }
-    let context = match review.reference_context.entry(baseline) {
-        std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-        std::collections::hash_map::Entry::Vacant(entry) => entry.insert(
-            crate::reference_context::ReferenceContext::build(&review.source, baseline)?,
-        ),
-    };
-    let entries = occurrences
-        .into_iter()
-        .map(|reference| context.entry(reference))
-        .collect::<Result<Vec<_>>>()?;
+    let side = if baseline { SourceSide::Old } else { SourceSide::New };
+    let entries = crate::reference_context::ReferenceEntry::collect(&review.source, side, occurrences)?;
     Ok(ReviewResponse::ReferenceList(Box::new(ReferenceList {
         references: entries,
         revision: review.document.revision(),
@@ -105,6 +97,24 @@ pub(super) fn reveal_reference(
         .find(|reference| reference.id == id)
         .context("plan reference selection is unavailable")?
         .clone();
+    let design = &review.source.document.design;
+    let side = if reference.side == "baseline" {
+        SourceSide::Old
+    } else {
+        SourceSide::New
+    };
+    let file = review
+        .source
+        .analysis
+        .clone()
+        .run(|| crate::reference_context::ReferenceFile::new(design, &reference.path, side))?;
+    let display = file.position(&reference)?;
+    let presentation = &file.presentation;
+    let selected_row = *presentation.declaration_row
+        .get(&(display.line as usize - 1))
+        .context("reference has no declaration row")?;
+    let saved = presentation.declaration.source[selected_row]
+        .context("reference has no saved coordinate")?;
     let locate = |blocks: &[forge_buffer::block::BufferBlock],
                   targets: &HashMap<TargetId, PlanNavigationAnchor>| {
         blocks.iter().enumerate().find_map(|(index, block)| {
@@ -112,19 +122,22 @@ pub(super) fn reveal_reference(
                 let anchor = targets.get(&range.id)?;
                 let selected = matches!(
                     &anchor.target,
-                    crate::PlanReviewTarget::Declaration { path, side, line, .. }
+                    crate::PlanReviewTarget::Declaration { path, side, line, column }
                         if path == &reference.path
                             && side == &reference.side
-                            && *line == reference.line
+                            && *line == saved.line
+                            && *column == Some(saved.column)
                 );
-                selected.then(|| {
+                let row = range.range.start.row;
+                let text = block.text.row(row)?;
+                (selected && text.get(display.column as usize..).is_some_and(|tail| !tail.is_empty())).then(|| {
                     (
                         index,
                         forge_buffer::block::BlockAnchor {
                             block: block.id.clone(),
                             position: TextPosition {
-                                row: range.range.start.row,
-                                column: reference.column as usize,
+                                row,
+                                column: display.column as usize,
                             },
                         },
                     )
@@ -137,24 +150,6 @@ pub(super) fn reveal_reference(
             jump,
         ))));
     }
-    let design = &review.source.document.design;
-    let side = if reference.side == "baseline" {
-        SourceSide::Old
-    } else {
-        SourceSide::New
-    };
-    let presentation = review
-        .source
-        .analysis
-        .clone()
-        .run(|| design.declaration(&reference.path, side))?
-        .context("reference file is missing")?;
-    let selected_row = presentation
-        .declaration
-        .source
-        .iter()
-        .position(|position| position.is_some_and(|position| position.line == reference.line))
-        .context("reference has no declaration row")?;
     reveal_target(
         review,
         &reference.path,

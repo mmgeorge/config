@@ -45,6 +45,7 @@ mod thought;
 
 pub(crate) use super::rows::render_notice;
 pub use compaction::compaction_row;
+pub(crate) use compaction::{render_committed_compaction, summary_page};
 
 /// Rendered entries from one bounded history read and the cursor for older entries.
 pub struct DocumentPage {
@@ -850,18 +851,12 @@ fn agent_rows(
     labels
         .into_iter()
         .map(|label| {
-            let id = BlockId(format!("{exchange_id}:agents:{}", label.suffix));
+            let id = label.block_id(exchange_id);
             let mut block = blocks::literal(view.width, id, &label.label, 2)?;
             block.metadata.transcript_exchange = Some(exchange_id.to_owned());
             let mut row = RenderedEntry::saved_block(block, view.width, false)?;
-            if let Some(child_key) = label.child_key {
-                saved_row_action(
-                    &mut row,
-                    TranscriptAction::AgentExchange {
-                        session_id: child_key.to_owned(),
-                        exchange_id: exchange_id.to_owned(),
-                    },
-                );
+            if let Some(action) = label.action(exchange_id) {
+                saved_row_action(&mut row, action);
             }
             Ok(row)
         })

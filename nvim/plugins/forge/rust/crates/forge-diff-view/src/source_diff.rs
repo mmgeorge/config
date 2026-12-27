@@ -1,6 +1,7 @@
 //! Retained source presentations publish headings before demand-loaded implementation rows.
 
 use crate::cursor::DisplayGap;
+use crate::layout::EditTarget;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::Arc,
@@ -90,275 +91,6 @@ pub struct SourceDiffView {
     alternate: Option<SourceVisibilityCache>,
 }
 
-/// Named expansion intent and previously rendered body rows, independent of source ownership.
-#[derive(Clone, Default)]
-pub struct SourceExpansionState {
-    collapsed: Arc<BTreeSet<String>>,
-    declaration: Arc<std::collections::BTreeMap<String, usize>>,
-    source: Option<String>,
-    gaps: Arc<BTreeMap<String, GapExtent>>,
-    expanded_calls: Arc<BTreeSet<usize>>,
-    split_lines: Arc<BTreeMap<usize, SplitBoundaries>>,
-}
-
-#[derive(Clone)]
-struct SplitBoundaries {
-    original: Option<usize>,
-    before: BTreeSet<usize>,
-    after: BTreeSet<usize>,
-}
-
-#[derive(Clone, Copy)]
-struct SplitPart<'a> {
-    combined: &'a BlockId,
-    control: &'a BlockId,
-    strike_wrapper: bool,
-}
-
-fn compact_reflow(row: &DisplayRow) -> Option<LineComparison> {
-    let unit = row.comparison.structural.as_ref()?;
-    if unit.old.len() != 1 || unit.new.len() <= 1 || row.new_coordinate().is_none() {
-        return None;
-    }
-    let punctuation = |text: &str| match text.trim() {
-        "{" | "}" => true,
-        "," => row.text.contains(':'),
-        _ => false,
-    };
-    if !row
-        .comparison
-        .spans
-        .iter()
-        .any(|range| punctuation(&row.text[range.clone()]))
-        && !(row.comparison.spans.is_empty() && punctuation(&row.text))
-    {
-        return None;
-    }
-    let mut comparison = row.comparison.clone();
-    comparison
-        .spans
-        .retain(|range| !punctuation(&row.text[range.clone()]));
-    if comparison.spans.is_empty()
-        && comparison.inline.as_ref().is_none_or(Vec::is_empty)
-        && (!row.comparison.spans.is_empty() || punctuation(&row.text))
-    {
-        comparison.structural.as_mut()?.change = forge_diff::StructuralChange::Preserved;
-        comparison.whole_line_change = false;
-    }
-    (comparison != row.comparison).then_some(comparison)
-}
-
-fn removed_wrapper(
-    comparison: &LineComparison,
-    old: &HighlightedSource,
-    new: &HighlightedSource,
-    new_line: usize,
-) -> bool {
-    let Some(parts) = comparison.inline.as_deref() else {
-        return false;
-    };
-    if parts.len() != 2 || !comparison.spans.is_empty() {
-        return false;
-    }
-    let position = |part: &forge_diff::InlineRemoval| {
-        (part.text.len() == 1)
-            .then_some((part.old_line.or(comparison.counterpart)?, part.old_column))
-    };
-    let (Some(a), Some(b)) = (position(&parts[0]), position(&parts[1])) else {
-        return false;
-    };
-    if old.delimiter_partner(a.0, a.1) != Some(b) {
-        return false;
-    }
-    let (left, right) = if let Some(unit) = &comparison.structural {
-        (unit.old.clone(), unit.new.clone())
-    } else {
-        (a.0..b.0 + 1, new_line..new_line + 1)
-    };
-    // Verify the entire matched unit, not just the punctuation on its last row.
-    let original = left.flat_map(|r| {
-        old.source_row(r).into_iter().flat_map(move |text| {
-            text.bytes()
-                .enumerate()
-                .filter_map(move |(col, byte)| ((r, col) != a && (r, col) != b).then_some(byte))
-                .chain([b'\n'])
-        })
-    });
-    let current = right.flat_map(|r| {
-        new.source_row(r)
-            .into_iter()
-            .flat_map(|text| text.bytes().chain([b'\n']))
-    });
-    original.eq(current)
-}
-
-impl SplitBoundaries {
-    fn connected(
-        syntax: Option<&HighlightedSource>,
-        roots: impl IntoIterator<Item = usize>,
-    ) -> BTreeSet<usize> {
-        let mut visited = BTreeSet::new();
-        let mut pending: Vec<_> = roots.into_iter().collect();
-        while let Some(row) = pending.pop() {
-            if visited.insert(row)
-                && let Some(syntax) = syntax
-            {
-                pending.extend(syntax.delimiter_partners(row));
-            }
-        }
-        visited
-    }
-
-    fn originals(comparison: &LineComparison) -> BTreeSet<usize> {
-        let mut rows: BTreeSet<_> = comparison
-            .counterpart
-            .into_iter()
-            .chain(
-                comparison
-                    .inline
-                    .iter()
-                    .flatten()
-                    .filter_map(|part| part.old_line),
-            )
-            .collect();
-        if let Some(unit) = &comparison.structural
-            && unit.new.len() == 1
-        {
-            rows.extend(unit.old.clone());
-        }
-        rows
-    }
-}
-
-#[derive(Clone)]
-struct SourceSection {
-    node: SourceDeclarationNode,
-    signature: Option<Arc<DeclarationSignature>>,
-    page: Option<SourcePage>,
-}
-
-// Rows not owned by a changed declaration retain their own source anchors and action
-// targets even when their position places them inside a declaration fold.
-#[derive(Default)]
-struct OutlineRows {
-    before: VecDeque<(usize, BufferBlock)>,
-    after: VecDeque<(usize, BufferBlock)>,
-}
-
-impl OutlineRows {
-    fn new(rows: Vec<BufferBlock>) -> Self {
-        let mut positioned = Self::default();
-        let mut next = (false, usize::MAX);
-        for row in rows.into_iter().rev() {
-            if let Some(anchor) = &row.metadata.source_anchor {
-                if let Some(range) = &anchor.after {
-                    next = (false, range.start);
-                } else if let Some(range) = &anchor.before {
-                    next = (true, range.start);
-                }
-            }
-            let queue = if next.0 {
-                &mut positioned.before
-            } else {
-                &mut positioned.after
-            };
-            queue.push_front((next.1, row));
-        }
-        positioned
-    }
-
-    fn take(&mut self, old: usize, new: usize) -> Self {
-        fn take(
-            queue: &mut VecDeque<(usize, BufferBlock)>,
-            end: usize,
-        ) -> VecDeque<(usize, BufferBlock)> {
-            let split = queue.partition_point(|(line, _)| *line < end);
-            queue.drain(..split).collect()
-        }
-        Self {
-            before: take(&mut self.before, old),
-            after: take(&mut self.after, new),
-        }
-    }
-
-    fn merge(&mut self, other: Self) {
-        for (queue, more) in [
-            (&mut self.before, other.before),
-            (&mut self.after, other.after),
-        ] {
-            if !more.is_empty() {
-                queue.extend(more);
-                queue.make_contiguous().sort_by_key(|(line, _)| *line);
-            }
-        }
-    }
-
-    fn finish(
-        mut self,
-        blocks: &mut Vec<BufferBlock>,
-        diff: &forge_diff::RawDiff,
-    ) -> Result<(), ContractError> {
-        while !self.before.is_empty() || !self.after.is_empty() {
-            let take_old = match (self.before.front(), self.after.front()) {
-                (Some((old, _)), Some((new, _))) => {
-                    diff.opposite_line(*old, SourceSide::Old) <= *new
-                }
-                (old, _) => old.is_some(),
-            };
-            let row = if take_old {
-                self.before.pop_front()
-            } else {
-                self.after.pop_front()
-            }
-            .expect("nonempty outline")
-            .1;
-            if let Some(prior) = blocks
-                .last()
-                .filter(|block| block.metadata.section.is_empty())
-                .and_then(|block| block.metadata.source_anchor.as_ref())
-                && let Some(next) = &row.metadata.source_anchor
-                && [(&prior.before, &next.before), (&prior.after, &next.after)]
-                    .into_iter()
-                    .any(|(a, b)| {
-                        a.as_ref()
-                            .zip(b.as_ref())
-                            .is_some_and(|(a, b)| a.end < b.start)
-                    })
-            {
-                blocks.push(BufferBlock {
-                    id: BlockId(format!("{}:omission", row.id.0)),
-                    text: BufferText::from_rows(["…"])?,
-                    metadata: BlockMetadata {
-                        content_node: row.metadata.content_node.clone(),
-                        ..Default::default()
-                    },
-                });
-            }
-            blocks.push(row);
-        }
-        Ok(())
-    }
-}
-
-#[derive(Clone)]
-struct SourcePage {
-    cursor: SourceViewCursor,
-    row: RetainedRows,
-    /// Keyed by the lower compact row. Expanded rows never advance this cursor.
-    gaps: Arc<BTreeMap<usize, DisplayGap>>,
-    more: bool,
-    demanded: bool,
-}
-
-#[derive(Clone)]
-struct SourceVisibilityCache {
-    full: Option<SourcePage>,
-    section: Arc<Vec<SourceSection>>,
-    published: usize,
-    fallback: Option<SourcePage>,
-    semantic_prepared: bool,
-}
-
 impl SourceDiffView {
     pub fn new(
         diff: AnalysisHandle,
@@ -367,6 +99,39 @@ impl SourceDiffView {
         presentation: PresentationOptions,
     ) -> Self {
         Self::from_parts(diff, old_syntax, new_syntax, Arc::new(presentation), true)
+    }
+
+    /// Use the row returned by the cursor. Decorations and virtual text cannot add authority.
+    pub fn source_edits(&self, row: &DisplayRow) -> Option<EditTarget> {
+        let hunk = row.raw_id?;
+        let coordinate = row.new_coordinate().or(row.old_coordinate())?;
+        let replacement = if let Some(unit) = &row.comparison.structural {
+            Some((unit.old.clone(), unit.new.clone()))
+        } else {
+            row.comparison
+                .inline
+                .as_ref()
+                .and(row.comparison.counterpart)
+                .map(|old| (old..old + 1, coordinate.line..coordinate.line + 1))
+        };
+        let displaced = replacement.as_ref().and_then(|(original, _)| {
+            if original.is_empty() || coordinate.side != SourceSide::New {
+                return None;
+            }
+            let edits = self.analysis().hunks();
+            let index = edits.partition_point(|edit| edit.old_lines.end <= original.start);
+            let old = edits.get(index)?;
+            (old.id != hunk
+                && old.old_lines.start <= original.start
+                && original.end <= old.old_lines.end)
+                .then_some(old.id)
+        });
+        Some(EditTarget {
+            hunk,
+            displaced,
+            coordinate,
+            replacement,
+        })
     }
 
     /// Construct directly for target view options without building a throwaway default cursor.
@@ -870,6 +635,18 @@ impl SourceDiffView {
             return self.full.as_ref().is_none_or(|page| page.more);
         }
         self.published < self.section.len() || self.fallback.as_ref().is_none_or(|page| page.more)
+    }
+
+    pub fn prepare(
+        &mut self,
+        limits: forge_diff::ChunkLimits,
+    ) -> Result<PreparedExtent, ContractError> {
+        let start = self.append_start();
+        self.demand(limits)?;
+        Ok(PreparedExtent {
+            start,
+            more: self.more(),
+        })
     }
 
     /// Advance one bounded source batch, sharing its budget with semantic signatures.
@@ -2002,6 +1779,275 @@ impl SourceDiffView {
     }
 }
 
+/// Named expansion intent and previously rendered body rows, independent of source ownership.
+#[derive(Clone, Default)]
+pub struct SourceExpansionState {
+    collapsed: Arc<BTreeSet<String>>,
+    declaration: Arc<std::collections::BTreeMap<String, usize>>,
+    source: Option<String>,
+    gaps: Arc<BTreeMap<String, GapExtent>>,
+    expanded_calls: Arc<BTreeSet<usize>>,
+    split_lines: Arc<BTreeMap<usize, SplitBoundaries>>,
+}
+
+#[derive(Clone)]
+struct SplitBoundaries {
+    original: Option<usize>,
+    before: BTreeSet<usize>,
+    after: BTreeSet<usize>,
+}
+
+#[derive(Clone, Copy)]
+struct SplitPart<'a> {
+    combined: &'a BlockId,
+    control: &'a BlockId,
+    strike_wrapper: bool,
+}
+
+fn compact_reflow(row: &DisplayRow) -> Option<LineComparison> {
+    let unit = row.comparison.structural.as_ref()?;
+    if unit.old.len() != 1 || unit.new.len() <= 1 || row.new_coordinate().is_none() {
+        return None;
+    }
+    let punctuation = |text: &str| match text.trim() {
+        "{" | "}" => true,
+        "," => row.text.contains(':'),
+        _ => false,
+    };
+    if !row
+        .comparison
+        .spans
+        .iter()
+        .any(|range| punctuation(&row.text[range.clone()]))
+        && !(row.comparison.spans.is_empty() && punctuation(&row.text))
+    {
+        return None;
+    }
+    let mut comparison = row.comparison.clone();
+    comparison
+        .spans
+        .retain(|range| !punctuation(&row.text[range.clone()]));
+    if comparison.spans.is_empty()
+        && comparison.inline.as_ref().is_none_or(Vec::is_empty)
+        && (!row.comparison.spans.is_empty() || punctuation(&row.text))
+    {
+        comparison.structural.as_mut()?.change = forge_diff::StructuralChange::Preserved;
+        comparison.whole_line_change = false;
+    }
+    (comparison != row.comparison).then_some(comparison)
+}
+
+fn removed_wrapper(
+    comparison: &LineComparison,
+    old: &HighlightedSource,
+    new: &HighlightedSource,
+    new_line: usize,
+) -> bool {
+    let Some(parts) = comparison.inline.as_deref() else {
+        return false;
+    };
+    if parts.len() != 2 || !comparison.spans.is_empty() {
+        return false;
+    }
+    let position = |part: &forge_diff::InlineRemoval| {
+        (part.text.len() == 1)
+            .then_some((part.old_line.or(comparison.counterpart)?, part.old_column))
+    };
+    let (Some(a), Some(b)) = (position(&parts[0]), position(&parts[1])) else {
+        return false;
+    };
+    if old.delimiter_partner(a.0, a.1) != Some(b) {
+        return false;
+    }
+    let (left, right) = if let Some(unit) = &comparison.structural {
+        (unit.old.clone(), unit.new.clone())
+    } else {
+        (a.0..b.0 + 1, new_line..new_line + 1)
+    };
+    // Verify the entire matched unit, not just the punctuation on its last row.
+    let original = left.flat_map(|r| {
+        old.source_row(r).into_iter().flat_map(move |text| {
+            text.bytes()
+                .enumerate()
+                .filter_map(move |(col, byte)| ((r, col) != a && (r, col) != b).then_some(byte))
+                .chain([b'\n'])
+        })
+    });
+    let current = right.flat_map(|r| {
+        new.source_row(r)
+            .into_iter()
+            .flat_map(|text| text.bytes().chain([b'\n']))
+    });
+    original.eq(current)
+}
+
+impl SplitBoundaries {
+    fn connected(
+        syntax: Option<&HighlightedSource>,
+        roots: impl IntoIterator<Item = usize>,
+    ) -> BTreeSet<usize> {
+        let mut visited = BTreeSet::new();
+        let mut pending: Vec<_> = roots.into_iter().collect();
+        while let Some(row) = pending.pop() {
+            if visited.insert(row)
+                && let Some(syntax) = syntax
+            {
+                pending.extend(syntax.delimiter_partners(row));
+            }
+        }
+        visited
+    }
+
+    fn originals(comparison: &LineComparison) -> BTreeSet<usize> {
+        let mut rows: BTreeSet<_> = comparison
+            .counterpart
+            .into_iter()
+            .chain(
+                comparison
+                    .inline
+                    .iter()
+                    .flatten()
+                    .filter_map(|part| part.old_line),
+            )
+            .collect();
+        if let Some(unit) = &comparison.structural
+            && unit.new.len() == 1
+        {
+            rows.extend(unit.old.clone());
+        }
+        rows
+    }
+}
+
+#[derive(Clone)]
+struct SourceSection {
+    node: SourceDeclarationNode,
+    signature: Option<Arc<DeclarationSignature>>,
+    page: Option<SourcePage>,
+}
+
+// Rows not owned by a changed declaration retain their own source anchors and action
+// targets even when their position places them inside a declaration fold.
+#[derive(Default)]
+struct OutlineRows {
+    before: VecDeque<(usize, BufferBlock)>,
+    after: VecDeque<(usize, BufferBlock)>,
+}
+
+impl OutlineRows {
+    fn new(rows: Vec<BufferBlock>) -> Self {
+        let mut positioned = Self::default();
+        let mut next = (false, usize::MAX);
+        for row in rows.into_iter().rev() {
+            if let Some(anchor) = &row.metadata.source_anchor {
+                if let Some(range) = &anchor.after {
+                    next = (false, range.start);
+                } else if let Some(range) = &anchor.before {
+                    next = (true, range.start);
+                }
+            }
+            let queue = if next.0 {
+                &mut positioned.before
+            } else {
+                &mut positioned.after
+            };
+            queue.push_front((next.1, row));
+        }
+        positioned
+    }
+
+    fn take(&mut self, old: usize, new: usize) -> Self {
+        fn take(
+            queue: &mut VecDeque<(usize, BufferBlock)>,
+            end: usize,
+        ) -> VecDeque<(usize, BufferBlock)> {
+            let split = queue.partition_point(|(line, _)| *line < end);
+            queue.drain(..split).collect()
+        }
+        Self {
+            before: take(&mut self.before, old),
+            after: take(&mut self.after, new),
+        }
+    }
+
+    fn merge(&mut self, other: Self) {
+        for (queue, more) in [
+            (&mut self.before, other.before),
+            (&mut self.after, other.after),
+        ] {
+            if !more.is_empty() {
+                queue.extend(more);
+                queue.make_contiguous().sort_by_key(|(line, _)| *line);
+            }
+        }
+    }
+
+    fn finish(
+        mut self,
+        blocks: &mut Vec<BufferBlock>,
+        diff: &forge_diff::RawDiff,
+    ) -> Result<(), ContractError> {
+        while !self.before.is_empty() || !self.after.is_empty() {
+            let take_old = match (self.before.front(), self.after.front()) {
+                (Some((old, _)), Some((new, _))) => {
+                    diff.opposite_line(*old, SourceSide::Old) <= *new
+                }
+                (old, _) => old.is_some(),
+            };
+            let row = if take_old {
+                self.before.pop_front()
+            } else {
+                self.after.pop_front()
+            }
+            .expect("nonempty outline")
+            .1;
+            if let Some(prior) = blocks
+                .last()
+                .filter(|block| block.metadata.section.is_empty())
+                .and_then(|block| block.metadata.source_anchor.as_ref())
+                && let Some(next) = &row.metadata.source_anchor
+                && [(&prior.before, &next.before), (&prior.after, &next.after)]
+                    .into_iter()
+                    .any(|(a, b)| {
+                        a.as_ref()
+                            .zip(b.as_ref())
+                            .is_some_and(|(a, b)| a.end < b.start)
+                    })
+            {
+                blocks.push(BufferBlock {
+                    id: BlockId(format!("{}:omission", row.id.0)),
+                    text: BufferText::from_rows(["…"])?,
+                    metadata: BlockMetadata {
+                        content_node: row.metadata.content_node.clone(),
+                        ..Default::default()
+                    },
+                });
+            }
+            blocks.push(row);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+struct SourcePage {
+    cursor: SourceViewCursor,
+    row: RetainedRows,
+    /// Keyed by the lower compact row. Expanded rows never advance this cursor.
+    gaps: Arc<BTreeMap<usize, DisplayGap>>,
+    more: bool,
+    demanded: bool,
+}
+
+#[derive(Clone)]
+struct SourceVisibilityCache {
+    full: Option<SourcePage>,
+    section: Arc<Vec<SourceSection>>,
+    published: usize,
+    fallback: Option<SourcePage>,
+    semantic_prepared: bool,
+}
+
 fn close_source_hunk(block: &mut Vec<BufferBlock>, opening: usize) {
     let id = FoldId(block[opening].id.0.clone());
     let boundary = BlockId(format!("{}:end", id.0));
@@ -2112,18 +2158,4 @@ impl RetainedRows {
 pub struct PreparedExtent {
     pub start: usize,
     pub(crate) more: bool,
-}
-
-impl SourceDiffView {
-    pub fn prepare(
-        &mut self,
-        limits: forge_diff::ChunkLimits,
-    ) -> Result<PreparedExtent, ContractError> {
-        let start = self.append_start();
-        self.demand(limits)?;
-        Ok(PreparedExtent {
-            start,
-            more: self.more(),
-        })
-    }
 }

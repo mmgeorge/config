@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::session::SendStage;
-use crate::session::exchange::{StopUpdate, WaitingChange};
+use crate::session::exchange::StopUpdate;
 use crate::session::services::StopResources;
 
 /// The provider's answer about whether it received the prompt.
@@ -13,49 +13,11 @@ pub(super) struct PromptSend {
     reported: bool,
 }
 
-/// The next turn, waiting to start with its provider permit.
-pub(super) struct QueuedInput {
-    pub(super) id: uuid::Uuid,
-    pub(super) request: InputRequest,
-    pub(super) reply: Option<oneshot::Sender<Result<ExchangeResult>>>,
-    pub(super) updates: crate::session::updates::SessionUpdateStream,
-    pub(super) provider_permit: crate::session::provider_slot::ProviderPermit,
-}
-
-impl QueuedInput {
-    /// Refuse the input and return the reason to any waiting caller.
-    pub(super) fn reject(self, reason: &str, session: &str, step: u64) {
-        tracing::debug!(session, step, %self.id, reason, "rejecting queued prompt");
-        if let Some(reply) = self.reply {
-            let _ = reply.send(Err(crate::error::HarnessError::Rejected(reason.to_owned())));
-        }
-    }
-
-    /// Create the running input whose first job opens the turn.
-    pub(super) fn start(self, resources: StopResources) -> RunningInput {
-        RunningInput {
-            id: self.id,
-            request: Some(self.request),
-            reply: self.reply,
-            jobs: ExchangeJobs::new(self.updates, Some(resources)),
-            waiting_change: None,
-            unapplied: Vec::new(),
-            pending_callbacks: VecDeque::new(),
-            stop_events: VecDeque::new(),
-            prompt: None,
-            provider_permit: self.provider_permit,
-        }
-    }
-}
-
 pub(super) struct RunningInput {
     pub(super) id: uuid::Uuid,
     /// Moves to a blocking worker during a synchronous session update.
     pub(super) request: Option<InputRequest>,
-    pub(super) reply: Option<oneshot::Sender<Result<ExchangeResult>>>,
     pub(super) jobs: ExchangeJobs,
-    /// A job's change that needs a later event before it applies.
-    pub(super) waiting_change: Option<WaitingChange>,
     /// Keep mutation guards alive if history cannot save the result.
     pub(super) unapplied: Vec<ExchangeEvent>,
     pending_callbacks: VecDeque<Box<crate::session::provider::CallbackRequest>>,
@@ -66,6 +28,26 @@ pub(super) struct RunningInput {
 }
 
 impl RunningInput {
+    /// Get the turn whose provider call has started.
+    pub(super) fn started_turn(&self) -> Option<uuid::Uuid> {
+        self.request.as_ref()?.running()?;
+        Some(self.id)
+    }
+
+    /// Start the turn while keeping its provider slot through settlement.
+    pub(super) fn start(turn: QueuedTurn, resources: StopResources) -> Self {
+        Self {
+            id: turn.id,
+            request: Some(turn.request),
+            jobs: ExchangeJobs::new(turn.updates, Some(resources)),
+            unapplied: Vec::new(),
+            pending_callbacks: VecDeque::new(),
+            stop_events: VecDeque::new(),
+            prompt: None,
+            provider_permit: turn.provider_permit,
+        }
+    }
+
     /// Get the send whose result the loop has not reported yet.
     pub(super) fn unreported_send(&mut self) -> Option<&mut PromptSend> {
         if self.prompt.is_none() {
@@ -140,7 +122,7 @@ impl RunningInput {
             if let ExchangeEvent::ToolCallback(request) = event {
                 request.reject(crate::session::provider::ProviderError::MutationUnconfirmed);
             }
-            return self.jobs.schedule(ExchangeAction::Wait);
+            return Ok(self.jobs.schedule(ExchangeAction::Wait));
         }
         if let ExchangeEvent::ToolCallback(request) = event {
             self.pending_callbacks.push_back(request);
@@ -158,10 +140,10 @@ impl RunningInput {
                 .as_ref()
                 .and_then(InputRequest::running)
                 .is_some_and(|running| {
-                    !running.turn.failing() && !running.turn.events.has_pending()
+                    !running.turn.draining() && !running.turn.events.has_pending()
                 })
         {
-            return self.jobs.schedule(ExchangeAction::Wait);
+            return Ok(self.jobs.schedule(ExchangeAction::Wait));
         }
         let stopping = matches!(event, ExchangeEvent::Stop(StopUpdate::Started(_)));
         if stopping {
@@ -171,11 +153,10 @@ impl RunningInput {
         if stopping {
             self.retire_pending_jobs();
         }
-        let progress = self.jobs.schedule(action)?;
-        if self.jobs.finished() {
+        if matches!(action, ExchangeAction::Finish(_)) {
             self.request.take();
         }
-        Ok(progress)
+        Ok(self.jobs.schedule(action))
     }
 
     /// A session update can write history. Only the blocking worker holds the lock during it.
@@ -193,17 +174,15 @@ impl RunningInput {
                 )),
             };
         };
-        let mut waiting = self.waiting_change.take();
-        let (request, waiting, action) = tokio::task::spawn_blocking(move || {
-            let action = live.update_input(&mut request, &mut waiting, event);
-            (request, waiting, action)
+        let (request, action) = tokio::task::spawn_blocking(move || {
+            let action = live.update_input(&mut request, event);
+            (request, action)
         })
         .await
         .map_err(|error| {
             crate::error::HarnessError::Rejected(format!("session update failed: {error}"))
         })?;
         self.request = Some(request);
-        self.waiting_change = waiting;
         action
     }
 
@@ -229,7 +208,7 @@ impl RunningInput {
             let result = self
                 .apply_update(live, ExchangeEvent::ToolCallback(request))
                 .await
-                .and_then(|action| self.jobs.schedule(action));
+                .map(|action| self.jobs.schedule(action));
             if let Err(error) = result {
                 self.stop_events.push_back(ExchangeEvent::JobFailed(error));
             }
@@ -242,17 +221,15 @@ impl RunningInput {
         }
     }
 
-    /// Keep an event's resources for cleanup. A job's change is refused so the job can finish.
+    /// Keep an event's resources until cleanup has collected the turn.
     pub(super) fn keep_unapplied(&mut self, event: ExchangeEvent) {
-        if !event.answers_job() {
-            self.unapplied.push(event);
-        }
+        self.unapplied.push(event);
     }
 
     /// Release deferred steering before waiting for the provider to restart.
     pub(super) fn release_steering(&mut self) {
         if let Some(running) = self.request.as_mut().and_then(InputRequest::running_mut) {
-            running.turn.discard_unsent_steering();
+            running.turn.steering.discard_unsent();
         }
         self.unapplied.retain_mut(|event| match event {
             ExchangeEvent::UserInput(_) => false,
@@ -280,7 +257,7 @@ impl RunningInput {
     /// Continue the turn's work, or hold an opening while a command needs the session.
     pub(super) fn start_jobs(&mut self, allow_new: bool) {
         // Finishing a turn must continue. The command could be waiting for that turn to end.
-        self.jobs.accepts_changes = allow_new
+        self.jobs.can_advance = allow_new
             || self
                 .request
                 .as_ref()
@@ -299,8 +276,7 @@ impl RunningInput {
     /// Start only the jobs that finish work after an input ends.
     pub(super) fn start_cleanup_jobs(&mut self) {
         if self.input_ended() {
-            // Refusing a change needs the loop to receive it first.
-            self.jobs.accepts_changes = true;
+            self.jobs.can_advance = true;
             self.retire_pending_jobs();
         }
         self.jobs.start(false);

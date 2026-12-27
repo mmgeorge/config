@@ -1,6 +1,7 @@
 //! Route check tool requests and retain admitted runs through process collection.
 
 use super::cancellation::CheckCancellation;
+use super::supervisor::PreparedCheck;
 use super::{
     CheckRun, CheckSupervisor,
     explicit::{Invocation, Operation},
@@ -33,8 +34,7 @@ pub(crate) struct CheckRunIds {
 pub(crate) struct ToolCheckRequest {
     scope: InvocationScope,
     callback_permit: Option<crate::session::tasks::TaskCallbackPermit>,
-    request: Invocation,
-    run: CheckRun,
+    prepared: PreparedCheck,
     cancelled: tokio::sync::watch::Receiver<bool>,
 }
 
@@ -87,12 +87,11 @@ impl CheckRequests {
     }
 
     /// Queue a check and get the run IDs assigned by the session.
-    pub(crate) async fn start(
+    pub(super) async fn start(
         &self,
         scope: InvocationScope,
         callback_permit: Option<crate::session::tasks::TaskCallbackPermit>,
-        request: Invocation,
-        run: CheckRun,
+        prepared: PreparedCheck,
         cancelled: tokio::sync::watch::Receiver<bool>,
     ) -> Result<CheckRunIds, CheckRequestError> {
         let (reply, receiver) = oneshot::channel();
@@ -100,8 +99,7 @@ impl CheckRequests {
             check: Box::new(ToolCheckRequest {
                 scope,
                 callback_permit,
-                request,
-                run,
+                prepared,
                 cancelled,
             }),
             reply,
@@ -166,6 +164,7 @@ struct QueuedToolCheck {
     ticket: Option<super::serial_group::Ticket>,
     check: RunningToolCheck,
     run: CheckRun,
+    bound: super::explicit::BoundInvocation,
     cancelled: tokio::sync::watch::Receiver<bool>,
 }
 
@@ -173,20 +172,6 @@ struct QueuedToolCheck {
 pub(crate) struct CheckRunResult {
     pub(crate) run_id: String,
     pub(crate) outcome: Result<(), CheckRequestError>,
-}
-
-impl CheckSupervisor {
-    /// Get admitted checks whose complete results have not reached their exchange.
-    pub(crate) fn pending_exchange_checks(
-        &self,
-        exchange: &crate::session::Exchange,
-    ) -> crate::error::Result<Vec<String>> {
-        crate::error::ensure!(
-            exchange.session_id == self.session_id,
-            "check dependency crosses sessions"
-        );
-        self.pending_exchange_check_ids(&exchange.id)
-    }
 }
 
 impl ToolCheckRuns {
@@ -237,8 +222,7 @@ impl ToolCheckRuns {
         let ToolCheckRequest {
             scope: _,
             callback_permit,
-            request,
-            run,
+            prepared: PreparedCheck { run, bound },
             cancelled,
         } = check;
         if let Some(task) = callback_permit {
@@ -254,7 +238,7 @@ impl ToolCheckRuns {
             .map_err(CheckRequestError::Worker)?;
         let check = RunningToolCheck {
             workspace: run.workspace.clone(),
-            request,
+            request: run.commands[0].context.selection.clone(),
             cancellation,
         };
         let ids = CheckRunIds {
@@ -269,6 +253,7 @@ impl ToolCheckRuns {
             ),
             check,
             run,
+            bound,
             cancelled,
         });
         self.queue_shown = false;
@@ -328,6 +313,7 @@ impl ToolCheckRuns {
             ticket,
             check,
             run,
+            bound,
             cancelled: invocation_cancelled,
         } = queued;
         let run_id = run.id.clone();
@@ -335,7 +321,7 @@ impl ToolCheckRuns {
             Err(None)
         } else {
             self.runner
-                .launch_tool(run.clone(), invocation_cancelled, ticket)
+                .launch_tool(run.clone(), bound, invocation_cancelled, ticket)
                 .map_err(Some)
         };
         let worker_result = started.map_err(|error| {
@@ -524,26 +510,47 @@ mod tests {
         oneshot::Receiver<Result<CheckRunIds, CheckRequestError>>,
     )> {
         let runner = &session.view.check_runner;
-        let run = runner.new_run(
+        use super::super::explicit::{Command, Mapping, Mappings, Selector, SelectorType};
+        let mappings = |program: &str| Mappings {
+            select: vec![Mapping {
+                selector: SelectorType::All,
+                description: None,
+                argv: vec![program.into()],
+            }],
+        };
+        let definition = super::super::Definition::for_command(
+            id,
+            Command::Lint {
+                check: mappings("inspect"),
+                fix: Some(mappings("repair")),
+            },
+        )?;
+        let mut run = runner.new_run(
             &runner.workspace,
             crate::session::timeline::TimelinePlacement::Exchange {
                 session_id: runner.session_id.clone(),
                 exchange_id: scope.exchange_id.to_string(),
                 node_count: 0,
             },
-            super::super::ConfigSnapshot::from_definitions(&runner.workspace, &[])?,
+            super::super::ConfigSnapshot::from_definitions(&runner.workspace, &[definition.clone()])?,
             None,
         )?;
+        let (command, bound) = CheckSupervisor::bind_command(
+            &runner.workspace,
+            &definition,
+            Invocation {
+                check: id.into(),
+                operation,
+                select: Selector::All,
+            },
+            format!("{}:0", run.id),
+        )?;
+        run.commands.push(command);
         let (reply, response) = oneshot::channel();
         let check = ToolCheckRequest {
             scope,
             callback_permit: None,
-            request: Invocation {
-                check: id.into(),
-                operation,
-                select: super::super::explicit::Selector::All,
-            },
-            run,
+            prepared: PreparedCheck { run, bound },
             cancelled: tokio::sync::watch::channel(false).1,
         };
         Ok((

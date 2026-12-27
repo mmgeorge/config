@@ -12,7 +12,7 @@ The host shares repository handles and admits native reads through a bounded wor
 
 ## Status scans
 
-Status combines HEAD-to-index and index-to-worktree changes with untracked paths and submodule state. Each repository serializes scans and checks its generation before returning a snapshot. The caller owns the snapshot and can refresh it as changes arrive. Metadata stamps avoid reading unchanged files. Edits that preserve the sampled metadata can escape detection.
+Status combines HEAD-to-index and index-to-worktree changes with untracked paths and submodule state. Each repository serializes scans and checks its generation before returning a snapshot. A live Status document can refresh as changes arrive. The [worktree picker](status.md#linked-worktrees) uses a single snapshot for each preview. Metadata stamps avoid reading unchanged files. Edits that preserve the sampled metadata can escape detection.
 
 BranchDiff resolves the merge base of the requested revision and `HEAD` on
 open and refresh. The repository service compares that commit with saved

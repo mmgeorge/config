@@ -21,12 +21,11 @@ async fn detached_required_answer_resumes_the_original_exchange() -> Result<()> 
         let repository = repository();
         let data = tempfile::tempdir()?;
         let mut live = fixture_state(repository.path(), data.path());
-        let mut original = live
-            .test_open_exchange("Choose a format then produce a sample", 1)
+        let mut original = crate::session::exchange::open_exchange::test_open_exchange(&mut live, "Choose a format then produce a sample", 1)
             .await?;
 
-        live.start_exchange(&mut original, 1)?;
-        live.update_live_exchange(original.clone())?;
+        crate::session::exchange::open_exchange::start_exchange(&mut live, &mut original, 1)?;
+        crate::session::exchange::timeline_updates::update_live_exchange(&live, original.clone())?;
 
         let optional = live
             .view
@@ -98,14 +97,13 @@ async fn detached_required_answer_resumes_the_original_exchange() -> Result<()> 
             });
             live.set_provider_for_test(host_fixture_provider(&live.view.data_root, provider));
         }
-        let (_, events) = live
-            .run_interaction(
+        let events = crate::session::exchange::local::run_interaction(&mut live,
                 "Explain the two formats without selecting one".into(),
                 PromptMode::Chat,
                 None,
             )
             .await?;
-        let paused_exchange = live.current_exchange()?.with_context(|| {
+        let paused_exchange = crate::session::exchange::open_exchange::current_exchange(&live)?.with_context(|| {
             format!(
                 "exchange {} lost its required question wait (answer_before_turn_end={answer_before_turn_end})",
                 original.id,
@@ -156,7 +154,7 @@ async fn detached_required_answer_resumes_the_original_exchange() -> Result<()> 
             Input::new(kind, sink),
             ExchangeDraft::new(&live, packet.text)?,
         );
-        let result = live.run_local_input(answer_turn, updates).await?;
+        let result = crate::session::exchange::local::run_local_input(&mut live, answer_turn, updates).await?;
         assert!(
             result.response.is_ok(),
             "answer_before_turn_end={answer_before_turn_end}: {:?}",
@@ -201,7 +199,7 @@ async fn clarification_for_a_missing_review_keeps_the_session_model() -> Result<
     let (sink, updates) = updates::channel();
     let draft = ExchangeDraft::new(&session, "Which tray?".into())?;
     let turn = InputRequest::new(Input::new(kind, sink), draft);
-    let Err(error) = session.run_local_input(turn, updates).await else {
+    let Err(error) = crate::session::exchange::local::run_local_input(&mut session, turn, updates).await else {
         crate::error::bail!("accepted a clarification for a missing review");
     };
     assert!(
@@ -224,7 +222,7 @@ async fn restarted_steering_leaves_status_before_the_next_provider_event() -> Re
     let workspace = repository();
     let data = tempfile::tempdir()?;
     let mut state = fixture_state(workspace.path(), data.path());
-    let mut exchange = state.test_open_exchange("Map the meadow", 1).await?;
+    let mut exchange = crate::session::exchange::open_exchange::test_open_exchange(&mut state, "Map the meadow", 1).await?;
     let turn = crate::history::test::allocate_fixture_turn(&state.store, &exchange, 2)?;
     exchange.start_turn(turn.clone(), 2)?;
     let text = "Mark the wildflowers";
@@ -236,7 +234,7 @@ async fn restarted_steering_leaves_status_before_the_next_provider_event() -> Re
         3,
     )?;
     exchange.pause_for_restart(4)?;
-    state.update_live_exchange(exchange)?;
+    crate::session::exchange::timeline_updates::update_live_exchange(&state, exchange)?;
     let document = DocumentId("meadow".into());
     let opened = SessionTimeline::lock(&state.view.timeline)?.open(
         document.clone(),
@@ -263,15 +261,14 @@ async fn restarted_steering_leaves_status_before_the_next_provider_event() -> Re
 
     let mut input = ProviderInput::from_user_text("Finish the map");
     input.set_restarted_steering(vec![("flowers".into(), text.into())]);
-    let staged = state.stage_turn(
+    let staged = crate::session::exchange::start::stage_turn(&mut state,
         "Finish the map",
         PromptMode::Chat,
         TurnTarget::Resume(&turn.scope.exchange_id),
         input,
         None,
     )?;
-    let exchange = state
-        .live_exchange(staged.exchange_id.as_str())?
+    let exchange = crate::session::exchange::open_exchange::live_exchange(&state, staged.exchange_id.as_str())?
         .context("staged exchange")?;
     assert!(exchange.pending_status_inputs().next().is_none());
     let after = SessionTimeline::lock(&state.view.timeline)?

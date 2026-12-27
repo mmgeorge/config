@@ -9,7 +9,7 @@ use forge_diff::engine::DiffEngine;
 use forge_diff::source::{Document, DocumentId, DocumentPair, PairId, Snapshot};
 use forge_diff::test_support::{counterparts, line_pairs, scope};
 use forge_syntax::profile::{Measurement, Outcome, ProfileSink};
-use forge_syntax::source::SourceSide;
+use forge_syntax::source::{Representation, SourceSide, SourceVersion};
 use forge_syntax::syntax::{SourceAnalysis, SyntaxLanguage};
 use forge_syntax::workers::{AnalysisPool, PoolLimits, WorkPriority::Visible};
 use tokio::sync::oneshot;
@@ -66,6 +66,10 @@ fn rust(text: &str) -> Document {
 
 fn snapshot(text: &str) -> Snapshot {
     Snapshot::new(vec![(DOC, rust(text))]).unwrap()
+}
+
+fn source(text: &str) -> SourceVersion {
+    SourceVersion::new(text.as_bytes().to_vec(), Representation::Raw).unwrap()
 }
 
 fn request(engine: &Arc<DiffEngine>, before: &str, after: &str) -> Comparison {
@@ -169,6 +173,44 @@ async fn analysis_obeys_pair_scope() {
 }
 
 #[tokio::test]
+async fn loaded_pairs_preserve_missing_sides_and_scope() {
+    let (engine, _) = service(Default::default());
+    let empty = source("");
+    let created = DocumentPair::Created(empty.clone()).prepare(&engine, [None, None]);
+    let deleted = DocumentPair::Deleted(empty.clone()).prepare(&engine, [None, None]);
+    let present = DocumentPair::Both(empty.clone(), empty).prepare(&engine, [None, None]);
+    assert_eq!(created.documents()[&ID], DocumentPair::Created(DOC));
+    assert_eq!(deleted.documents()[&ID], DocumentPair::Deleted(DOC));
+    assert!(created.analyze(&[ID, ID], Visible).await.is_err());
+    assert!(created.analyze(&[PairId(1)], Visible).await.is_err());
+    assert!(scope(&created.analyze(&[], Visible).await.unwrap()).is_empty());
+    assert!(created.analyze_one(Visible).await.unwrap().source().side(SourceSide::Old).is_none());
+    assert!(deleted.analyze_one(Visible).await.unwrap().source().side(SourceSide::New).is_none());
+    assert!(present.analyze_one(Visible).await.unwrap().source().side(SourceSide::Old).is_some());
+}
+
+#[tokio::test]
+async fn exact_results_do_not_displace_line_decisions() {
+    let (engine, _, cache) = service_with_cache(Default::default());
+    let pair = DocumentPair::Both(source("height = 1\n"), source("height = 2\n"));
+    let exact = engine.exact(pair.clone(), Visible).await.unwrap();
+    assert_eq!(cache.usage().admitted_entries, 1);
+    assert!(cache.usage().bytes.source > 0);
+    assert!(cache.usage().bytes.result > 0);
+    let lines = pair.clone().prepare(&engine, [None, None]).analyze_one(Visible).await.unwrap();
+    assert_eq!(exact.hunks(), lines.hunks());
+    assert!(lines.replacement(0).is_some());
+    assert!(exact.replacement(0).is_none());
+    let reused = engine.exact(pair, Visible).await.unwrap();
+    assert!(std::ptr::eq(&*exact, &*reused));
+    engine.close();
+    assert!(matches!(
+        engine.exact(exact.source().clone(), Visible).await,
+        Err(forge_diff::engine::EngineError::Closed)
+    ));
+}
+
+#[tokio::test]
 async fn shared_work_and_eviction() {
     let (engine, profile, cache) = service_with_cache(CacheLimits {
         entries: 1,
@@ -257,8 +299,14 @@ async fn only_live_retaining_interest_publishes() {
             )
             .unwrap();
         started.await.unwrap();
-        let comparison = request(&engine, "fn a() {}", "fn b() {}");
-        let transient = comparison.clone().with_cache_policy(CachePolicy::Transient);
+        let pair = DocumentPair::Both(source("east"), source("west"));
+        let transient = pair.clone().prepare(&engine, [None, None]).with_cache_policy(CachePolicy::Transient);
+        let comparison = engine.prepare(
+            Snapshot::new(vec![(DOC, Document::from_source(pair.old().clone(), None))]).unwrap(),
+            Snapshot::new(vec![(DOC, Document::from_source(pair.new_side().clone(), None))]).unwrap(),
+            vec![MEMBERS],
+            DiffOptions { mode: MatchingMode::Lines, ..Default::default() },
+        ).unwrap();
         let mut first = Box::pin(transient.analyze(&[ID], Visible));
         let mut second = Box::pin(comparison.analyze(&[ID], Visible));
         for pending in [&mut first, &mut second] {

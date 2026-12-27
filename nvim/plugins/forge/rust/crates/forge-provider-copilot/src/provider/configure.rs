@@ -17,170 +17,166 @@ use std::sync::atomic::Ordering;
 
 const OPERATION: ProviderOperation = ProviderOperation::ThreadConfigure;
 
-impl CopilotProvider {
-    pub(super) async fn configure_binding(
-        &self,
-        id: &BindingId,
-        configuration: SessionConfiguration,
-    ) -> Result<ConfiguredSession, ProviderError> {
-        running_operation::check()?;
-        let binding = self.binding(id, OPERATION)?;
-        binding.fence_on_interrupt();
-        let _admission = binding.admission.lock().await;
-        binding.require_open(OPERATION)?;
-        binding.require_idle(OPERATION)?;
-        let mut request = binding.request.lock_unpoisoned().clone();
-        // Harness updates approval and write scope through callbacks. They can differ
-        // from the last SDK request without requiring a native session refresh.
-        request.configuration.approval = configuration.approval;
-        request.configuration.access.write_access = configuration.access.write_access;
-        if matches!(request.history, SessionHistory::Temporary)
-            && configuration != request.configuration
-        {
-            return Err(failure(OPERATION, ProviderErrorKind::Policy));
-        }
-        self.descriptor()
-            .capability
-            .validate_access(&configuration.access)
-            .map_err(|_| failure(OPERATION, ProviderErrorKind::Rejected))?;
-        let previous = std::mem::replace(&mut request.configuration, configuration.clone());
-        let thread = binding.thread(OPERATION)?;
-        if requires_session_refresh(&previous, &configuration) {
-            self.refresh_session(&binding, &thread, &mut request)
-                .await?;
-        } else {
-            self.configure_live(&binding, &thread, &request, &previous)
-                .await?;
-        }
-        *binding.request.lock_unpoisoned() = request;
-        Ok(ConfiguredSession {
-            configuration,
-            capabilities: capabilities(),
-            watermark: binding.sink.watermark(),
-        })
+pub(super) async fn configure_binding(
+    adapter: &CopilotProvider,
+    id: &BindingId,
+    configuration: SessionConfiguration,
+) -> Result<ConfiguredSession, ProviderError> {
+    running_operation::check()?;
+    let binding = adapter.binding(id, OPERATION)?;
+    binding.fence_on_interrupt();
+    let _admission = binding.admission.lock().await;
+    binding.require_open(OPERATION)?;
+    binding.require_idle(OPERATION)?;
+    let mut request = binding.request.lock_unpoisoned().clone();
+    // Harness updates approval and write scope through callbacks. They can differ
+    // from the last SDK request without requiring a native session refresh.
+    request.configuration.approval = configuration.approval;
+    request.configuration.access.write_access = configuration.access.write_access;
+    if matches!(request.history, SessionHistory::Temporary)
+        && configuration != request.configuration
+    {
+        return Err(failure(OPERATION, ProviderErrorKind::Policy));
     }
+    adapter.descriptor()
+        .capability
+        .validate_access(&configuration.access)
+        .map_err(|_| failure(OPERATION, ProviderErrorKind::Rejected))?;
+    let previous = std::mem::replace(&mut request.configuration, configuration.clone());
+    let thread = binding.thread(OPERATION)?;
+    if requires_session_refresh(&previous, &configuration) {
+        refresh_session(adapter, &binding, &thread, &mut request)
+            .await?;
+    } else {
+        configure_live(adapter, &binding, &thread, &request, &previous)
+            .await?;
+    }
+    *binding.request.lock_unpoisoned() = request;
+    Ok(ConfiguredSession {
+        configuration,
+        capabilities: capabilities(),
+        watermark: binding.sink.watermark(),
+    })
+}
 
-    /// Resume the SDK session with the updated MCP launch definitions.
-    async fn refresh_session(
-        &self,
-        binding: &CopilotBinding,
-        thread: &CopilotThread,
-        request: &mut SessionRequest,
-    ) -> Result<(), ProviderError> {
-        require_no_terminals(binding, thread).await?;
+/// Resume the SDK session with the updated MCP launch definitions.
+async fn refresh_session(
+    adapter: &CopilotProvider,
+    binding: &CopilotBinding,
+    thread: &CopilotThread,
+    request: &mut SessionRequest,
+) -> Result<(), ProviderError> {
+    require_no_terminals(binding, thread).await?;
+    binding
+        .turn
+        .reset()
+        .map_err(|_| failure(OPERATION, ProviderErrorKind::Protocol))?;
+    let (client, (_, reasoning)) = super::open::resolve_model(adapter, &request.workspace, &request.configuration.model)
+        .await?;
+    let previous_id = thread.native_session_id();
+    let resume = binding
+        .resumable
+        .load(Ordering::Acquire)
+        .then(|| previous_id.clone());
+    let replaced = async {
+        running_operation::start_mutation_for(OPERATION)?;
+        binding.detach().await?;
+        binding.clear_thread();
+        binding.callbacks.retire_all().await;
+        binding.attach(&client, request, reasoning, resume).await
+    }
+    .await;
+    let replacement = replaced.map_err(|cause| {
+        if running_operation::unchanged() {
+            return cause;
+        }
+        binding.fence();
+        let invalidated = ProviderOperationError::new(OPERATION, trace_failure_kind(&cause))
+            .at_phase(
+                ProviderPhase::TransportSetup,
+                FailureDisposition::Invalidated,
+            );
+        configuration_failure(invalidated.into(), cause)
+    })?;
+    let native_id = ProviderSessionId::try_from(replacement.native_session_id())
+        .map_err(|_| failure(OPERATION, ProviderErrorKind::Protocol))?;
+    if matches!(request.history, SessionHistory::Durable { .. }) {
+        request.history = SessionHistory::Durable {
+            resume: Some(native_id.clone()),
+        };
+    }
+    confirm_configuration(binding)?;
+    let published = async {
+        if previous_id != native_id.as_str() {
+            binding
+                .sink
+                .activity_writer()
+                .send_wait(AdapterActivity::Thread {
+                    thread_id: binding.owner.clone(),
+                    event: ThreadEvent::IdentityResolved(native_id),
+                })
+                .await?;
+        }
+        binding.sink.capabilities_changed(capabilities()).await
+    }
+    .await;
+    published.map_err(|error| {
+        invalidate_configuration(binding, ProviderErrorKind::Transport)
+            .with_secondary(error.into())
+    })?;
+    confirm_configuration(binding)
+}
+
+/// Apply changes to an idle binding while keeping its native session and terminals.
+async fn configure_live(
+    adapter: &CopilotProvider,
+    binding: &CopilotBinding,
+    thread: &CopilotThread,
+    request: &SessionRequest,
+    previous: &SessionConfiguration,
+) -> Result<(), ProviderError> {
+    let configuration = &request.configuration;
+    let model = if previous.model != configuration.model {
+        let (_, model) = super::open::resolve_model(adapter, &request.workspace, &configuration.model)
+            .await?;
         binding
             .turn
             .reset()
             .map_err(|_| failure(OPERATION, ProviderErrorKind::Protocol))?;
-        let (client, (_, reasoning)) = self
-            .resolve_model(&request.workspace, &request.configuration.model)
-            .await?;
-        let previous_id = thread.native_session_id();
-        let resume = binding
-            .resumable
-            .load(Ordering::Acquire)
-            .then(|| previous_id.clone());
-        let replaced = async {
+        Some(model)
+    } else {
+        None
+    };
+    let applied = async {
+        if let Some((model, reasoning)) = model {
             running_operation::start_mutation_for(OPERATION)?;
-            binding.detach().await?;
-            binding.clear_thread();
-            binding.callbacks.retire_all().await;
-            binding.attach(&client, request, reasoning, resume).await
-        }
-        .await;
-        let replacement = replaced.map_err(|cause| {
-            if running_operation::unchanged() {
-                return cause;
-            }
-            binding.fence();
-            let invalidated = ProviderOperationError::new(OPERATION, trace_failure_kind(&cause))
-                .at_phase(
-                    ProviderPhase::TransportSetup,
-                    FailureDisposition::Invalidated,
-                );
-            configuration_failure(invalidated.into(), cause)
-        })?;
-        let native_id = ProviderSessionId::try_from(replacement.native_session_id())
-            .map_err(|_| failure(OPERATION, ProviderErrorKind::Protocol))?;
-        if matches!(request.history, SessionHistory::Durable { .. }) {
-            request.history = SessionHistory::Durable {
-                resume: Some(native_id.clone()),
-            };
-        }
-        confirm_configuration(binding)?;
-        let published = async {
-            if previous_id != native_id.as_str() {
-                binding
-                    .sink
-                    .activity_writer()
-                    .send_wait(AdapterActivity::Thread {
-                        thread_id: binding.owner.clone(),
-                        event: ThreadEvent::IdentityResolved(native_id),
-                    })
-                    .await?;
-            }
-            binding.sink.capabilities_changed(capabilities()).await
-        }
-        .await;
-        published.map_err(|error| {
-            invalidate_configuration(binding, ProviderErrorKind::Transport)
-                .with_secondary(error.into())
-        })?;
-        confirm_configuration(binding)
-    }
-
-    /// Apply changes to an idle binding while keeping its native session and terminals.
-    async fn configure_live(
-        &self,
-        binding: &CopilotBinding,
-        thread: &CopilotThread,
-        request: &SessionRequest,
-        previous: &SessionConfiguration,
-    ) -> Result<(), ProviderError> {
-        let configuration = &request.configuration;
-        let model = if previous.model != configuration.model {
-            let (_, model) = self
-                .resolve_model(&request.workspace, &configuration.model)
+            thread
+                .set_model_confirmed(
+                    model.as_deref().unwrap_or("auto"),
+                    reasoning,
+                    configuration.model.context_window.as_deref(),
+                )
                 .await?;
-            binding
-                .turn
-                .reset()
-                .map_err(|_| failure(OPERATION, ProviderErrorKind::Protocol))?;
-            Some(model)
-        } else {
-            None
-        };
-        let applied = async {
-            if let Some((model, reasoning)) = model {
-                running_operation::start_mutation_for(OPERATION)?;
-                thread
-                    .set_model_confirmed(
-                        model.as_deref().unwrap_or("auto"),
-                        reasoning,
-                        configuration.model.context_window.as_deref(),
-                    )
-                    .await?;
-            }
-            apply_live_resources(thread, binding, request, previous).await
         }
-        .await;
-        applied.map_err(|cause| {
-            if running_operation::unchanged() {
-                return cause;
-            }
-            let primary = invalidate_configuration(binding, trace_failure_kind(&cause));
-            configuration_failure(primary, cause)
-        })?;
-        if (previous.model != configuration.model || previous.resources != configuration.resources)
-            && let Err(error) = binding.sink.capabilities_changed(capabilities()).await
-        {
-            return Err(
-                invalidate_configuration(binding, ProviderErrorKind::Transport)
-                    .with_secondary(error.into()),
-            );
-        }
-        confirm_configuration(binding)
+        apply_live_resources(thread, binding, request, previous).await
     }
+    .await;
+    applied.map_err(|cause| {
+        if running_operation::unchanged() {
+            return cause;
+        }
+        let primary = invalidate_configuration(binding, trace_failure_kind(&cause));
+        configuration_failure(primary, cause)
+    })?;
+    if (previous.model != configuration.model || previous.resources != configuration.resources)
+        && let Err(error) = binding.sink.capabilities_changed(capabilities()).await
+    {
+        return Err(
+            invalidate_configuration(binding, ProviderErrorKind::Transport)
+                .with_secondary(error.into()),
+        );
+    }
+    confirm_configuration(binding)
 }
 
 /// Reject a refresh that would end background terminals or strand the shell helper.
@@ -267,12 +263,10 @@ async fn apply_live_resources(
     }
     if delegation && (!prior_delegation || before.agent_overrides != after.agent_overrides) {
         running_operation::start_mutation_for(ProviderOperation::ThreadConfigure)?;
-        session
-            .apply_agents(&after.agent_overrides, ProviderOperation::ThreadConfigure)
+        crate::agent_settings::apply_agents(session, &after.agent_overrides, ProviderOperation::ThreadConfigure)
             .await?;
     } else if prior_delegation && !delegation {
-        session
-            .apply_agents(&Default::default(), ProviderOperation::ThreadConfigure)
+        crate::agent_settings::apply_agents(session, &Default::default(), ProviderOperation::ThreadConfigure)
             .await?;
     }
     if before.mcp_overrides != after.mcp_overrides {
@@ -292,8 +286,8 @@ async fn apply_live_resources(
     }
     if before.copilot_instruction_exclusions != after.copilot_instruction_exclusions {
         running_operation::start_mutation_for(ProviderOperation::ThreadConfigure)?;
-        session
-            .change_instruction_exclusions(
+        crate::workspace_config::change_instruction_exclusions(
+                session,
                 request.workspace.as_ref(),
                 &after.copilot_instruction_exclusions,
             )

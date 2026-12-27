@@ -828,7 +828,7 @@ async fn claim_steering_input(
         .claim(input.id.as_str(), input.revision, InputRoute::Steering)?
         .context("claimed steering input")?
         .message;
-    let request = handle.session.lock().await.input_submission_request(
+    let request = crate::session::provider_request::input_submission_request(&*handle.session.lock().await,
         crate::session::provider::ProviderInput::from_message(&message),
         crate::session::provider::PromptMode::Chat,
     )?;

@@ -1,7 +1,5 @@
 //! Keep each session command and its result independent of the transport.
 
-crate::error::external_sources!(CommandError);
-
 mod compaction;
 mod configuration;
 pub(crate) use compaction::ContextCompactionError;
@@ -12,6 +10,7 @@ pub(crate) use plan_edit::PlanEdit;
 pub(crate) use plan_edit::PlanEditChange;
 pub(crate) use plan_edit::PlanEditRequest;
 mod settings;
+pub(crate) use settings::SettingsPatchError;
 pub(crate) use crate::task_selection::PlanExecutionSelection;
 pub(crate) use crate::task_selection::PlanQuestionSetSelection;
 pub(crate) use crate::task_selection::PlanSelection;
@@ -19,7 +18,7 @@ pub(crate) use crate::task_selection::TaskCommandError;
 pub(crate) use crate::task_selection::TaskSelection;
 mod task;
 pub(crate) use configuration::ConfigurationChange;
-pub(crate) use configuration::ConfigurationError;
+pub(crate) use crate::error::ConfigurationError;
 pub(crate) use configuration::ConfigurationOutcome;
 pub use configuration::ExecutionPolicyChange;
 pub(crate) use configuration::InvocationDisposition;
@@ -325,12 +324,6 @@ pub(crate) enum CommandDecodeError {
     Decode(#[from] serde_json::Error),
 }
 
-impl From<CommandDecodeError> for crate::error::HarnessError {
-    fn from(error: CommandDecodeError) -> Self {
-        Self::External(Box::new(error))
-    }
-}
-
 /// Preserve a finite command failure category independently of display wording.
 #[derive(Clone, Debug, Deserialize, Serialize, thiserror::Error)]
 #[serde(tag = "failure", content = "reason", rename_all = "snake_case")]
@@ -616,12 +609,6 @@ pub(crate) enum ExecuteCommandError {
     /// The response channel ended without establishing the operation outcome.
     #[error("command completion observation was lost; inspect the command by its identity")]
     ReplyLost,
-}
-
-impl From<ExecuteCommandError> for crate::error::HarnessError {
-    fn from(error: ExecuteCommandError) -> Self {
-        Self::External(Box::new(error))
-    }
 }
 
 impl ExecuteCommandError {

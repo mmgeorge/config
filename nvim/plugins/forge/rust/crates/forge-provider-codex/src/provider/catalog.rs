@@ -85,222 +85,220 @@ fn discover_roles(
     Ok(roles.into_values().collect())
 }
 
-impl CodexProvider {
-    /// Initialize catalog discovery independently of any thread or prompt.
-    pub(super) async fn catalog_connection(&self) -> Result<Arc<NativeRpc>, ProviderError> {
-        if self.closed.load(Ordering::Acquire) {
-            return Err(failure(
+/// Initialize catalog discovery independently of any thread or prompt.
+pub(super) async fn catalog_connection(adapter: &CodexProvider) -> Result<Arc<NativeRpc>, ProviderError> {
+    if adapter.closed.load(Ordering::Acquire) {
+        return Err(failure(
+            ProviderOperation::Inspect,
+            ProviderErrorKind::BindingClosed,
+        ));
+    }
+    let mut catalog = adapter.catalog.lock().await;
+    running_operation::check()?;
+    if let Some(CatalogConnection::Ready(rpc)) = catalog.as_ref()
+        && !rpc.is_connected().await
+    {
+        *catalog = None;
+    }
+    if catalog.is_none() {
+        let runtime = adapter.runtime.clone();
+        let discovery = adapter.discovery.clone();
+        let closed = adapter.closed.clone();
+        let command = adapter.command.clone();
+        let native = running_operation::current();
+        *catalog = Some(CatalogConnection::Starting(tokio::spawn(async move {
+            let connect = async move {
+                let connection = runtime
+                    .connect()
+                    .await
+                    .map_err(|error| connection_failure(ProviderOperation::Inspect, error))?;
+                let rpc = Arc::new(NativeRpc::control(connection));
+                {
+                    let mut discovery = discovery.lock().await;
+                    if closed.load(Ordering::Acquire) {
+                        return Err(failure(
+                            ProviderOperation::Inspect,
+                            ProviderErrorKind::BindingClosed,
+                        ));
+                    }
+                    discovery.push(rpc.clone());
+                }
+                let initialized =
+                    initialize_connection(&rpc, &command, ProviderOperation::Inspect).await;
+                if let Err(primary) = initialized {
+                    return Err(match rpc.close().await {
+                        Ok(()) => primary,
+                        Err(secondary) => primary.with_secondary(secondary),
+                    });
+                }
+                Ok(rpc)
+            };
+            running_operation::scope(native, connect).await
+        })));
+    }
+    let result = match catalog.as_mut().expect("catalog initialization installed") {
+        CatalogConnection::Ready(rpc) => return Ok(rpc.clone()),
+        CatalogConnection::Starting(task) => task.await.unwrap_or_else(|_| {
+            Err(failure(
                 ProviderOperation::Inspect,
-                ProviderErrorKind::BindingClosed,
+                ProviderErrorKind::Runtime,
+            ))
+        }),
+    };
+    match result {
+        Ok(rpc) => {
+            *catalog = Some(CatalogConnection::Ready(rpc.clone()));
+            Ok(rpc)
+        }
+        Err(error) => {
+            *catalog = None;
+            Err(error)
+        }
+    }
+}
+
+/// Read model catalog state without configuring or opening a binding.
+pub(super) async fn read_models(
+    adapter: &CodexProvider,
+    context: QueryContext,
+) -> Result<Vec<ProviderModel>, ProviderError> {
+    let models = match context {
+        QueryContext::Workspace(_) => {
+            adapter.runtime
+                .models
+                .get_or_read(|| async {
+                    catalog_connection(adapter)
+                        .await?
+                        .read_models(ProviderOperation::ModelList)
+                        .await
+                })
+                .await?
+        }
+        context @ QueryContext::Binding(_) => {
+            let (rpc, _, _) = query_connection(adapter, context).await?;
+            rpc.models(ProviderOperation::ModelList).await?
+        }
+    };
+    Ok(models.into_iter().map(|entry| entry.model).collect())
+}
+
+/// Read native skill definitions while preserving the existing reader and resource choices.
+pub(super) async fn read_skills(
+    adapter: &CodexProvider,
+    context: QueryContext,
+) -> Result<Vec<forge_provider_api::catalog::SkillDefinition>, ProviderError> {
+    let (rpc, workspace, session) = query_connection(adapter, context).await?;
+    if session.as_ref().is_some_and(|session| session.isolated) {
+        return Ok(Vec::new());
+    }
+    let catalog = rpc
+        .request_typed(
+            "skills/list",
+            requests::ListSkills {
+                cwds: [&workspace],
+                force_reload: true,
+            },
+            ProviderOperation::SkillList,
+        )
+        .await?;
+    // skills/list reports workspace state. A thread preference cannot confirm
+    // that the provider accepted or enabled a skill.
+    Ok(crate::catalog::parse_skill_catalog(catalog))
+}
+
+/// Read configured definitions or observe readiness without applying resource configuration.
+pub(super) async fn read_mcp(
+    adapter: &CodexProvider,
+    query: McpQuery,
+) -> Result<Vec<forge_provider_api::catalog::McpDefinition>, ProviderError> {
+    let (rpc, workspace, session) = query_connection(adapter, query.context().clone()).await?;
+    let Some(session) = session else {
+        if matches!(query, McpQuery::Details { .. }) {
+            return Err(failure(
+                ProviderOperation::McpList,
+                ProviderErrorKind::SessionMissing,
             ));
         }
-        let mut catalog = self.catalog.lock().await;
-        running_operation::check()?;
-        if let Some(CatalogConnection::Ready(rpc)) = catalog.as_ref()
-            && !rpc.is_connected().await
-        {
-            *catalog = None;
-        }
-        if catalog.is_none() {
-            let runtime = self.runtime.clone();
-            let discovery = self.discovery.clone();
-            let closed = self.closed.clone();
-            let command = self.command.clone();
-            let native = running_operation::current();
-            *catalog = Some(CatalogConnection::Starting(tokio::spawn(async move {
-                let connect = async move {
-                    let connection = runtime
-                        .connect()
-                        .await
-                        .map_err(|error| connection_failure(ProviderOperation::Inspect, error))?;
-                    let rpc = Arc::new(NativeRpc::control(connection));
-                    {
-                        let mut discovery = discovery.lock().await;
-                        if closed.load(Ordering::Acquire) {
-                            return Err(failure(
-                                ProviderOperation::Inspect,
-                                ProviderErrorKind::BindingClosed,
-                            ));
-                        }
-                        discovery.push(rpc.clone());
-                    }
-                    let initialized =
-                        initialize_connection(&rpc, &command, ProviderOperation::Inspect).await;
-                    if let Err(primary) = initialized {
-                        return Err(match rpc.close().await {
-                            Ok(()) => primary,
-                            Err(secondary) => primary.with_secondary(secondary),
-                        });
-                    }
-                    Ok(rpc)
-                };
-                running_operation::scope(native, connect).await
-            })));
-        }
-        let result = match catalog.as_mut().expect("catalog initialization installed") {
-            CatalogConnection::Ready(rpc) => return Ok(rpc.clone()),
-            CatalogConnection::Starting(task) => task.await.unwrap_or_else(|_| {
-                Err(failure(
-                    ProviderOperation::Inspect,
-                    ProviderErrorKind::Runtime,
-                ))
-            }),
-        };
-        match result {
-            Ok(rpc) => {
-                *catalog = Some(CatalogConnection::Ready(rpc.clone()));
-                Ok(rpc)
-            }
-            Err(error) => {
-                *catalog = None;
-                Err(error)
-            }
-        }
-    }
-
-    /// Read model catalog state without configuring or opening a binding.
-    pub(super) async fn read_models(
-        &self,
-        context: QueryContext,
-    ) -> Result<Vec<ProviderModel>, ProviderError> {
-        let models = match context {
-            QueryContext::Workspace(_) => {
-                self.runtime
-                    .models
-                    .get_or_read(|| async {
-                        self.catalog_connection()
-                            .await?
-                            .read_models(ProviderOperation::ModelList)
-                            .await
-                    })
-                    .await?
-            }
-            context @ QueryContext::Binding(_) => {
-                let (rpc, _, _) = self.query_connection(context).await?;
-                rpc.models(ProviderOperation::ModelList).await?
-            }
-        };
-        Ok(models.into_iter().map(|entry| entry.model).collect())
-    }
-
-    /// Read native skill definitions while preserving the existing reader and resource choices.
-    pub(super) async fn read_skills(
-        &self,
-        context: QueryContext,
-    ) -> Result<Vec<forge_provider_api::catalog::SkillDefinition>, ProviderError> {
-        let (rpc, workspace, session) = self.query_connection(context).await?;
-        if session.as_ref().is_some_and(|session| session.isolated) {
-            return Ok(Vec::new());
-        }
-        let catalog = rpc
+        let config = rpc
             .request_typed(
-                "skills/list",
-                requests::ListSkills {
-                    cwds: [&workspace],
-                    force_reload: true,
+                "config/read",
+                requests::ReadConfig {
+                    cwd: &workspace,
+                    include_layers: Some(false),
                 },
-                ProviderOperation::SkillList,
+                ProviderOperation::McpList,
             )
             .await?;
-        // skills/list reports workspace state. A thread preference cannot confirm
-        // that the provider accepted or enabled a skill.
-        Ok(crate::catalog::parse_skill_catalog(catalog))
+        return Ok(crate::catalog::parse_mcp_catalog(Vec::new(), &config));
+    };
+    if session.isolated {
+        return Ok(Vec::new());
     }
+    let thread = session.history_id();
+    let name = match query {
+        McpQuery::Configured(_) => {
+            return Ok(session.resources.lock().await.mcp_definitions(Vec::new()));
+        }
+        McpQuery::Active(_) => {
+            let statuses = rpc.mcp_status(thread.as_str()).await;
+            return Ok(session.resources.lock().await.status_rows(&statuses));
+        }
+        McpQuery::Details { name, .. } => name,
+    };
+    let before = rpc.mcp_status(thread.as_str()).await;
+    let mut rows = Vec::new();
+    let mut cursor = None::<String>;
+    let mut seen = std::collections::HashSet::new();
+    loop {
+        let params = requests::ServerStatus {
+            detail: "toolsAndAuthOnly",
+            cursor: cursor.as_deref(),
+            server_name: &name,
+            thread_id: thread.as_str(),
+        };
+        let page: crate::catalog::ServerPage = rpc
+            .request_typed("mcpServerStatus/list", params, ProviderOperation::McpList)
+            .await?;
+        rows.extend(page.data);
+        let Some(next) = page.next_cursor else {
+            break;
+        };
+        if !seen.insert(next.to_owned()) {
+            return Err(failure(
+                ProviderOperation::McpList,
+                ProviderErrorKind::Protocol,
+            ));
+        }
+        cursor = Some(next);
+    }
+    let acknowledged = rows.iter().any(|row| row.acknowledges(&name));
+    let mut definitions = session.resources.lock().await.mcp_definitions(rows);
+    definitions.retain(|row| row.name == name);
+    if acknowledged && let Some(row) = definitions.first() {
+        rpc.reconcile_mcp(thread.as_str(), &before, name, row).await;
+    }
+    Ok(definitions)
+}
 
-    /// Read configured definitions or observe readiness without applying resource configuration.
-    pub(super) async fn read_mcp(
-        &self,
-        query: McpQuery,
-    ) -> Result<Vec<forge_provider_api::catalog::McpDefinition>, ProviderError> {
-        let (rpc, workspace, session) = self.query_connection(query.context().clone()).await?;
-        let Some(session) = session else {
-            if matches!(query, McpQuery::Details { .. }) {
+/// Select a read-only native connection without opening a live history binding.
+async fn query_connection(
+    adapter: &CodexProvider,
+    context: QueryContext,
+) -> Result<(Arc<NativeRpc>, String, Option<Arc<CodexBinding>>), ProviderError> {
+    match context {
+        QueryContext::Workspace(context) => {
+            Ok((catalog_connection(adapter).await?, context.workspace, None))
+        }
+        QueryContext::Binding(id) => {
+            let session = super::session::binding(adapter, &id).await?;
+            if session.is_fenced() {
                 return Err(failure(
-                    ProviderOperation::McpList,
+                    ProviderOperation::TurnStart,
                     ProviderErrorKind::SessionMissing,
                 ));
             }
-            let config = rpc
-                .request_typed(
-                    "config/read",
-                    requests::ReadConfig {
-                        cwd: &workspace,
-                        include_layers: Some(false),
-                    },
-                    ProviderOperation::McpList,
-                )
-                .await?;
-            return Ok(crate::catalog::parse_mcp_catalog(Vec::new(), &config));
-        };
-        if session.isolated {
-            return Ok(Vec::new());
-        }
-        let thread = session.history_id();
-        let name = match query {
-            McpQuery::Configured(_) => {
-                return Ok(session.resources.lock().await.mcp_definitions(Vec::new()));
-            }
-            McpQuery::Active(_) => {
-                let statuses = rpc.mcp_status(thread.as_str()).await;
-                return Ok(session.resources.lock().await.status_rows(&statuses));
-            }
-            McpQuery::Details { name, .. } => name,
-        };
-        let before = rpc.mcp_status(thread.as_str()).await;
-        let mut rows = Vec::new();
-        let mut cursor = None::<String>;
-        let mut seen = std::collections::HashSet::new();
-        loop {
-            let params = requests::ServerStatus {
-                detail: "toolsAndAuthOnly",
-                cursor: cursor.as_deref(),
-                server_name: &name,
-                thread_id: thread.as_str(),
-            };
-            let page: crate::catalog::ServerPage = rpc
-                .request_typed("mcpServerStatus/list", params, ProviderOperation::McpList)
-                .await?;
-            rows.extend(page.data);
-            let Some(next) = page.next_cursor else {
-                break;
-            };
-            if !seen.insert(next.to_owned()) {
-                return Err(failure(
-                    ProviderOperation::McpList,
-                    ProviderErrorKind::Protocol,
-                ));
-            }
-            cursor = Some(next);
-        }
-        let acknowledged = rows.iter().any(|row| row.acknowledges(&name));
-        let mut definitions = session.resources.lock().await.mcp_definitions(rows);
-        definitions.retain(|row| row.name == name);
-        if acknowledged && let Some(row) = definitions.first() {
-            rpc.reconcile_mcp(thread.as_str(), &before, name, row).await;
-        }
-        Ok(definitions)
-    }
-
-    /// Select a read-only native connection without opening a live history binding.
-    async fn query_connection(
-        &self,
-        context: QueryContext,
-    ) -> Result<(Arc<NativeRpc>, String, Option<Arc<CodexBinding>>), ProviderError> {
-        match context {
-            QueryContext::Workspace(context) => {
-                Ok((self.catalog_connection().await?, context.workspace, None))
-            }
-            QueryContext::Binding(id) => {
-                let session = self.binding(&id).await?;
-                if session.is_fenced() {
-                    return Err(failure(
-                        ProviderOperation::TurnStart,
-                        ProviderErrorKind::SessionMissing,
-                    ));
-                }
-                let rpc = session.rpc.lock().await.shared();
-                Ok((rpc, session.workspace.clone(), Some(session)))
-            }
+            let rpc = session.rpc.lock().await.shared();
+            Ok((rpc, session.workspace.clone(), Some(session)))
         }
     }
 }

@@ -346,7 +346,7 @@ pub(crate) async fn write_selection(
             .collect();
         let paths = paths.into_values().collect::<Vec<_>>();
         document.ignored = ignored_paths;
-        let delta = StatusService::replace_paths(&mut document, &ids, &paths)?;
+        let delta = crate::mutation::replace_paths(&mut document, &ids, &paths)?;
         return Ok(StatusAction::Delta(Some(delta)));
     }
     if !line_path.is_empty() {

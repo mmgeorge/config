@@ -83,6 +83,10 @@ enum StatusRequest {
         #[serde(default)]
         diff_view: forge_diff_view::view::DiffViewOptions,
     },
+    WorktreePreview {
+        document: DocumentId,
+        workspace: PathBuf,
+    },
     Snapshot {
         document: DocumentId,
     },
@@ -376,6 +380,10 @@ pub(super) async fn route(
                     status
                         .filter_files(&document, revision, files, filters)
                         .await?,
+                )?,
+                StatusRequest::WorktreePreview { document, workspace } => Response::success(
+                    request.id,
+                    status.worktree_preview(document, workspace).await?,
                 )?,
                 StatusRequest::Snapshot { document } => {
                     Response::success(request.id, status.snapshot(&document).await?)?

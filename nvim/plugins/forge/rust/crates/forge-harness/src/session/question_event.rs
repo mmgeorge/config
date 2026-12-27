@@ -6,7 +6,7 @@ use tokio::sync::oneshot;
 use crate::plan_answer::{PlanQuestionAnswerError, PlanQuestionAnswerRequest};
 use crate::session::questions::{
     LocalQuestionWait, QuestionAction, QuestionCommand, QuestionDraft, QuestionId, QuestionOrigin,
-    QuestionSnapshot, SessionQuestions, append_question_attachments,
+    QuestionSnapshot, QuestionWaits, SessionQuestions, append_question_attachments,
 };
 use crate::session::tasks::TaskCallbackPermit;
 use crate::task::Task;
@@ -43,6 +43,29 @@ pub(super) enum QuestionTool {
         creation: QuestionCreation,
         reply: oneshot::Sender<Result<crate::session::questions::QuestionWait, QuestionEventError>>,
     },
+}
+
+impl QuestionTool {
+    /// Defer a waiting destination while letting replies and other callbacks make progress.
+    /// A closed admission gate must still consume and reject the original callback promptly.
+    pub(super) fn waits_for_capacity(&self, waits: &QuestionWaits) -> bool {
+        matches!(self, Self::Wait { .. }) && !waits.has_capacity()
+    }
+
+    /// Reject a callback before executing it.
+    pub(super) fn reject(self) {
+        match self {
+            Self::Change { reply, .. } => {
+                let _ = reply.send(Err(QuestionEventError::AdmissionClosed));
+            }
+            Self::Create { reply, .. } => {
+                let _ = reply.send(Err(QuestionEventError::AdmissionClosed));
+            }
+            Self::Wait { reply, .. } => {
+                let _ = reply.send(Err(QuestionEventError::AdmissionClosed));
+            }
+        }
+    }
 }
 
 /// Queue question requests without keeping the session alive through its tools.
@@ -596,12 +619,6 @@ pub(crate) enum QuestionEventError {
     /// The session could not save the question change.
     #[error("question mutation could not be committed")]
     State(#[source] crate::error::HarnessError),
-}
-
-impl From<QuestionEventError> for crate::error::HarnessError {
-    fn from(error: QuestionEventError) -> Self {
-        Self::External(Box::new(error))
-    }
 }
 
 impl QuestionEventError {

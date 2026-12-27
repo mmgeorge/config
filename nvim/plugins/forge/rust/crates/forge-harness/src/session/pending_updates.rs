@@ -1,87 +1,86 @@
 //! Collect edits and editor events while the session is locked.
 
+use crate::session::Session;
 use super::updates::{SessionUpdate, SessionUpdateSink};
 use crate::session::EditorUpdate;
 
-impl super::Session {
-    /// Collect changes under the session lock and send them after releasing it.
-    pub(super) fn pending_updates(
-        &mut self,
-        updates: Vec<SessionUpdate>,
-    ) -> crate::error::Result<PendingUpdates> {
-        self.pending_updates_with_events(updates, Vec::new())
-    }
+/// Collect changes under the session lock and send them after releasing it.
+pub(super) fn pending_updates(
+    session: &mut Session,
+    updates: Vec<SessionUpdate>,
+) -> crate::error::Result<PendingUpdates> {
+    pending_updates_with_events(session, updates, Vec::new())
+}
 
-    pub(super) fn pending_updates_with_events(
-        &mut self,
-        mut updates: Vec<SessionUpdate>,
-        mut events: Vec<EditorUpdate>,
-    ) -> crate::error::Result<PendingUpdates> {
-        self.accept_updates(&mut updates);
-        if self.event_sink.is_none() {
-            self.encode_updates(&updates, &mut events)?;
-        }
-        Ok(PendingUpdates {
-            edits: self.take_edit_patch(),
-            sink: self.event_sink.clone(),
-            updates,
-            events,
-        })
+pub(super) fn pending_updates_with_events(
+    session: &mut Session,
+    mut updates: Vec<SessionUpdate>,
+    mut events: Vec<EditorUpdate>,
+) -> crate::error::Result<PendingUpdates> {
+    accept_updates(session, &mut updates);
+    if session.event_sink.is_none() {
+        encode_updates(session, &updates, &mut events)?;
     }
+    Ok(PendingUpdates {
+        edits: take_edit_patch(session),
+        sink: session.event_sink.clone(),
+        updates,
+        events,
+    })
+}
 
-    /// Encode events outside a request. Edit replay can finish after its update stream closes.
-    pub(super) fn editor_events(
-        &mut self,
-        mut updates: Vec<SessionUpdate>,
-    ) -> crate::error::Result<Vec<EditorUpdate>> {
-        self.accept_updates(&mut updates);
-        let mut events = Vec::with_capacity(updates.len());
-        self.encode_updates(&updates, &mut events)?;
-        if self.session_updates.is_some()
-            && let Some(edits) = self.take_edit_patch()
-        {
-            let pending_updates = PendingUpdates {
-                edits: Some(edits),
-                sink: self.session_updates.clone(),
-                updates: Vec::new(),
-                events: Vec::new(),
-            };
-            tokio::spawn(async move {
-                if let Err(error) = pending_updates.send().await {
-                    tracing::warn!(%error, "session edit update failed");
-                }
-            });
-        }
-        Ok(events)
-    }
-
-    pub(super) fn accept_updates(&self, updates: &mut Vec<SessionUpdate>) {
-        updates.retain(|update| {
-            !matches!(update,
-                SessionUpdate::DocumentChanged(change) if change.is_empty()
-            )
+/// Encode events outside a request. Edit replay can finish after its update stream closes.
+pub(super) fn editor_events(
+    session: &mut Session,
+    mut updates: Vec<SessionUpdate>,
+) -> crate::error::Result<Vec<EditorUpdate>> {
+    accept_updates(session, &mut updates);
+    let mut events = Vec::with_capacity(updates.len());
+    encode_updates(session, &updates, &mut events)?;
+    if session.session_updates.is_some()
+        && let Some(edits) = take_edit_patch(session)
+    {
+        let pending_updates = PendingUpdates {
+            edits: Some(edits),
+            sink: session.session_updates.clone(),
+            updates: Vec::new(),
+            events: Vec::new(),
+        };
+        tokio::spawn(async move {
+            if let Err(error) = pending_updates.send().await {
+                tracing::warn!(%error, "session edit update failed");
+            }
         });
-        if updates.iter().any(SessionUpdate::changes_input_readiness) {
-            self.view.input.changed.notify_one();
-        }
     }
+    Ok(events)
+}
 
-    fn encode_updates(
-        &self,
-        updates: &[SessionUpdate],
-        events: &mut Vec<EditorUpdate>,
-    ) -> crate::error::Result<()> {
-        for update in updates {
-            events.push(update.editor_update(&self.info.id)?);
-        }
-        Ok(())
+pub(super) fn accept_updates(session: &Session, updates: &mut Vec<SessionUpdate>) {
+    updates.retain(|update| {
+        !matches!(update,
+            SessionUpdate::DocumentChanged(change) if change.is_empty()
+        )
+    });
+    if updates.iter().any(SessionUpdate::changes_input_readiness) {
+        session.view.input.changed.notify_one();
     }
+}
 
-    fn take_edit_patch(&mut self) -> Option<super::edits::PendingEditPatch> {
-        self.edits
-            .as_mut()?
-            .take_patch(&self.info.id, &self.view.timeline)
+fn encode_updates(
+    session: &Session,
+    updates: &[SessionUpdate],
+    events: &mut Vec<EditorUpdate>,
+) -> crate::error::Result<()> {
+    for update in updates {
+        events.push(update.editor_update(&session.info.id)?);
     }
+    Ok(())
+}
+
+fn take_edit_patch(session: &mut Session) -> Option<super::edits::PendingEditPatch> {
+    session.edits
+        .as_mut()?
+        .take_patch(&session.info.id, &session.view.timeline)
 }
 
 /// Own ordered session updates after the state lock is released.

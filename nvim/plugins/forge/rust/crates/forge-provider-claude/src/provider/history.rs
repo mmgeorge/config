@@ -16,96 +16,93 @@ use forge_provider_api::{
 };
 use forge_provider_runtime::error::{LockUnpoisoned, operation_failure};
 
-impl ClaudeProvider {
-    pub(super) async fn rewind_thread(
-        &self,
-        context: OperationContext,
-        binding: &BindingId,
-        request: forge_provider_api::ThreadRewindRequest,
-    ) -> Result<(), ProviderError> {
-        let provider = self.clone();
-        let target = binding.clone();
-        let worker_context = context.clone();
-        self.bindings
-            .change(
-                context,
-                ProviderOperation::ThreadRewind,
-                binding,
-                async move {
-                    provider
-                        .rewind_session(worker_context, &target, request.after)
-                        .await
-                },
-            )
-            .await
-    }
+pub(super) async fn rewind_thread(
+    adapter: &ClaudeProvider,
+    context: OperationContext,
+    binding: &BindingId,
+    request: forge_provider_api::ThreadRewindRequest,
+) -> Result<(), ProviderError> {
+    let provider = adapter.clone();
+    let target = binding.clone();
+    let worker_context = context.clone();
+    adapter.bindings
+        .change(
+            context,
+            ProviderOperation::ThreadRewind,
+            binding,
+            async move {
+                rewind_session(&provider, worker_context, &target, request.after)
+                    .await
+            },
+        )
+        .await
+}
 
-    /// Truncate native history after a checkpoint and retain the idle process when possible.
-    async fn rewind_session(
-        &self,
-        context: OperationContext,
-        binding: &BindingId,
-        after: Option<forge_provider_api::CheckpointId>,
-    ) -> Result<(), ProviderError> {
-        let bound = self
-            .bindings
-            .get(binding, ProviderOperation::ThreadRewind)?;
-        // The CLI resumes only at a transcript entry, so a rewind past every turn has no target.
-        let Some(after) = after else {
-            return Err(forge_provider_api::capability::UnsupportedCapabilityError(
-                forge_provider_api::capability::ProviderFeature::NativeThreadRewind,
-            )
-            .into());
-        };
-        let _operation = bound
-            .lock_idle(&context, ProviderOperation::ThreadRewind)
-            .await?;
-        let mut ledger = bound.native.ledger.lock().await;
-        let kept = ledger
-            .iter()
-            .position(|turn| turn.checkpoint.as_deref() == Some(after.as_str()));
-        if let Some(kept) = kept
-            && kept + 1 == ledger.len()
-        {
-            return Ok(());
-        }
-        let resume_at = kept
-            .and_then(|kept| ledger[kept].resume_point())
-            .unwrap_or(after.as_str());
-        let first_discarded = kept.and_then(|kept| ledger.get(kept + 1));
-        // The control removes its target, while the launch flag keeps its target. Only use the
-        // control when the first discarded prompt is known to follow the retained entry.
-        let native = match (first_discarded, ledger.last()) {
-            (Some(first), Some(last)) if first.follows.as_deref() == Some(resume_at) => {
-                let last_seen = last.rewind_note.as_deref().unwrap_or(&last.last_input);
-                rewind_live(&bound, &first.prompt, last_seen).await?
-            }
-            _ => LiveRewind::ResumeRequired,
-        };
-        let rewind_note = match native {
-            LiveRewind::Applied => None,
-            LiveRewind::ResumeRequired => {
-                // The launch guard checks that a single discarded turn owns its whole suffix.
-                let guarded_turn = first_discarded
-                    .filter(|turn| turn.rewind_note.is_none() && !turn.absorbed_steering)
-                    .filter(|_| kept.is_some_and(|kept| kept + 2 == ledger.len()))
-                    .map(|turn| turn.prompt.clone());
-                Some(rewind_by_resume(&bound, resume_at.to_owned(), guarded_turn).await?)
-            }
-        };
-        match kept {
-            Some(kept) => {
-                ledger.truncate(kept + 1);
-                if let Some(rewind_note) = rewind_note {
-                    ledger[kept].rewind_note = Some(rewind_note);
-                }
-            }
-            None => ledger.clear(),
-        }
-        *bound.native.fork_point.lock_unpoisoned() =
-            Some(HistoryTip::Rewound(after.as_str().to_owned()));
-        Ok(())
+/// Truncate native history after a checkpoint and retain the idle process when possible.
+async fn rewind_session(
+    adapter: &ClaudeProvider,
+    context: OperationContext,
+    binding: &BindingId,
+    after: Option<forge_provider_api::CheckpointId>,
+) -> Result<(), ProviderError> {
+    let bound = adapter
+        .bindings
+        .get(binding, ProviderOperation::ThreadRewind)?;
+    // The CLI resumes only at a transcript entry, so a rewind past every turn has no target.
+    let Some(after) = after else {
+        return Err(forge_provider_api::capability::UnsupportedCapabilityError(
+            forge_provider_api::capability::ProviderFeature::NativeThreadRewind,
+        )
+        .into());
+    };
+    let _operation = bound
+        .lock_idle(&context, ProviderOperation::ThreadRewind)
+        .await?;
+    let mut ledger = bound.native.ledger.lock().await;
+    let kept = ledger
+        .iter()
+        .position(|turn| turn.checkpoint.as_deref() == Some(after.as_str()));
+    if let Some(kept) = kept
+        && kept + 1 == ledger.len()
+    {
+        return Ok(());
     }
+    let resume_at = kept
+        .and_then(|kept| ledger[kept].resume_point())
+        .unwrap_or(after.as_str());
+    let first_discarded = kept.and_then(|kept| ledger.get(kept + 1));
+    // The control removes its target, while the launch flag keeps its target. Only use the
+    // control when the first discarded prompt is known to follow the retained entry.
+    let native = match (first_discarded, ledger.last()) {
+        (Some(first), Some(last)) if first.follows.as_deref() == Some(resume_at) => {
+            let last_seen = last.rewind_note.as_deref().unwrap_or(&last.last_input);
+            rewind_live(&bound, &first.prompt, last_seen).await?
+        }
+        _ => LiveRewind::ResumeRequired,
+    };
+    let rewind_note = match native {
+        LiveRewind::Applied => None,
+        LiveRewind::ResumeRequired => {
+            // The launch guard checks that a single discarded turn owns its whole suffix.
+            let guarded_turn = first_discarded
+                .filter(|turn| turn.rewind_note.is_none() && !turn.absorbed_steering)
+                .filter(|_| kept.is_some_and(|kept| kept + 2 == ledger.len()))
+                .map(|turn| turn.prompt.clone());
+            Some(rewind_by_resume(&bound, resume_at.to_owned(), guarded_turn).await?)
+        }
+    };
+    match kept {
+        Some(kept) => {
+            ledger.truncate(kept + 1);
+            if let Some(rewind_note) = rewind_note {
+                ledger[kept].rewind_note = Some(rewind_note);
+            }
+        }
+        None => ledger.clear(),
+    }
+    *bound.native.fork_point.lock_unpoisoned() =
+        Some(HistoryTip::Rewound(after.as_str().to_owned()));
+    Ok(())
 }
 
 /// Report whether the live CLI could apply the requested cut.

@@ -1,5 +1,6 @@
 //! Manage live questions, decisions, and queued provider replies.
 
+use crate::history::question as question_history;
 mod ask;
 pub(crate) mod batch;
 mod decisions;
@@ -8,6 +9,8 @@ mod reply;
 mod rows;
 mod wait;
 
+use crate::session::provider::ThreadScope;
+use ask::creation_digest;
 pub(crate) use ask::QuestionDraft;
 pub(crate) use ask::QuestionOrigin;
 pub(crate) use batch::QuestionBatch;
@@ -164,8 +167,6 @@ impl From<forge_history::StorageError> for QuestionReplayError {
     }
 }
 
-crate::error::external_sources!(QuestionReplayError, QuestionWaitError);
-
 /// Serialize question changes in their own transaction, without an execution lock.
 pub(crate) struct SessionQuestions {
     pending_inputs: Arc<PendingInputs>,
@@ -198,7 +199,7 @@ impl SessionQuestions {
         writer: HistoryWriter,
         pending_inputs: Arc<PendingInputs>,
     ) -> Result<Self> {
-        let (cache, cancelled_exchanges) = writer.lease()?.open_questions(session_id, revision)?;
+        let (cache, cancelled_exchanges) = crate::history::question_cache::open_questions(&*writer.lease()?, session_id, revision)?;
         Ok(Self {
             writer,
             pending_inputs,
@@ -218,10 +219,6 @@ impl SessionQuestions {
     /// Share the current revision without copying the question list or discussion history.
     pub(crate) fn snapshot(&self) -> Arc<QuestionSnapshot> {
         Arc::clone(&self.committed().snapshot)
-    }
-
-    fn position(&self, id: &str) -> Option<usize> {
-        self.committed().by_id.get(id).copied()
     }
 
     /// Capture the editor's structured content before choosing its transcript position.
@@ -425,7 +422,7 @@ impl SessionQuestions {
         }
         let digest = clarification_digest(&TargetedClarification { message })?;
         let mut history = self.writer.lease()?;
-        let transaction = history.edit_questions(&self.session_id)?;
+        let transaction = question_history::edit_questions(&mut history, &self.session_id)?;
         ensure!(
             self.pending_inputs.is_live(),
             "clarification recipient is offline"
@@ -452,13 +449,6 @@ impl SessionQuestions {
         self.remember_clarification(operation_id);
         self.changed.send_replace(revision);
         Ok(())
-    }
-
-    fn remember_clarification(&self, operation_id: &str) {
-        self.clarification_operations
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(operation_id.to_owned());
     }
 
     /// Decide whether a reply batch can run or accompany another turn.
@@ -489,7 +479,7 @@ impl SessionQuestions {
     /// Optional questions stay answerable.
     pub(crate) fn cancel_exchange(&self, exchange_id: &str) -> Result<Vec<QuestionRecord>> {
         let mut history = self.writer.lease()?;
-        let transaction = history.edit_questions(&self.session_id)?;
+        let transaction = question_history::edit_questions(&mut history, &self.session_id)?;
         let original = self.snapshot();
         let revision = next_revision(original.revision)?;
         transaction.set_next_revision(revision)?;
@@ -538,23 +528,6 @@ impl SessionQuestions {
         self.replay_operation(batch.operation_id(), &digest)
     }
 
-    /// Compare the original request with its durable result receipt.
-    fn replay_operation(
-        &self,
-        operation_id: &str,
-        digest: &str,
-    ) -> std::result::Result<Option<QuestionSnapshot>, QuestionReplayError> {
-        let history = self.writer.lease()?;
-        let transaction = history.read_questions(&self.session_id)?;
-        let Some(saved) = transaction.operation(operation_id)? else {
-            return Ok(None);
-        };
-        if !saved.matches_digest(digest) {
-            return Err(QuestionReplayError::IdentityConflict);
-        }
-        Ok(Some(saved.replay(&transaction)?))
-    }
-
     /// Commit an explicit decision or discussion item and queue its replies.
     pub(crate) fn apply(&self, command: QuestionCommand) -> Result<QuestionSnapshot> {
         ensure!(
@@ -583,6 +556,181 @@ impl SessionQuestions {
         )
     }
 
+    /// Register a wait before publishing the tool's questions.
+    pub(crate) fn prepare_tool_wait(
+        self: &Arc<Self>,
+        operation_id: &str,
+        exchange_id: &str,
+        task: Option<&crate::task::Task>,
+        drafts: Vec<QuestionDraft>,
+        permit: Option<&crate::session::tasks::TaskCallbackPermit>,
+        call: Option<&crate::session::QuestionToolCall>,
+    ) -> crate::error::Result<LocalQuestionWait> {
+        let ids = (0..drafts.len())
+            .map(|index| QuestionId::for_operation(operation_id, index))
+            .collect::<Vec<_>>();
+        let wait = LocalQuestionWait::register(self, ids)?;
+        let publish = || {
+            self.ask_with_tool(
+                operation_id,
+                exchange_id,
+                QuestionOrigin::Tool(task),
+                drafts,
+                call,
+            )
+        };
+        match permit {
+            Some(permit) => permit.while_current(publish)?,
+            None => publish()?,
+        };
+        Ok(wait)
+    }
+
+    /// Set up fixture questions without an associated native tool call.
+    #[cfg(test)]
+    pub(crate) fn ask(
+        &self,
+        operation_id: &str,
+        exchange_id: &str,
+        origin: QuestionOrigin<'_>,
+        drafts: Vec<QuestionDraft>,
+    ) -> Result<Vec<QuestionId>> {
+        self.ask_with_tool(operation_id, exchange_id, origin, drafts, None)
+    }
+
+    /// Save the new questions before exposing them to the waiting tool and editor.
+    pub(crate) fn ask_with_tool(
+        &self,
+        operation_id: &str,
+        exchange_id: &str,
+        origin: QuestionOrigin<'_>,
+        drafts: Vec<QuestionDraft>,
+        call: Option<&crate::session::QuestionToolCall>,
+    ) -> Result<Vec<QuestionId>> {
+        ensure!(
+            !operation_id.trim().is_empty() && !exchange_id.trim().is_empty(),
+            "question operation and exchange identities are required"
+        );
+        ensure!(!drafts.is_empty(), "at least one question is required");
+        let digest = creation_digest(exchange_id, &origin, &drafts)?;
+        let mut history = self.writer.lease()?;
+        let transaction = question_history::edit_questions(&mut history, &self.session_id)?;
+        if let Some(task) = origin.task() {
+            ensure!(
+                transaction.task_revision_matches(&task.id, &task.revision)?,
+                "question task changed before persistence"
+            );
+        }
+        ensure!(
+            !self.runtime().cancelled_exchanges.contains(exchange_id),
+            "question execution was cancelled"
+        );
+        if let Some(saved) = transaction.operation(operation_id)? {
+            ensure!(
+                saved.matches_digest(&digest),
+                "question operation identity was reused"
+            );
+            let ids = transaction.created_questions(exchange_id, operation_id, drafts.len())?;
+            ensure!(ids.len() == drafts.len(), QuestionReplayError::Incomplete);
+            return Ok(ids);
+        }
+
+        let questions = origin.questions(operation_id, exchange_id, drafts)?;
+        let revision = next_revision(self.committed().snapshot.revision)?;
+        transaction.set_next_revision(revision)?;
+        let tool = call.and_then(|call| call.item_id().map(|item| (call, item)));
+        if let Some((call, _)) = tool {
+            let scope = call.scope();
+            ensure!(
+                scope.thread().session_id().as_str() == self.session_id
+                    && scope.exchange_id.as_str() == exchange_id,
+                "question tool changed its original exchange"
+            );
+        }
+        let now = crate::clock::now_ms();
+        for question in &questions {
+            transaction.add_question(question, now)?;
+            if let Some((call, item)) = tool {
+                transaction.attach_tool(
+                    &question.id,
+                    &call.scope().turn_id,
+                    item,
+                    call.saved_tool_id(),
+                )?;
+            }
+        }
+        transaction.commit_operation(operation_id, &digest, revision)?;
+
+        let ids: Vec<_> = questions
+            .iter()
+            .map(|question| question.id.clone())
+            .collect();
+        if let Some((call, item)) = tool {
+            let asking = AskingTool {
+                exchange_id: exchange_id.into(),
+                turn_id: call.scope().turn_id.as_str().into(),
+                item_id: item.as_str().into(),
+            };
+            self.runtime()
+                .asking_tools
+                .extend(ids.iter().map(|id| (id.clone(), asking.clone())));
+        }
+        self.committed().append(revision, questions);
+        self.changed.send_replace(revision);
+        Ok(ids)
+    }
+
+    /// Replay a creation without requiring the original invocation to remain live.
+    pub(crate) fn replay_creation(
+        &self,
+        operation_id: &str,
+        exchange_id: &str,
+        origin: QuestionOrigin<'_>,
+        drafts: &[QuestionDraft],
+    ) -> std::result::Result<Option<Vec<QuestionId>>, QuestionReplayError> {
+        let history = self.writer.lease()?;
+        let transaction = question_history::read_questions(&history, &self.session_id)?;
+        let Some(saved) = transaction.operation(operation_id)? else {
+            return Ok(None);
+        };
+        if !saved.matches_digest(&creation_digest(exchange_id, &origin, drafts)?) {
+            return Err(QuestionReplayError::IdentityConflict);
+        }
+        let ids = transaction.created_questions(exchange_id, operation_id, drafts.len())?;
+        if ids.len() != drafts.len() {
+            return Err(QuestionReplayError::Incomplete);
+        }
+        Ok(Some(ids))
+    }
+
+    fn position(&self, id: &str) -> Option<usize> {
+        self.committed().by_id.get(id).copied()
+    }
+
+    fn remember_clarification(&self, operation_id: &str) {
+        self.clarification_operations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(operation_id.to_owned());
+    }
+
+    /// Compare the original request with its durable result receipt.
+    fn replay_operation(
+        &self,
+        operation_id: &str,
+        digest: &str,
+    ) -> std::result::Result<Option<QuestionSnapshot>, QuestionReplayError> {
+        let history = self.writer.lease()?;
+        let transaction = question_history::read_questions(&history, &self.session_id)?;
+        let Some(saved) = transaction.operation(operation_id)? else {
+            return Ok(None);
+        };
+        if !saved.matches_digest(digest) {
+            return Err(QuestionReplayError::IdentityConflict);
+        }
+        Ok(Some(saved.replay(&transaction)?))
+    }
+
     /// Retain one exact result and publication for an indivisible mutation.
     fn apply_commands(
         &self,
@@ -599,7 +747,7 @@ impl SessionQuestions {
             }]
         );
         let mut history = self.writer.lease()?;
-        let transaction = history.edit_questions(&self.session_id)?;
+        let transaction = question_history::edit_questions(&mut history, &self.session_id)?;
         if let Some(saved) = transaction.operation(&operation_id)? {
             ensure!(
                 saved.matches_digest(&digest),

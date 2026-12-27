@@ -3,15 +3,11 @@
 use std::{
     collections::HashMap,
     sync::Arc,
-    time::{Duration, Instant},
 };
 
 use crate::error::{Context, Result, ensure};
 
-use crate::{
-    repository::{RepositoryGeneration, RepositoryState},
-    store::RepositoryStore,
-};
+use crate::repository::{RepositoryGeneration, RepositoryState};
 
 #[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
 pub struct BranchListId(pub u64);
@@ -27,11 +23,26 @@ pub struct BranchList {
 
 #[derive(Default)]
 pub(crate) struct BranchCache {
-    requested: BranchListId,
+    pub(crate) requested: BranchListId,
     pub(crate) current: Option<Arc<BranchList>>,
 }
 
 impl BranchList {
+    /// Reject branch movements, including changes that keep the same name.
+    pub(crate) fn read(
+        repository: &gix::Repository,
+        id: BranchListId,
+        generation: RepositoryGeneration,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Self> {
+        let branches = list_branches(repository, check)?;
+        ensure!(
+            branches == list_branches(repository, check)?,
+            "references changed during branch refresh"
+        );
+        Self::new(id, generation, &branches)
+    }
+
     fn new(
         id: BranchListId,
         generation: RepositoryGeneration,
@@ -99,76 +110,6 @@ impl BranchList {
         );
         let end = offset + limit.min(total - offset);
         Ok((&self.bytes[offset..end], total))
-    }
-}
-
-impl RepositoryState {
-    /// Refresh the branch list on the shared read pool.
-    ///
-    /// Two equal complete enumerations fence detected ref changes. A newer request or repository
-    /// invalidation rejects adoption. Failed refreshes preserve the previous accepted snapshot.
-    /// Native filesystem waits can outlive the 30-second cooperative deadline.
-    pub async fn refresh_branches(
-        self: &Arc<Self>,
-        store: &RepositoryStore,
-    ) -> Result<Arc<BranchList>> {
-        let (id, generation) = {
-            let mut cache = self.branches.lock().expect("branch cache lock");
-            let next = cache
-                .requested
-                .0
-                .checked_add(1)
-                .context("branch list sequence exhausted")?;
-            cache.requested = BranchListId(next);
-            (cache.requested, self.generation())
-        };
-        let worker = Arc::clone(self);
-        let result = store
-            .read(Arc::clone(self), move |local, cancellation| {
-                let started = Instant::now();
-                let mut check = || {
-                    cancellation.check()?;
-                    ensure!(
-                        worker.generation() == generation,
-                        "revision refresh was invalidated"
-                    );
-                    ensure!(
-                        started.elapsed() < Duration::from_secs(30),
-                        "revision refresh exceeded 30-second deadline"
-                    );
-                    Ok(())
-                };
-                // A branch can move without changing its name. Compare the object IDs too.
-                let branches = list_branches(&local, &mut check)?;
-                ensure!(
-                    branches == list_branches(&local, &mut check)?,
-                    "references changed during branch refresh"
-                );
-                let list = BranchList::new(id, generation, &branches)?;
-                check()?;
-                Ok(list)
-            })
-            .await?;
-        let mut cache = self.branches.lock().expect("branch cache lock");
-        ensure!(
-            result.generation == generation && generation == self.generation(),
-            "branch list was invalidated"
-        );
-        ensure!(id == cache.requested, "branch list request was superseded");
-        let list = Arc::new(result.value);
-        let previous = cache.current.replace(Arc::clone(&list));
-        drop(cache);
-        drop(previous);
-        Ok(list)
-    }
-
-    /// Get the last successful refresh without reading Git again.
-    pub fn branches(&self) -> Option<Arc<BranchList>> {
-        self.branches
-            .lock()
-            .expect("branch cache lock")
-            .current
-            .clone()
     }
 }
 
@@ -253,6 +194,7 @@ fn abbreviated_name(name: &[u8]) -> &[u8] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::RepositoryStore;
 
     #[tokio::test]
     async fn revision_pages_reassemble_raw_sorted_arguments() -> Result<()> {

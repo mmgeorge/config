@@ -138,7 +138,8 @@ pub(super) fn start_turn_inputs(
     for id in pending_message_ids.iter().chain(&restarted.adopted) {
         pending.remove(id);
     }
-    store.stage_started_turn(
+    crate::history::turn_start::stage_started_turn(
+        store,
         &exchange.id,
         start.started_at_ms,
         restarted.steers.into_iter().chain(pending_rows),

@@ -1,21 +1,6 @@
-use super::{PlanRecord, PlanState};
+use super::PlanRecord;
 use crate::error::Result;
 pub use forge_plan::PlanEvent;
-
-impl PlanRecord {
-    /// Accept the current model revision under its submitted digest and retire its review.
-    ///
-    /// An accepted plan can be accepted again, which keeps its state.
-    pub(crate) fn accept(&mut self, digest: String, now_ms: i64) -> Result<()> {
-        if self.state != PlanState::Accepted {
-            PlanStateMachine::apply(self, PlanEvent::Accepted, now_ms)?;
-        }
-        self.accepted_digest = Some(digest);
-        self.accepted_revision = Some(self.model_revision);
-        self.review = None;
-        Ok(())
-    }
-}
 
 /// Apply validated lifecycle changes to the session state's plan record.
 pub struct PlanStateMachine;

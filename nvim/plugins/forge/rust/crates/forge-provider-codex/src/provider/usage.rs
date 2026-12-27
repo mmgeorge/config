@@ -17,143 +17,141 @@ use forge_provider_runtime::running_operation;
 use serde::Deserialize;
 use std::sync::Arc;
 
-impl CodexProvider {
-    /// Read quota against the native thread's current owner and reject a replacement during the read.
-    pub(super) async fn read_codex_usage(
-        &self,
-        binding: &BindingId,
-    ) -> Result<Option<ProviderUsage>, ProviderError> {
-        let operation = ProviderOperation::UsageRead;
-        let session = self.binding(binding).await?;
-        let (rpc, runtime, thread, model_provider) = {
-            let _admission = session.admission.lock().await;
-            running_operation::check()?;
-            session.check_input_admission(operation)?;
-            (
-                session.rpc.lock().await.shared(),
-                session.runtime.clone(),
-                session.history_id(),
-                session.native_model_provider.lock().await.clone(),
-            )
-        };
-        // A legacy parameter rejection may lack a request ID. Keep it away from turn waiters.
-        let Some(connection) = runtime.connect_for_usage(&rpc).await.map_err(|source| {
-            failure(operation, ProviderErrorKind::Transport).with_source(source)
-        })?
-        else {
-            return Ok(None);
-        };
-        let inspection = NativeRpc::control(connection);
-        // Keep the optional estimate from consuming the budget for quota and socket collection.
-        let estimate_budget = running_operation::current()
-            .and_then(|native| native.context.remaining())
-            .map(|remaining| remaining / 2);
-        let usage = async {
-            let native = initialize_connection(&inspection, &self.command, operation).await?;
-            read_codex_quota(
-                &inspection,
-                thread.as_str(),
-                model_provider.as_deref(),
-                &session.workspace,
-                native.version(),
-            )
-            .await
-        };
-        let estimate = async {
-            let Some(connection) = runtime.connect_for_usage(&rpc).await.ok().flatten() else {
-                return Ok(Vec::new());
-            };
-            #[derive(Deserialize)]
-            #[serde(rename_all = "camelCase")]
-            struct UsageReply {
-                thread_usage: CodexThreadUsage,
-            }
-            let estimate_rpc = NativeRpc::control(connection);
-            let read = async {
-                initialize_connection(&estimate_rpc, &self.command, operation).await?;
-                estimate_rpc
-                    .method_request::<UsageReply>(
-                        "account/usage/read",
-                        requests::Thread {
-                            thread_id: thread.as_str(),
-                        },
-                        operation,
-                    )
-                    .await
-            };
-            let reply = match estimate_budget {
-                Some(budget) => match tokio::time::timeout(budget, read).await {
-                    Ok(result) => result.map(Some),
-                    Err(_) => Ok(None),
-                },
-                None => read.await.map(Some),
-            };
-            let cleanup = estimate_rpc.close().await;
-            let amounts = match &reply {
-                Ok(Some(MethodReply::Answered(Ok(reply)))) => decode_codex_session_usage(
-                    Some(&reply.thread_usage),
-                    thread.as_str(),
-                    now_ms() / 1000,
-                ),
-                Ok(_) | Err(_) => Vec::new(),
-            };
-            match cleanup {
-                Ok(()) => Ok(amounts),
-                Err(cleanup) => Err(match reply {
-                    Err(read) => read.with_secondary(cleanup),
-                    Ok(_) => cleanup,
-                }),
-            }
-        };
-        // Legacy rejections can arrive without an ID, so quota and estimates use separate sockets.
-        let (usage, amounts) = tokio::join!(usage, estimate);
-        let cleanup = inspection.close().await;
-        let mut errors = Vec::new();
-        let mut reading = match usage {
-            Ok(reading) => Some(reading),
-            Err(error) => {
-                errors.push(error);
-                None
-            }
-        };
-        let amounts = match amounts {
-            Ok(amounts) => amounts,
-            Err(error) => {
-                errors.push(error);
-                Vec::new()
-            }
-        };
-        if let Err(error) = cleanup {
-            errors.push(error);
-        }
-        if !errors.is_empty() {
-            return Err(combine_errors(errors).expect_err("usage failures were collected"));
-        }
-        let mut reading = reading.take().flatten();
+/// Read quota against the native thread's current owner and reject a replacement during the read.
+pub(super) async fn read_codex_usage(
+    adapter: &CodexProvider,
+    binding: &BindingId,
+) -> Result<Option<ProviderUsage>, ProviderError> {
+    let operation = ProviderOperation::UsageRead;
+    let session = super::session::binding(adapter, binding).await?;
+    let (rpc, runtime, thread, model_provider) = {
         let _admission = session.admission.lock().await;
         running_operation::check()?;
         session.check_input_admission(operation)?;
-        if session.history_id() != thread || !Arc::ptr_eq(&rpc, &session.rpc.lock().await.shared())
-        {
-            return Ok(None);
+        (
+            session.rpc.lock().await.shared(),
+            session.runtime.clone(),
+            session.history_id(),
+            session.native_model_provider.lock().await.clone(),
+        )
+    };
+    // A legacy parameter rejection may lack a request ID. Keep it away from turn waiters.
+    let Some(connection) = runtime.connect_for_usage(&rpc).await.map_err(|source| {
+        failure(operation, ProviderErrorKind::Transport).with_source(source)
+    })?
+    else {
+        return Ok(None);
+    };
+    let inspection = NativeRpc::control(connection);
+    // Keep the optional estimate from consuming the budget for quota and socket collection.
+    let estimate_budget = running_operation::current()
+        .and_then(|native| native.context.remaining())
+        .map(|remaining| remaining / 2);
+    let usage = async {
+        let native = initialize_connection(&inspection, &adapter.command, operation).await?;
+        read_codex_quota(
+            &inspection,
+            thread.as_str(),
+            model_provider.as_deref(),
+            &session.workspace,
+            native.version(),
+        )
+        .await
+    };
+    let estimate = async {
+        let Some(connection) = runtime.connect_for_usage(&rpc).await.ok().flatten() else {
+            return Ok(Vec::new());
+        };
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct UsageReply {
+            thread_usage: CodexThreadUsage,
         }
-        if !runtime.owns_connection(&rpc).await.map_err(|source| {
-            failure(operation, ProviderErrorKind::Transport).with_source(source)
-        })? {
-            return Ok(None);
+        let estimate_rpc = NativeRpc::control(connection);
+        let read = async {
+            initialize_connection(&estimate_rpc, &adapter.command, operation).await?;
+            estimate_rpc
+                .method_request::<UsageReply>(
+                    "account/usage/read",
+                    requests::Thread {
+                        thread_id: thread.as_str(),
+                    },
+                    operation,
+                )
+                .await
+        };
+        let reply = match estimate_budget {
+            Some(budget) => match tokio::time::timeout(budget, read).await {
+                Ok(result) => result.map(Some),
+                Err(_) => Ok(None),
+            },
+            None => read.await.map(Some),
+        };
+        let cleanup = estimate_rpc.close().await;
+        let amounts = match &reply {
+            Ok(Some(MethodReply::Answered(Ok(reply)))) => decode_codex_session_usage(
+                Some(&reply.thread_usage),
+                thread.as_str(),
+                now_ms() / 1000,
+            ),
+            Ok(_) | Err(_) => Vec::new(),
+        };
+        match cleanup {
+            Ok(()) => Ok(amounts),
+            Err(cleanup) => Err(match reply {
+                Err(read) => read.with_secondary(cleanup),
+                Ok(_) => cleanup,
+            }),
         }
-        if !amounts.is_empty() {
-            let reported_at = amounts.first().and_then(|amount| amount.reported_at);
-            let reading = reading.get_or_insert_with(|| ProviderUsage {
-                source: UsageSource::Queried,
-                reported_at,
-                ..ProviderUsage::default()
-            });
-            reading.reported_at = reading.reported_at.max(reported_at);
-            reading.session_usage = amounts;
+    };
+    // Legacy rejections can arrive without an ID, so quota and estimates use separate sockets.
+    let (usage, amounts) = tokio::join!(usage, estimate);
+    let cleanup = inspection.close().await;
+    let mut errors = Vec::new();
+    let mut reading = match usage {
+        Ok(reading) => Some(reading),
+        Err(error) => {
+            errors.push(error);
+            None
         }
-        Ok(reading)
+    };
+    let amounts = match amounts {
+        Ok(amounts) => amounts,
+        Err(error) => {
+            errors.push(error);
+            Vec::new()
+        }
+    };
+    if let Err(error) = cleanup {
+        errors.push(error);
     }
+    if !errors.is_empty() {
+        return Err(combine_errors(errors).expect_err("usage failures were collected"));
+    }
+    let mut reading = reading.take().flatten();
+    let _admission = session.admission.lock().await;
+    running_operation::check()?;
+    session.check_input_admission(operation)?;
+    if session.history_id() != thread || !Arc::ptr_eq(&rpc, &session.rpc.lock().await.shared())
+    {
+        return Ok(None);
+    }
+    if !runtime.owns_connection(&rpc).await.map_err(|source| {
+        failure(operation, ProviderErrorKind::Transport).with_source(source)
+    })? {
+        return Ok(None);
+    }
+    if !amounts.is_empty() {
+        let reported_at = amounts.first().and_then(|amount| amount.reported_at);
+        let reading = reading.get_or_insert_with(|| ProviderUsage {
+            source: UsageSource::Queried,
+            reported_at,
+            ..ProviderUsage::default()
+        });
+        reading.reported_at = reading.reported_at.max(reported_at);
+        reading.session_usage = amounts;
+    }
+    Ok(reading)
 }
 
 async fn read_codex_quota(

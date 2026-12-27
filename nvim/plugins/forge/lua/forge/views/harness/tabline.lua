@@ -36,8 +36,9 @@ end
 ---@return boolean
 local function shows_transcript_in(state, tab)
   -- A view rebuilt behind its panes for a new host still shows its retired transcript buffer.
-  local rebuild = state.pending_rebuild
-  for _, transcript_buffer in ipairs({ state.transcript_buf or false, rebuild and rebuild.transcript_buf or false }) do
+  local replacement = state.pending_presentation
+  local retired = replacement and replacement.retired and replacement.destination.buffer
+  for _, transcript_buffer in ipairs({ state.transcript_buf or false, retired or false }) do
     if transcript_buffer and vim.api.nvim_buf_is_valid(transcript_buffer)
       and vim.iter(vim.fn.win_findbuf(transcript_buffer)):any(function(window)
         return vim.api.nvim_win_get_tabpage(window) == tab and not vim.api.nvim_win_get_config(window).hide

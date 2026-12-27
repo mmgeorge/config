@@ -1,3 +1,4 @@
+use crate::history::session::repository as session_history;
 use super::Session;
 use crate::session::provider::{PromptMode, ProviderForkRequest, ProviderInput, ProviderRequest};
 use crate::session::{ForkCreation, SessionInfo, SessionPurpose};
@@ -68,184 +69,183 @@ fn provider_fork_request(
     })
 }
 
-impl Session {
-    /// Parse the optional exact historical boundary shared by preflight and admission.
-    pub(crate) fn selected_fork_turn(params: &ForkSession) -> Result<Option<(&str, &str)>> {
-        match (params.exchange_id.as_deref(), params.turn_id.as_deref()) {
-            (None, None) => Ok(None),
-            (Some(exchange), Some(turn)) => {
-                crate::error::ensure!(
-                    !exchange.is_empty(),
-                    "exchange_id must be a nonempty string"
-                );
-                crate::error::ensure!(!turn.is_empty(), "turn_id must be a nonempty string");
-                Ok(Some((exchange, turn)))
-            }
-            _ => crate::error::bail!("historical fork requires both exchange_id and turn_id"),
+/// Parse the optional exact historical boundary shared by preflight and admission.
+fn selected_fork_turn(params: &ForkSession) -> Result<Option<(&str, &str)>> {
+    match (params.exchange_id.as_deref(), params.turn_id.as_deref()) {
+        (None, None) => Ok(None),
+        (Some(exchange), Some(turn)) => {
+            crate::error::ensure!(
+                !exchange.is_empty(),
+                "exchange_id must be a nonempty string"
+            );
+            crate::error::ensure!(!turn.is_empty(), "turn_id must be a nonempty string");
+            Ok(Some((exchange, turn)))
         }
+        _ => crate::error::bail!("historical fork requires both exchange_id and turn_id"),
     }
+}
 
-    /// Select the source and configure the child without creating its session row.
-    pub(crate) fn select_fork(
-        store: &crate::history::HistoryStore,
-        settings_cache: &crate::settings::SettingsCache,
-        provider: &forge_provider_api::ProviderDescriptor,
-        default_source: &str,
-        params: &ForkSession,
-        target: ForkTarget,
-        live: Option<(SessionInfo, Option<ForkCheckpoint>)>,
-    ) -> Result<PendingFork> {
-        let configured_provider = provider.kind.as_str();
-        let capability = &provider.capability;
-        let source_id = params.session_id.as_deref().unwrap_or(default_source);
-        let (source, checkpoint) = match live {
-            Some((source, checkpoint)) if source.id == source_id => (source, checkpoint),
-            _ => (
-                store
-                    .load_session(source_id)?
-                    .context("source session not found")?,
-                None,
-            ),
-        };
-        let selected_turn = Self::selected_fork_turn(params)?;
-        let live_fork = capability.live_fork
-            && selected_turn.is_none()
-            && matches!(&target, ForkTarget::Session);
-        let native_fork =
-            source.native_fork || (source.id == default_source && capability.native_fork);
-        crate::error::ensure!(
-            native_fork || live_fork || matches!(&target, ForkTarget::InlineDiscussion { .. }),
-            "native fork is unavailable for this provider session"
-        );
-        crate::error::ensure!(
-            source.provider == configured_provider,
-            "source session uses a different configured provider"
-        );
-        let (purpose, target_id, creation) = match target {
-            ForkTarget::Session => (
-                SessionPurpose::Chat,
-                Uuid::new_v4(),
-                if params.aside {
-                    ForkCreation::Aside {
-                        stops_at_compaction: capability.thread_rewind_stops_at_compaction,
-                    }
-                } else {
-                    ForkCreation::Fork {
-                        stops_at_compaction: capability.thread_rewind_stops_at_compaction,
-                    }
-                },
-            ),
-            ForkTarget::InlineDiscussion { id, reservation } => (
-                SessionPurpose::InlineDiscussion,
-                id,
-                ForkCreation::InlineDiscussion {
-                    reservation,
-                    native_fork,
+/// Select the source and configure the child without creating its session row.
+pub(crate) fn select_fork(
+    store: &crate::history::HistoryStore,
+    settings_cache: &crate::settings::SettingsCache,
+    provider: &forge_provider_api::ProviderDescriptor,
+    default_source: &str,
+    params: &ForkSession,
+    target: ForkTarget,
+    live: Option<(SessionInfo, Option<ForkCheckpoint>)>,
+) -> Result<PendingFork> {
+    let configured_provider = provider.kind.as_str();
+    let capability = &provider.capability;
+    let source_id = params.session_id.as_deref().unwrap_or(default_source);
+    let (source, checkpoint) = match live {
+        Some((source, checkpoint)) if source.id == source_id => (source, checkpoint),
+        _ => (
+            store
+                .load_session(source_id)?
+                .context("source session not found")?,
+            None,
+        ),
+    };
+    let selected_turn = selected_fork_turn(params)?;
+    let live_fork = capability.live_fork
+        && selected_turn.is_none()
+        && matches!(&target, ForkTarget::Session);
+    let native_fork =
+        source.native_fork || (source.id == default_source && capability.native_fork);
+    crate::error::ensure!(
+        native_fork || live_fork || matches!(&target, ForkTarget::InlineDiscussion { .. }),
+        "native fork is unavailable for this provider session"
+    );
+    crate::error::ensure!(
+        source.provider == configured_provider,
+        "source session uses a different configured provider"
+    );
+    let (purpose, target_id, creation) = match target {
+        ForkTarget::Session => (
+            SessionPurpose::Chat,
+            Uuid::new_v4(),
+            if params.aside {
+                ForkCreation::Aside {
                     stops_at_compaction: capability.thread_rewind_stops_at_compaction,
-                },
-            ),
-        };
-        let mut child = source.clone();
-        child.id = target_id.to_string();
-        child.primary_agent_id = forge_thread_identity::primary_agent_id(&child.id);
-        child.purpose = purpose;
-        let workspace = settings_cache.workspace(&child.workspace, configured_provider)?;
-        let defaults = &workspace.settings.desired;
-        let permissions = defaults.initial_permissions();
-        child.access = capability.resolve_access(permissions.access);
-        child.approval_mode = permissions.approval_mode;
-        if params.aside && child.aside.is_none() {
-            child.aside = Some(crate::session::AsideOrigin {
-                session_id: source.id.clone(),
-                session_name: source.name.clone(),
-            });
-        }
-        if let Some(name) = params
-            .name
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            child.name = name.to_owned();
-        }
-        if purpose == SessionPurpose::InlineDiscussion {
-            child.aside = None;
-            child.access.write_access = crate::session::WriteScope::Off;
-            child.access.writable_directory.clear();
-            capability
-                .validate_access(&child.access)
-                .context("provider cannot enforce read-only discussion access")?;
-        }
-        child.active_task = None;
-        child.context_usage = None;
-        child.provider_session_id = None;
-        child.provider_checkpoint_id = None;
-        child.created_at_ms = crate::clock::now_ms();
-        child.updated_at_ms = child.created_at_ms;
-        child.lease_owner = None;
-
-        let record = store.select_session_fork(
-            &source.id,
-            &child,
-            &creation,
-            if live_fork {
-                Some(forge_history::fork::Boundary::Live)
+                }
             } else {
-                selected_turn.map(|(exchange_id, turn_id)| {
-                    forge_history::fork::Boundary::FinishedExchange {
-                        exchange_id,
-                        turn_id,
-                        stops_at_compaction: capability.thread_rewind_stops_at_compaction,
-                    }
-                })
+                ForkCreation::Fork {
+                    stops_at_compaction: capability.thread_rewind_stops_at_compaction,
+                }
             },
-            checkpoint.as_ref().filter(|checkpoint| {
-                !live_fork
-                    && !capability.thread_rewind_stops_at_compaction
-                    && purpose == SessionPurpose::Chat
-                    && selected_turn.is_none_or(|(exchange, turn)| {
-                        exchange == checkpoint.exchange_id.to_string()
-                            && turn == checkpoint.turn_id.to_string()
-                    })
-            }),
-        )?;
-        let provider_request = record
-            .native
-            .as_ref()
-            .map(|point| provider_fork_request(&source.id, &child, point))
-            .transpose()?;
-        let notice = matches!(&creation, ForkCreation::Fork { .. }).then(|| ForkNotice {
-            parent_id: source.id,
-            parent_name: source.name,
-            created_at_ms: child.created_at_ms,
+        ),
+        ForkTarget::InlineDiscussion { id, reservation } => (
+            SessionPurpose::InlineDiscussion,
+            id,
+            ForkCreation::InlineDiscussion {
+                reservation,
+                native_fork,
+                stops_at_compaction: capability.thread_rewind_stops_at_compaction,
+            },
+        ),
+    };
+    let mut child = source.clone();
+    child.id = target_id.to_string();
+    child.primary_agent_id = forge_thread_identity::primary_agent_id(&child.id);
+    child.purpose = purpose;
+    let workspace = settings_cache.workspace(&child.workspace, configured_provider)?;
+    let defaults = &workspace.settings.desired;
+    let permissions = defaults.initial_permissions();
+    child.access = capability.resolve_access(permissions.access);
+    child.approval_mode = permissions.approval_mode;
+    if params.aside && child.aside.is_none() {
+        child.aside = Some(crate::session::AsideOrigin {
+            session_id: source.id.clone(),
+            session_name: source.name.clone(),
         });
-        Ok(PendingFork {
-            child,
-            record,
-            creation,
-            notice,
-            provider_request,
-        })
     }
+    if let Some(name) = params
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        child.name = name.to_owned();
+    }
+    if purpose == SessionPurpose::InlineDiscussion {
+        child.aside = None;
+        child.access.write_access = crate::session::WriteScope::Off;
+        child.access.writable_directory.clear();
+        capability
+            .validate_access(&child.access)
+            .context("provider cannot enforce read-only discussion access")?;
+    }
+    child.active_task = None;
+    child.context_usage = None;
+    child.provider_session_id = None;
+    child.provider_checkpoint_id = None;
+    child.created_at_ms = crate::clock::now_ms();
+    child.updated_at_ms = child.created_at_ms;
+    child.lease_owner = None;
 
-    /// Reuse the live owner's session choices while its current admission is coherent.
-    pub(crate) fn live_fork_source(&self) -> Option<(SessionInfo, Option<ForkCheckpoint>)> {
-        (!self.is_provisional() && self.info.provider_session_id.is_some()).then(|| {
-            let checkpoint = self
-                .fork_checkpoint
-                .as_ref()
-                .filter(|checkpoint| {
-                    self.info.provider_session_id.as_deref()
-                        == Some(checkpoint.native.provider_session_id.as_str())
-                        && self.info.provider_checkpoint_id.as_deref()
-                            == checkpoint.native.checkpoint_id.as_deref()
+    let record = session_history::select_session_fork(
+        &store,
+        &source.id,
+        &child,
+        &creation,
+        if live_fork {
+            Some(forge_history::fork::Boundary::Live)
+        } else {
+            selected_turn.map(|(exchange_id, turn_id)| {
+                forge_history::fork::Boundary::FinishedExchange {
+                    exchange_id,
+                    turn_id,
+                    stops_at_compaction: capability.thread_rewind_stops_at_compaction,
+                }
+            })
+        },
+        checkpoint.as_ref().filter(|checkpoint| {
+            !live_fork
+                && !capability.thread_rewind_stops_at_compaction
+                && purpose == SessionPurpose::Chat
+                && selected_turn.is_none_or(|(exchange, turn)| {
+                    exchange == checkpoint.exchange_id.to_string()
+                        && turn == checkpoint.turn_id.to_string()
                 })
-                .cloned();
-            let mut source = self.info.clone();
-            if let Some(name) = self.name.cached_name() {
-                source.name = name;
-            }
-            (source, checkpoint)
-        })
-    }
+        }),
+    )?;
+    let provider_request = record
+        .native
+        .as_ref()
+        .map(|point| provider_fork_request(&source.id, &child, point))
+        .transpose()?;
+    let notice = matches!(&creation, ForkCreation::Fork { .. }).then(|| ForkNotice {
+        parent_id: source.id,
+        parent_name: source.name,
+        created_at_ms: child.created_at_ms,
+    });
+    Ok(PendingFork {
+        child,
+        record,
+        creation,
+        notice,
+        provider_request,
+    })
+}
+
+/// Reuse the live owner's session choices while its current admission is coherent.
+pub(crate) fn live_fork_source(session: &Session) -> Option<(SessionInfo, Option<ForkCheckpoint>)> {
+    (!session.is_provisional() && session.info.provider_session_id.is_some()).then(|| {
+        let checkpoint = session
+            .fork_checkpoint
+            .as_ref()
+            .filter(|checkpoint| {
+                session.info.provider_session_id.as_deref()
+                    == Some(checkpoint.native.provider_session_id.as_str())
+                    && session.info.provider_checkpoint_id.as_deref()
+                        == checkpoint.native.checkpoint_id.as_deref()
+            })
+            .cloned();
+        let mut source = session.info.clone();
+        if let Some(name) = session.name.cached_name() {
+            source.name = name;
+        }
+        (source, checkpoint)
+    })
 }

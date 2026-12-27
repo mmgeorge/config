@@ -24,10 +24,10 @@ impl Clock for FixedClock {
 }
 
 pub(crate) fn wait_for_input(live: &mut Session, exchange: &Exchange) -> Result<()> {
-    let mut active = live.new_active_exchange(exchange)?;
+    let mut active = super::exchange::open_exchange::new_active_exchange(live, exchange)?;
     active.attach(Arc::new(exchange.clone()));
-    live.update_shared_exchange(active.shared_mut())?;
-    live.wait_for_next_turn(&mut active)?;
+    super::exchange::timeline_updates::update_shared_exchange(live, active.shared_mut())?;
+    super::exchange::open_exchange::wait_for_next_turn(live, &mut active)?;
     live.exchange = Some(active);
     Ok(())
 }
@@ -214,10 +214,10 @@ fn live_exchange_performs_zero_mid_exchange_sqlite_commits_and_flushes_at_settle
     live.store
         .save_allocated_exchange_opening(&mut exchange, None, None)?;
     let address = crate::history::test::allocate_fixture_turn(&live.store, &exchange, 30)?;
-    live.reconcile_timeline()?;
-    live.update_live_exchange(exchange.clone())?;
+    super::exchange::timeline_updates::reconcile_timeline(&live)?;
+    super::exchange::timeline_updates::update_live_exchange(&live, exchange.clone())?;
 
-    let mut active = live.new_active_exchange(&exchange)?;
+    let mut active = super::exchange::open_exchange::new_active_exchange(&live, &exchange)?;
     active.can_restore_prompt = true;
     active.attach(Arc::new(exchange));
     // Deny ALL SQLite reads and writes across the entire live turn lifecycle.
@@ -261,14 +261,14 @@ fn live_exchange_performs_zero_mid_exchange_sqlite_commits_and_flushes_at_settle
         })
     };
     assert!(matches!(
-        live.apply_exchange_content(&mut active, pause(), None, &[])?
+        super::provider_events::apply_exchange_content(&mut live, &mut active, pause(), None, &[])?
             .as_slice(),
         [SessionUpdate::TurnStatus { message: Some(_) }]
     ));
     assert!(!active.record().has_turn(&address));
 
     // 1. Root turn start
-    live.apply_exchange_content(
+    super::provider_events::apply_exchange_content(&mut live,
         &mut active,
         native(ProviderEvent::Turn {
             thread_id: address.thread_id.clone(),
@@ -279,7 +279,7 @@ fn live_exchange_performs_zero_mid_exchange_sqlite_commits_and_flushes_at_settle
         &[],
     )?;
 
-    let mut statuses = live.apply_exchange_content(&mut active, pause(), None, &[])?;
+    let mut statuses = super::provider_events::apply_exchange_content(&mut live, &mut active, pause(), None, &[])?;
     assert!(matches!(
         statuses.as_slice(),
         [SessionUpdate::TurnStatus { .. }]
@@ -303,7 +303,7 @@ fn live_exchange_performs_zero_mid_exchange_sqlite_commits_and_flushes_at_settle
             event: ToolItemEvent::ExecutionStarted,
         },
     ] {
-        let updates = live.apply_exchange_content(&mut active, item(&tool_id, event), None, &[])?;
+        let updates = super::provider_events::apply_exchange_content(&mut live, &mut active, item(&tool_id, event), None, &[])?;
         statuses.extend(
             updates
                 .into_iter()
@@ -319,7 +319,7 @@ fn live_exchange_performs_zero_mid_exchange_sqlite_commits_and_flushes_at_settle
             },
         )
     };
-    live.apply_exchange_content(
+    super::provider_events::apply_exchange_content(&mut live,
         &mut active,
         tool_output(TextUpdate::Append("prefix λ".into())),
         None,
@@ -351,7 +351,7 @@ fn live_exchange_performs_zero_mid_exchange_sqlite_commits_and_flushes_at_settle
         ));
         assert!(std::ptr::eq(active.record(), exchange_ptr));
     }
-    live.apply_exchange_content(
+    super::provider_events::apply_exchange_content(&mut live,
         &mut active,
         tool_output(TextUpdate::Replace("replacement".into())),
         None,
@@ -369,17 +369,16 @@ fn live_exchange_performs_zero_mid_exchange_sqlite_commits_and_flushes_at_settle
     expand_live_tool(&live.view.timeline, &document, &view, &width)?;
 
     // A waiting exchange still receives output from its original tool without copying the body.
-    live.wait_for_next_turn(&mut active)?;
+    super::exchange::open_exchange::wait_for_next_turn(&live, &mut active)?;
     live.exchange = Some(active);
-    live.apply_session_event(QueueItem::Event(tool_output(TextUpdate::Append(
+    super::provider_events::apply_session_event(&mut live, QueueItem::Event(tool_output(TextUpdate::Append(
         " suffix".into(),
     ))))?;
     let text = live_transcript_text(&mut live.view.timeline.lock().unwrap(), &document)?;
     assert_eq!(text.matches("replacement suffix").count(), 1, "{text}");
     assert_eq!(text.matches("suffix").count(), 1, "{text}");
     assert!(!text.contains("prefix λ"), "{text}");
-    let record = live
-        .waiting_exchange()?
+    let record = super::exchange::open_exchange::waiting_exchange(&live)?
         .context("waiting exchange record")?;
     let mut active = live.exchange.take().context("waiting exchange")?;
     active.attach(record);
@@ -390,7 +389,7 @@ fn live_exchange_performs_zero_mid_exchange_sqlite_commits_and_flushes_at_settle
         output: None,
         changes: Default::default(),
     }));
-    let updates = live.apply_exchange_content(&mut active, item(&tool_id, finished), None, &[])?;
+    let updates = super::provider_events::apply_exchange_content(&mut live, &mut active, item(&tool_id, finished), None, &[])?;
     statuses.extend(
         updates
             .into_iter()
@@ -417,7 +416,7 @@ fn live_exchange_performs_zero_mid_exchange_sqlite_commits_and_flushes_at_settle
         summary: forge_provider_api::SanitizedMessage::new("Interacted with Scout").unwrap(),
         detail: Some("Survey the trail".into()),
     };
-    live.apply_provider_event(
+    super::provider_events::apply_provider_event(&mut live,
         &mut active,
         native(ProviderEvent::Agent {
             agent_id: forge_provider_api::AgentId::new("scout").unwrap(),
@@ -430,7 +429,7 @@ fn live_exchange_performs_zero_mid_exchange_sqlite_commits_and_flushes_at_settle
     // Input from another native client has no Forge receipt, but still creates a visible row.
     let native_input = "Check the alder grove";
     let input_id = ItemId::new("trail-input")?;
-    live.apply_exchange_content(
+    super::provider_events::apply_exchange_content(&mut live,
         &mut active,
         item(
             &input_id,
@@ -444,7 +443,7 @@ fn live_exchange_performs_zero_mid_exchange_sqlite_commits_and_flushes_at_settle
     )?;
     let text = live_transcript_text(&mut live.view.timeline.lock().unwrap(), &document)?;
     assert_eq!(text.matches(native_input).count(), 1, "{text}");
-    live.apply_exchange_content(
+    super::provider_events::apply_exchange_content(&mut live,
         &mut active,
         item(
             &input_id,
@@ -473,7 +472,7 @@ fn live_exchange_performs_zero_mid_exchange_sqlite_commits_and_flushes_at_settle
             outcome: MessageOutcome::Completed,
         })),
     ] {
-        live.apply_exchange_content(&mut active, item(&msg_id, event), None, &[])?;
+        super::provider_events::apply_exchange_content(&mut live, &mut active, item(&msg_id, event), None, &[])?;
         let ptr = *message_exchange_ptr.get_or_insert_with(|| std::ptr::from_ref(active.record()));
         let view = live.view.timeline.lock().unwrap();
         assert!(std::ptr::eq(
@@ -485,7 +484,7 @@ fn live_exchange_performs_zero_mid_exchange_sqlite_commits_and_flushes_at_settle
     }
 
     // 4. Turn completion
-    live.apply_exchange_content(&mut active, pause(), None, &[])?;
+    super::provider_events::apply_exchange_content(&mut live, &mut active, pause(), None, &[])?;
     let completed = crate::session::provider::test_support::completed_turn(
         address.scope.clone(),
         TurnResult::new(
@@ -499,7 +498,7 @@ fn live_exchange_performs_zero_mid_exchange_sqlite_commits_and_flushes_at_settle
             None,
         )?,
     )?;
-    let settlement = live.apply_exchange_content(
+    let settlement = super::provider_events::apply_exchange_content(&mut live,
         &mut active,
         native(ProviderEvent::Turn {
             thread_id: address.thread_id.clone(),
@@ -582,11 +581,10 @@ async fn prior_turn_user_echo_does_not_exempt_reused_reasoning_item() -> Result<
     let workspace = tempfile::tempdir()?;
     let data = tempfile::tempdir()?;
     let mut state = fixture_state(workspace.path(), data.path());
-    let record = state
-        .test_open_exchange("Count the apple trees", 10)
+    let record = super::exchange::open_exchange::test_open_exchange(&mut state, "Count the apple trees", 10)
         .await?;
-    state.update_live_exchange(record.clone())?;
-    state.start_exchange(&record, 10)?;
+    super::exchange::timeline_updates::update_live_exchange(&state, record.clone())?;
+    super::exchange::open_exchange::start_exchange(&mut state, &record, 10)?;
     let mut active = state.exchange.take().context("open exchange")?;
     active.attach(Arc::new(record));
 
@@ -627,7 +625,7 @@ async fn prior_turn_user_echo_does_not_exempt_reused_reasoning_item() -> Result<
             event,
         };
         let mut apply = |event| {
-            state.apply_exchange_content(
+            super::provider_events::apply_exchange_content(&mut state,
                 &mut active,
                 native_event(address.scope.clone(), event),
                 None,
@@ -673,9 +671,9 @@ async fn an_echo_of_input_forge_did_not_send_leaves_the_exchange_unchanged() -> 
     let workspace = tempfile::tempdir()?;
     let data = tempfile::tempdir()?;
     let mut state = fixture_state(workspace.path(), data.path());
-    let record = state.test_open_exchange("Count the pear trees", 10).await?;
-    state.update_live_exchange(record.clone())?;
-    state.start_exchange(&record, 10)?;
+    let record = super::exchange::open_exchange::test_open_exchange(&mut state, "Count the pear trees", 10).await?;
+    super::exchange::timeline_updates::update_live_exchange(&state, record.clone())?;
+    super::exchange::open_exchange::start_exchange(&mut state, &record, 10)?;
     let mut active = state.exchange.take().context("open exchange")?;
     active.attach(Arc::new(record));
     let address = crate::history::test::allocate_fixture_turn(&state.store, active.record(), 11)?;
@@ -685,12 +683,12 @@ async fn an_echo_of_input_forge_did_not_send_leaves_the_exchange_unchanged() -> 
         event: TurnEvent::Started(TurnStarted::new(11)),
     };
     let started = native_event(address.scope.clone(), started);
-    state.apply_exchange_content(&mut active, started, None, &[])?;
+    super::provider_events::apply_exchange_content(&mut state, &mut active, started, None, &[])?;
     let before = active.record().clone();
 
     let text = "Count the plum trees";
     let input = provider::ProviderInput::from_user_text(text);
-    let own_thread = state.input_submission_request(input, provider::PromptMode::Chat)?;
+    let own_thread = super::provider_request::input_submission_request(&state, input, provider::PromptMode::Chat)?;
     let mut other_thread = own_thread.clone();
     other_thread.harness_session_id = "plum-session".into();
     let other_thread = state.submission_store.prepare(&other_thread)?;
@@ -715,8 +713,7 @@ async fn an_echo_of_input_forge_did_not_send_leaves_the_exchange_unchanged() -> 
             })),
         };
         let echo = native_event(address.scope.clone(), echo);
-        let refused = state
-            .apply_exchange_content(&mut active, echo, None, &[])
+        let refused = super::provider_events::apply_exchange_content(&mut state, &mut active, echo, None, &[])
             .expect_err(submission);
         assert_eq!(refused.to_string(), expected);
         assert_eq!(active.record(), &before);
@@ -773,7 +770,7 @@ fn post_settlement_native_events_are_dropped_cleanly_without_patching_sqlite() -
     settled.apply_terminal_turn(&terminal);
     settled.finish(crate::session::ExchangeOutcome::Complete, 6)?;
     crate::history::test::close_exchange(&mut live.store, &settled)?;
-    live.reconcile_timeline()?;
+    super::exchange::timeline_updates::reconcile_timeline(&live)?;
 
     let writer = crate::history::writer::HistoryWriter::for_root(data.path())?;
     let changes_before = writer.connection()?.total_changes();
@@ -820,7 +817,7 @@ fn post_settlement_native_events_are_dropped_cleanly_without_patching_sqlite() -
         let native =
             crate::session::provider::test_support::native_event(address.scope.clone(), event);
         assert!(
-            live.apply_session_event(QueueItem::Event(native))?
+            super::provider_events::apply_session_event(&mut live, QueueItem::Event(native))?
                 .is_empty()
         );
     }

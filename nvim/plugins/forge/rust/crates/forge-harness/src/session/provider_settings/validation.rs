@@ -180,207 +180,205 @@ impl ConfigurationChange {
     }
 }
 
-impl Session {
-    /// Capture a settings patch with resolved defaults and the current session baseline.
-    pub(crate) fn draft_settings(&self, mut params: SettingsFields) -> Result<Box<SettingsDraft>> {
-        let change = ConfigurationChange::resolve(&params)?;
-        if let Some(access) = &params.access {
-            let current = &self.info.access;
-            crate::error::ensure!(
-                access.readable_directory == current.readable_directory
-                    && access.writable_directory == current.writable_directory
-                    && access.isolation_mode == current.isolation_mode,
-                "change extra directories and isolation mode through /config"
+/// Capture a settings patch with resolved defaults and the current session baseline.
+pub(crate) fn draft_settings(session: &Session, mut params: SettingsFields) -> Result<Box<SettingsDraft>> {
+    let change = ConfigurationChange::resolve(&params)?;
+    if let Some(access) = &params.access {
+        let current = &session.info.access;
+        crate::error::ensure!(
+            access.readable_directory == current.readable_directory
+                && access.writable_directory == current.writable_directory
+                && access.isolation_mode == current.isolation_mode,
+            "change extra directories and isolation mode through /config"
+        );
+    }
+    resolve_sandbox_override(session, &mut params)?;
+    let desired = configuration_defaults(session, &mut params)?;
+    let changed_resources = desired.as_ref().map_or_else(Vec::new, |settings| {
+        session.resource_selection
+            .changes(&session.info.provider, settings)
+    });
+    let baseline = SettingsBaseline::capture(session, params.settings_revision)?;
+    Ok(Box::new(SettingsDraft {
+        change,
+        changed_resources,
+        baseline,
+        params,
+        defaults: desired,
+    }))
+}
+
+/// Validate a draft against the current session settings and provider model catalog.
+pub(crate) fn validate_settings(
+    session: &Session,
+    draft: Box<SettingsDraft>,
+    models: &[ProviderModel],
+) -> Result<Box<ValidatedSettings>> {
+    draft.baseline.validate(session)?;
+    let SettingsDraft {
+        change,
+        changed_resources,
+        baseline,
+        params,
+        defaults,
+    } = *draft;
+    let mut configured = Box::new(session.info.clone());
+    let resources_changed = !changed_resources.is_empty();
+    let access = validate_host_settings(session, &mut configured, &params, defaults.as_ref())?;
+    super::model::check_model_capabilities(session, &params)?;
+    configured.plan_executor = super::model::resolve_executor(session, &params, models)?;
+    let update_model_preference =
+        super::model::validate_primary_model(session, &mut configured, &params, models)?;
+    let question_model = super::model::resolve_question_model(session, &configured, &params, models)?;
+    if let Some(access) = &access {
+        configured.access = resolve_configured_access(session, access)?;
+    }
+    let activation =
+        plan_settings_activation(session, &baseline.session, &configured, changed_resources)?;
+    Ok(Box::new(ValidatedSettings {
+        activation,
+        update_model_preference,
+        baseline,
+        params,
+        configured,
+        access,
+        change,
+        question_model,
+        defaults,
+        resources_changed,
+        provider_write: None,
+        commit_deadline: None,
+    }))
+}
+
+fn validate_host_settings(
+    session: &Session,
+    configured: &mut SessionInfo,
+    params: &SettingsFields,
+    defaults: Option<&crate::settings::PortableSettings>,
+) -> Result<Option<crate::session::AccessPolicy>> {
+    configured.approval_timeout = session.view.approvals.approval_timeout(&session.info.id)?;
+    let access = params
+        .access
+        .clone()
+        .map(crate::session::AccessPolicy::validate)
+        .transpose()
+        .context(ConfigurationError::AccessPolicyInvalid)?;
+    if let Some(shell) = params.shell {
+        crate::session::shell::executable(shell)
+            .context(ConfigurationError::ShellUnavailable)?;
+        configured.shell = shell;
+    }
+    if let Some(mode) = params.approval_mode {
+        configured.approval_mode = mode;
+    }
+    if let Some(settings) = defaults {
+        configured.approval_timeout =
+            settings.approval_timeout.unwrap_or_default().validate()?;
+        configured.tool_timeout = settings.tool_timeout.unwrap_or_default().require_expiry()?;
+    }
+    Ok(access)
+}
+
+fn resolve_configured_access(
+    session: &Session,
+    access: &crate::session::AccessPolicy,
+) -> Result<crate::session::AccessPolicy> {
+    // Preserve the sandbox preference for providers that cannot enforce it.
+    session.capability
+        .validate_access(&crate::session::AccessPolicy {
+            sandbox: false,
+            ..access.clone()
+        })
+        .context(ConfigurationError::AccessPolicyInvalid)?;
+    Ok(session.capability.resolve_access(access.clone()))
+}
+
+fn plan_settings_activation(
+    session: &Session,
+    previous: &SessionInfo,
+    configured: &SessionInfo,
+    changed_resources: Vec<CapabilityId>,
+) -> Result<SettingsActivation> {
+    let baseline;
+    let manifest = match &session.latest_manifest {
+        Some(manifest) => manifest,
+        None => {
+            baseline = forge_provider_api::CapabilityManifest::from_descriptor(
+                session.provider_runtime.provider.descriptor().clone(),
             );
+            &baseline
         }
-        self.resolve_sandbox_override(&mut params)?;
-        let desired = self.configuration_defaults(&mut params)?;
-        let changed_resources = desired.as_ref().map_or_else(Vec::new, |settings| {
-            self.resource_selection
-                .changes(&self.info.provider, settings)
-        });
-        let baseline = SettingsBaseline::capture(self, params.settings_revision)?;
-        Ok(Box::new(SettingsDraft {
-            change,
-            changed_resources,
-            baseline,
-            params,
-            defaults: desired,
-        }))
+    };
+    match settings_activation(previous, configured, changed_resources, manifest) {
+        SettingsActivation::Provider(CapabilityApplication::Unsupported) => {
+            crate::error::bail!("Provider does not support this configuration change")
+        }
+        activation => Ok(activation),
     }
+}
 
-    /// Validate a draft against the current session settings and provider model catalog.
-    pub(crate) fn validate_settings(
-        &self,
-        draft: Box<SettingsDraft>,
-        models: &[ProviderModel],
-    ) -> Result<Box<ValidatedSettings>> {
-        draft.baseline.validate(self)?;
-        let SettingsDraft {
-            change,
-            changed_resources,
-            baseline,
-            params,
-            defaults,
-        } = *draft;
-        let mut configured = Box::new(self.info.clone());
-        let resources_changed = !changed_resources.is_empty();
-        let access = self.validate_host_settings(&mut configured, &params, defaults.as_ref())?;
-        self.check_model_capabilities(&params)?;
-        configured.plan_executor = self.resolve_executor(&params, models)?;
-        let update_model_preference =
-            self.validate_primary_model(&mut configured, &params, models)?;
-        let question_model = self.resolve_question_model(&configured, &params, models)?;
-        if let Some(access) = &access {
-            configured.access = self.resolve_configured_access(access)?;
+/// Resolve an inherited permission before classifying its effect on native execution.
+fn resolve_sandbox_override(session: &Session, params: &mut SettingsFields) -> Result<()> {
+    let Some(selection) = params.sandbox_override else {
+        return Ok(());
+    };
+    crate::error::ensure!(
+        params.settings_revision.is_none(),
+        "permission overrides require a session edit"
+    );
+    crate::error::ensure!(
+        session.capability.supports_sandbox(),
+        "Sandbox unavailable for this provider"
+    );
+    let enabled = match selection.value {
+        Some(value) => value,
+        None => {
+            crate::settings::SettingsStore::read_only(&session.view.data_root)?
+                .through_scope(
+                    &session.info.workspace,
+                    crate::settings::SettingScope::Workspace,
+                    &session.info.provider,
+                )?
+                .desired
+                .initial_permissions()
+                .access
+                .sandbox
         }
-        let activation =
-            self.plan_settings_activation(&baseline.session, &configured, changed_resources)?;
-        Ok(Box::new(ValidatedSettings {
-            activation,
-            update_model_preference,
-            baseline,
-            params,
-            configured,
-            access,
-            change,
-            question_model,
-            defaults,
-            resources_changed,
-            provider_write: None,
-            commit_deadline: None,
-        }))
-    }
+    };
+    params
+        .access
+        .get_or_insert_with(|| session.info.access.clone())
+        .sandbox = enabled;
+    Ok(())
+}
 
-    fn validate_host_settings(
-        &self,
-        configured: &mut SessionInfo,
-        params: &SettingsFields,
-        defaults: Option<&crate::settings::PortableSettings>,
-    ) -> Result<Option<crate::session::AccessPolicy>> {
-        configured.approval_timeout = self.view.approvals.approval_timeout(&self.info.id)?;
-        let access = params
-            .access
-            .clone()
-            .map(crate::session::AccessPolicy::validate)
-            .transpose()
-            .context(ConfigurationError::AccessPolicyInvalid)?;
-        if let Some(shell) = params.shell {
-            crate::session::shell::executable(shell)
-                .context(ConfigurationError::ShellUnavailable)?;
-            configured.shell = shell;
-        }
-        if let Some(mode) = params.approval_mode {
-            configured.approval_mode = mode;
-        }
-        if let Some(settings) = defaults {
-            configured.approval_timeout =
-                settings.approval_timeout.unwrap_or_default().validate()?;
-            configured.tool_timeout = settings.tool_timeout.unwrap_or_default().require_expiry()?;
-        }
-        Ok(access)
+fn configuration_defaults(
+    session: &Session,
+    params: &mut SettingsFields,
+) -> Result<Option<crate::settings::PortableSettings>> {
+    let Some(revision) = params.settings_revision else {
+        return Ok(None);
+    };
+    let settings = crate::settings::SettingsStore::read_only(&session.view.data_root)?.get(
+        &session.info.workspace,
+        &session.info.id,
+        &session.info.provider,
+    )?;
+    crate::error::ensure!(
+        revision == settings.revision,
+        ConfigurationError::SettingsChanged
+    );
+    let mut desired = settings.desired;
+    if delegation_requires_startup(&session.capability, session.latest_manifest.as_ref()) {
+        desired.subagent_tools = Some(session.resource_selection.native_agents);
     }
-
-    fn resolve_configured_access(
-        &self,
-        access: &crate::session::AccessPolicy,
-    ) -> Result<crate::session::AccessPolicy> {
-        // Preserve the sandbox preference for providers that cannot enforce it.
-        self.capability
-            .validate_access(&crate::session::AccessPolicy {
-                sandbox: false,
-                ..access.clone()
-            })
-            .context(ConfigurationError::AccessPolicyInvalid)?;
-        Ok(self.capability.resolve_access(access.clone()))
-    }
-
-    fn plan_settings_activation(
-        &self,
-        previous: &SessionInfo,
-        configured: &SessionInfo,
-        changed_resources: Vec<CapabilityId>,
-    ) -> Result<SettingsActivation> {
-        let baseline;
-        let manifest = match &self.latest_manifest {
-            Some(manifest) => manifest,
-            None => {
-                baseline = forge_provider_api::CapabilityManifest::from_descriptor(
-                    self.provider_runtime.provider.descriptor().clone(),
-                );
-                &baseline
-            }
-        };
-        match settings_activation(previous, configured, changed_resources, manifest) {
-            SettingsActivation::Provider(CapabilityApplication::Unsupported) => {
-                crate::error::bail!("Provider does not support this configuration change")
-            }
-            activation => Ok(activation),
-        }
-    }
-
-    /// Resolve an inherited permission before classifying its effect on native execution.
-    fn resolve_sandbox_override(&self, params: &mut SettingsFields) -> Result<()> {
-        let Some(selection) = params.sandbox_override else {
-            return Ok(());
-        };
-        crate::error::ensure!(
-            params.settings_revision.is_none(),
-            "permission overrides require a session edit"
-        );
-        crate::error::ensure!(
-            self.capability.supports_sandbox(),
-            "Sandbox unavailable for this provider"
-        );
-        let enabled = match selection.value {
-            Some(value) => value,
-            None => {
-                crate::settings::SettingsStore::read_only(&self.view.data_root)?
-                    .through_scope(
-                        &self.info.workspace,
-                        crate::settings::SettingScope::Workspace,
-                        &self.info.provider,
-                    )?
-                    .desired
-                    .initial_permissions()
-                    .access
-                    .sandbox
-            }
-        };
-        params
-            .access
-            .get_or_insert_with(|| self.info.access.clone())
-            .sandbox = enabled;
-        Ok(())
-    }
-
-    fn configuration_defaults(
-        &self,
-        params: &mut SettingsFields,
-    ) -> Result<Option<crate::settings::PortableSettings>> {
-        let Some(revision) = params.settings_revision else {
-            return Ok(None);
-        };
-        let settings = crate::settings::SettingsStore::read_only(&self.view.data_root)?.get(
-            &self.info.workspace,
-            &self.info.id,
-            &self.info.provider,
-        )?;
-        crate::error::ensure!(
-            revision == settings.revision,
-            ConfigurationError::SettingsChanged
-        );
-        let mut desired = settings.desired;
-        if delegation_requires_startup(&self.capability, self.latest_manifest.as_ref()) {
-            desired.subagent_tools = Some(self.resource_selection.native_agents);
-        }
-        params.apply_defaults(&desired);
-        params.access = Some(
-            self.capability
-                .resolve_access(desired.session_access(&self.info)),
-        );
-        Ok(Some(desired))
-    }
+    params.apply_defaults(&desired);
+    params.access = Some(
+        session.capability
+            .resolve_access(desired.session_access(&session.info)),
+    );
+    Ok(Some(desired))
 }
 
 /// Choose the strictest timing among the settings that actually changed.

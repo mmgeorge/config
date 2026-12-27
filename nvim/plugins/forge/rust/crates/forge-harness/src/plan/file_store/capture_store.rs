@@ -1,6 +1,6 @@
 //! Per-source capture evidence. Only whole-draft consumers enumerate these records.
 
-use super::{DeclarationFile, PlanFileStore, authoring::checked_destination, codec};
+use super::{DeclarationFile, authoring::checked_destination, codec};
 use crate::error::{Context, Result, ensure};
 use forge_checkpoint::ObjectStore;
 use serde::{Deserialize, Serialize};
@@ -41,17 +41,8 @@ impl CaptureRecord {
 }
 
 pub(super) struct CaptureStore<'a> {
-    directory: PathBuf,
-    objects: &'a ObjectStore,
-}
-
-impl PlanFileStore {
-    pub(super) fn captures(&self, session: &str, plan: &str) -> CaptureStore<'_> {
-        CaptureStore {
-            directory: self.plan_dir(session, plan),
-            objects: &self.objects,
-        }
-    }
+    pub(super) directory: PathBuf,
+    pub(super) objects: &'a ObjectStore,
 }
 
 impl CaptureStore<'_> {

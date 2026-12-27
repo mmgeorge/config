@@ -2,14 +2,12 @@
 
 use super::*;
 
-impl Session {
-    /// Record a planning turn's progress once, even if a newer provider result repeats the steps.
-    pub(super) fn record_planning_progress(&mut self, finishing: &mut Finishing<'_>) -> Result<()> {
-        let Some(planning) = finishing.input.planning.as_ref() else {
-            return Ok(());
-        };
-        record_plan_progress(self, planning, finishing.active.record())
-    }
+/// Record a planning turn's progress once, even if a newer provider result repeats the steps.
+pub(super) fn record_planning_progress(session: &mut Session, finishing: &mut Finishing<'_>) -> Result<()> {
+    let Some(planning) = finishing.input.planning.as_ref() else {
+        return Ok(());
+    };
+    record_plan_progress(session, planning, finishing.active.record())
 }
 
 /// Retain progress from the recorded planning response for exchange close.
@@ -44,8 +42,8 @@ fn record_plan_progress(
         return Ok(());
     }
     let configured = context.configures_checks
-        && (session.advance_configured_plan_now(Some(turn.clone()))?
-            || !session.plan_is_configuring_checks()?);
+        && (crate::session::project_checks::advance_configured_plan_now(session, Some(turn.clone()))?
+            || !crate::session::project_checks::plan_is_configuring_checks(session)?);
     let Some(current) = session.tasks.current()? else {
         return Ok(());
     };
@@ -63,7 +61,7 @@ fn record_plan_progress(
         &current.permit(),
         &exchange.id,
         turn,
-        crate::task::progress::TaskTurnEvidence {
+        crate::task::TaskTurnEvidence {
             progressed: progressed || draft_changed,
             ..Default::default()
         },

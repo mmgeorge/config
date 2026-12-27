@@ -1,13 +1,16 @@
 use std::collections::BTreeMap;
 use std::future::Future;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::ViewShutdown;
-use crate::error::{Context, GithubViewError, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use crate::jobs::JobOwner;
-use forge_buffer::identity::{DocumentId, RegionId};
+use forge_buffer::identity::{BlockId, DocumentId, InputSequence, RegionId, ViewId};
+use forge_buffer::input::DocumentInput;
+use forge_buffer::width::WidthProfile;
 use forge_github::pull_request::{
     PullRequestEdit, PullRequestOutcome, PullRequestResult, PullRequestTarget,
 };
@@ -18,6 +21,7 @@ mod blocks;
 mod comment;
 mod commit;
 mod document;
+mod fields;
 mod file;
 mod file_view;
 mod input;
@@ -26,6 +30,13 @@ mod submission;
 pub use crate::review::ReviewSelection;
 pub(crate) use crate::review::file::ReviewDiffTiming;
 pub use snapshot::PullRequestSnapshot;
+use comment::ReviewCommentResult;
+use commit::CommitDiff;
+use file::FileViewChange;
+use walkthrough::{ReviewWalkthroughResult, WalkthroughPrompt};
+use crate::review::file::ReviewFileDiff;
+use crate::review::section::{ReviewSectionState, ReviewSectionTiming};
+use crate::review::{ReviewCommentCommand, ReviewDraftRevision, ReviewVerdict};
 mod section;
 mod walkthrough;
 pub use crate::review::section::ReviewComparisonIdentity;
@@ -157,7 +168,7 @@ impl Drop for RemoteGuard {
             .document
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        document.abandon_save();
+        crate::review::comment::abandon_save(&mut document);
         document.submission_running = false;
         self.owner.remote_active.store(false, Ordering::Release);
     }
@@ -188,7 +199,7 @@ impl ReviewService {
                 *batched_start_pending = true;
             }
             let patch = (*batched_start_pending)
-                .then(|| document.owned_patch(DraftOwner::Authored))
+                .then(|| crate::review::draft::owned_patch(&document, DraftOwner::Authored))
                 .transpose()?;
             (pull_request_resource(&document.target), patch)
         };
@@ -209,12 +220,12 @@ impl ReviewService {
             .await?;
         *batched_start_pending = false;
         let mut document = owner.document.lock().expect("review document poisoned");
-        document.adopt_authored_fields(&stored)?;
+        crate::review::draft::adopt_authored_fields(&mut document, &stored)?;
         if !document.submission_running {
             document.submission_operation = submission.map(|capture| capture.operation_id);
         }
         Ok(BatchedReviewState {
-            draft: document.draft_state()?,
+            draft: crate::review::draft::draft_state(&document)?,
         })
     }
 
@@ -238,11 +249,10 @@ impl ReviewService {
         owner: &RetainedReview,
         resource: forge_github::recovery::RecoveryResource,
     ) -> Result<()> {
-        let patch = owner
+        let patch = crate::review::draft::owned_patch(&owner
             .document
             .lock()
-            .expect("review document poisoned")
-            .owned_patch(DraftOwner::Published)?;
+            .expect("review document poisoned"), DraftOwner::Published)?;
         self.write_draft_patch(resource, patch).await
     }
 
@@ -286,7 +296,7 @@ impl ReviewService {
         let (edit, resource) = {
             let document = owner.document.lock().expect("review document poisoned");
             (
-                document.capture_draft_edit(revision, operation)?,
+                crate::review::draft::capture_draft_edit(&document, revision, operation)?,
                 pull_request_resource(&document.target),
             )
         };
@@ -300,16 +310,16 @@ impl ReviewService {
         let (outcome, comment) = match written {
             DraftWrite::Saved(edit, revision) => (
                 ReviewDraftApplyOutcome::Saved,
-                document.apply_saved_draft_edit(edit, revision)?,
+                crate::review::draft::apply_saved_draft_edit(&mut document, edit, revision)?,
             ),
             DraftWrite::Conflict(stored) => {
-                document.adopt_authored_fields(&stored)?;
+                crate::review::draft::adopt_authored_fields(&mut document, &stored)?;
                 (ReviewDraftApplyOutcome::Conflict, None)
             }
         };
         Ok(ReviewDraftUpdate {
             outcome,
-            draft: document.draft_state()?,
+            draft: crate::review::draft::draft_state(&document)?,
             comment,
         })
     }
@@ -328,7 +338,7 @@ impl ReviewService {
             document.set_viewed(&selection, viewed)?;
             (
                 pull_request_resource(&document.target),
-                document.owned_patch(DraftOwner::Viewed)?,
+                crate::review::draft::owned_patch(&document, DraftOwner::Viewed)?,
             )
         };
         self.write_draft_patch(resource, patch).await
@@ -549,10 +559,10 @@ impl ReviewService {
                 if service.github.recovery_configured()
                     && let Some(draft) = service.github.review_draft(resource).await?
                 {
-                    document.restore_pr_fields(&draft)?;
-                    document.restore_comments(&draft)?;
-                    document.restore_batched(&draft)?;
-                    document.restore_walkthrough(&draft);
+                    crate::review::restore::restore_pr_fields(&mut document, &draft)?;
+                    crate::review::comment::restore_comments(&mut document, &draft)?;
+                    crate::review::restore::restore_batched(&mut document, &draft)?;
+                    walkthrough::restore_walkthrough(&mut document, &draft);
                     document.authored_revision = Some(draft_revision(&draft)?);
                 }
                 let snapshot = document.snapshot()?;
@@ -639,17 +649,14 @@ impl ReviewService {
             };
             let actor = owner.remote.read_actor(repository).await?;
             if let Some(edit) = selected {
-                return service
-                    .save_fields(&owner, SaveGroup::Field(edit), &actor)
+                return fields::save_fields(&service, &owner, SaveGroup::Field(edit), &actor)
                     .await;
             }
-            owner
+            crate::review::reviewer::validate_reviewers(&owner
                 .document
                 .lock()
-                .expect("review document poisoned")
-                .validate_reviewers(&actor.login)?;
-            let fields = service
-                .save_fields(&owner, SaveGroup::Header, &actor)
+                .expect("review document poisoned"), &actor.login)?;
+            let fields = fields::save_fields(&service, &owner, SaveGroup::Header, &actor)
                 .await?;
             if fields.snapshot.uncertain
                 || fields
@@ -659,8 +666,7 @@ impl ReviewService {
             {
                 return Ok(fields);
             }
-            let mut reviewers = service
-                .save_fields(&owner, SaveGroup::Reviewers, &actor)
+            let mut reviewers = fields::save_fields(&service, &owner, SaveGroup::Reviewers, &actor)
                 .await?;
             if reviewers.remote.is_none() {
                 reviewers.remote = fields.remote;
@@ -670,314 +676,288 @@ impl ReviewService {
         .await
     }
 
-    /// Saves one field group through the durable mutation queue before admitting another group.
-    async fn save_fields(
-        &self,
-        owner: &RetainedReview,
-        group: SaveGroup,
-        actor: &forge_github::remote::RemoteActor,
-    ) -> Result<ReviewSaveResult> {
-        use forge_github::recovery::RecoveryPhase;
-        use forge_github::review_mutation::{ReviewMutation, ReviewMutationRequest};
-        let operation_id = uuid::Uuid::new_v4().to_string();
-        let (resource, captured) = {
-            let mut document = owner.document.lock().expect("review document poisoned");
-            let sequence = match &group {
-                SaveGroup::Field(edit) => edit.sequence.0,
-                SaveGroup::Header | SaveGroup::Reviewers => document
-                    .snapshot()?
-                    .field
-                    .iter()
-                    .map(|field| field.sequence.0)
-                    .max()
-                    .unwrap_or(0),
-            };
-            let group = match group {
-                SaveGroup::Field(edit) if edit.region.0 == "reviewers" => {
-                    document.capture_draft(vec![edit])?;
-                    SaveGroup::Reviewers
-                }
-                SaveGroup::Header | SaveGroup::Field(_) | SaveGroup::Reviewers => group,
-            };
-            if matches!(group, SaveGroup::Reviewers) {
-                document.validate_reviewers(&actor.login)?;
-            }
-            (
-                pull_request_resource(&document.target),
-                document
-                    .begin_save(operation_id.clone(), group)?
-                    .map(|mutation| {
-                        (
-                            document.target.node_id.clone(),
-                            mutation,
-                            sequence,
-                            document.submitted_fields(),
-                        )
-                    }),
-            )
-        };
-        let Some((node_id, mutation, sequence, submitted)) = captured else {
-            let _draft_write = owner.draft_write.lock().await;
-            self.write_published_draft(owner, resource).await?;
-            return Ok(ReviewSaveResult {
-                snapshot: owner
-                    .document
-                    .lock()
-                    .expect("review document poisoned")
-                    .snapshot()?,
-                remote: None,
-            });
-        };
-        // Read live values before the durable write begins, so a conflict or missing metadata
-        // refuses the save while the draft still names every edit.
-        let validated = match &mutation {
-            ReviewMutation::HeaderEdit { edit } => owner
-                .remote
-                .validate_header(resource.repository.clone(), resource.number, edit.clone())
-                .await
-                .map_err(forge_github::error::GithubError::from),
-            _ => Ok(()),
-        };
-        let mut draft_writable = true;
-        let ready = match validated {
-            Ok(()) => {
-                let _draft_write = owner.draft_write.lock().await;
-                let written = self.write_published_draft(owner, resource.clone()).await;
-                draft_writable = written.is_ok();
-                written.map_err(forge_github::error::GithubError::from)
-            }
-            Err(failure) => Err(failure),
-        };
-        let dispatched = ready.is_ok();
-        let outcome = match ready {
-            Ok(()) => {
-                self.github
-                    .review_mutation(
-                        owner.remote.clone(),
-                        ReviewMutationRequest {
-                            parent_node_id: Some(node_id),
-                            resource: resource.clone(),
-                            operation_id: operation_id.clone(),
-                            actor_node_id: actor.node_id.clone(),
-                            edit_sequence: Some(sequence),
-                            draft_target: Some("pr:fields".into()),
-                            mutation,
-                        },
-                    )
-                    .await
-            }
-            Err(failure) => Err(failure),
-        };
-        let remote_result = match &outcome {
-            Ok(record) => PullRequestResult::from_field_receipt(&record.state),
-            Err(failure) => PullRequestResult {
-                outcome: if !dispatched || failure.is_not_started() {
-                    PullRequestOutcome::Rejected
-                } else {
-                    PullRequestOutcome::OutcomeUnknown
-                },
-                message: Some(failure.to_string()),
-            },
-        };
-        let settled = async {
-            let _draft_write = owner.draft_write.lock().await;
-            let outcome = match outcome {
-                Err(error) if remote_result.outcome == PullRequestOutcome::Rejected => {
-                    let draft = {
-                        let mut document = owner.document.lock().expect("review document poisoned");
-                        document.complete_save(Some(&remote_result))?;
-                        draft_writable
-                            .then(|| document.owned_patch(DraftOwner::Published))
-                            .transpose()?
-                    };
-                    if let Some(draft) = draft {
-                        self.write_draft_patch(resource.clone(), draft)
-                            .await
-                            .map_err(|error| forge_github::service::not_started(error.into()))?;
-                    }
-                    return Err(forge_github::service::not_started(error).into());
-                }
-                outcome => outcome,
-            };
-            // GitHub can refuse a later step after applying an earlier one, such as removing a reviewer.
-            // Retain the capture until reconciliation observes each field independently.
-            if let Ok(record) = &outcome
-                && matches!(record.state, RecoveryPhase::Rejected { .. })
-                && !record.confirmed_steps.is_empty()
-            {
-                let mut document = owner.document.lock().expect("review document poisoned");
-                document.complete_save(None)?;
-                return Ok(ReviewSaveResult {
-                    snapshot: document.snapshot()?,
-                    remote: Some(remote_result),
-                });
-            }
-            if let Ok(record) = &outcome
-                && matches!(
-                    record.state,
-                    RecoveryPhase::Confirmed { .. } | RecoveryPhase::Rejected { .. }
-                )
-            {
-                let mut snapshot = owner
-                    .document
-                    .lock()
-                    .expect("review document poisoned")
-                    .snapshot()?;
-                if matches!(record.state, RecoveryPhase::Confirmed { .. }) {
-                    for field in &mut snapshot.field {
-                        let submitted = submitted.get(&field.region.0);
-                        if let Some(submitted) = submitted {
-                            field.baseline = submitted.clone();
-                            field.dirty = field.text != *submitted;
-                            field.uncertain = false;
-                        }
-                    }
-                }
-                snapshot.saving = false;
-                snapshot.uncertain = false;
-                let patch = OwnedDraftPatch::settled_fields(&resource, snapshot)?;
-                self.settle_draft_patch(resource, operation_id, patch)
-                    .await?;
-            }
-            let mut document = owner.document.lock().expect("review document poisoned");
-            document.complete_save(Some(&remote_result))?;
-            outcome?;
-            Ok::<_, GithubViewError>(ReviewSaveResult {
-                snapshot: document.snapshot()?,
-                remote: Some(remote_result),
-            })
-        }
-        .await;
-        if settled.is_err() {
-            let _ = owner
-                .document
-                .lock()
-                .expect("review document poisoned")
-                .complete_save(None);
-        }
-        settled
-    }
     /// Observes an unresolved write without reposting it. Local edits remain available throughout.
     pub async fn reconcile(&self, id: &DocumentId) -> Result<ReviewSnapshot> {
-        self.run_owned(id, move |service, owner| async move {
-            let (target, operation_id, reviewers) = {
-                let document = owner.document.lock().expect("review document poisoned");
-                let snapshot = document.snapshot()?;
-                ensure!(snapshot.uncertain, "review document has no uncertain save");
-                if document.pending_operation.is_none()
-                    && snapshot.field.iter().all(|field| !field.uncertain)
-                {
-                    return Ok(snapshot);
-                }
-                let submitted = document.submitted_fields();
-                (
-                    document.target.clone(),
-                    document
-                        .pending_operation
-                        .clone()
-                        .context("uncertain PR capture lacks operation identity")?,
-                    submitted.contains_key("reviewers"),
-                )
-            };
-            let resource = pull_request_resource(&target);
-            let mut recovery = service
-                .github
-                .recovery_inspect(resource.clone())
-                .await?
-                .filter(|record| {
-                    record.capture.operation
-                        == if reviewers {
-                            forge_github::recovery::RecoveryOperation::ReviewerSet
-                        } else {
-                            forge_github::recovery::RecoveryOperation::PullRequestEdit
-                        }
-                });
-            ensure!(
-                recovery
-                    .as_ref()
-                    .is_none_or(|record| record.capture.operation_id == operation_id),
-                "PR recovery record belongs to another captured operation"
-            );
-            let remote_fields = if reviewers {
-                let page = owner
-                    .remote
-                    .read_review(forge_github::review_api::ReviewReadRequest {
-                        repository: resource.repository.clone(),
-                        number: resource.number,
-                        view: forge_github::review_api::ReviewSection::RequestedReviewers,
-                        cursor: None,
-                    })
-                    .await?;
-                let Some(forge_github::review_api::ReviewRecord::RequestedReviewers(record)) =
-                    page.records.into_iter().next()
-                else {
-                    crate::error::bail!("requested reviewer observation is missing");
-                };
-                let detail = snapshot::reviewer_details(record)?;
-                let reviewer_text = owner
-                    .document
-                    .lock()
-                    .expect("review document poisoned")
-                    .reconcile_reviewer_text(&detail)?;
-                std::collections::BTreeMap::from([("reviewers".into(), reviewer_text)])
-            } else {
-                let values = owner
-                    .remote
-                    .read_header(
-                        target.repository.clone(),
-                        target.number,
-                        Some(target.node_id.clone()),
-                    )
-                    .await?;
-                owner
-                    .document
-                    .lock()
-                    .expect("review document poisoned")
-                    .reconcile_header_values(values)?
-            };
-            if let Some(record) = &recovery
-                && matches!(
-                    record.state,
-                    forge_github::recovery::RecoveryPhase::DispatchPossible
-                        | forge_github::recovery::RecoveryPhase::OutcomeUnknown { .. }
-                )
-            {
-                recovery = Some(
-                    service
-                        .github
-                        .recovery_resolve(
-                            owner.remote.clone(),
-                            resource.clone(),
-                            record.capture.operation_id.clone(),
-                            forge_github::review_mutation::RecoveryResolution::CloseUnknown,
-                        )
-                        .await?,
-                );
-            }
-            let _draft_write = owner.draft_write.lock().await;
-            let record = recovery.context("captured PR recovery record is unavailable")?;
-            ensure!(
-                record.state.is_terminal(),
-                "captured PR operation has no verified terminal result"
-            );
-            let draft = owner
-                .document
-                .lock()
-                .expect("review document poisoned")
-                .reconciled_draft(
-                    &remote_fields,
-                    matches!(
-                        record.state,
-                        forge_github::recovery::RecoveryPhase::Confirmed { .. }
-                            | forge_github::recovery::RecoveryPhase::UserLinked { .. }
-                    ),
-                )?;
-            service
-                .settle_draft_patch(resource, record.capture.operation_id, draft)
-                .await?;
+        self.run_owned(id, fields::reconcile).await
+    }
+
+    /// Returns bounded phase timings without section content.
+    pub fn section_timings(
+        &self,
+        id: &DocumentId,
+    ) -> Result<std::collections::BTreeMap<String, ReviewSectionTiming>> {
+        let owner = self.owner(id)?;
+        let document = owner.document.lock().expect("review document poisoned");
+        Ok(document
+            .section
+            .iter()
+            .map(|(kind, state)| (format!("{kind:?}"), state.timing.clone()))
+            .collect())
+    }
+
+    /// Load the header and report whether a previously loaded comparison changed.
+    pub async fn header(
+        &self,
+        id: &DocumentId,
+        directory: PathBuf,
+        remote: Arc<dyn GithubRemote>,
+    ) -> Result<bool> {
+        let previous = self
+            .owner(id)?
+            .document
+            .lock()
+            .expect("review document poisoned")
+            .comparison()
+            .cloned();
+        let (overview, reviewer) = tokio::join!(
+            self.read_section(
+                id,
+                directory.clone(),
+                remote.clone(),
+                ReviewSectionKind::Overview,
+                None
+            ),
+            self.read_section(
+                id,
+                directory,
+                remote,
+                ReviewSectionKind::RequestedReviewers,
+                None
+            ),
+        );
+        let overview = overview?;
+        ensure!(
+            overview.complete && overview.item.len() == 1,
+            "PR header requires one complete overview"
+        );
+        ensure!(
+            reviewer?.complete,
+            "PR header reviewer metadata is incomplete"
+        );
+        let current = overview
+            .item
+            .first()
+            .and_then(|item| item.comparison.as_ref());
+        Ok(previous.is_some() && current != previous.as_ref())
+    }
+
+    /// Loads independent overview sections concurrently and retains each successful result.
+    pub async fn load(
+        &self,
+        id: &DocumentId,
+        directory: PathBuf,
+        remote: Arc<dyn GithubRemote>,
+    ) -> Vec<crate::error::GithubViewError> {
+        let read =
+            |section| self.read_section(id, directory.clone(), remote.clone(), section, None);
+        let (file, check, conversation, commit) = tokio::join!(
+            read(ReviewSectionKind::Files),
+            read(ReviewSectionKind::Checks),
+            read(ReviewSectionKind::Conversation),
+            read(ReviewSectionKind::Commits),
+        );
+        [file, check, conversation, commit]
+            .into_iter()
+            .filter_map(std::result::Result::err)
+            .collect()
+    }
+
+    pub async fn read_section(
+        &self,
+        id: &DocumentId,
+        directory: PathBuf,
+        remote: Arc<dyn GithubRemote>,
+        section: ReviewSectionKind,
+        cursor: Option<String>,
+    ) -> Result<ReviewSectionState> {
+        let started = std::time::Instant::now();
+        let owner = self.owner(id)?;
+        owner.validate_directory(&directory)?;
+        section::read_section(owner, started, self, directory, remote, section, cursor).await
+    }
+
+    pub async fn read_file_more(&self, id: &DocumentId, path: String) -> Result<ReviewFileDiff> {
+        file::change_file_view(self, id, path, FileViewChange::Continuation)
+            .await
+    }
+
+    /// Expand a PR file from the local objects for the published comparison.
+    pub async fn read_file(
+        &self,
+        id: &DocumentId,
+        directory: PathBuf,
+        path: String,
+    ) -> Result<ReviewFileDiff> {
+        let owner = self.owner(id)?;
+        owner.validate_directory(&directory)?;
+        file::read_file(owner, self, directory, path).await
+    }
+
+    /// Expand a published commit from the checkout's local Git objects.
+    pub async fn read_commit_diff(
+        &self,
+        id: &DocumentId,
+        directory: PathBuf,
+        commit: String,
+        anchor: BlockId,
+    ) -> Result<CommitDiff> {
+        let owner = self.owner(id)?;
+        owner.validate_directory(&directory)?;
+        commit::read_commit_diff(owner, self, directory, commit, anchor).await
+    }
+
+    /// Render a width-specific review and publish it if the captured state still matches.
+    pub async fn materialize(
+        &self,
+        id: &DocumentId,
+        width: WidthProfile,
+    ) -> Result<ReviewMaterialization> {
+        let started = std::time::Instant::now();
+        width.validate()?;
+        document::materialize(started, self, id, width).await
+    }
+
+    pub async fn act(
+        &self,
+        input: DocumentInput,
+        directory: std::path::PathBuf,
+    ) -> Result<ReviewActionResult> {
+        ensure!(
+            matches!(
+                input.action.as_str(),
+                "activate"
+                    | "edit_message"
+                    | "open"
+                    | "browse"
+                    | "expand"
+                    | "toggle_visibility"
+                    | "toggle_presentation"
+                    | "toggle_context"
+                    | "source_expand"
+                    | "source_collapse"
+            ) || input.action.starts_with("source_gap:")
+                || forge_diff_view::view::DiffViewAction::from_command(&input.action).is_some(),
+            "unsupported review input action"
+        );
+        let owner = self.owner(&input.document)?;
+        owner.validate_directory(&directory)?;
+        input::act(owner, self, input, directory).await
+    }
+
+    pub async fn view(
+        &self,
+        identity: &DocumentId,
+        view: ViewId,
+        width: WidthProfile,
+    ) -> Result<Option<ReviewMaterialization>> {
+        let owner = self.owner(identity)?;
+        let width = {
             let mut document = owner.document.lock().expect("review document poisoned");
-            document.reconcile(remote_fields)?;
-            document.snapshot()
+            let changed = document.views.open(view.clone(), width)?;
+            document.input.entry(view).or_insert(InputSequence(0));
+            if !changed {
+                return Ok(None);
+            }
+            document
+                .views
+                .profile()
+                .cloned()
+                .context("review width owner is missing")?
+        };
+        self.materialize(identity, width).await.map(Some)
+    }
+
+    /// Get the prompt that asks a Harness session to author this pull request's walkthrough.
+    ///
+    /// The prompt names the comparison commits and the changed files the document has loaded.
+    /// It fails until the overview and file list are available.
+    pub fn walkthrough_prompt(
+        &self,
+        id: &DocumentId,
+        directory: PathBuf,
+    ) -> Result<WalkthroughPrompt> {
+        let owner = self.owner(id)?;
+        owner.validate_directory(&directory)?;
+        walkthrough::walkthrough_prompt(owner, directory)
+    }
+
+    /// Validate authored walkthrough text, resolve its anchors, and store the result.
+    ///
+    /// Every problem in the text comes back in `diagnostic` and leaves the stored walkthrough
+    /// unchanged, so the caller can ask the author to correct it. Resolving a symbol needs the
+    /// file's source, so this reads each referenced file that is not yet loaded and returns the
+    /// rows it publishes in `patch`, including when the text is rejected.
+    pub async fn walkthrough_set(
+        &self,
+        id: &DocumentId,
+        directory: PathBuf,
+        head: String,
+        text: String,
+    ) -> Result<ReviewWalkthroughResult> {
+        let owner = self.owner(id)?;
+        owner.validate_directory(&directory)?;
+        walkthrough::walkthrough_set(owner, self, id, directory, head, text).await
+    }
+
+    /// Publish the diff rows that show one walkthrough step.
+    ///
+    /// Reads the step's file when it is not loaded, then continues its diff until a row or
+    /// heading inside the step's declaration is published or the file has no more rows.
+    pub async fn walkthrough_reveal(
+        &self,
+        id: &DocumentId,
+        directory: PathBuf,
+        step: usize,
+    ) -> Result<ReviewWalkthroughResult> {
+        let owner = self.owner(id)?;
+        owner.validate_directory(&directory)?;
+        walkthrough::walkthrough_reveal(owner, self, id, directory, step).await
+    }
+
+    /// Submit the saved draft with the latest summary and a verdict. The summary is saved and the
+    /// draft locked before anything is sent. The lock stays until GitHub's answer is saved.
+    pub async fn submit_batched(
+        &self,
+        id: &DocumentId,
+        revision: ReviewDraftRevision,
+        summary: String,
+        verdict: ReviewVerdict,
+    ) -> Result<ReviewSubmissionResult> {
+        self.run_owned(id, move |service, owner| {
+            submission::submit_batched(service, owner, revision, summary, verdict)
+        })
+        .await
+    }
+
+    /// Unlock a draft whose submission has no saved result. `posted` is the user's answer. It
+    /// decides only when the recovery record does not already show whether GitHub has the review.
+    pub async fn recover_batched_submission(
+        &self,
+        id: &DocumentId,
+        operation_id: String,
+        posted: bool,
+    ) -> Result<BatchedReviewState> {
+        self.run_owned(id, move |service, owner| {
+            submission::recover_batched_submission(service, owner, operation_id, posted)
+        })
+        .await
+    }
+
+    /// Load, edit, delete, or recover a published comment. Settlement writes replace
+    /// only published draft fields, so saved review drafts survive.
+    pub async fn comment(
+        &self,
+        id: &DocumentId,
+        capture: Vec<forge_buffer::edit::RegionEdit>,
+        command: ReviewCommentCommand,
+    ) -> Result<ReviewCommentResult> {
+        ensure!(
+            capture.iter().all(|edit| &edit.document == id),
+            "capture belongs to another review"
+        );
+        self.run_owned(id, move |service, owner| async move {
+            let result = comment::apply_comment(&service, &owner, capture, command).await?;
+            comment::publish_comment_result(&service, owner, result).await
         })
         .await
     }

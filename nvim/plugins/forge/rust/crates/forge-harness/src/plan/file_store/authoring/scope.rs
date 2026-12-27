@@ -127,7 +127,8 @@ impl PlanAuthoringScope {
             self.write_scope != WriteScope::Off,
             "planning file capture requires writes to be enabled"
         );
-        self.files.prepare_capture(
+        super::prepare_capture(
+            &self.files,
             &self.session_id,
             &self.plan_id,
             path,
@@ -157,8 +158,7 @@ impl PlanAuthoringScope {
             .files
             .read_working_document(&self.session_id, &self.plan_id)?;
         let document =
-            self.files
-                .import_draft(&self.session_id, &original, Some(&self.files.analysis))?;
+            super::import_draft(&self.files, &self.session_id, &original, Some(&self.files.analysis))?;
         Ok((original, document))
     }
 
@@ -237,7 +237,8 @@ impl PlanAuthoringScope {
         let original = self
             .files
             .read_working_document(&self.session_id, &self.plan_id)?;
-        let snapshot = self.files.observe_draft(
+        let snapshot = super::observe_draft(
+            &self.files,
             &self.session_id,
             &self.plan_id,
             Some(&self.files.analysis),

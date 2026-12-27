@@ -112,6 +112,28 @@ impl CopilotProvider {
     fn descriptor(&self) -> forge_provider_api::ProviderDescriptor {
         crate::REGISTRATION.registration().descriptor()
     }
+
+    /// Run a change that closes the binding when an interruption leaves its state unknown.
+    async fn change_binding<Output: Send + 'static>(
+        &self,
+        context: OperationContext,
+        operation: ProviderOperation,
+        binding: &BindingId,
+        work: impl Future<Output = Result<Output, ProviderError>> + Send + 'static,
+    ) -> Result<Output, ProviderError> {
+        let running = RunningOperation::new(context.clone(), operation);
+        let worker = running.clone();
+        let provider = self.clone();
+        let binding = binding.clone();
+        let on_interrupt = running.clone().on_interrupt(async move {
+            // The fence ends the worker, which can still hold native requests of this binding.
+            worker.finished().await;
+            close::close_binding(&provider, &binding).await
+        });
+        self.operations
+            .run(context, operation, running.run(work), on_interrupt)
+            .await
+    }
 }
 
 #[async_trait]
@@ -176,7 +198,7 @@ impl forge_provider_api::provider::Provider for CopilotProvider {
         context: OperationContext,
         request: SessionRequest,
     ) -> Result<OpenedSession, ProviderError> {
-        self.open_thread(context, request).await
+        open::open_thread(self, context, request).await
     }
 
     async fn thread_configure(
@@ -191,7 +213,7 @@ impl forge_provider_api::provider::Provider for CopilotProvider {
             context,
             ProviderOperation::ThreadConfigure,
             binding,
-            async move { provider.configure_binding(&target, configuration).await },
+            async move { configure::configure_binding(&provider, &target, configuration).await },
         )
         .await
     }
@@ -204,7 +226,7 @@ impl forge_provider_api::provider::Provider for CopilotProvider {
         let running = RunningOperation::new(context.clone(), ProviderOperation::ThreadFork);
         let on_interrupt = running.clone().on_interrupt(ready(Ok(())));
         let provider = self.clone();
-        let work = running.run(async move { provider.fork_history(request).await });
+        let work = running.run(async move { fork::fork_history(&provider, request).await });
         self.operations.fork(context, work, on_interrupt).await
     }
 
@@ -220,7 +242,7 @@ impl forge_provider_api::provider::Provider for CopilotProvider {
             context,
             ProviderOperation::ThreadCompact,
             binding,
-            async move { provider.compact_history(&target, request).await },
+            async move { compact::compact_history(&provider, &target, request).await },
         )
         .await
     }
@@ -235,15 +257,15 @@ impl forge_provider_api::provider::Provider for CopilotProvider {
         self.operations
             .run_native(context, ProviderOperation::ThreadClose, async move {
                 running_operation::start_mutation()?;
-                provider.close_binding(&binding).await
+                close::close_binding(&provider, &binding).await
             })
             .await
     }
 
     async fn terminate(&self, context: OperationContext) -> Result<(), ProviderError> {
         context.check_admission(ProviderOperation::Shutdown)?;
-        self.terminate_native().await?;
-        self.shutdown_native().await
+        close::terminate_native(self).await?;
+        close::shutdown_native(self).await
     }
 
     async fn turn_interrupt(
@@ -256,8 +278,7 @@ impl forge_provider_api::provider::Provider for CopilotProvider {
         let binding = binding.clone();
         self.operations
             .run_native(context, ProviderOperation::TurnInterrupt, async move {
-                provider
-                    .interrupt_invocation(&binding, &request.scope)
+                interrupt::interrupt_invocation(&provider, &binding, &request.scope)
                     .await
             })
             .await
@@ -275,7 +296,7 @@ impl forge_provider_api::provider::Provider for CopilotProvider {
         let provider = self.clone();
         let target = binding.clone();
         let scope = request.scope.clone();
-        let cleanup = async move { provider.collect_interrupted_input(&target, &scope).await };
+        let cleanup = async move { interrupt::collect_interrupted_input(&provider, &target, &scope).await };
         let provider = self.clone();
         let binding = binding.clone();
         self.operations
@@ -283,8 +304,7 @@ impl forge_provider_api::provider::Provider for CopilotProvider {
                 context,
                 ProviderOperation::TurnStart,
                 async move {
-                    provider
-                        .submit(&binding, request, &pending)
+                    prompt::submit(&provider, &binding, request, &pending)
                         .await
                         .map_err(classify_input_failure)
                 },
@@ -303,8 +323,7 @@ impl forge_provider_api::provider::Provider for CopilotProvider {
         let binding = binding.clone();
         self.operations
             .run_native(context, ProviderOperation::TurnSteer, async move {
-                provider
-                    .steer_input(&binding, request)
+                steer::steer_input(&provider, &binding, request)
                     .await
                     .map_err(classify_input_failure)
             })
@@ -323,7 +342,7 @@ impl forge_provider_api::provider::Provider for CopilotProvider {
             context,
             ProviderOperation::ThreadRewind,
             binding,
-            async move { provider.rewind_thread(&target, request).await },
+            async move { history::rewind_thread(&provider, &target, request).await },
         )
         .await
     }
@@ -333,7 +352,7 @@ impl forge_provider_api::provider::Provider for CopilotProvider {
         self.operations
             .run_native(context, ProviderOperation::Shutdown, async move {
                 running_operation::start_mutation()?;
-                provider.shutdown_native().await
+                close::shutdown_native(&provider).await
             })
             .await
     }
@@ -346,7 +365,7 @@ impl forge_provider_api::provider::Provider for CopilotProvider {
         let provider = self.clone();
         self.operations
             .run_native(context, ProviderOperation::ModelList, async move {
-                provider.models(query).await
+                catalog::models(&provider, query).await
             })
             .await
     }
@@ -359,7 +378,7 @@ impl forge_provider_api::provider::Provider for CopilotProvider {
         let provider = self.clone();
         self.operations
             .run_native(context, ProviderOperation::Inspect, async move {
-                provider.agents(query).await
+                catalog::agents(&provider, query).await
             })
             .await
     }
@@ -372,7 +391,7 @@ impl forge_provider_api::provider::Provider for CopilotProvider {
         let provider = self.clone();
         self.operations
             .run_native(context, ProviderOperation::SkillList, async move {
-                provider.skills(query).await
+                catalog::skills(&provider, query).await
             })
             .await
     }
@@ -382,7 +401,7 @@ impl forge_provider_api::provider::Provider for CopilotProvider {
         context: OperationContext,
         binding: &forge_provider_api::BindingId,
     ) -> Result<Vec<InstructionSource>, ProviderError> {
-        self.instruction_catalog(context, binding).await
+        catalog::instruction_catalog(self, context, binding).await
     }
 
     async fn mcp_list(
@@ -393,7 +412,7 @@ impl forge_provider_api::provider::Provider for CopilotProvider {
         let provider = self.clone();
         self.operations
             .run_native(context, ProviderOperation::McpList, async move {
-                provider.mcp(query).await
+                catalog::mcp(&provider, query).await
             })
             .await
     }
@@ -419,7 +438,7 @@ impl forge_provider_api::provider::Provider for CopilotProvider {
         let binding = binding.clone();
         self.operations
             .run_native(context, ProviderOperation::UsageRead, async move {
-                provider.read_copilot_usage(&binding).await
+                usage::read_copilot_usage(&provider, &binding).await
             })
             .await
     }
@@ -431,7 +450,7 @@ impl forge_provider_api::provider::Provider for CopilotProvider {
         target: Option<&forge_provider_api::ProviderSessionId>,
         include_token_credits: bool,
     ) -> Result<Option<NativeUsageBreakdown>, ProviderError> {
-        self.read_usage_breakdown(context, binding, target, include_token_credits)
+        usage::read_usage_breakdown(self, context, binding, target, include_token_credits)
             .await
     }
 
@@ -440,7 +459,7 @@ impl forge_provider_api::provider::Provider for CopilotProvider {
         context: OperationContext,
         binding: &BindingId,
     ) -> Result<Vec<forge_provider_api::Todo>, ProviderError> {
-        self.read_todos(context, binding).await
+        todos::read_todos(self, context, binding).await
     }
 
     async fn terminal_list(
@@ -452,7 +471,7 @@ impl forge_provider_api::provider::Provider for CopilotProvider {
         let binding = binding.clone();
         self.operations
             .run_native(context, ProviderOperation::TerminalList, async move {
-                provider.terminals(&binding).await
+                terminal::terminals(&provider, &binding).await
             })
             .await
     }
@@ -468,32 +487,8 @@ impl forge_provider_api::provider::Provider for CopilotProvider {
         let terminal = terminal.clone();
         self.operations
             .run_native(context, ProviderOperation::TerminalTerminate, async move {
-                provider.terminate(&binding, &terminal).await
+                terminal::terminate(&provider, &binding, &terminal).await
             })
-            .await
-    }
-}
-
-impl CopilotProvider {
-    /// Run a change that closes the binding when an interruption leaves its state unknown.
-    async fn change_binding<Output: Send + 'static>(
-        &self,
-        context: OperationContext,
-        operation: ProviderOperation,
-        binding: &BindingId,
-        work: impl Future<Output = Result<Output, ProviderError>> + Send + 'static,
-    ) -> Result<Output, ProviderError> {
-        let running = RunningOperation::new(context.clone(), operation);
-        let worker = running.clone();
-        let provider = self.clone();
-        let binding = binding.clone();
-        let on_interrupt = running.clone().on_interrupt(async move {
-            // The fence ends the worker, which can still hold native requests of this binding.
-            worker.finished().await;
-            provider.close_binding(&binding).await
-        });
-        self.operations
-            .run(context, operation, running.run(work), on_interrupt)
             .await
     }
 }

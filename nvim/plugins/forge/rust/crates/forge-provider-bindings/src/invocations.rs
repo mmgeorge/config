@@ -1,9 +1,8 @@
 //! Track admitted input and native turn results per invocation.
 use forge_provider_api::{
     CompletedTurn, InvocationScope, SendAttemptId, ThreadId, TurnId,
-    lifecycle::{ExecutionError, LifecycleError, SubmissionId},
+    lifecycle::{LifecycleError, SubmissionId},
 };
-use forge_thread_identity::{ThreadIdentity, ThreadScope};
 use std::collections::HashMap;
 
 /// How the adapter call that sent an input ended, independently of the native turn result.
@@ -19,23 +18,212 @@ pub enum SendResult {
 pub enum SettlementStatus {
     Waiting,
     Ready,
-    ProviderFailed(ExecutionError),
     InputFailed,
 }
-/// Track the provider invocations assigned to one thread.
-pub struct InvocationLedger {
-    thread: ThreadIdentity,
-    invocations: HashMap<TurnId, InvocationState>,
+/// Keep the evidence needed to validate a late event after host settlement.
+pub struct InvocationReceipt {
+    scope: InvocationScope,
+    turn: NativeTurnState,
+    submissions: Box<[(SubmissionId, InputState)]>,
 }
-struct InvocationState {
+
+impl InvocationReceipt {
+    /// Get the original invocation without consulting a replacement turn.
+    pub fn scope(&self) -> &InvocationScope {
+        &self.scope
+    }
+
+    /// Check whether a native result was collected.
+    pub fn completed(&self) -> bool {
+        matches!(self.turn, NativeTurnState::Completed(_))
+    }
+
+    /// Check a terminal replay against the original result and its exact input coverage.
+    pub fn validate_turn(
+        &self,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+        completed: Option<&CompletedTurn>,
+    ) -> Result<(), LifecycleError> {
+        if !self.scope.matches_turn(thread_id, turn_id) {
+            return Err(LifecycleError::OwnershipMismatch);
+        }
+        self.turn.validate_replay(completed)
+    }
+
+    /// Match a late send only to its original attempt and recorded disposition.
+    pub fn validate_send(
+        &self,
+        submission: &SubmissionId,
+        attempt_id: &SendAttemptId,
+        result: SendResult,
+    ) -> Result<(), LifecycleError> {
+        let (_, input) = self.submissions.iter().find(|(id, _)| id == submission)
+            .ok_or_else(|| LifecycleError::UnknownSubmission(submission.clone()))?;
+        if &input.attempt_id != attempt_id || input.send_result != result {
+            return Err(LifecycleError::SendConflict(submission.clone()));
+        }
+        Ok(())
+    }
+}
+
+/// Own one native turn and the exact inputs admitted to it.
+pub struct NativeInvocation {
     scope: InvocationScope,
     submissions: HashMap<SubmissionId, InputState>,
     turn: NativeTurnState,
-    provider_failure: Option<ExecutionError>,
 }
 
-impl InvocationState {
-    fn active(&self) -> bool {
+impl NativeInvocation {
+    /// Start tracking a prompt under its immutable invocation.
+    pub fn new(scope: InvocationScope, submission: SubmissionId, attempt_id: SendAttemptId) -> Self {
+        Self {
+            scope,
+            submissions: HashMap::from([(submission, InputState {
+                attempt_id,
+                send_result: SendResult::Pending,
+            })]),
+            turn: NativeTurnState::AwaitingStart,
+        }
+    }
+
+    /// Get the exact invocation for all admitted attempts.
+    pub fn scope(&self) -> &InvocationScope {
+        &self.scope
+    }
+
+    /// Admit a further input only while this invocation can still receive steering.
+    pub fn admit(
+        &mut self,
+        submission: SubmissionId,
+        attempt_id: SendAttemptId,
+    ) -> Result<(), LifecycleError> {
+        if matches!(self.turn, NativeTurnState::Completed(_) | NativeTurnState::NotStarted) {
+            return Err(LifecycleError::OwnershipMismatch);
+        }
+        if self.submissions.contains_key(&submission) {
+            return Err(LifecycleError::DuplicateSubmission(submission));
+        }
+        self.submissions.insert(submission, InputState {
+            attempt_id,
+            send_result: SendResult::Pending,
+        });
+        Ok(())
+    }
+
+    /// Check whether an admitted send has yet to return.
+    pub fn pending(&self) -> bool {
+        self.submissions.values().any(|input| input.send_result == SendResult::Pending)
+    }
+
+    /// Get the authoritative completion, if one was received.
+    pub fn completion(&self) -> Option<&CompletedTurn> {
+        match &self.turn {
+            NativeTurnState::Completed(completed) => Some(completed),
+            NativeTurnState::AwaitingStart | NativeTurnState::Running | NativeTurnState::NotStarted => None,
+        }
+    }
+
+    /// Record the result only for the exact attempt admitted under this submission.
+    pub fn record_send(
+        &mut self,
+        submission: &SubmissionId,
+        attempt_id: &SendAttemptId,
+        send_result: SendResult,
+    ) -> Result<(), LifecycleError> {
+        let completion = match &self.turn {
+            NativeTurnState::Completed(completed) => Some(completed),
+            _ => None,
+        };
+        let input = self.submissions.get_mut(submission)
+            .ok_or_else(|| LifecycleError::UnknownSubmission(submission.clone()))?;
+        if input.attempt_id != *attempt_id
+            || (input.send_result != SendResult::Pending
+                && input.send_result != send_result
+                && !(input.send_result == SendResult::Failed && send_result == SendResult::Accepted))
+        {
+            return Err(LifecycleError::SendConflict(submission.clone()));
+        }
+        if send_result == SendResult::Accepted
+            && let Some(completed) = completion
+            && !completed.result().covered_inputs().iter().any(|covered| covered.submission_id() == submission)
+        {
+            return Err(LifecycleError::TerminalConflict);
+        }
+        input.send_result = send_result;
+        Ok(())
+    }
+
+    /// Record native start independently of input acceptance.
+    pub fn started(&mut self, thread_id: &ThreadId, turn_id: &TurnId) -> Result<(), LifecycleError> {
+        if !self.scope.matches_turn(thread_id, turn_id) {
+            return Err(LifecycleError::OwnershipMismatch);
+        }
+        match self.turn {
+            NativeTurnState::AwaitingStart | NativeTurnState::Running => {
+                self.turn = NativeTurnState::Running;
+                Ok(())
+            }
+            NativeTurnState::Completed(_) | NativeTurnState::NotStarted => Err(LifecycleError::TerminalConflict),
+        }
+    }
+
+    /// Retain the authoritative result after validating every covered attempt.
+    pub fn completed(
+        &mut self,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+        completed: CompletedTurn,
+    ) -> Result<(), LifecycleError> {
+        if !self.scope.matches_turn(thread_id, turn_id) {
+            return Err(LifecycleError::OwnershipMismatch);
+        }
+        if !matches!(self.turn, NativeTurnState::Running) {
+            self.turn.validate_replay(Some(&completed))?;
+        }
+        self.validate_coverage(&completed)?;
+        self.turn = NativeTurnState::Completed(completed);
+        Ok(())
+    }
+
+    /// Resolve only an operation collected before native start.
+    pub fn cancel_unstarted(&mut self) -> bool {
+        if matches!(self.turn, NativeTurnState::AwaitingStart) {
+            self.turn = NativeTurnState::NotStarted;
+        }
+        self.not_started()
+    }
+
+    /// Identify collection without a native start.
+    pub fn not_started(&self) -> bool {
+        matches!(self.turn, NativeTurnState::NotStarted)
+    }
+
+    /// Require acceptance and exact terminal coverage before host settlement.
+    pub fn settlement_status(&self) -> SettlementStatus {
+        if self.submissions.values().any(|input| input.send_result == SendResult::Failed) {
+            return SettlementStatus::InputFailed;
+        }
+        if self.active() {
+            return SettlementStatus::Waiting;
+        }
+        SettlementStatus::Ready
+    }
+
+    /// Release the active submission index while preserving exact replay evidence.
+    pub fn into_receipt(self) -> InvocationReceipt {
+        InvocationReceipt {
+            scope: self.scope,
+            turn: match self.turn {
+                NativeTurnState::Completed(result) => NativeTurnState::Completed(result.into_replay()),
+                state => state,
+            },
+            submissions: self.submissions.into_iter().collect(),
+        }
+    }
+
+    /// Check whether work or delivery evidence remains outstanding.
+    pub fn active(&self) -> bool {
         matches!(self.turn, NativeTurnState::Running)
             || self
                 .submissions
@@ -43,10 +231,29 @@ impl InvocationState {
                 .any(|input| match input.send_result {
                     SendResult::Pending | SendResult::Failed => true,
                     SendResult::Accepted => {
-                        !matches!(self.turn, NativeTurnState::NotStarted) && !input.covered
+                        matches!(self.turn, NativeTurnState::AwaitingStart)
                     }
                     SendResult::NotConsumed => false,
                 })
+    }
+
+    fn validate_coverage(&self, completed: &CompletedTurn) -> Result<(), LifecycleError> {
+        let covered = completed.result().covered_inputs();
+        if self.submissions.iter().any(|(id, input)| {
+            input.send_result == SendResult::Accepted
+                && !covered.iter().any(|covered| covered.submission_id() == id)
+        }) {
+            return Err(LifecycleError::TerminalConflict);
+        }
+        for covered in covered {
+            let id = covered.submission_id();
+            let input = self.submissions.get(id)
+                .ok_or_else(|| LifecycleError::UnknownSubmission(id.clone()))?;
+            if &input.attempt_id != covered.attempt_id() || input.send_result == SendResult::NotConsumed {
+                return Err(LifecycleError::SendConflict(id.clone()));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -62,265 +269,17 @@ enum NativeTurnState {
     NotStarted,
 }
 
+impl NativeTurnState {
+    fn validate_replay(&self, completed: Option<&CompletedTurn>) -> Result<(), LifecycleError> {
+        match (self, completed) {
+            (Self::Completed(previous), Some(result)) if previous == result => Ok(()),
+            (Self::AwaitingStart | Self::NotStarted, Some(_)) => Err(LifecycleError::UnknownExecution),
+            _ => Err(LifecycleError::TerminalConflict),
+        }
+    }
+}
+
 struct InputState {
     attempt_id: SendAttemptId,
     send_result: SendResult,
-    covered: bool,
-}
-impl InvocationLedger {
-    /// Track invocations for a thread.
-    pub fn new(thread: ThreadIdentity) -> Self {
-        Self {
-            thread,
-            invocations: HashMap::new(),
-        }
-    }
-    /// Register an input attempt before sending it to the provider.
-    pub fn admit(
-        &mut self,
-        scope: InvocationScope,
-        submission: SubmissionId,
-        attempt_id: SendAttemptId,
-    ) -> Result<(), LifecycleError> {
-        if scope.thread() != self.thread {
-            return Err(LifecycleError::OwnershipMismatch);
-        }
-        if let Some(state) = self.invocations.get(&scope.turn_id) {
-            if state.scope != scope
-                || matches!(
-                    state.turn,
-                    NativeTurnState::Completed(_) | NativeTurnState::NotStarted
-                )
-            {
-                return Err(LifecycleError::OwnershipMismatch);
-            }
-            if state.submissions.contains_key(&submission) {
-                return Err(LifecycleError::DuplicateSubmission(submission));
-            }
-        }
-        let state = self
-            .invocations
-            .entry(scope.turn_id.clone())
-            .or_insert_with(|| InvocationState {
-                scope,
-                submissions: HashMap::new(),
-                turn: NativeTurnState::AwaitingStart,
-                provider_failure: None,
-            });
-        state.submissions.insert(
-            submission,
-            InputState {
-                attempt_id,
-                send_result: SendResult::Pending,
-                covered: false,
-            },
-        );
-        Ok(())
-    }
-    /// Get the original scope while native work or input remains unresolved.
-    pub fn active_scope(&self) -> Option<&InvocationScope> {
-        self.invocations
-            .values()
-            .find(|state| state.active())
-            .map(|state| &state.scope)
-    }
-
-    /// Check whether native work or input remains unresolved for this exact invocation.
-    pub fn is_active(&self, scope: &InvocationScope) -> bool {
-        self.invocations
-            .get(&scope.turn_id)
-            .is_some_and(|state| &state.scope == scope && state.active())
-    }
-
-    /// Recognize a tracked invocation after the turn ends.
-    pub fn contains(&self, scope: &InvocationScope) -> bool {
-        self.invocations
-            .get(&scope.turn_id)
-            .is_some_and(|state| &state.scope == scope)
-    }
-    /// Record the result only for the exact attempt admitted under this submission.
-    pub fn record_send(
-        &mut self,
-        scope: &InvocationScope,
-        submission: &SubmissionId,
-        attempt_id: &SendAttemptId,
-        send_result: SendResult,
-    ) -> Result<(), LifecycleError> {
-        let state = self.invocation_mut(scope)?;
-        let input = state
-            .submissions
-            .get_mut(submission)
-            .ok_or_else(|| LifecycleError::UnknownSubmission(submission.clone()))?;
-        if input.attempt_id != *attempt_id {
-            return Err(LifecycleError::SendConflict(submission.clone()));
-        }
-        if input.send_result != SendResult::Pending
-            && input.send_result != send_result
-            && !(input.send_result == SendResult::Failed && send_result == SendResult::Accepted)
-        {
-            return Err(LifecycleError::SendConflict(submission.clone()));
-        }
-        if send_result == SendResult::Accepted
-            && matches!(state.turn, NativeTurnState::Completed(_))
-            && !input.covered
-        {
-            return Err(LifecycleError::TerminalConflict);
-        }
-        input.send_result = send_result;
-        Ok(())
-    }
-
-    /// Validate identity and the retained result before consumption or mutation.
-    pub fn validate_turn(
-        &self,
-        scope: &InvocationScope,
-        thread_id: &ThreadId,
-        turn_id: &TurnId,
-        completed: Option<&CompletedTurn>,
-    ) -> Result<(), LifecycleError> {
-        let state = self
-            .invocations
-            .get(&scope.turn_id)
-            .filter(|state| &state.scope == scope)
-            .ok_or(LifecycleError::OwnershipMismatch)?;
-        if !scope.matches_turn(thread_id, turn_id) {
-            return Err(LifecycleError::OwnershipMismatch);
-        }
-        if let Some(completed) = completed {
-            match &state.turn {
-                NativeTurnState::AwaitingStart | NativeTurnState::NotStarted => {
-                    return Err(LifecycleError::UnknownExecution);
-                }
-                NativeTurnState::Completed(previous) if previous != completed => {
-                    return Err(LifecycleError::TerminalConflict);
-                }
-                NativeTurnState::Running | NativeTurnState::Completed(_) => {}
-            }
-            if state.submissions.iter().any(|(id, input)| {
-                input.send_result == SendResult::Accepted
-                    && !completed
-                        .result()
-                        .covered_inputs()
-                        .iter()
-                        .any(|covered| covered.submission_id() == id)
-            }) {
-                return Err(LifecycleError::TerminalConflict);
-            }
-            for covered in completed.result().covered_inputs() {
-                let input = state
-                    .submissions
-                    .get(covered.submission_id())
-                    .ok_or_else(|| {
-                        LifecycleError::UnknownSubmission(covered.submission_id().clone())
-                    })?;
-                if &input.attempt_id != covered.attempt_id()
-                    || input.send_result == SendResult::NotConsumed
-                {
-                    return Err(LifecycleError::SendConflict(
-                        covered.submission_id().clone(),
-                    ));
-                }
-            }
-        } else if matches!(
-            state.turn,
-            NativeTurnState::Completed(_) | NativeTurnState::NotStarted
-        ) {
-            return Err(LifecycleError::TerminalConflict);
-        }
-        Ok(())
-    }
-    /// Record a confirmed native start independently of input acceptance.
-    pub fn started(
-        &mut self,
-        scope: &InvocationScope,
-        thread_id: &ThreadId,
-        turn_id: &TurnId,
-    ) -> Result<(), LifecycleError> {
-        self.validate_turn(scope, thread_id, turn_id, None)?;
-        self.invocation_mut(scope)?.turn = NativeTurnState::Running;
-        Ok(())
-    }
-    /// Retain the authoritative result after exact attempt validation.
-    pub fn completed(
-        &mut self,
-        scope: &InvocationScope,
-        thread_id: &ThreadId,
-        turn_id: &TurnId,
-        completed: CompletedTurn,
-    ) -> Result<(), LifecycleError> {
-        self.validate_turn(scope, thread_id, turn_id, Some(&completed))?;
-        let state = self.invocation_mut(scope)?;
-        for covered in completed.result().covered_inputs() {
-            state
-                .submissions
-                .get_mut(covered.submission_id())
-                .expect("covered input was validated")
-                .covered = true;
-        }
-        state.turn = NativeTurnState::Completed(completed);
-        Ok(())
-    }
-    /// Resolve only an exact collected operation whose watermark contained no positive native start.
-    pub fn cancel_unstarted(&mut self, scope: &InvocationScope) -> Result<bool, LifecycleError> {
-        let state = self.invocation_mut(scope)?;
-        match state.turn {
-            NativeTurnState::AwaitingStart => {
-                state.turn = NativeTurnState::NotStarted;
-                Ok(true)
-            }
-            NativeTurnState::NotStarted => Ok(true),
-            NativeTurnState::Running | NativeTurnState::Completed(_) => Ok(false),
-        }
-    }
-
-    /// Identify collected no-start operations without assigning them a native outcome.
-    pub fn not_started(&self, scope: &InvocationScope) -> bool {
-        self.invocations.get(&scope.turn_id).is_some_and(|state| {
-            &state.scope == scope && matches!(state.turn, NativeTurnState::NotStarted)
-        })
-    }
-
-    /// Fence affected waits without inventing a native result.
-    pub fn unavailable(&mut self, failure: ExecutionError) {
-        for state in self.invocations.values_mut() {
-            state
-                .provider_failure
-                .get_or_insert_with(|| failure.clone());
-        }
-    }
-    /// Require acceptance and exact terminal coverage before host settlement.
-    pub fn settlement_status(
-        &self,
-        scope: &InvocationScope,
-    ) -> Result<SettlementStatus, LifecycleError> {
-        let state = self
-            .invocations
-            .get(&scope.turn_id)
-            .filter(|state| &state.scope == scope)
-            .ok_or(LifecycleError::OwnershipMismatch)?;
-        if let Some(failure) = &state.provider_failure {
-            return Ok(SettlementStatus::ProviderFailed(failure.clone()));
-        }
-        if state
-            .submissions
-            .values()
-            .any(|input| input.send_result == SendResult::Failed)
-        {
-            return Ok(SettlementStatus::InputFailed);
-        }
-        if state.active() {
-            return Ok(SettlementStatus::Waiting);
-        }
-        Ok(SettlementStatus::Ready)
-    }
-    /// Get the invocation matching the exact scope.
-    fn invocation_mut(
-        &mut self,
-        scope: &InvocationScope,
-    ) -> Result<&mut InvocationState, LifecycleError> {
-        self.invocations
-            .get_mut(&scope.turn_id)
-            .filter(|state| &state.scope == scope)
-            .ok_or(LifecycleError::OwnershipMismatch)
-    }
 }

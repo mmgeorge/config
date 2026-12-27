@@ -91,6 +91,225 @@ impl ExcerptCache {
             }
         }
     }
+
+    /// Reflow one message at the previous block's layout and node position.
+    pub fn render_message(
+        &self,
+        previous: &BufferBlock,
+        text: &str,
+        role: Option<MarkdownRole>,
+        indent: usize,
+        width: &WidthProfile,
+        suggestion_prompt: Option<&str>,
+    ) -> Result<MessageBlock> {
+        let content_width = LayoutWidth::from(width).inset(indent.saturating_sub(2));
+        let mut rendered = if let Some(role) = role {
+            self.render(
+                &previous.id.0,
+                text,
+                role,
+                content_width,
+                2,
+                suggestion_prompt,
+            )?
+        } else {
+            let block = crate::blocks::prompt(previous.id.clone(), text)?;
+            MessageBlock {
+                block,
+                link: Vec::new(),
+                syntax: None,
+                tail: None,
+                suggestion: None,
+                suggestion_source: None,
+            }
+        };
+        crate::message::replace(previous, &mut rendered.block, width)?;
+        Ok(rendered)
+    }
+
+    /// Install a validated comparison without retaining stale pages.
+    pub fn preview_set(
+        &mut self,
+        block: BlockId,
+        suggestion: Arc<RenderedSuggestion>,
+        preview: Preview,
+    ) {
+        if let Some(source) = self.suggestion.get_mut(&block) {
+            *source.pages.get_mut().unwrap() = None;
+            source.preview = Some((suggestion, preview));
+        }
+    }
+
+    /// Keep newly resolved sources and reuse validated pages for the same target.
+    pub fn retain_suggestions(
+        &mut self,
+        sources: impl IntoIterator<Item = (BlockId, Box<SuggestionSource>)>,
+    ) {
+        for (block, source) in sources {
+            if self
+                .suggestion
+                .get(&block)
+                .is_none_or(|old| old.target != source.target)
+            {
+                self.suggestion.insert(block, source);
+            }
+        }
+    }
+
+    pub(crate) fn has_suggestion(&self, block: &BlockId) -> bool {
+        self.suggestion.contains_key(block)
+    }
+
+    /// Release a comparison whose complete source is no longer visible.
+    pub(crate) fn retire_suggestion(&mut self, block: &BlockId) {
+        self.suggestion.remove(block);
+    }
+
+    /// Advance the retained preview and return the extent to restore if installation fails.
+    pub(crate) fn advance_suggestion(&mut self, block: &BlockId, revision: u64) -> Result<usize> {
+        let extent = usize::try_from(revision)?
+            .checked_add(1)
+            .context("suggestion extent overflow")?;
+        let source = self
+            .suggestion
+            .get_mut(block)
+            .context("missing suggestion source")?;
+        Ok(std::mem::replace(&mut source.extent, extent))
+    }
+
+    pub(crate) fn restore_suggestion(&mut self, block: &BlockId, extent: usize) {
+        if let Some(source) = self.suggestion.get_mut(block) {
+            source.extent = extent;
+            *source.pages.get_mut().unwrap() = None;
+        }
+    }
+
+    /// Reuse the same suggestion pages and source enrichment during full and standalone renders.
+    pub fn render(
+        &self,
+        id: &str,
+        text: &str,
+        role: MarkdownRole,
+        mut width: LayoutWidth<'_>,
+        indent: usize,
+        suggestion_prompt: Option<&str>,
+    ) -> Result<MessageBlock> {
+        let comment = matches!(role, MarkdownRole::Comment);
+        if comment {
+            width = width.inset(2);
+        }
+        let block_id = BlockId(id.into());
+        let math = self.math.get(&block_id);
+        let mut rendered = crate::message::render(block_id, text, role, width, math)?;
+        if role == MarkdownRole::Response {
+            if let Some(resolved) = self.linked_diff.get(&rendered.block.id) {
+                embed_comparisons(&mut rendered, resolved, width)?;
+            }
+        } else {
+            rendered.linked_diff.clear();
+        }
+        let mut suggestion_source = None;
+        let mut suggestion = None;
+        if !rendered.suggestion_fence.is_empty() {
+            let retained = self.suggestion.get(&rendered.block.id);
+            if retained.is_none()
+                && let Some(prompt) = suggestion_prompt
+                && let Some(target) = SuggestionTarget::resolve(prompt, None)
+            {
+                suggestion_source = Some(Box::new(SuggestionSource::new(target)));
+            }
+            if let Some(source) = retained.or(suggestion_source.as_ref()) {
+                suggestion = source.render(&mut rendered)?;
+            }
+        }
+        insert_excerpts(&mut rendered, self)?;
+        crate::message::assign_role(&mut rendered, id, role);
+        let metadata = &mut rendered.block.metadata;
+        metadata
+            .decoration
+            .sort_by_key(|span| (span.range.start, span.range.end, span.priority));
+        let tail = if matches!(
+            role,
+            MarkdownRole::Response | MarkdownRole::Commentary | MarkdownRole::Message
+        ) {
+            MessageTail::from_rendered(
+                text,
+                !matches!(role, MarkdownRole::Message),
+                rendered
+                    .source_tail
+                    .filter(|_| rendered.code.is_empty() && rendered.math.is_empty()),
+            )
+        } else {
+            None
+        };
+        let mut pending = Vec::new();
+        for code in rendered.code {
+            let Some(source) = MarkdownCodeSource::capture(&code) else {
+                continue;
+            };
+            if let Some(captures) = self.code.get(&source) {
+                captures.apply(&mut rendered.block.metadata, &code);
+            } else {
+                pending.push(code);
+            }
+        }
+        rendered.code = pending;
+        let math: Vec<_> = rendered
+            .math
+            .into_iter()
+            .filter(|formula| math.is_none_or(|output| !output.contains_key(&formula.expression)))
+            .collect();
+        let paged = suggestion.is_some()
+            || (rendered.suggestion.is_some() && !rendered.block.metadata.section.is_empty());
+        let excerpt = rendered
+            .block
+            .metadata
+            .gaps
+            .iter()
+            .any(|gap| gap.id.starts_with("excerpt:"));
+        let syntax = if paged
+            || excerpt
+            || !rendered.linked_diff.is_empty()
+            || !rendered.code.is_empty()
+            || !rendered.linked_fence.is_empty()
+            || !math.is_empty()
+        {
+            let target = TargetId(format!("{id}:markdown-syntax"));
+            Some(MarkdownSyntax {
+                suggestion,
+                buffer: None,
+                applied: false,
+                refresh: 0,
+                origin: 0,
+                target,
+                block: rendered.block.id.clone(),
+                text: rendered.block.text.clone(),
+                code: Arc::new(rendered.code),
+                message: (paged
+                    || excerpt
+                    || !rendered.linked_fence.is_empty()
+                    || !rendered.linked_diff.is_empty()
+                    || !math.is_empty())
+                .then(|| Arc::from(text)),
+                linked_fence: Arc::new(rendered.linked_fence),
+                linked_diff: Arc::new(rendered.linked_diff),
+                math: Arc::new(math),
+                role,
+                indent,
+                columns: width.columns(),
+            })
+        } else {
+            None
+        };
+        Ok(MessageBlock {
+            block: rendered.block,
+            link: rendered.link,
+            syntax,
+            tail,
+            suggestion: rendered.suggestion,
+            suggestion_source,
+        })
+    }
 }
 
 /// Captured source and the intervals shown around a verified excerpt.
@@ -611,227 +830,6 @@ impl SuggestionSource {
             .as_ref()
             .map(|(edit, _)| Arc::clone(edit))
             .or_else(|| message.suggestion.clone().map(Arc::new)))
-    }
-}
-
-impl ExcerptCache {
-    /// Reflow one message at the previous block's layout and node position.
-    pub fn render_message(
-        &self,
-        previous: &BufferBlock,
-        text: &str,
-        role: Option<MarkdownRole>,
-        indent: usize,
-        width: &WidthProfile,
-        suggestion_prompt: Option<&str>,
-    ) -> Result<MessageBlock> {
-        let content_width = LayoutWidth::from(width).inset(indent.saturating_sub(2));
-        let mut rendered = if let Some(role) = role {
-            self.render(
-                &previous.id.0,
-                text,
-                role,
-                content_width,
-                2,
-                suggestion_prompt,
-            )?
-        } else {
-            let block = crate::blocks::prompt(previous.id.clone(), text)?;
-            MessageBlock {
-                block,
-                link: Vec::new(),
-                syntax: None,
-                tail: None,
-                suggestion: None,
-                suggestion_source: None,
-            }
-        };
-        crate::message::replace(previous, &mut rendered.block, width)?;
-        Ok(rendered)
-    }
-
-    /// Install a validated comparison without retaining stale pages.
-    pub fn preview_set(
-        &mut self,
-        block: BlockId,
-        suggestion: Arc<RenderedSuggestion>,
-        preview: Preview,
-    ) {
-        if let Some(source) = self.suggestion.get_mut(&block) {
-            *source.pages.get_mut().unwrap() = None;
-            source.preview = Some((suggestion, preview));
-        }
-    }
-
-    /// Keep newly resolved sources and reuse validated pages for the same target.
-    pub fn retain_suggestions(
-        &mut self,
-        sources: impl IntoIterator<Item = (BlockId, Box<SuggestionSource>)>,
-    ) {
-        for (block, source) in sources {
-            if self
-                .suggestion
-                .get(&block)
-                .is_none_or(|old| old.target != source.target)
-            {
-                self.suggestion.insert(block, source);
-            }
-        }
-    }
-
-    pub(crate) fn has_suggestion(&self, block: &BlockId) -> bool {
-        self.suggestion.contains_key(block)
-    }
-
-    /// Release a comparison whose complete source is no longer visible.
-    pub(crate) fn retire_suggestion(&mut self, block: &BlockId) {
-        self.suggestion.remove(block);
-    }
-
-    /// Advance the retained preview and return the extent to restore if installation fails.
-    pub(crate) fn advance_suggestion(&mut self, block: &BlockId, revision: u64) -> Result<usize> {
-        let extent = usize::try_from(revision)?
-            .checked_add(1)
-            .context("suggestion extent overflow")?;
-        let source = self
-            .suggestion
-            .get_mut(block)
-            .context("missing suggestion source")?;
-        Ok(std::mem::replace(&mut source.extent, extent))
-    }
-
-    pub(crate) fn restore_suggestion(&mut self, block: &BlockId, extent: usize) {
-        if let Some(source) = self.suggestion.get_mut(block) {
-            source.extent = extent;
-            *source.pages.get_mut().unwrap() = None;
-        }
-    }
-
-    /// Reuse the same suggestion pages and source enrichment during full and standalone renders.
-    pub fn render(
-        &self,
-        id: &str,
-        text: &str,
-        role: MarkdownRole,
-        mut width: LayoutWidth<'_>,
-        indent: usize,
-        suggestion_prompt: Option<&str>,
-    ) -> Result<MessageBlock> {
-        let comment = matches!(role, MarkdownRole::Comment);
-        if comment {
-            width = width.inset(2);
-        }
-        let block_id = BlockId(id.into());
-        let math = self.math.get(&block_id);
-        let mut rendered = crate::message::render(block_id, text, role, width, math)?;
-        if role == MarkdownRole::Response {
-            if let Some(resolved) = self.linked_diff.get(&rendered.block.id) {
-                embed_comparisons(&mut rendered, resolved, width)?;
-            }
-        } else {
-            rendered.linked_diff.clear();
-        }
-        let mut suggestion_source = None;
-        let mut suggestion = None;
-        if !rendered.suggestion_fence.is_empty() {
-            let retained = self.suggestion.get(&rendered.block.id);
-            if retained.is_none()
-                && let Some(prompt) = suggestion_prompt
-                && let Some(target) = SuggestionTarget::resolve(prompt, None)
-            {
-                suggestion_source = Some(Box::new(SuggestionSource::new(target)));
-            }
-            if let Some(source) = retained.or(suggestion_source.as_ref()) {
-                suggestion = source.render(&mut rendered)?;
-            }
-        }
-        insert_excerpts(&mut rendered, self)?;
-        crate::message::assign_role(&mut rendered, id, role);
-        let metadata = &mut rendered.block.metadata;
-        metadata
-            .decoration
-            .sort_by_key(|span| (span.range.start, span.range.end, span.priority));
-        let tail = if matches!(
-            role,
-            MarkdownRole::Response | MarkdownRole::Commentary | MarkdownRole::Message
-        ) {
-            MessageTail::from_rendered(
-                text,
-                !matches!(role, MarkdownRole::Message),
-                rendered
-                    .source_tail
-                    .filter(|_| rendered.code.is_empty() && rendered.math.is_empty()),
-            )
-        } else {
-            None
-        };
-        let mut pending = Vec::new();
-        for code in rendered.code {
-            let Some(source) = MarkdownCodeSource::capture(&code) else {
-                continue;
-            };
-            if let Some(captures) = self.code.get(&source) {
-                captures.apply(&mut rendered.block.metadata, &code);
-            } else {
-                pending.push(code);
-            }
-        }
-        rendered.code = pending;
-        let math: Vec<_> = rendered
-            .math
-            .into_iter()
-            .filter(|formula| math.is_none_or(|output| !output.contains_key(&formula.expression)))
-            .collect();
-        let paged = suggestion.is_some()
-            || (rendered.suggestion.is_some() && !rendered.block.metadata.section.is_empty());
-        let excerpt = rendered
-            .block
-            .metadata
-            .gaps
-            .iter()
-            .any(|gap| gap.id.starts_with("excerpt:"));
-        let syntax = if paged
-            || excerpt
-            || !rendered.linked_diff.is_empty()
-            || !rendered.code.is_empty()
-            || !rendered.linked_fence.is_empty()
-            || !math.is_empty()
-        {
-            let target = TargetId(format!("{id}:markdown-syntax"));
-            Some(MarkdownSyntax {
-                suggestion,
-                buffer: None,
-                applied: false,
-                refresh: 0,
-                origin: 0,
-                target,
-                block: rendered.block.id.clone(),
-                text: rendered.block.text.clone(),
-                code: Arc::new(rendered.code),
-                message: (paged
-                    || excerpt
-                    || !rendered.linked_fence.is_empty()
-                    || !rendered.linked_diff.is_empty()
-                    || !math.is_empty())
-                .then(|| Arc::from(text)),
-                linked_fence: Arc::new(rendered.linked_fence),
-                linked_diff: Arc::new(rendered.linked_diff),
-                math: Arc::new(math),
-                role,
-                indent,
-                columns: width.columns(),
-            })
-        } else {
-            None
-        };
-        Ok(MessageBlock {
-            block: rendered.block,
-            link: rendered.link,
-            syntax,
-            tail,
-            suggestion: rendered.suggestion,
-            suggestion_source,
-        })
     }
 }
 

@@ -160,7 +160,43 @@ pub struct ImplementationFile {
     pub contract: Vec<String>,
 }
 
+/// Preserve both sides of each file for review.
+pub struct FileDifference {
+    pub file: ImplementationFile,
+    pub accepted: Option<String>,
+    pub implemented: Option<String>,
+}
+
 impl ImplementationReport {
+    /// Freeze the accepted contract and its comparison for independent report review.
+    pub fn new(
+        execution: &super::PlanExecutionRecord,
+        markdown: String,
+        differences: Vec<FileDifference>,
+        workspace_wide: bool,
+    ) -> Self {
+        let (file, deviations) = report_files(differences);
+        let mut unavailable = Vec::new();
+        if !workspace_wide {
+            unavailable.push(
+                "Workspace-wide comparison unavailable without an execution baseline.".into(),
+            );
+        }
+        Self {
+            original_revision: execution.original_revision,
+            accepted_revision: execution.revision,
+            revisions: execution.revision_history.clone(),
+            file,
+            unavailable,
+            review: ExecutionReview {
+                markdown,
+                deviations,
+                ..ExecutionReview::default()
+            },
+        }
+    }
+
+
     /// Adapt frozen declaration pairs to PlanReview's usual two source sides.
     pub fn review_document(&self, id: &str) -> Result<super::PlanDocument> {
         let mut proposed = BTreeMap::new();
@@ -207,4 +243,19 @@ impl ImplementationReport {
             design,
         })
     }
+}
+
+
+fn report_files(differences: Vec<FileDifference>) -> (Vec<ImplementationFile>, Vec<Deviation>) {
+    differences
+        .into_iter()
+        .map(|difference| {
+            let deviation = Deviation {
+                path: difference.file.path.clone(),
+                accepted: difference.accepted,
+                implemented: difference.implemented,
+            };
+            (difference.file, deviation)
+        })
+        .unzip()
 }

@@ -169,115 +169,115 @@ impl Operation {
     }
 }
 
-impl Services {
-    pub(crate) fn admit(&self, mut request: IncomingRequest) -> Result<Operation> {
-        request.validate_context()?;
-        let method = decode_method(&request.request.method)?;
-        if matches!(method, RoutedMethod::RepositoryGeneration) {
-            let request_id = request.request.id;
-            let work = self
-                .harness
-                .admit_generation(request_id, request.request.take_params()?)?;
-            return Ok(Operation::Generation { request_id, work });
-        }
-        Ok(Operation::Request(method, request))
+/// Validate the request before it enters the session queue.
+pub(crate) fn admit(services: &Services, mut request: IncomingRequest) -> Result<Operation> {
+    request.validate_context()?;
+    let method = decode_method(&request.request.method)?;
+    if matches!(method, RoutedMethod::RepositoryGeneration) {
+        let request_id = request.request.id;
+        let work = services
+            .harness
+            .admit_generation(request_id, request.request.take_params()?)?;
+        return Ok(Operation::Generation { request_id, work });
     }
+    Ok(Operation::Request(method, request))
+}
 
-    pub(crate) async fn route(
-        &self,
-        operation: Operation,
-        sink: &MessageSender,
-        event_sink: &MessageSender,
-    ) -> Result<()> {
-        let (method, envelope) = match operation {
-            Operation::Request(method, envelope) => (method, envelope),
-            Operation::Generation { request_id, work } => {
-                let result = self.harness.generate_commit_message(work).await?;
-                return send_result(sink, request_id, result).await;
-            }
-        };
-        let request = envelope.request;
-        match method {
-            RoutedMethod::CacheUsage => {
-                send_result(sink, request.id, self.cache_usage().await).await?;
-            }
-            RoutedMethod::Markdown(route) => {
-                markdown::route(
-                    route,
-                    &self.syntax,
-                    &self.previews,
-                    &self.markdown_math,
-                    &self.diff,
-                    request,
-                    sink,
-                )
-                .await?;
-            }
-            RoutedMethod::Editor(route) => {
-                editor::route(route, &self.text, &self.sources, request, sink).await?;
-            }
-            RoutedMethod::Status(route) => {
-                status::route(
-                    route,
-                    &self.status,
-                    &self.repositories,
-                    &self.writer,
-                    &self.sources,
-                    event_sink,
-                    request,
-                    sink,
-                )
-                .await?;
-            }
-            RoutedMethod::Harness(route) => {
-                harness::route(
-                    route,
-                    &self.harness,
-                    &self.sources,
-                    envelope.session_id,
-                    request,
-                    sink,
-                )
-                .await?;
-            }
-            RoutedMethod::Github(operation) => {
-                let result = github::route(
-                    &self.github,
-                    &self.github_remote,
-                    &self.repositories,
-                    operation,
-                    request,
-                )
-                .await?;
-                sink.send_response(result).await?;
-            }
-            RoutedMethod::RepositoryGeneration => unreachable!("admit generation before routing"),
-            RoutedMethod::Issue(route) => {
-                let result = issues::route(
-                    &self.issues,
-                    &self.github,
-                    &self.github_remote,
-                    route,
-                    request,
-                    sink,
-                )
-                .await?;
-                sink.send_response(result).await?;
-            }
-            RoutedMethod::Git(route) => {
-                git::route(route, &self.repositories, &self.writer, request, sink).await?;
-            }
-            RoutedMethod::Review(route) => {
-                review::route(route, &self.review, &self.github_remote, request, sink).await?;
-            }
-            RoutedMethod::Runtime(method) => {
-                self.harness
-                    .handle_request(envelope.session_id, method, request, sink)
-                    .await?;
-            }
+/// Dispatch one admitted request to its owning service.
+pub(crate) async fn route(
+    services: &Services,
+    operation: Operation,
+    sink: &MessageSender,
+    event_sink: &MessageSender,
+) -> Result<()> {
+    let (method, envelope) = match operation {
+        Operation::Request(method, envelope) => (method, envelope),
+        Operation::Generation { request_id, work } => {
+            let result = services.harness.generate_commit_message(work).await?;
+            return send_result(sink, request_id, result).await;
         }
-        Ok(())
+    };
+    let request = envelope.request;
+    match method {
+        RoutedMethod::CacheUsage => {
+            send_result(sink, request.id, crate::services::cache::usage(services).await).await?;
+        }
+        RoutedMethod::Markdown(route) => {
+            markdown::route(
+                route,
+                &services.syntax,
+                &services.previews,
+                &services.markdown_math,
+                &services.diff,
+                request,
+                sink,
+            )
+            .await?;
+        }
+        RoutedMethod::Editor(route) => {
+            editor::route(route, &services.text, &services.sources, request, sink).await?;
+        }
+        RoutedMethod::Status(route) => {
+            status::route(
+                route,
+                &services.status,
+                &services.repositories,
+                &services.writer,
+                &services.sources,
+                event_sink,
+                request,
+                sink,
+            )
+            .await?;
+        }
+        RoutedMethod::Harness(route) => {
+            harness::route(
+                route,
+                &services.harness,
+                &services.sources,
+                envelope.session_id,
+                request,
+                sink,
+            )
+            .await?;
+        }
+        RoutedMethod::Github(operation) => {
+            let result = github::route(
+                &services.github,
+                &services.github_remote,
+                &services.repositories,
+                operation,
+                request,
+            )
+            .await?;
+            sink.send_response(result).await?;
+        }
+        RoutedMethod::RepositoryGeneration => unreachable!("admit generation before routing"),
+        RoutedMethod::Issue(route) => {
+            let result = issues::route(
+                &services.issues,
+                &services.github,
+                &services.github_remote,
+                route,
+                request,
+                sink,
+            )
+            .await?;
+            sink.send_response(result).await?;
+        }
+        RoutedMethod::Git(route) => {
+            git::route(route, &services.repositories, &services.writer, request, sink).await?;
+        }
+        RoutedMethod::Review(route) => {
+            review::route(route, &services.review, &services.github_remote, request, sink).await?;
+        }
+        RoutedMethod::Runtime(method) => {
+            services.harness
+                .handle_request(envelope.session_id, method, request, sink)
+                .await?;
+        }
     }
+    Ok(())
 }
 
 async fn send_result(sink: &MessageSender, request_id: u64, result: impl Serialize) -> Result<()> {

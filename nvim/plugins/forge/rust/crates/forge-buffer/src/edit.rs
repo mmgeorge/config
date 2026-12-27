@@ -6,13 +6,8 @@ use crate::{ContractError, MAX_COUNTER};
 use serde::{Deserialize, Serialize};
 
 mod budget;
-mod merge;
-mod restore;
 pub use budget::EditBudget;
 use budget::StoredText;
-pub use merge::PreparedFieldMerge;
-pub use restore::FieldRestoration;
-pub use restore::SaveRestoration;
 
 /// Defines field ownership and concurrent save admission for one document.
 #[derive(Clone, Copy, Debug)]
@@ -72,6 +67,21 @@ pub enum MergeOutcome {
 #[derive(Debug)]
 pub struct SaveSubmission {
     record: Arc<SaveRecord>,
+}
+
+impl SaveSubmission {
+    pub fn text(&self) -> &str {
+        &self.record.text.value
+    }
+    pub fn region(&self) -> &RegionId {
+        &self.record.region
+    }
+    pub fn revision(&self) -> RegionRevision {
+        self.record.revision
+    }
+    pub fn sequence(&self) -> EditSequence {
+        self.record.sequence
+    }
 }
 
 #[derive(Debug)]
@@ -154,84 +164,6 @@ pub struct EditStore {
     used_region: BTreeSet<RegionId>,
     pending: BTreeMap<u64, PendingSave>,
     next_save: u64,
-}
-
-/// One validated field replacement with its reserved text.
-struct AcceptedEdit {
-    region: RegionId,
-    revision: RegionRevision,
-    sequence: EditSequence,
-    text: Arc<StoredText>,
-}
-
-/// Reserves a complete capture without changing fields until it is applied.
-pub struct PreparedCapture<'store> {
-    store: &'store mut EditStore,
-    update: Vec<AcceptedEdit>,
-    insertion: Vec<(RegionId, EditableField)>,
-}
-
-impl PreparedCapture<'_> {
-    pub fn snapshot(&self, region: &RegionId) -> Result<FieldSnapshot<'_>, EditError> {
-        if let Some((_, field)) = self
-            .insertion
-            .iter()
-            .find(|(identity, _)| identity == region)
-        {
-            return Ok(FieldSnapshot {
-                text: &field.current.value,
-                baseline: &field.baseline.value,
-                revision: field.revision,
-                sequence: field.sequence,
-                dirty: field.current.value != field.baseline.value,
-                pending_saves: 0,
-                uncertain: false,
-                remote: None,
-            });
-        }
-        let previous = self.store.snapshot(region)?;
-        let Some(update) = self.update.iter().find(|update| &update.region == region) else {
-            return Ok(previous);
-        };
-        let text: &str = &update.text.value;
-        let converged = previous.remote == Some(text);
-        let baseline = if converged { text } else { previous.baseline };
-        Ok(FieldSnapshot {
-            text,
-            baseline,
-            revision: update.revision,
-            sequence: update.sequence,
-            dirty: text != baseline,
-            pending_saves: previous.pending_saves,
-            uncertain: previous.uncertain,
-            remote: if converged { None } else { previous.remote },
-        })
-    }
-
-    pub fn commit(self) {
-        for update in self.update {
-            let field = self
-                .store
-                .field
-                .get_mut(&update.region)
-                .expect("prepared review region");
-            field.current = update.text;
-            if field
-                .remote
-                .as_ref()
-                .is_some_and(|remote| remote.value == field.current.value)
-            {
-                field.baseline = Arc::clone(&field.current);
-                field.remote = None;
-            }
-            field.revision = update.revision;
-            field.sequence = update.sequence;
-        }
-        for (region, field) in self.insertion {
-            self.store.used_region.insert(region.clone());
-            self.store.field.insert(region, field);
-        }
-    }
 }
 
 impl EditStore {
@@ -719,19 +651,293 @@ impl EditStore {
             .get(&submission.record.serial)
             .ok_or(EditError::UnknownSave)
     }
+
+    pub fn prepare_merge(
+        &mut self,
+        remote_fields: Vec<(RegionId, String)>,
+    ) -> Result<PreparedFieldMerge<'_>, EditError> {
+        if remote_fields.is_empty() {
+            return Err(EditError::Capacity("merge field admission is full"));
+        }
+        let mut fields = BTreeMap::new();
+        for (region, remote_text) in remote_fields {
+            self.validate_text(&remote_text)?;
+            if fields.contains_key(&region) {
+                return Err(EditError::Invalid("duplicate merge region"));
+            }
+            let current = self.field.get(&region).ok_or(EditError::UnknownRegion)?;
+            if self
+                .pending
+                .values()
+                .any(|pending| pending.record.region == region)
+            {
+                return Err(EditError::AlreadySaving);
+            }
+            let mut field = current.clone();
+            let result = if current.baseline.value.as_ref() == remote_text {
+                field.remote = None;
+                MergeOutcome::Unchanged
+            } else if current.current.value.as_ref() == remote_text {
+                field.baseline = Arc::clone(&field.current);
+                field.remote = None;
+                MergeOutcome::Converged
+            } else {
+                let clean =
+                    current.current.value == current.baseline.value && current.remote.is_none();
+                let text = self.retain_text(current, remote_text)?;
+                if clean {
+                    field.revision = current.revision.next()?;
+                    field.current = Arc::clone(&text);
+                    field.baseline = text;
+                    MergeOutcome::Updated {
+                        revision: field.revision,
+                    }
+                } else {
+                    field.remote = Some(text);
+                    MergeOutcome::Conflict
+                }
+            };
+            fields.insert(region, (field, result));
+        }
+        Ok(PreparedFieldMerge {
+            store: self,
+            fields,
+        })
+    }
+
+    pub fn restore_field(
+        &mut self,
+        region: RegionId,
+        restored: FieldRestoration,
+    ) -> Result<Option<SaveSubmission>, EditError> {
+        region.validate()?;
+        restored.revision.validate()?;
+        restored.sequence.validate()?;
+        self.validate_text(&restored.text)?;
+        self.validate_text(&restored.baseline)?;
+        if let Some(remote) = &restored.remote {
+            self.validate_text(remote)?;
+        }
+        if let Some(field) = self.field.get(&region) {
+            if field.revision != RegionRevision(0)
+                || field.sequence != EditSequence(0)
+                || field.current.value != field.baseline.value
+                || field.remote.is_some()
+                || field.settled_save != 0
+            {
+                return Err(EditError::Invalid("restoration requires a pristine region"));
+            }
+        } else {
+            if self.used_region.contains(&region) {
+                return Err(EditError::Invalid(
+                    "review region identity was already used",
+                ));
+            }
+        }
+        if self
+            .pending
+            .values()
+            .any(|pending| pending.record.region == region)
+        {
+            return Err(EditError::AlreadySaving);
+        }
+        let serial = if let Some(pending) = &restored.pending {
+            pending.revision.validate()?;
+            pending.sequence.validate()?;
+            self.validate_text(&pending.text)?;
+            if pending.revision > restored.revision
+                || pending.sequence > restored.sequence
+                || (pending.sequence == restored.sequence && pending.text != restored.text)
+            {
+                return Err(EditError::Invalid(
+                    "restored capture does not precede current field state",
+                ));
+            }
+            if self.pending.len() >= self.limits.pending_saves {
+                return Err(EditError::Capacity("review save admission is full"));
+            }
+            Some(
+                self.next_save
+                    .checked_add(1)
+                    .filter(|serial| *serial <= MAX_COUNTER)
+                    .ok_or(EditError::Capacity("review save identity exhausted"))?,
+            )
+        } else {
+            None
+        };
+        let current = self.budget.retain(restored.text)?;
+        let baseline = if current.value.as_ref() == restored.baseline {
+            Arc::clone(&current)
+        } else {
+            self.budget.retain(restored.baseline)?
+        };
+        let mut field = EditableField {
+            current,
+            baseline,
+            revision: restored.revision,
+            sequence: restored.sequence,
+            settled_save: 0,
+            remote: None,
+        };
+        if let Some(remote) = restored.remote {
+            field.remote = Some(self.retain_text(&field, remote)?);
+        }
+        let pending = restored
+            .pending
+            .map(|pending| {
+                Ok::<_, EditError>(PendingSave {
+                    record: Arc::new(SaveRecord {
+                        store_identity: Arc::clone(&self.store_identity),
+                        serial: serial.expect("validated restore serial"),
+                        region: region.clone(),
+                        revision: pending.revision,
+                        sequence: pending.sequence,
+                        text: self.retain_text(&field, pending.text)?,
+                    }),
+                    uncertain: pending.uncertain,
+                })
+            })
+            .transpose()?;
+        self.used_region.insert(region.clone());
+        self.field.insert(region, field);
+        Ok(pending.map(|pending| {
+            self.next_save = pending.record.serial;
+            let submission = SaveSubmission {
+                record: Arc::clone(&pending.record),
+            };
+            self.pending.insert(pending.record.serial, pending);
+            submission
+        }))
+    }
 }
 
-impl SaveSubmission {
-    pub fn text(&self) -> &str {
-        &self.record.text.value
+/// One validated field replacement with its reserved text.
+struct AcceptedEdit {
+    region: RegionId,
+    revision: RegionRevision,
+    sequence: EditSequence,
+    text: Arc<StoredText>,
+}
+
+/// Reserves a complete capture without changing fields until it is applied.
+pub struct PreparedCapture<'store> {
+    store: &'store mut EditStore,
+    update: Vec<AcceptedEdit>,
+    insertion: Vec<(RegionId, EditableField)>,
+}
+
+impl PreparedCapture<'_> {
+    pub fn snapshot(&self, region: &RegionId) -> Result<FieldSnapshot<'_>, EditError> {
+        if let Some((_, field)) = self
+            .insertion
+            .iter()
+            .find(|(identity, _)| identity == region)
+        {
+            return Ok(FieldSnapshot {
+                text: &field.current.value,
+                baseline: &field.baseline.value,
+                revision: field.revision,
+                sequence: field.sequence,
+                dirty: field.current.value != field.baseline.value,
+                pending_saves: 0,
+                uncertain: false,
+                remote: None,
+            });
+        }
+        let previous = self.store.snapshot(region)?;
+        let Some(update) = self.update.iter().find(|update| &update.region == region) else {
+            return Ok(previous);
+        };
+        let text: &str = &update.text.value;
+        let converged = previous.remote == Some(text);
+        let baseline = if converged { text } else { previous.baseline };
+        Ok(FieldSnapshot {
+            text,
+            baseline,
+            revision: update.revision,
+            sequence: update.sequence,
+            dirty: text != baseline,
+            pending_saves: previous.pending_saves,
+            uncertain: previous.uncertain,
+            remote: if converged { None } else { previous.remote },
+        })
     }
-    pub fn region(&self) -> &RegionId {
-        &self.record.region
+
+    pub fn commit(self) {
+        for update in self.update {
+            let field = self
+                .store
+                .field
+                .get_mut(&update.region)
+                .expect("prepared review region");
+            field.current = update.text;
+            if field
+                .remote
+                .as_ref()
+                .is_some_and(|remote| remote.value == field.current.value)
+            {
+                field.baseline = Arc::clone(&field.current);
+                field.remote = None;
+            }
+            field.revision = update.revision;
+            field.sequence = update.sequence;
+        }
+        for (region, field) in self.insertion {
+            self.store.used_region.insert(region.clone());
+            self.store.field.insert(region, field);
+        }
     }
-    pub fn revision(&self) -> RegionRevision {
-        self.record.revision
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct FieldRestoration {
+    pub revision: RegionRevision,
+    pub sequence: EditSequence,
+    pub text: String,
+    pub baseline: String,
+    pub remote: Option<String>,
+    pub pending: Option<SaveRestoration>,
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SaveRestoration {
+    pub revision: RegionRevision,
+    pub sequence: EditSequence,
+    pub text: String,
+    pub uncertain: bool,
+}
+
+pub struct PreparedFieldMerge<'store> {
+    store: &'store mut EditStore,
+    fields: BTreeMap<RegionId, (EditableField, MergeOutcome)>,
+}
+impl PreparedFieldMerge<'_> {
+    pub fn snapshot(&self, region: &RegionId) -> Result<FieldSnapshot<'_>, EditError> {
+        let (field, _) = self.fields.get(region).ok_or(EditError::UnknownRegion)?;
+        Ok(FieldSnapshot {
+            text: &field.current.value,
+            baseline: &field.baseline.value,
+            revision: field.revision,
+            sequence: field.sequence,
+            dirty: field.current.value != field.baseline.value,
+            pending_saves: 0,
+            uncertain: false,
+            remote: field.remote.as_ref().map(|text| text.value.as_ref()),
+        })
     }
-    pub fn sequence(&self) -> EditSequence {
-        self.record.sequence
+    pub(crate) fn outcome(&self, region: &RegionId) -> Result<&MergeOutcome, EditError> {
+        let (_, outcome) = self.fields.get(region).ok_or(EditError::UnknownRegion)?;
+        Ok(outcome)
+    }
+    pub fn commit(self) {
+        for (region, (field, _)) in self.fields {
+            *self
+                .store
+                .field
+                .get_mut(&region)
+                .expect("prepared merge region") = field;
+        }
     }
 }

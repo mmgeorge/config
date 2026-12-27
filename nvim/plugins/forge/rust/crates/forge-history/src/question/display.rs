@@ -85,52 +85,6 @@ pub struct SavedQuestion {
     pub resolution: Resolution,
 }
 
-/// Preserve one attributed discussion entry without copying a referenced opening or response.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub(crate) struct SavedQuestionMessage {
-    pub(crate) id: String,
-    pub(crate) exchange_id: Option<i64>,
-    pub(crate) display_at_ms: i64,
-    pub(crate) kind: QuestionMessageKind,
-    pub(crate) text: QuestionText,
-    pub(crate) reply_to_id: Option<String>,
-}
-
-/// Capture question content for expansion and fork snapshots.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct SavedQuestionDetails {
-    pub(crate) options: Vec<QuestionOption>,
-    pub(crate) messages: Vec<SavedQuestionMessage>,
-}
-
-/// Readable saved question content scoped to one fold.
-pub struct SavedQuestionBranch<'a> {
-    /// Original question wording.
-    pub wording: String,
-    /// Saved answer options.
-    pub options: &'a [QuestionOption],
-    /// Selected discussion messages with their loaded text.
-    pub messages: Vec<SavedDiscussion<'a>>,
-}
-
-/// Readable message inside a saved discussion branch.
-pub struct SavedDiscussion<'a> {
-    /// Stable discussion row identity.
-    pub id: &'a str,
-    /// Role shown in the transcript.
-    pub kind: QuestionMessageKind,
-    /// Original saved message body.
-    pub body: String,
-}
-
-/// Read-only question and saved discussion for the historical decision picker.
-#[derive(Clone, Debug, Serialize)]
-pub struct HistoricalQuestion {
-    pub(crate) question: forge_plan::PlanQuestion,
-    pub(crate) status: String,
-    pub(crate) discussion: Vec<String>,
-}
-
 impl SavedQuestion {
     /// Load wording and messages visible in this branch under the caller's snapshot.
     pub(crate) fn branch<'a>(
@@ -218,9 +172,7 @@ impl SavedQuestion {
             discussion,
         })
     }
-}
 
-impl SavedQuestion {
     /// Materialize an addressed question for an expanded branch or historical action.
     pub fn question(
         &self,
@@ -243,6 +195,52 @@ impl SavedQuestion {
             allow_freeform: self.allow_freeform,
         })
     }
+}
+
+/// Preserve one attributed discussion entry without copying a referenced opening or response.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct SavedQuestionMessage {
+    pub(crate) id: String,
+    pub(crate) exchange_id: Option<i64>,
+    pub(crate) display_at_ms: i64,
+    pub(crate) kind: QuestionMessageKind,
+    pub(crate) text: QuestionText,
+    pub(crate) reply_to_id: Option<String>,
+}
+
+/// Capture question content for expansion and fork snapshots.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct SavedQuestionDetails {
+    pub(crate) options: Vec<QuestionOption>,
+    pub(crate) messages: Vec<SavedQuestionMessage>,
+}
+
+/// Readable saved question content scoped to one fold.
+pub struct SavedQuestionBranch<'a> {
+    /// Original question wording.
+    pub wording: String,
+    /// Saved answer options.
+    pub options: &'a [QuestionOption],
+    /// Selected discussion messages with their loaded text.
+    pub messages: Vec<SavedDiscussion<'a>>,
+}
+
+/// Readable message inside a saved discussion branch.
+pub struct SavedDiscussion<'a> {
+    /// Stable discussion row identity.
+    pub id: &'a str,
+    /// Role shown in the transcript.
+    pub kind: QuestionMessageKind,
+    /// Original saved message body.
+    pub body: String,
+}
+
+/// Read-only question and saved discussion for the historical decision picker.
+#[derive(Clone, Debug, Serialize)]
+pub struct HistoricalQuestion {
+    pub(crate) question: forge_plan::PlanQuestion,
+    pub(crate) status: String,
+    pub(crate) discussion: Vec<String>,
 }
 
 /// Describe the original owner and immutable placement of a question introduction.

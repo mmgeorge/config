@@ -1,4 +1,3 @@
-use crate::error::Context;
 use serde::{Deserialize, Serialize};
 
 use crate::session::SessionInfo;
@@ -79,15 +78,4 @@ pub(crate) enum AskModelError {
     /// The selected model does not support the requested processing tier.
     #[error(transparent)]
     ServiceTier(#[from] forge_provider_api::service_tier::ServiceTierError),
-}
-
-impl super::SettingsSnapshot {
-    /// Read provider-local Ask settings, defaulting to the planning model.
-    pub(crate) fn ask_model(&self) -> crate::error::Result<AskModel> {
-        self.provider
-            .as_ref()
-            .and_then(|provider| provider.ask_model.clone())
-            .unwrap_or_else(|| Some(AskModel::default()))
-            .context("read Ask model settings")
-    }
 }

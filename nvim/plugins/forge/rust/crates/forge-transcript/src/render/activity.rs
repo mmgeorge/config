@@ -111,17 +111,15 @@ fn start_time(content: &ExchangeContentView<'_>, part: &EntryPart<'_>) -> Option
 }
 
 fn spawn(parts: &mut Vec<Part<'_, '_>>, exchange: &str, child: &ChildSummary) {
+    let (id, heading, action) = crate::rows::activity::spawn(exchange, child);
     push(
         parts,
         ContentGroupKind::SpawnedAgents,
         Notice {
-            id: format!("{exchange}:spawn:{}", child.key),
-            heading: crate::agent::summary::spawn_label(child),
+            id: id.0,
+            heading,
             detail: "",
-            action: Some(TranscriptAction::AgentExchange {
-                session_id: child.key.clone(),
-                exchange_id: exchange.to_owned(),
-            }),
+            action: Some(action),
         },
     );
 }
@@ -140,26 +138,24 @@ fn push<'source>(
     parts.push(Part::Agents(kind, vec![notice]));
 }
 
-impl EntryRenderer<'_> {
-    pub(super) fn agent_notices(
-        &mut self,
-        exchange: &str,
-        kind: ContentGroupKind,
-        notices: Vec<Notice<'_>>,
-    ) -> Result<()> {
-        let group = if notices.len() > 1 {
-            let id = format!("{exchange}:activity-group:{}:{}", kind.key(), notices[0].id);
-            self.literal(&id, &kind.heading(notices.len()), None)?;
-            Some((self.blocks.begin_section(2), id))
-        } else {
-            None
-        };
-        for notice in notices {
-            self.event_row(&notice.id, &notice.heading, notice.detail, notice.action)?;
-        }
-        if let Some((section, id)) = group {
-            self.blocks.finish_section(section, &id, true);
-        }
-        Ok(())
+pub(super) fn agent_notices(
+    renderer: &mut EntryRenderer<'_>,
+    exchange: &str,
+    kind: ContentGroupKind,
+    notices: Vec<Notice<'_>>,
+) -> Result<()> {
+    let group = if notices.len() > 1 {
+        let id = kind.id(exchange, &notices[0].id);
+        renderer.literal(&id, &kind.heading(notices.len()), None)?;
+        Some((renderer.blocks.begin_section(2), id))
+    } else {
+        None
+    };
+    for notice in notices {
+        renderer.event_row(&notice.id, &notice.heading, notice.detail, notice.action)?;
     }
+    if let Some((section, id)) = group {
+        renderer.blocks.finish_section(section, &id, true);
+    }
+    Ok(())
 }

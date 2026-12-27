@@ -1,129 +1,107 @@
--- Unit tests for `github.mutation` (mutation.lua).
 local MiniTest = require("mini.test")
 local isolation = dofile("nvim/plugins/forge/tests/support/isolation.lua")
 local buffer = dofile("nvim/plugins/forge/tests/support/buffer.lua")
 local keymap = dofile("nvim/plugins/forge/tests/support/keymap.lua")
-local notify = dofile("nvim/plugins/forge/tests/support/notify.lua")
-local stub = dofile("nvim/plugins/forge/tests/support/stub.lua")
+local mock_client = dofile("nvim/plugins/forge/tests/support/mock_client.lua")
 local eq = MiniTest.expect.equality
-
----@param handler fun(method:string, params:table, reply:function)
-local function handle_requests(handler)
-  stub(require("forge.client"), "request", function(spec, reply) handler(spec.method, spec.params, reply) end)
-end
-
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
 
-T["a lost response cannot adopt an earlier comment's receipt"] = function()
-  local mutation = require("github.mutation")
-  notify.capture()
-  local completed
-  handle_requests(function(route, params, reply)
-    if route == "github.actor.get" then reply({ node_id = "ACTOR" })
-    elseif route == "github.review.mutate" then reply(nil, "connection lost")
-    else
-      eq(route, "github.recovery.inspect")
-      reply({ version = 1, resource = params.resource, capture = { actor = "ACTOR", operation_id = "earlier" },
-        state = { phase = "confirmed" } })
-    end
-  end)
-  mutation.run({ repo = "owner/repo", number = 7, mutation = { operation = "conversation_create", body = "Reply" } },
-    function(record, failure)
-      eq(record, nil)
-      assert(failure:find("connection lost", 1, true))
-      completed = true
-    end)
-  eq(completed, true)
+local function intent()
+  return {
+    resource = {
+      repository = { hostname = require("github.repo_cache").hostname(), owner = "owner", name = "repo" },
+      kind = "pull_request", number = 7,
+    },
+    parent_node_id = "parent",
+    mutation = { operation = "conversation_create", body = "Reply" },
+  }
 end
 
-T["mutation"] = function()
-  local mutation = require("github.mutation")
-  local notification = notify.capture()
-  local route, params, pending
-  handle_requests(function(next_route, next_params, callback)
-    route, params, pending = next_route, next_params, callback
-  end)
-  local result, failure, completed
-  local options = {
-    repo = "owner/repo", number = 7,
-    mutation = { operation = "conversation_create", body = "captured\r\ntext" }, edit_sequence = 42,
-    draft_target = "local-comment-1",
-    settle = function(record)
-      eq(record.capture.edit_sequence, 42)
-      return { repo = "owner/repo", number = 7, review_comment_text = "newer unsent text" }
-    end,
+local function receipt(phase)
+  return {
+    version = 1, resource = intent().resource,
+    capture = { actor = "viewer", operation_id = "comment", operation = "conversation_create" },
+    state = { phase = phase },
   }
-  local function receive(record, diagnostic)
-    result, failure, completed = record, diagnostic, (completed or 0) + 1
-  end
-  mutation.run(options, receive)
-  eq(route, "github.actor.get")
-  options.mutation.body = "newer unsent text"
-  pending({ login = "viewer", node_id = "ACTOR" })
-  eq(route, "github.review.mutate")
-  local capture = params.request
-  assert(capture.mutation.body == "captured\r\ntext" and #capture.operation_id == 64)
-  local record = { version = 1, resource = capture.resource,
-    capture = { operation_id = capture.operation_id, actor = "ACTOR", edit_sequence = 42 },
-    state = { phase = "confirmed", result = { id = 1 } } }
-  pending(record)
-  assert(route == "github.recovery.draft.settle" and params.draft.review_comment_text == "newer unsent text")
-  eq(completed, nil)
-  pending({})
-  assert(completed == 1 and result == record and failure == nil)
-  mutation.run(options, receive)
-  pending({ login = "viewer", node_id = "ACTOR" })
-  capture = params.request
-  pending({ version = 1, resource = capture.resource,
-    capture = { operation_id = capture.operation_id, actor = "ACTOR", edit_sequence = 42 },
-    state = { phase = "outcome_unknown", diagnostic = "connection lost" } })
-  eq(route, "github.review.mutate", { fail_reason = "unknown create was automatically reposted or acknowledged" })
-  assert(completed == 2 and failure:find("durable recovery", 1, true))
-  eq(#notification, 1)
-  mutation.run(options, receive)
-  pending({ login = "viewer", node_id = "ACTOR" })
-  capture = params.request
-  pending({ version = 1, resource = capture.resource,
-    capture = { operation_id = capture.operation_id, actor = "ACTOR", edit_sequence = 42 },
-    state = { phase = "rejected", diagnostic = "captured actor no longer authorized" } })
-  eq(route, "github.recovery.draft.settle")
-  pending({})
-  assert(completed == 3 and failure ~= nil and result.draft_acknowledged == true)
-  vim.ui.select = function() error("GitHub recovery must use the Forge choice popup") end
-  local origin = vim.api.nvim_get_current_win()
-  local recovery = { version = 1, resource = capture.resource,
-    capture = { operation_id = "recovery-menu", actor = "ACTOR" }, state = { phase = "prepared" } }
-  local recovery_requests, recovery_result = {}, nil
-  handle_requests(function(next_route, next_params, callback)
-    recovery_requests[#recovery_requests + 1] = { route = next_route, params = next_params }
-    callback(next_route == "github.recovery.resolve" and recovery or {})
+end
+
+T["a submitted comment uses the host's recorded capture"] = function()
+  local github = require("forge.rpc").github
+  local host = mock_client.new()
+  local response = mock_client.recording("github-conversation-created.json")
+  local submitted = response.record.capture.submitted
+  local comment = {
+    resource = submitted.resource,
+    parent_node_id = submitted.parent_node_id,
+    mutation = submitted.mutation,
+  }
+  host:defer(github.review_mutate)
+  local result, failure
+  require("github.mutation").run(comment, function(record, diagnostic)
+    result, failure = record, diagnostic
   end)
-  local function resolve()
-    mutation.resolve(recovery, function() end, function(value, diagnostic) recovery_result = value or diagnostic end)
+  local request = host:take(github.review_mutate)
+  eq(request.spec.params, { creation = comment })
+  request:reply(response)
+  eq(failure, nil)
+  eq(result, response.record)
+  eq(#host.requests, 1)
+end
+
+T["a lost response cannot adopt an earlier comment's receipt"] = function()
+  local github = require("forge.rpc").github
+  local host = mock_client.new()
+  host:defer(github.review_mutate)
+  local result, failure
+  require("github.mutation").run(intent(), function(record, diagnostic)
+    result, failure = record, diagnostic
+  end)
+  host:take(github.review_mutate):fail("connection lost")
+  eq(result, nil)
+  assert(failure:find("connection lost", 1, true))
+  eq(#host.requests, 1)
+end
+
+T["a prior confirmation cannot complete a new comment"] = function()
+  local github = require("forge.rpc").github
+  local host = mock_client.new()
+  host:respond(github.review_mutate, { outcome = "recovery_required", record = receipt("confirmed") })
+  local prior, failure
+  require("github.mutation").run(intent(), function(_, diagnostic, retained)
+    failure, prior = diagnostic, retained
+  end)
+  eq(prior, "previous")
+  assert(failure:find("earlier", 1, true))
+  eq(#host.requests, 1)
+end
+
+T["recovery choices send one decision and never replay the write"] = function()
+  local github = require("forge.rpc").github
+  local host = mock_client.new()
+  local mutation = require("github.mutation")
+  host:defer(github.recovery_resolve)
+  local function resolve(phase)
+    mutation.resolve(receipt(phase), function() end)
   end
-  resolve()
+  resolve("prepared")
   eq(vim.bo.filetype, "ForgeChoicePopup")
-  assert(vim.deep_equal(buffer.lines(0), {
-    "", "  [k]  Keep captured draft", "  [c]  Close without dispatch", "  [q]  cancel", "",
-  }))
   keymap.feed("q", "x")
-  assert(#recovery_requests == 0 and recovery_result == "Recovery remains unresolved")
-  assert(vim.api.nvim_get_current_win() == origin)
-  resolve()
+  eq(#host.requests, 0)
+  resolve("prepared")
   keymap.feed("c", "x")
-  eq(recovery_requests[1].route, "github.recovery.resolve")
-  eq(recovery_requests[1].params.resolution.resolution, "not_dispatched")
-  assert(recovery_requests[2].route == "github.recovery.acknowledge" and recovery_result == recovery)
-  recovery.state.phase = "outcome_unknown"
-  resolve()
+  local close = host:take(github.recovery_resolve)
+  eq(close.spec.params.decision, { resolution = "not_dispatched" })
+  close:reply(receipt("rejected"))
+  resolve("outcome_unknown")
   eq(buffer.line(0, 3), "  [l]  Link an existing remote result")
   keymap.feed("k", "x")
-  eq(#recovery_requests, 2)
-  recovery.state.phase = "confirmed"
-  resolve()
-  eq(buffer.line(0, 3), "  [r]  Retry durable settlement")
+  eq(#host.requests, 1)
+  resolve("confirmed")
   keymap.feed("r", "x")
-  assert(#recovery_requests == 3 and recovery_requests[3].route == "github.recovery.acknowledge")
+  local retry = host:take(github.recovery_resolve)
+  eq(retry.spec.params.decision, { resolution = "retry_settlement" })
+  retry:reply(receipt("confirmed"))
+  eq(#host.requests, 2)
 end
 
 return T

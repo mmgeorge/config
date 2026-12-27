@@ -219,6 +219,113 @@ impl ConversionSession {
         Self::new_fresh(local, repository, check)
     }
 
+    pub(super) fn convert(
+        &mut self,
+        local: &gix::Repository,
+        repository: &RepositoryIdentity,
+        path: &RepositoryPath,
+        bytes: Vec<u8>,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<ConversionResult> {
+        self.record_attr_paths(repository, path);
+        let inner = self.0.as_mut().expect("active conversion session");
+        let relative = PathBuf::from(resolve_argument(path)?);
+        let selection = resolve_attributes(
+            local,
+            repository,
+            path,
+            &mut inner.cache,
+            inner.info.as_deref(),
+            check,
+        )?;
+        let attribute = &selection.attribute;
+        let attributes = attribute_digest(attribute)?;
+        inner.used.push((path.clone(), attributes));
+        if let State::Value(name) = &attribute[FILTER_ATTRIBUTE]
+            && has_external_filter(local, name.as_ref().as_bstr())?
+        {
+            return Ok(ConversionResult::Unavailable(
+                ContentUnavailable::ExternalFilter,
+            ));
+        }
+        if let State::Value(name) = &attribute[ENCODING_ATTRIBUTE] {
+            let label = name.as_ref().as_bstr();
+            let supported = [b"UTF-8".as_slice(), b"UTF-16LE", b"UTF-16BE"]
+                .iter()
+                .any(|supported| label.eq_ignore_ascii_case(supported));
+            if !supported {
+                return Ok(ConversionResult::Unavailable(
+                    ContentUnavailable::UnsupportedEncoding(bytes.len()),
+                ));
+            }
+            if !label.eq_ignore_ascii_case(b"UTF-8") {
+                ensure!(
+                    !bytes.starts_with(&[0xff, 0xfe]) && !bytes.starts_with(&[0xfe, 0xff]),
+                    "explicit UTF-16 endianness forbids a byte-order mark"
+                );
+                let encoding = gix::filter::plumbing::worktree::encoding::for_label(label)?;
+                encoding
+                    .new_decoder_without_bom_handling()
+                    .max_utf8_buffer_length(bytes.len())
+                    .context("conversion capacity overflow")?;
+            }
+        }
+        check()?;
+        let converted = {
+            let index = &inner.index;
+            let outcome = inner.pipeline.convert_to_git(
+                bytes.as_slice(),
+                &relative,
+                &mut |_, selected| {
+                    // Each resolved selection owns different assignment maps, even at the same size.
+                    *selected = selection.outcome.clone();
+                },
+                &mut |buffer| {
+                    let result: Result<Option<()>> = (|| {
+                        check()?;
+                        let Some(index_entry) = index.entry_by_path(path.raw().as_bstr()) else {
+                            return Ok(None);
+                        };
+                        if index_entry.stage() != gix::index::entry::Stage::Unconflicted {
+                            return Ok(None);
+                        }
+                        let header = local.find_header(index_entry.id)?;
+                        if header.kind() != gix::objs::Kind::Blob {
+                            return Ok(None);
+                        }
+                        let object = local.find_object(index_entry.id)?;
+                        ensure!(
+                            object.data.len() as u64 == header.size(),
+                            "index conversion source differs from its header"
+                        );
+                        ensure!(
+                            gix::objs::compute_hash(
+                                index_entry.id.kind(),
+                                object.kind,
+                                &object.data
+                            )? == index_entry.id,
+                            "index conversion source checksum mismatch"
+                        );
+                        *buffer = object.detach().data;
+                        Ok(Some(()))
+                    })();
+                    result.map_err(Into::into)
+                },
+            )?;
+            match outcome {
+                ToGitOutcome::Unchanged(_) => None,
+                ToGitOutcome::Buffer(converted) => Some(converted.to_vec()),
+                ToGitOutcome::Process(_) => {
+                    crate::error::bail!(
+                        "canonical conversion unexpectedly selected an external process"
+                    )
+                }
+            }
+        };
+        let bytes = converted.unwrap_or(bytes);
+        Ok(ConversionResult::Ready(bytes))
+    }
+
     fn new_fresh(
         local: &mut gix::Repository,
         repository: &RepositoryIdentity,
@@ -326,115 +433,6 @@ pub(super) fn convert(
     let result = session.convert(local, repository, path, bytes, check)?;
     session.verify(local, repository, check)?;
     Ok(result)
-}
-
-impl ConversionSession {
-    pub(super) fn convert(
-        &mut self,
-        local: &gix::Repository,
-        repository: &RepositoryIdentity,
-        path: &RepositoryPath,
-        bytes: Vec<u8>,
-        check: &mut dyn FnMut() -> Result<()>,
-    ) -> Result<ConversionResult> {
-        self.record_attr_paths(repository, path);
-        let inner = self.0.as_mut().expect("active conversion session");
-        let relative = PathBuf::from(resolve_argument(path)?);
-        let selection = resolve_attributes(
-            local,
-            repository,
-            path,
-            &mut inner.cache,
-            inner.info.as_deref(),
-            check,
-        )?;
-        let attribute = &selection.attribute;
-        let attributes = attribute_digest(attribute)?;
-        inner.used.push((path.clone(), attributes));
-        if let State::Value(name) = &attribute[FILTER_ATTRIBUTE]
-            && has_external_filter(local, name.as_ref().as_bstr())?
-        {
-            return Ok(ConversionResult::Unavailable(
-                ContentUnavailable::ExternalFilter,
-            ));
-        }
-        if let State::Value(name) = &attribute[ENCODING_ATTRIBUTE] {
-            let label = name.as_ref().as_bstr();
-            let supported = [b"UTF-8".as_slice(), b"UTF-16LE", b"UTF-16BE"]
-                .iter()
-                .any(|supported| label.eq_ignore_ascii_case(supported));
-            if !supported {
-                return Ok(ConversionResult::Unavailable(
-                    ContentUnavailable::UnsupportedEncoding(bytes.len()),
-                ));
-            }
-            if !label.eq_ignore_ascii_case(b"UTF-8") {
-                ensure!(
-                    !bytes.starts_with(&[0xff, 0xfe]) && !bytes.starts_with(&[0xfe, 0xff]),
-                    "explicit UTF-16 endianness forbids a byte-order mark"
-                );
-                let encoding = gix::filter::plumbing::worktree::encoding::for_label(label)?;
-                encoding
-                    .new_decoder_without_bom_handling()
-                    .max_utf8_buffer_length(bytes.len())
-                    .context("conversion capacity overflow")?;
-            }
-        }
-        check()?;
-        let converted = {
-            let index = &inner.index;
-            let outcome = inner.pipeline.convert_to_git(
-                bytes.as_slice(),
-                &relative,
-                &mut |_, selected| {
-                    // Each resolved selection owns different assignment maps, even at the same size.
-                    *selected = selection.outcome.clone();
-                },
-                &mut |buffer| {
-                    let result: Result<Option<()>> = (|| {
-                        check()?;
-                        let Some(index_entry) = index.entry_by_path(path.raw().as_bstr()) else {
-                            return Ok(None);
-                        };
-                        if index_entry.stage() != gix::index::entry::Stage::Unconflicted {
-                            return Ok(None);
-                        }
-                        let header = local.find_header(index_entry.id)?;
-                        if header.kind() != gix::objs::Kind::Blob {
-                            return Ok(None);
-                        }
-                        let object = local.find_object(index_entry.id)?;
-                        ensure!(
-                            object.data.len() as u64 == header.size(),
-                            "index conversion source differs from its header"
-                        );
-                        ensure!(
-                            gix::objs::compute_hash(
-                                index_entry.id.kind(),
-                                object.kind,
-                                &object.data
-                            )? == index_entry.id,
-                            "index conversion source checksum mismatch"
-                        );
-                        *buffer = object.detach().data;
-                        Ok(Some(()))
-                    })();
-                    result.map_err(Into::into)
-                },
-            )?;
-            match outcome {
-                ToGitOutcome::Unchanged(_) => None,
-                ToGitOutcome::Buffer(converted) => Some(converted.to_vec()),
-                ToGitOutcome::Process(_) => {
-                    crate::error::bail!(
-                        "canonical conversion unexpectedly selected an external process"
-                    )
-                }
-            }
-        };
-        let bytes = converted.unwrap_or(bytes);
-        Ok(ConversionResult::Ready(bytes))
-    }
 }
 
 pub(crate) struct AttributeSelection {

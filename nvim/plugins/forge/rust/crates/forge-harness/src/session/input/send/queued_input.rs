@@ -5,9 +5,9 @@ use std::sync::Arc;
 use crate::history::pending_messages::PendingMessage;
 use crate::session::{
     command::InputRevision,
-    failure::OperationError,
+    error::OperationError,
     input::{
-        InputKind, InputKindExt as _, InputMatch, InputMessage, InputStatus, InputUpdate,
+        can_send, InputKind, InputKindExt as _, InputMatch, InputMessage, InputStatus, InputUpdate,
         submissions::{
             self, InputAbandonment, InputOutcome, InputSendResult, InputSubmissionError,
             InputSubmissions,
@@ -111,8 +111,7 @@ impl QueuedInput {
             return Ok(Some(InputAbandonment::ReturnToQueue));
         }
         if !self.steering
-            && !services
-                .can_send(&self.message, direct)
+            && !can_send(&services.view, &self.message, direct)
                 .map_err(OperationError::Domain)?
         {
             return Ok(Some(InputAbandonment::Superseded));
@@ -126,8 +125,7 @@ impl QueuedInput {
         services: &SessionServices,
         direct: bool,
     ) -> Result<Option<InputAbandonment>, OperationError> {
-        if !services
-            .can_send(&self.message, direct)
+        if !can_send(&services.view, &self.message, direct)
             .map_err(OperationError::Domain)?
         {
             return Ok(Some(InputAbandonment::Superseded));

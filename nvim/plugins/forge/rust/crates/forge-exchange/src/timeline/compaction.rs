@@ -2,17 +2,6 @@
 
 use forge_provider_api::{Compaction, CompactionState};
 
-impl crate::Exchange {
-    /// Check whether the turn stopped by a completed manual compaction ran again.
-    pub fn turn_restarted_after(&self, compaction: &Compaction) -> bool {
-        compaction.manual
-            && compaction.state == CompactionState::Completed
-            && compaction
-                .started_at_ms
-                .is_some_and(|started| self.turn.iter().any(|turn| turn.started_at_ms() >= started))
-    }
-}
-
 /// Select paired token counts from the same source around compaction.
 pub fn compaction_context_tokens(compaction: &Compaction) -> Option<(u64, u64)> {
     // The two figures must be one measure taken around the compaction. The provider's own

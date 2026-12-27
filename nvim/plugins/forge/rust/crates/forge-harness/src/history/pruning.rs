@@ -87,16 +87,14 @@ pub fn prune_history(root: &Path) -> Result<Option<u64>> {
     result.map(Some).map_err(crate::HarnessError::from)
 }
 
-impl HistoryStore {
-    /// Commit the deletion marker before any dependent work can be reclaimed.
-    pub(in crate::history) fn mark_session_deleted(
-        &self,
-        session_id: &str,
-        now_ms: i64,
-    ) -> Result<()> {
-        super::session::mark_deleted(&self.connection, session_id, now_ms)?;
-        Ok(())
-    }
+/// Commit the deletion marker before any dependent work can be reclaimed.
+pub(in crate::history) fn mark_session_deleted(
+    store: &HistoryStore,
+    session_id: &str,
+    now_ms: i64,
+) -> Result<()> {
+    super::session::mark_deleted(&store.connection, session_id, now_ms)?;
+    Ok(())
 }
 
 fn task_checkpoints(json: &str, checkpoints: &mut BTreeSet<String>) -> forge_history::Result<()> {

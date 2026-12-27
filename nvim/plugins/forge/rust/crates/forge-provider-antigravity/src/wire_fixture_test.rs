@@ -122,18 +122,17 @@ async fn prompt_terminal_response_commits_native_acceptance_and_normalizes_cance
             context: "image context".into(),
         };
         let prompt = super::attachments::input("prompt".into(), &[image], true).unwrap();
-        let result = fixture
-            .connection
-            .submit(
-                AcpSubmission::Prompt,
-                PromptRequest::new("fixture", prompt),
-                receipt.clone(),
-                None,
-                None,
-                None,
-                None,
-            )
-            .await;
+        let result = crate::input::submit(
+            &fixture.connection,
+            AcpSubmission::Prompt,
+            PromptRequest::new("fixture", prompt),
+            receipt.clone(),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await;
         assert_eq!(result.unwrap().outcome(), outcome);
         {
             let state = receipt.state.lock().unwrap();
@@ -176,7 +175,8 @@ async fn early_root_reply_cannot_accept_pending_steer() {
         steer_receipt.id().clone(),
         steer_receipt.attempt_id().unwrap(),
     );
-    let original = fixture.connection.submit(
+    let original = crate::input::submit(
+        &fixture.connection,
         AcpSubmission::Prompt,
         prompt("original"),
         original_receipt.clone(),
@@ -189,7 +189,8 @@ async fn early_root_reply_cannot_accept_pending_steer() {
     assert!(futures_util::poll!(&mut original).is_pending());
 
     fixture.peer.wait_for_request("session/prompt").await;
-    let steer = fixture.connection.submit(
+    let steer = crate::input::submit(
+        &fixture.connection,
         AcpSubmission::Steer,
         prompt("steer"),
         steer_receipt.clone(),
@@ -223,7 +224,8 @@ async fn early_root_reply_cannot_accept_pending_steer() {
 async fn wire_reply_order_survives_reverse_waiter_order() {
     let fixture = WireFixture::start("steer_ends_first").await.unwrap();
     fixture.ready().await.unwrap();
-    let root = fixture.connection.submit(
+    let root = crate::input::submit(
+        &fixture.connection,
         AcpSubmission::Prompt,
         prompt("root"),
         FixtureReceipt::named("root"),
@@ -232,7 +234,8 @@ async fn wire_reply_order_survives_reverse_waiter_order() {
         None,
         None,
     );
-    let steer = fixture.connection.submit(
+    let steer = crate::input::submit(
+        &fixture.connection,
         AcpSubmission::Steer,
         prompt("steer"),
         FixtureReceipt::named("steer"),
@@ -267,7 +270,8 @@ async fn chained_steers_are_each_accepted_by_the_previous_reply() {
     fixture.ready().await.unwrap();
     let cancellation = crate::transport::PromptCancellation::default();
     let submit = |kind, text, signal| {
-        fixture.connection.submit(
+        crate::input::submit(
+            &fixture.connection,
             kind,
             prompt(text),
             FixtureReceipt::named(text),
@@ -365,19 +369,18 @@ async fn pre_dispatch_cancellation_keeps_prompts_and_steers_off_the_wire() {
         let receipt = FixtureReceipt::named(text);
         let cancellation = crate::transport::PromptCancellation::default();
         cancellation.stop();
-        let error = fixture
-            .connection
-            .submit(
-                kind,
-                prompt(text),
-                receipt.clone(),
-                None,
-                Some(&cancellation),
-                None,
-                None,
-            )
-            .await
-            .unwrap_err();
+        let error = crate::input::submit(
+            &fixture.connection,
+            kind,
+            prompt(text),
+            receipt.clone(),
+            None,
+            Some(&cancellation),
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
         match kind {
             AcpSubmission::Prompt => assert!(error.is_clean_cancellation()),
             AcpSubmission::Steer => assert!(matches!(error, ProviderError::InputNotConsumed(None))),
@@ -403,7 +406,8 @@ async fn one_wire_cancel_follows_all_published_prompts_and_prevents_late_steer()
     let cancellation = crate::transport::PromptCancellation::default();
     let original_receipt = FixtureReceipt::named("original");
     let steer_receipt = FixtureReceipt::named("pending-steer");
-    let original = fixture.connection.submit(
+    let original = crate::input::submit(
+        &fixture.connection,
         AcpSubmission::Prompt,
         prompt("original"),
         original_receipt.clone(),
@@ -415,7 +419,8 @@ async fn one_wire_cancel_follows_all_published_prompts_and_prevents_late_steer()
     tokio::pin!(original);
     assert!(futures_util::poll!(&mut original).is_pending());
 
-    let steer = fixture.connection.submit(
+    let steer = crate::input::submit(
+        &fixture.connection,
         AcpSubmission::Steer,
         prompt("pending steer"),
         steer_receipt.clone(),
@@ -430,18 +435,17 @@ async fn one_wire_cancel_follows_all_published_prompts_and_prevents_late_steer()
     cancellation.notify(&fixture.connection, "fixture").unwrap();
     cancellation.notify(&fixture.connection, "fixture").unwrap();
     let late_receipt = FixtureReceipt::named("late-steer");
-    let late = fixture
-        .connection
-        .submit(
-            AcpSubmission::Steer,
-            prompt("late steer"),
-            late_receipt.clone(),
-            None,
-            Some(&cancellation),
-            None,
-            None,
-        )
-        .await;
+    let late = crate::input::submit(
+        &fixture.connection,
+        AcpSubmission::Steer,
+        prompt("late steer"),
+        late_receipt.clone(),
+        None,
+        Some(&cancellation),
+        None,
+        None,
+    )
+    .await;
     assert!(matches!(late, Err(ProviderError::InputNotConsumed(None))));
 
     let (original, steer) = tokio::join!(original, steer);

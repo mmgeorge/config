@@ -107,98 +107,96 @@ impl PreparedRollback {
     }
 }
 
-impl HistoryStore {
-    /// Require every listed exchange and each exchange it delegated to be terminal.
-    ///
-    /// Checkpoint capture, finalization, and rollback all rely on this one predicate, so the
-    /// failure is typed and names the unsettled exchange rather than the calling operation.
-    pub(crate) fn require_settled_exchange_tree(
-        &self,
-        session_id: &str,
-        roots: &[String],
-    ) -> Result<()> {
-        self.read_snapshot(|| {
-            indexed_rollback_scope(&self.connection, session_id, roots)
-                .map(|_| ())
-                .map_err(crate::HarnessError::from)
-        })
-    }
-
-    /// Capture rollback evidence while the session holds its lease.
-    pub(crate) fn prepare_rollback(
-        &self,
-        session: &SessionInfo,
-        roots: &[String],
-    ) -> Result<PreparedRollback> {
-        let lease = self
-            .session_leases
-            .get(&session.id)
-            .context("rollback requires the session lock")?;
-        ensure!(
-            session.lease_owner.as_deref() == Some(lease.client_id.as_str()),
-            "Harness session lease ownership changed"
-        );
-        self.read_snapshot(|| {
-            let scope = indexed_rollback_scope(&self.connection, &session.id, roots)?;
-            if let Some(root) = roots.first() {
-                ensure!(
-                    scope.iter().any(|entry| &entry.id == root
-                        && entry.disposition == HistoryDisposition::Current),
-                    "rollback exchange has already been retired"
-                );
-            }
-            let evidence = snapshot(&self.connection, &session.id, &scope)?;
-            Ok(PreparedRollback {
-                replacement: session.clone(),
-                roots: roots.to_vec(),
-                evidence,
-            })
-        })
-    }
-
-    /// Commit rollback history and the replacement provider identity together.
-    #[cfg(test)]
-    pub(crate) fn record_rollback(
-        &mut self,
-        session: &SessionInfo,
-        roots: &[String],
-    ) -> Result<()> {
-        let prepared = self.prepare_rollback(session, roots)?;
-        prepared.validate_lease(self, &session.id)?;
-        let writer = super::writer::HistoryWriter::started(&self.data_root);
-        let transaction = self
-            .connection
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let changes = prepared.apply(&transaction, writer.as_ref())?;
-        let question_refreshes = changes
-            .question_sessions
-            .iter()
-            .map(|session| {
-                super::question_cache::prepare_snapshot_refresh(
-                    &self.session_caches,
-                    session,
-                    &transaction,
-                )
-            })
-            .collect::<Result<Vec<_>>>()?;
-        transaction.commit()?;
-        remove_queued_inputs(changes.removed_inputs);
-        for refresh in question_refreshes.into_iter().flatten() {
-            refresh.publish();
-        }
-        self.refresh_cached_exchanges(&session.id)
-    }
-
-    /// Resolve a child selection to the primary exchange that owns its checkpoint.
-    /// Verify that the selected exchange belongs to this session and return its stored ID.
-    pub(crate) fn checkpoint_exchange_id(
-        &self,
-        session_id: &str,
-        exchange_id: &str,
-    ) -> Result<String> {
-        checkpoint_exchange_id(&self.connection, session_id, exchange_id)
+/// Require every listed exchange and each exchange it delegated to be terminal.
+///
+/// Checkpoint capture, finalization, and rollback all rely on this one predicate, so the
+/// failure is typed and names the unsettled exchange rather than the calling operation.
+pub(crate) fn require_settled_exchange_tree(
+    store: &HistoryStore,
+    session_id: &str,
+    roots: &[String],
+) -> Result<()> {
+    store.read_snapshot(|| {
+        indexed_rollback_scope(&store.connection, session_id, roots)
+            .map(|_| ())
             .map_err(crate::HarnessError::from)
+    })
+}
+
+/// Capture rollback evidence while the session holds its lease.
+pub(crate) fn prepare(
+    store: &HistoryStore,
+    session: &SessionInfo,
+    roots: &[String],
+) -> Result<PreparedRollback> {
+    let lease = store
+        .session_leases
+        .get(&session.id)
+        .context("rollback requires the session lock")?;
+    ensure!(
+        session.lease_owner.as_deref() == Some(lease.client_id.as_str()),
+        "Harness session lease ownership changed"
+    );
+    store.read_snapshot(|| {
+        let scope = indexed_rollback_scope(&store.connection, &session.id, roots)?;
+        if let Some(root) = roots.first() {
+            ensure!(
+                scope.iter().any(|entry| &entry.id == root
+                    && entry.disposition == HistoryDisposition::Current),
+                "rollback exchange has already been retired"
+            );
+        }
+        let evidence = snapshot(&store.connection, &session.id, &scope)?;
+        Ok(PreparedRollback {
+            replacement: session.clone(),
+            roots: roots.to_vec(),
+            evidence,
+        })
+    })
+}
+
+/// Commit rollback history and the replacement provider identity together.
+#[cfg(test)]
+pub(crate) fn record(
+    store: &mut HistoryStore,
+    session: &SessionInfo,
+    roots: &[String],
+) -> Result<()> {
+    let prepared = prepare(store, session, roots)?;
+    prepared.validate_lease(store, &session.id)?;
+    let writer = super::writer::HistoryWriter::started(&store.data_root);
+    let transaction = store
+        .connection
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let changes = prepared.apply(&transaction, writer.as_ref())?;
+    let question_refreshes = changes
+        .question_sessions
+        .iter()
+        .map(|session| {
+            super::question_cache::prepare_snapshot_refresh(
+                &store.session_caches,
+                session,
+                &transaction,
+            )
+        })
+        .collect::<Result<Vec<_>>>()?;
+    transaction.commit()?;
+    remove_queued_inputs(changes.removed_inputs);
+    for refresh in question_refreshes.into_iter().flatten() {
+        refresh.publish();
     }
+    store.refresh_cached_exchanges(&session.id)
+}
+
+/// Resolve a child selection to the primary exchange that owns its checkpoint.
+/// Verify that the selected exchange belongs to this session and return its stored ID.
+pub(crate) fn checkpoint_owner(
+    store: &HistoryStore,
+    session_id: &str,
+    exchange_id: &str,
+) -> Result<String> {
+    checkpoint_exchange_id(&store.connection, session_id, exchange_id)
+        .map_err(crate::HarnessError::from)
 }
 
 /// Remove inputs from live queues after committing the rollback.
@@ -260,8 +258,7 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let mut store = HistoryStore::open(directory.path())?;
         store.save_session(&session("session", "workspace"))?;
-        let mut replacement = store
-            .acquire_session_settings("session", "test-owner")?
+        let mut replacement = crate::history::session::repository::acquire_session_settings(&mut store, "session", "test-owner")?
             .session;
         let transaction = store.connection.transaction()?;
         transaction.execute_batch(
@@ -292,7 +289,7 @@ mod tests {
         let roots = ["2".to_owned()];
         replacement.updated_at_ms = 18;
         replacement.provider_checkpoint_id = Some("rewound".into());
-        let prepared = store.prepare_rollback(&replacement, &roots)?;
+        let prepared = prepare(&store, &replacement, &roots)?;
         store.connection.execute(
             "UPDATE tool_call SET input_text = 'changed arguments' WHERE exchange_id = 2 AND item_id = 'tool'",
             [],
@@ -317,7 +314,7 @@ mod tests {
             HistoryDisposition::Current
         );
         assert_eq!(pending_inputs.snapshot().len(), 2);
-        store.record_rollback(&replacement, &roots)?;
+        record(&mut store, &replacement, &roots)?;
         assert_eq!(
             exchange_key.disposition(&store.connection)?,
             HistoryDisposition::RolledBack
@@ -330,8 +327,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["kept-report"]
         );
-        let loaded = store
-            .acquire_session_settings("session", "test-owner")?
+        let loaded = crate::history::session::repository::acquire_session_settings(&mut store, "session", "test-owner")?
             .session;
         assert_eq!(loaded.provider_checkpoint_id.as_deref(), Some("rewound"));
         Ok(())

@@ -8,6 +8,12 @@ use forge_exchange::timeline::SessionEventRecord;
 
 use crate::action::TranscriptAction;
 use crate::blocks;
+use crate::checks::{
+    CheckAction, CheckRows, rows,
+    summary::{CheckLeaf, LeafResult},
+};
+use crate::rows::entry::Section;
+use forge_buffer::node::NodeKind;
 use crate::error::Result;
 use crate::event::session_event_text;
 use crate::heading::{self, HeadingDisplay};
@@ -329,6 +335,93 @@ impl<'profile> EntryRenderer<'profile> {
                 .map(|target| (target.id.clone(), TranscriptAction::Tool { call_id })),
         );
         self.blocks.push(block);
+    }
+}
+
+impl CheckRows for EntryRenderer<'_> {
+    type Group = Section;
+
+    fn display_cells(&self, text: &str) -> usize {
+        self.blocks
+            .content_width()
+            .cells(text, 0)
+            .unwrap_or_else(|_| text.chars().count())
+    }
+
+    /// Renders one execution with compact status and lazily expanded diagnostics.
+    fn check_leaf(&mut self, leaf: &CheckLeaf<'_>, label: &str) -> crate::error::Result<()> {
+        let check = leaf.check;
+        let call_id = match leaf.result {
+            LeafResult::Case(case) => self.display.test_case(&check.id, &case.id),
+            LeafResult::NotFound(id) => self.display.test_case(&check.id, id),
+            LeafResult::Command => self.display.check(&check.id),
+        };
+        let expanded = self.expansion.get(&format!("{call_id}:tool")).copied() == Some(true);
+        let width = self.blocks.content_width();
+        let start = self.blocks.len();
+        let (heading, output) =
+            crate::checks::rows::check_output(width, leaf, label, call_id, self.now_ms, expanded)?;
+        self.push_tool_block(heading, call_id);
+        let more = self.push_tool_output(call_id, &output, expanded)?;
+        rows::details(self, call_id, leaf)?;
+        self.blocks
+            .fold(start, &format!("{call_id}:tool"), true, NodeKind::Tool)
+            .more = more;
+        self.tool.insert(call_id, output);
+        Ok(())
+    }
+
+    fn item_key(check: &str, item: &str) -> serde_json::Result<String> {
+        forge_plan::digest_serialized(&(check, item))
+    }
+
+    fn source_key(source: &[u8]) -> String {
+        forge_plan::digest(source)
+    }
+
+    fn check_heading(
+        &mut self,
+        id: &str,
+        heading: crate::heading::HeadingText,
+    ) -> crate::error::Result<()> {
+        let width = self.blocks.content_width();
+        self.check_row(id, &heading.text, None)?;
+        heading.decorate(
+            self.blocks.last_mut().expect("check row has a heading"),
+            width,
+        );
+        Ok(())
+    }
+
+    fn check_row(
+        &mut self,
+        id: &str,
+        text: &str,
+        action: Option<CheckAction>,
+    ) -> crate::error::Result<()> {
+        let action = action.map(|action| match action {
+            CheckAction::File {
+                mut path,
+                line,
+                column,
+            } => {
+                if let Some(root) = &self.check_source_root
+                    && std::path::Path::new(&path).is_relative()
+                {
+                    path = root.join(path).to_string_lossy().into_owned();
+                }
+                TranscriptAction::File { path, line, column }
+            }
+        });
+        self.literal(id, text, action)
+    }
+
+    fn begin_group(&mut self, indent: usize) -> Self::Group {
+        self.blocks.begin_section(indent)
+    }
+
+    fn finish_group(&mut self, group: Self::Group, id: &str, closed: bool) {
+        self.blocks.finish_section(group, id, closed);
     }
 }
 

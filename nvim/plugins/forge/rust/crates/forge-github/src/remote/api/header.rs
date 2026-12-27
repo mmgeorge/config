@@ -214,436 +214,428 @@ pub(super) struct Prepared {
     input: Input,
 }
 
-impl GithubClient {
-    /// Fetch a complete issue or PR by its repository and number, checking its captured identity.
-    pub(super) async fn read_header_at(
-        &self,
-        repository: &GithubRepositoryId,
-        number: u64,
-        node_id: Option<&str>,
-    ) -> Result<Header, RemoteError> {
-        if number == 0 || number > i32::MAX as u64 {
-            return Err(invalid("invalid GitHub header number"));
-        }
-        let (object, field, extra) = if node_id.is_some() {
-            ("PullRequest", "pullRequest", "isDraft baseRefName")
-        } else {
-            ("Issue", "issue", "viewerCanAssign viewerCanSetMilestone")
-        };
-        let query = format!("query($owner:String!,$name:String!,$number:Int!){{
-            repository(owner:$owner,name:$name){{nameWithOwner viewerPermission document:{field}(number:$number){{
-                id number title body state {extra} viewerCanUpdate viewerCanLabel viewerCanClose viewerCanReopen
-                milestone{{title}} labels(first:100){{nodes{{id name}} pageInfo{{hasNextPage endCursor}}}}
-                assignees(first:100){{nodes{{id name:login}} pageInfo{{hasNextPage endCursor}}}}
-            }}}}}}");
-        let hostname = repository.hostname();
-        let payload = GraphQuery {
-            query: &query,
-            variables: Variables {
-                owner: repository.owner(),
-                name: repository.name(),
-                number,
-            },
-        };
-        let response: GraphResponse<QueryData> = remote_result(
-            self.send(ApiRequest::graphql(hostname, &payload), |response| {
-                response.into_json()
-            })
-            .await,
-        )?;
-        let source = response
-            .data
-            .ok_or_else(|| invalid("missing GitHub header"))?
-            .repository;
-        let mut header = source.document;
-        if node_id.is_some() {
-            // Some Enterprise schemas expose viewerCanAssign only on Issue.
-            header.viewer_can_assign = Some(matches!(
-                source.viewer_permission,
-                Some(
-                    RepositoryPermission::Admin
-                        | RepositoryPermission::Maintain
-                        | RepositoryPermission::Write
-                        | RepositoryPermission::Triage
-                )
-            ));
-        }
-        if !source
-            .name_with_owner
-            .eq_ignore_ascii_case(&repository.repository_name())
-            || header.id.is_empty()
-            || header.number != number
-            || node_id.is_some_and(|id| {
-                id != header.id || header.is_draft.is_none() || header.base_ref_name.is_none()
-            })
-        {
-            return Err(invalid("GitHub header identity changed"));
-        }
-        self.complete_connection(
-            hostname,
-            &header.id,
-            object,
-            "labels",
-            "id name",
-            &mut header.labels,
-        )
-        .await?;
-        self.complete_connection(
-            hostname,
-            &header.id,
-            object,
-            "assignees",
-            "id name:login",
-            &mut header.assignees,
-        )
-        .await?;
-        Ok(header)
+/// Fetch a complete issue or PR by its repository and number, checking its captured identity.
+pub(super) async fn read_header_at(
+    client: &GithubClient,
+    repository: &GithubRepositoryId,
+    number: u64,
+    node_id: Option<&str>,
+) -> Result<Header, RemoteError> {
+    if number == 0 || number > i32::MAX as u64 {
+        return Err(invalid("invalid GitHub header number"));
     }
+    let (object, field, extra) = if node_id.is_some() {
+        ("PullRequest", "pullRequest", "isDraft baseRefName")
+    } else {
+        ("Issue", "issue", "viewerCanAssign viewerCanSetMilestone")
+    };
+    let query = format!("query($owner:String!,$name:String!,$number:Int!){{
+        repository(owner:$owner,name:$name){{nameWithOwner viewerPermission document:{field}(number:$number){{
+            id number title body state {extra} viewerCanUpdate viewerCanLabel viewerCanClose viewerCanReopen
+            milestone{{title}} labels(first:100){{nodes{{id name}} pageInfo{{hasNextPage endCursor}}}}
+            assignees(first:100){{nodes{{id name:login}} pageInfo{{hasNextPage endCursor}}}}
+        }}}}}}");
+    let hostname = repository.hostname();
+    let payload = GraphQuery {
+        query: &query,
+        variables: Variables {
+            owner: repository.owner(),
+            name: repository.name(),
+            number,
+        },
+    };
+    let response: GraphResponse<QueryData> = remote_result(
+        client.send(ApiRequest::graphql(hostname, &payload), |response| {
+            response.into_json()
+        })
+        .await,
+    )?;
+    let source = response
+        .data
+        .ok_or_else(|| invalid("missing GitHub header"))?
+        .repository;
+    let mut header = source.document;
+    if node_id.is_some() {
+        // Some Enterprise schemas expose viewerCanAssign only on Issue.
+        header.viewer_can_assign = Some(matches!(
+            source.viewer_permission,
+            Some(
+                RepositoryPermission::Admin
+                    | RepositoryPermission::Maintain
+                    | RepositoryPermission::Write
+                    | RepositoryPermission::Triage
+            )
+        ));
+    }
+    if !source
+        .name_with_owner
+        .eq_ignore_ascii_case(&repository.repository_name())
+        || header.id.is_empty()
+        || header.number != number
+        || node_id.is_some_and(|id| {
+            id != header.id || header.is_draft.is_none() || header.base_ref_name.is_none()
+        })
+    {
+        return Err(invalid("GitHub header identity changed"));
+    }
+    super::detail::complete_connection(client,
+        hostname,
+        &header.id,
+        object,
+        "labels",
+        "id name",
+        &mut header.labels,
+    )
+    .await?;
+    super::detail::complete_connection(client,
+        hostname,
+        &header.id,
+        object,
+        "assignees",
+        "id name:login",
+        &mut header.assignees,
+    )
+    .await?;
+    Ok(header)
+}
 
-    /// Validate every field before admitting the first mutation, then repeat against live values at dispatch.
-    pub(super) async fn prepare_header(
-        &self,
-        repository: &GithubRepositoryId,
-        number: u64,
-        edit: &HeaderEdit,
-        parent: Option<&str>,
-    ) -> Result<Prepared, RemoteError> {
-        edit.validate().map_err(header_error)?;
-        let header = self
-            .read_header_at(repository, number, edit.node_id.as_deref())
-            .await?;
-        if parent.is_some_and(|id| id != header.id) {
-            return Err(invalid("GitHub header node changed"));
-        }
-        let current = header.values();
-        let mut pending = edit.pending(&current).map_err(header_error)?;
-        let mut input = Input {
-            id: edit.node_id.is_none().then_some(header.id.clone()),
-            pull_request_id: edit.node_id.clone(),
-            ..Input::default()
-        };
-        let mut transition = Vec::new();
-        for change in &pending.changes {
-            let text = &change.text;
-            header.authorize(change.field, text)?;
-            match change.field {
-                Field::Title => input.title = Some(text.clone()),
-                Field::Body => input.body = Some(text.clone()),
-                Field::Labels => {
-                    input.label_ids = Some(
-                        self.header_members(
-                            repository,
-                            &header.labels.nodes,
-                            parse_labels(text).map_err(header_error)?,
-                            Field::Labels,
-                        )
-                        .await?,
+/// Validate every field before admitting the first mutation, then repeat against live values at dispatch.
+pub(super) async fn prepare_header(
+    client: &GithubClient,
+    repository: &GithubRepositoryId,
+    number: u64,
+    edit: &HeaderEdit,
+    parent: Option<&str>,
+) -> Result<Prepared, RemoteError> {
+    edit.validate().map_err(header_error)?;
+    let header = read_header_at(client, repository, number, edit.node_id.as_deref())
+        .await?;
+    if parent.is_some_and(|id| id != header.id) {
+        return Err(invalid("GitHub header node changed"));
+    }
+    let current = header.values();
+    let mut pending = edit.pending(&current).map_err(header_error)?;
+    let mut input = Input {
+        id: edit.node_id.is_none().then_some(header.id.clone()),
+        pull_request_id: edit.node_id.clone(),
+        ..Input::default()
+    };
+    let mut transition = Vec::new();
+    for change in &pending.changes {
+        let text = &change.text;
+        header.authorize(change.field, text)?;
+        match change.field {
+            Field::Title => input.title = Some(text.clone()),
+            Field::Body => input.body = Some(text.clone()),
+            Field::Labels => {
+                input.label_ids = Some(
+                    header_members(client,
+                        repository,
+                        &header.labels.nodes,
+                        parse_labels(text).map_err(header_error)?,
+                        Field::Labels,
                     )
-                }
-                Field::Assignees => {
-                    input.assignee_ids = Some(
-                        self.header_members(
-                            repository,
-                            &header.assignees.nodes,
-                            parse_assignees(text).map_err(header_error)?,
-                            Field::Assignees,
-                        )
-                        .await?,
+                    .await?,
+                )
+            }
+            Field::Assignees => {
+                input.assignee_ids = Some(
+                    header_members(client,
+                        repository,
+                        &header.assignees.nodes,
+                        parse_assignees(text).map_err(header_error)?,
+                        Field::Assignees,
                     )
+                    .await?,
+                )
+            }
+            Field::Milestone => {
+                input.milestone_id = Some(header_milestone(client, repository, text).await?)
+            }
+            Field::Base => {
+                let branch: Branch = header_get(client, repository, format!("branches/{}", encode_component(text)))
+                    .await?;
+                if branch.name != *text {
+                    return Err(invalid("Base branch changed during selection"));
                 }
-                Field::Milestone => {
-                    input.milestone_id = Some(self.header_milestone(repository, text).await?)
-                }
-                Field::Base => {
-                    let branch: Branch = self
-                        .header_get(repository, format!("branches/{}", encode_component(text)))
-                        .await?;
-                    if branch.name != *text {
-                        return Err(invalid("Base branch changed during selection"));
-                    }
-                    input.base_ref_name = Some(text.clone());
-                }
-                Field::Status => {
-                    let desired = if text.eq_ignore_ascii_case("closed") {
-                        DesiredPullRequestState::Closed
-                    } else if text.eq_ignore_ascii_case("draft") {
-                        DesiredPullRequestState::Draft
-                    } else {
-                        DesiredPullRequestState::Open
-                    };
-                    if let Some(draft) = header.is_draft {
-                        transition = lifecycle_actions(header.state, draft, desired)?;
-                    } else {
-                        input.state = Some(desired);
-                    }
+                input.base_ref_name = Some(text.clone());
+            }
+            Field::Status => {
+                let desired = if text.eq_ignore_ascii_case("closed") {
+                    DesiredPullRequestState::Closed
+                } else if text.eq_ignore_ascii_case("draft") {
+                    DesiredPullRequestState::Draft
+                } else {
+                    DesiredPullRequestState::Open
+                };
+                if let Some(draft) = header.is_draft {
+                    transition = lifecycle_actions(header.state, draft, desired)?;
+                } else {
+                    input.state = Some(desired);
                 }
             }
         }
-        if edit.node_id.is_some() {
-            pending
+    }
+    if edit.node_id.is_some() {
+        pending
+            .changes
+            .retain(|change| change.field != Field::Status);
+    }
+    Ok(Prepared {
+        current,
+        pending,
+        transition,
+        input,
+    })
+}
+
+/// Reopen before editing a closed PR and perform any closing transition last.
+pub(super) async fn header_plan(
+    client: &GithubClient,
+    request: &ReviewMutationRequest,
+    edit: &HeaderEdit,
+) -> Result<Vec<ReviewMutation>, RemoteError> {
+    let prepared = prepare_header(client,
+            &request.resource.repository,
+            request.resource.number,
+            edit,
+            request.parent_node_id.as_deref(),
+        )
+        .await?;
+    let mut plan = Vec::new();
+    if let Some(node_id) = &edit.node_id {
+        plan.extend(prepared.transition.into_iter().map(|action| {
+            ReviewMutation::PullRequestStep {
+                node_id: node_id.clone(),
+                action,
+            }
+        }));
+    }
+    if !prepared.pending.is_empty() || plan.is_empty() {
+        let index = usize::from(matches!(
+            plan.first(),
+            Some(ReviewMutation::PullRequestStep {
+                action: PullRequestAction::Reopen,
+                ..
+            })
+        ));
+        let mut metadata = edit.clone();
+        if metadata.node_id.is_some() {
+            metadata
                 .changes
                 .retain(|change| change.field != Field::Status);
         }
-        Ok(Prepared {
-            current,
-            pending,
-            transition,
-            input,
-        })
+        plan.insert(index, ReviewMutation::HeaderEdit { edit: metadata });
     }
+    Ok(plan)
+}
 
-    /// Reopen before editing a closed PR and perform any closing transition last.
-    pub(super) async fn header_plan(
-        &self,
-        request: &ReviewMutationRequest,
-        edit: &HeaderEdit,
-    ) -> Result<Vec<ReviewMutation>, RemoteError> {
-        let prepared = self
-            .prepare_header(
-                &request.resource.repository,
-                request.resource.number,
-                edit,
-                request.parent_node_id.as_deref(),
-            )
-            .await?;
-        let mut plan = Vec::new();
-        if let Some(node_id) = &edit.node_id {
-            plan.extend(prepared.transition.into_iter().map(|action| {
-                ReviewMutation::PullRequestStep {
-                    node_id: node_id.clone(),
-                    action,
-                }
-            }));
-        }
-        if !prepared.pending.is_empty() || plan.is_empty() {
-            let index = usize::from(matches!(
-                plan.first(),
-                Some(ReviewMutation::PullRequestStep {
-                    action: PullRequestAction::Reopen,
-                    ..
-                })
-            ));
-            let mut metadata = edit.clone();
-            if metadata.node_id.is_some() {
-                metadata
-                    .changes
-                    .retain(|change| change.field != Field::Status);
-            }
-            plan.insert(index, ReviewMutation::HeaderEdit { edit: metadata });
-        }
-        Ok(plan)
-    }
-
-    /// Verify the exact changed fields and membership deltas, including explicit recovery links.
-    pub(super) async fn confirm_header(
-        &self,
-        request: &ReviewMutationRequest,
-        edit: &HeaderEdit,
-    ) -> Result<ReviewReceipt, RemoteError> {
-        let header = self
-            .read_header_at(
-                &request.resource.repository,
-                request.resource.number,
-                edit.node_id.as_deref(),
-            )
-            .await?;
-        if request
-            .parent_node_id
-            .as_ref()
-            .is_some_and(|id| *id != header.id)
-        {
-            return Err(invalid("GitHub header node changed"));
-        }
-        let remote_values = header.values();
-        if !edit
-            .pending(&remote_values)
-            .map_err(header_error)?
-            .is_empty()
-        {
-            return Err(invalid(
-                "GitHub header does not confirm the submitted changes",
-            ));
-        }
-        Ok(ReviewReceipt::Header(Box::new(remote_values)))
-    }
-
-    /// Send one update, preserving unknown outcomes after possible dispatch.
-    pub(super) async fn mutate_header(
-        &self,
-        request: &ReviewMutationRequest,
-        edit: &HeaderEdit,
-    ) -> ReviewMutationOutcome {
-        let mut prepared = match self
-            .prepare_header(
-                &request.resource.repository,
-                request.resource.number,
-                edit,
-                request.parent_node_id.as_deref(),
-            )
-            .await
-        {
-            Ok(prepared) => prepared,
-            Err(error) => return ReviewMutationOutcome::Rejected(error),
-        };
-        if !prepared.transition.is_empty() {
-            return ReviewMutationOutcome::Rejected(invalid(
-                "PR status requires a planned transition",
-            ));
-        }
-        if prepared.pending.is_empty() {
-            return ReviewMutationOutcome::Confirmed(ReviewReceipt::Header(Box::new(
-                prepared.current,
-            )));
-        }
-        prepared
-            .input
-            .client_mutation_id
-            .clone_from(&request.operation_id);
-        let query = if edit.node_id.is_some() {
-            PR_EDIT
-        } else {
-            ISSUE_EDIT
-        };
-        let node_id = prepared
-            .input
-            .id
-            .as_ref()
-            .or(prepared.input.pull_request_id.as_ref())
-            .cloned();
-        let payload = GraphQuery {
-            query,
-            variables: MutationVariables {
-                input: prepared.input,
-            },
-        };
-        let result = self
-            .send(
-                ApiRequest::graphql(request.resource.repository.hostname(), &payload),
-                |response| {
-                    let receipt = response
-                        .into_json::<GraphResponse<MutationData>>()?
-                        .data
-                        .ok_or_else(|| invalid("missing header write response"))?
-                        .edit;
-                    if receipt.document.number != request.resource.number
-                        || Some(receipt.document.id) != node_id
-                        || receipt.client_mutation_id != request.operation_id
-                    {
-                        return Err(invalid("header confirmation identity changed"));
-                    }
-                    Ok(())
-                },
-            )
-            .await;
-        let rejected = result.as_ref().err().is_some_and(request_not_sent);
-        if let Err(error) = remote_result(result) {
-            return if rejected {
-                ReviewMutationOutcome::Rejected(error)
-            } else {
-                ReviewMutationOutcome::OutcomeUnknown(error)
-            };
-        }
-        match self.confirm_header(request, edit).await {
-            Ok(receipt) => ReviewMutationOutcome::Confirmed(receipt),
-            Err(error) => ReviewMutationOutcome::OutcomeUnknown(error),
-        }
-    }
-
-    async fn header_get<T: DeserializeOwned>(
-        &self,
-        repository: &GithubRepositoryId,
-        endpoint: String,
-    ) -> Result<T, RemoteError> {
-        let route = format!("repos/{}/{endpoint}", repository.repository_name());
-        remote_result(
-            self.send(ApiRequest::get(repository.hostname(), route), |response| {
-                response.into_json()
-            })
-            .await,
+/// Verify the exact changed fields and membership deltas, including explicit recovery links.
+pub(super) async fn confirm_header(
+    client: &GithubClient,
+    request: &ReviewMutationRequest,
+    edit: &HeaderEdit,
+) -> Result<ReviewReceipt, RemoteError> {
+    let header = read_header_at(client,
+            &request.resource.repository,
+            request.resource.number,
+            edit.node_id.as_deref(),
         )
+        .await?;
+    if request
+        .parent_node_id
+        .as_ref()
+        .is_some_and(|id| *id != header.id)
+    {
+        return Err(invalid("GitHub header node changed"));
     }
-
-    async fn header_members(
-        &self,
-        repository: &GithubRepositoryId,
-        existing: &[Member],
-        names: Vec<String>,
-        field: Field,
-    ) -> Result<Vec<String>, RemoteError> {
-        let mut ids = Vec::new();
-        for name in names {
-            if let Some(member) = existing
-                .iter()
-                .find(|member| member.name.to_lowercase() == name.to_lowercase())
-            {
-                ids.push(member.id.clone());
-                continue;
-            }
-            let component = encode_component(&name);
-            if field == Field::Labels {
-                let label: Label = self
-                    .header_get(repository, format!("labels/{component}"))
-                    .await
-                    .map_err(|failure| named_failure(failure, &name))?;
-                if label.name.to_lowercase() != name.to_lowercase() || label.node_id.is_empty() {
-                    return Err(invalid(format!("unknown label {name}")));
-                }
-                ids.push(label.node_id);
-            } else {
-                let hostname = repository.hostname();
-                let check = ApiRequest::get(
-                    hostname,
-                    format!(
-                        "repos/{}/assignees/{component}",
-                        repository.repository_name()
-                    ),
-                );
-                remote_result(self.send(check, |response| response.into_success()).await)
-                    .map_err(|failure| named_failure(failure, &name))?;
-                let user: User = remote_result(
-                    self.send(
-                        ApiRequest::get(hostname, format!("users/{component}")),
-                        |response| response.into_json(),
-                    )
-                    .await,
-                )?;
-                if !user.login.eq_ignore_ascii_case(&name) || user.node_id.is_empty() {
-                    return Err(invalid(format!("unknown assignee @{name}")));
-                }
-                ids.push(user.node_id);
-            }
-        }
-        Ok(ids)
+    let remote_values = header.values();
+    if !edit
+        .pending(&remote_values)
+        .map_err(header_error)?
+        .is_empty()
+    {
+        return Err(invalid(
+            "GitHub header does not confirm the submitted changes",
+        ));
     }
+    Ok(ReviewReceipt::Header(Box::new(remote_values)))
+}
 
-    async fn header_milestone(
-        &self,
-        repository: &GithubRepositoryId,
-        title: &str,
-    ) -> Result<Option<String>, RemoteError> {
-        if title.is_empty() {
-            return Ok(None);
-        }
-        let request = ApiRequest::get(
-            repository.hostname(),
-            format!(
-                "repos/{}/milestones?state=open&per_page=100",
-                repository.repository_name()
-            ),
-        );
-        let pages = remote_result(self.pages::<Vec<RemoteMilestone>>(request).await)?;
-        let mut matches = pages
-            .into_iter()
-            .flatten()
-            .filter(|milestone| milestone.title == title);
-        let Some(milestone) = matches.next() else {
-            return Err(invalid(format!("unknown open milestone {title}")));
+/// Send one update, preserving unknown outcomes after possible dispatch.
+pub(super) async fn mutate_header(
+    client: &GithubClient,
+    request: &ReviewMutationRequest,
+    edit: &HeaderEdit,
+) -> ReviewMutationOutcome {
+    let mut prepared = match prepare_header(client,
+            &request.resource.repository,
+            request.resource.number,
+            edit,
+            request.parent_node_id.as_deref(),
+        )
+        .await
+    {
+        Ok(prepared) => prepared,
+        Err(error) => return ReviewMutationOutcome::Rejected(error),
+    };
+    if !prepared.transition.is_empty() {
+        return ReviewMutationOutcome::Rejected(invalid(
+            "PR status requires a planned transition",
+        ));
+    }
+    if prepared.pending.is_empty() {
+        return ReviewMutationOutcome::Confirmed(ReviewReceipt::Header(Box::new(
+            prepared.current,
+        )));
+    }
+    prepared
+        .input
+        .client_mutation_id
+        .clone_from(&request.operation_id);
+    let query = if edit.node_id.is_some() {
+        PR_EDIT
+    } else {
+        ISSUE_EDIT
+    };
+    let node_id = prepared
+        .input
+        .id
+        .as_ref()
+        .or(prepared.input.pull_request_id.as_ref())
+        .cloned();
+    let payload = GraphQuery {
+        query,
+        variables: MutationVariables {
+            input: prepared.input,
+        },
+    };
+    let result = client
+        .send(
+            ApiRequest::graphql(request.resource.repository.hostname(), &payload),
+            |response| {
+                let receipt = response
+                    .into_json::<GraphResponse<MutationData>>()?
+                    .data
+                    .ok_or_else(|| invalid("missing header write response"))?
+                    .edit;
+                if receipt.document.number != request.resource.number
+                    || Some(receipt.document.id) != node_id
+                    || receipt.client_mutation_id != request.operation_id
+                {
+                    return Err(invalid("header confirmation identity changed"));
+                }
+                Ok(())
+            },
+        )
+        .await;
+    let rejected = result.as_ref().err().is_some_and(request_not_sent);
+    if let Err(error) = remote_result(result) {
+        return if rejected {
+            ReviewMutationOutcome::Rejected(error)
+        } else {
+            ReviewMutationOutcome::OutcomeUnknown(error)
         };
-        if matches.next().is_some() || milestone.node_id.is_empty() {
-            return Err(invalid(format!("ambiguous milestone {title}")));
-        }
-        Ok(Some(milestone.node_id))
     }
+    match confirm_header(client, request, edit).await {
+        Ok(receipt) => ReviewMutationOutcome::Confirmed(receipt),
+        Err(error) => ReviewMutationOutcome::OutcomeUnknown(error),
+    }
+}
+
+async fn header_get<T: DeserializeOwned>(
+    client: &GithubClient,
+    repository: &GithubRepositoryId,
+    endpoint: String,
+) -> Result<T, RemoteError> {
+    let route = format!("repos/{}/{endpoint}", repository.repository_name());
+    remote_result(
+        client.send(ApiRequest::get(repository.hostname(), route), |response| {
+            response.into_json()
+        })
+        .await,
+    )
+}
+
+async fn header_members(
+    client: &GithubClient,
+    repository: &GithubRepositoryId,
+    existing: &[Member],
+    names: Vec<String>,
+    field: Field,
+) -> Result<Vec<String>, RemoteError> {
+    let mut ids = Vec::new();
+    for name in names {
+        if let Some(member) = existing
+            .iter()
+            .find(|member| member.name.to_lowercase() == name.to_lowercase())
+        {
+            ids.push(member.id.clone());
+            continue;
+        }
+        let component = encode_component(&name);
+        if field == Field::Labels {
+            let label: Label = header_get(client, repository, format!("labels/{component}"))
+                .await
+                .map_err(|failure| named_failure(failure, &name))?;
+            if label.name.to_lowercase() != name.to_lowercase() || label.node_id.is_empty() {
+                return Err(invalid(format!("unknown label {name}")));
+            }
+            ids.push(label.node_id);
+        } else {
+            let hostname = repository.hostname();
+            let check = ApiRequest::get(
+                hostname,
+                format!(
+                    "repos/{}/assignees/{component}",
+                    repository.repository_name()
+                ),
+            );
+            remote_result(client.send(check, |response| response.into_success()).await)
+                .map_err(|failure| named_failure(failure, &name))?;
+            let user: User = remote_result(
+                client.send(
+                    ApiRequest::get(hostname, format!("users/{component}")),
+                    |response| response.into_json(),
+                )
+                .await,
+            )?;
+            if !user.login.eq_ignore_ascii_case(&name) || user.node_id.is_empty() {
+                return Err(invalid(format!("unknown assignee @{name}")));
+            }
+            ids.push(user.node_id);
+        }
+    }
+    Ok(ids)
+}
+
+async fn header_milestone(
+    client: &GithubClient,
+    repository: &GithubRepositoryId,
+    title: &str,
+) -> Result<Option<String>, RemoteError> {
+    if title.is_empty() {
+        return Ok(None);
+    }
+    let request = ApiRequest::get(
+        repository.hostname(),
+        format!(
+            "repos/{}/milestones?state=open&per_page=100",
+            repository.repository_name()
+        ),
+    );
+    let pages = remote_result(client.pages::<Vec<RemoteMilestone>>(request).await)?;
+    let mut matches = pages
+        .into_iter()
+        .flatten()
+        .filter(|milestone| milestone.title == title);
+    let Some(milestone) = matches.next() else {
+        return Err(invalid(format!("unknown open milestone {title}")));
+    };
+    if matches.next().is_some() || milestone.node_id.is_empty() {
+        return Err(invalid(format!("ambiguous milestone {title}")));
+    }
+    Ok(Some(milestone.node_id))
 }
 
 fn header_error(error: crate::error::GithubError) -> RemoteError {

@@ -36,27 +36,25 @@ impl ResourceSelection {
     }
 }
 
-impl Session {
-    /// Get the retained patch or newest unapplied settings revision without starting work.
-    ///
-    /// An already applied revision has no patch to retry.
-    pub(crate) fn retry_patch(
-        &self,
-        captured: &crate::session::command::SessionConfigurationPatch,
-    ) -> Result<Option<Box<crate::session::command::SessionConfigurationPatch>>> {
-        if captured.application_revision().is_none() {
-            return Ok(Some(Box::new(captured.clone())));
-        }
-        let revision = crate::settings::SettingsStore::read_only(&self.view.data_root)?
-            .get(&self.info.workspace, &self.info.id, &self.info.provider)?
-            .revision;
-        if self.applied_settings_revision == Some(revision) {
-            return Ok(None);
-        }
-        Ok(Some(Box::new(
-            crate::session::command::SessionConfigurationPatch::application(revision),
-        )))
+/// Get the retained patch or newest unapplied settings revision without starting work.
+///
+/// An already applied revision has no patch to retry.
+pub(crate) fn retry_patch(
+    session: &Session,
+    captured: &crate::session::command::SessionConfigurationPatch,
+) -> Result<Option<Box<crate::session::command::SessionConfigurationPatch>>> {
+    if captured.application_revision().is_none() {
+        return Ok(Some(Box::new(captured.clone())));
     }
+    let revision = crate::settings::SettingsStore::read_only(&session.view.data_root)?
+        .get(&session.info.workspace, &session.info.id, &session.info.provider)?
+        .revision;
+    if session.applied_settings_revision == Some(revision) {
+        return Ok(None);
+    }
+    Ok(Some(Box::new(
+        crate::session::command::SessionConfigurationPatch::application(revision),
+    )))
 }
 
 /// Check whether the binding samples delegation settings only when it opens.

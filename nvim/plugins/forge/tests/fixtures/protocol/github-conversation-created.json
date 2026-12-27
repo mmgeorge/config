@@ -1,0 +1,48 @@
+{
+  "outcome": "submitted",
+  "record": {
+    "version": 1,
+    "resource": {
+      "repository": {
+        "hostname": "github.com",
+        "owner": "owner",
+        "name": "repo"
+      },
+      "kind": "pull_request",
+      "number": 1
+    },
+    "capture": {
+      "operation_id": "00000000-0000-0000-0000-000000000001",
+      "actor": "ACTOR",
+      "operation": "conversation_create",
+      "edit_sequence": null,
+      "submitted": {
+        "parent_node_id": "PR_node",
+        "resource": {
+          "repository": {
+            "hostname": "github.com",
+            "owner": "owner",
+            "name": "repo"
+          },
+          "kind": "pull_request",
+          "number": 1
+        },
+        "operation_id": "00000000-0000-0000-0000-000000000001",
+        "actor_node_id": "ACTOR",
+        "edit_sequence": null,
+        "draft_target": null,
+        "mutation": {
+          "operation": "conversation_create",
+          "body": "exact\r\nbody"
+        }
+      }
+    },
+    "state": {
+      "phase": "confirmed",
+      "result": {
+        "id": 7
+      }
+    },
+    "confirmed_steps": []
+  }
+}

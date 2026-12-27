@@ -159,165 +159,6 @@ impl FileDiff {
         }
     }
 
-    fn read_groups(
-        &mut self,
-        mut cursor: DisplayCursor,
-        new_context: Option<&DeclarationContext<'_>>,
-    ) {
-        while let Some(group) = cursor.group(self.hunk.len()) {
-            self.hunk.push(ReviewHunk {
-                group: group.clone(),
-                row: Vec::new(),
-                contextual: false,
-            });
-        }
-        loop {
-            let chunk = cursor.next_rows(ChunkLimits::default());
-            for row in chunk.rows {
-                self.hunk[row.group_index].row.push(row);
-            }
-            if chunk.state == DisplayState::Complete {
-                break;
-            }
-        }
-        for (index, hunk) in self.hunk.iter().enumerate() {
-            for (position, rows) in hunk.row.windows(3).enumerate() {
-                if rows[1].is_gap()
-                    && let Some(interval) = cursor.gap_between(&rows[0], &rows[2])
-                {
-                    self.gaps
-                        .insert((index, position + 1), ReviewGap::Pair(interval));
-                }
-            }
-            if let Some(next) = self.hunk.get(index + 1)
-                && let (Some(upper), Some(lower)) = (hunk.row.last(), next.row.first())
-                && let Some(interval) = cursor.gap_between(upper, lower)
-                && let Some(context) = new_context
-                && context.contains(interval.new_lines())
-            {
-                self.gaps
-                    .insert((index, hunk.row.len()), ReviewGap::Pair(interval));
-            }
-        }
-    }
-
-    /// Add saved walkthrough context and transient reference excerpts without moving change hunks.
-    fn include_context(
-        &mut self,
-        side: SourceSide,
-        source: &CallPresentation,
-        context: Option<&DeclarationContext<'_>>,
-        requested: &[usize],
-        contextual: bool,
-        radius: usize,
-    ) {
-        let lines = source.declaration.text.lines().collect::<Vec<_>>();
-        let mut selected = std::collections::BTreeSet::new();
-        let displayed = self
-            .hunk
-            .iter()
-            .flat_map(|hunk| &hunk.row)
-            .filter_map(|row| {
-                let coordinate = if side == SourceSide::Old {
-                    (row.kind() == RowKind::Removed || row.new_coordinate().is_none())
-                        .then_some(row.old_coordinate())
-                        .flatten()
-                } else {
-                    row.new_coordinate()
-                };
-                coordinate.map(|coordinate| coordinate.line)
-            })
-            .collect::<std::collections::HashSet<_>>();
-        for &row in requested {
-            if row >= lines.len() || (!contextual && displayed.contains(&row)) {
-                continue;
-            }
-            selected.extend(row.saturating_sub(radius)..(row + radius + 1).min(lines.len()));
-            if let Some(context) = context.and_then(|context| context.at(row)) {
-                selected.extend(context.before);
-                selected.extend(context.after);
-            }
-        }
-        selected.retain(|line| !displayed.contains(line));
-        let (Some(&first), Some(&last)) = (selected.first(), selected.last()) else {
-            return;
-        };
-        let mut rows = Vec::new();
-        let mut previous = None;
-        for line in selected {
-            if let Some(start) = previous
-                .map(|previous| previous + 1)
-                .filter(|&start| start < line)
-            {
-                let range = start..line;
-                if let Some(context) = context
-                    && context.contains(range.clone())
-                    && !range.clone().any(|line| displayed.contains(&line))
-                {
-                    self.gaps.insert(
-                        (self.hunk.len(), rows.len()),
-                        ReviewGap::Excerpt {
-                            side,
-                            range,
-                            down: requested.iter().any(|&row| row < start),
-                            up: requested.iter().any(|&row| row >= line),
-                        },
-                    );
-                }
-                rows.push(DisplayRow {
-                    group_index: self.hunk.len(),
-                    text: "...".into(),
-                    source: forge_diff::DisplaySource::Gap,
-                    raw_id: None,
-                    comparison: Default::default(),
-                });
-            }
-            let coordinate = SourceCoordinate {
-                side,
-                line,
-                byte_column: 0,
-            };
-            rows.push(DisplayRow {
-                group_index: self.hunk.len(),
-                text: lines[line].into(),
-                source: forge_diff::DisplaySource::Context(coordinate),
-                raw_id: None,
-                comparison: Default::default(),
-            });
-            previous = Some(line);
-        }
-        let range = first..last + 1;
-        let (old_lines, new_lines) = if side == SourceSide::Old {
-            (range, 0..0)
-        } else {
-            (0..0, range)
-        };
-        self.hunk.push(ReviewHunk {
-            group: DisplayHunk::context(old_lines, new_lines),
-            row: rows,
-            contextual,
-        });
-    }
-}
-
-pub(super) enum ReviewGap {
-    Pair(forge_diff_view::cursor::DisplayGap),
-    Excerpt {
-        side: SourceSide,
-        range: std::ops::Range<usize>,
-        up: bool,
-        down: bool,
-    },
-}
-
-/// Extra rows have stable source addresses and consume no saved plan line.
-#[derive(Default)]
-pub(super) struct ExpandedRows {
-    pub(crate) extra: std::collections::HashMap<(usize, usize), String>,
-    pub(crate) control: std::collections::HashMap<(usize, usize), forge_buffer::block::DiffGap>,
-}
-
-impl FileDiff {
     pub(crate) fn expand_context(
         &mut self,
         sides: &ReviewSides,
@@ -493,6 +334,163 @@ impl FileDiff {
         }
         Ok(expanded)
     }
+
+    fn read_groups(
+        &mut self,
+        mut cursor: DisplayCursor,
+        new_context: Option<&DeclarationContext<'_>>,
+    ) {
+        while let Some(group) = cursor.group(self.hunk.len()) {
+            self.hunk.push(ReviewHunk {
+                group: group.clone(),
+                row: Vec::new(),
+                contextual: false,
+            });
+        }
+        loop {
+            let chunk = cursor.next_rows(ChunkLimits::default());
+            for row in chunk.rows {
+                self.hunk[row.group_index].row.push(row);
+            }
+            if chunk.state == DisplayState::Complete {
+                break;
+            }
+        }
+        for (index, hunk) in self.hunk.iter().enumerate() {
+            for (position, rows) in hunk.row.windows(3).enumerate() {
+                if rows[1].is_gap()
+                    && let Some(interval) = cursor.gap_between(&rows[0], &rows[2])
+                {
+                    self.gaps
+                        .insert((index, position + 1), ReviewGap::Pair(interval));
+                }
+            }
+            if let Some(next) = self.hunk.get(index + 1)
+                && let (Some(upper), Some(lower)) = (hunk.row.last(), next.row.first())
+                && let Some(interval) = cursor.gap_between(upper, lower)
+                && let Some(context) = new_context
+                && context.contains(interval.new_lines())
+            {
+                self.gaps
+                    .insert((index, hunk.row.len()), ReviewGap::Pair(interval));
+            }
+        }
+    }
+
+    /// Add saved walkthrough context and transient reference excerpts without moving change hunks.
+    fn include_context(
+        &mut self,
+        side: SourceSide,
+        source: &CallPresentation,
+        context: Option<&DeclarationContext<'_>>,
+        requested: &[usize],
+        contextual: bool,
+        radius: usize,
+    ) {
+        let lines = source.declaration.text.lines().collect::<Vec<_>>();
+        let mut selected = std::collections::BTreeSet::new();
+        let displayed = self
+            .hunk
+            .iter()
+            .flat_map(|hunk| &hunk.row)
+            .filter_map(|row| {
+                let coordinate = if side == SourceSide::Old {
+                    (row.kind() == RowKind::Removed || row.new_coordinate().is_none())
+                        .then_some(row.old_coordinate())
+                        .flatten()
+                } else {
+                    row.new_coordinate()
+                };
+                coordinate.map(|coordinate| coordinate.line)
+            })
+            .collect::<std::collections::HashSet<_>>();
+        for &row in requested {
+            if row >= lines.len() || (!contextual && displayed.contains(&row)) {
+                continue;
+            }
+            selected.extend(row.saturating_sub(radius)..(row + radius + 1).min(lines.len()));
+            if let Some(context) = context.and_then(|context| context.at(row)) {
+                selected.extend(context.before);
+                selected.extend(context.after);
+            }
+        }
+        selected.retain(|line| !displayed.contains(line));
+        let (Some(&first), Some(&last)) = (selected.first(), selected.last()) else {
+            return;
+        };
+        let mut rows = Vec::new();
+        let mut previous = None;
+        for line in selected {
+            if let Some(start) = previous
+                .map(|previous| previous + 1)
+                .filter(|&start| start < line)
+            {
+                let range = start..line;
+                if let Some(context) = context
+                    && context.contains(range.clone())
+                    && !range.clone().any(|line| displayed.contains(&line))
+                {
+                    self.gaps.insert(
+                        (self.hunk.len(), rows.len()),
+                        ReviewGap::Excerpt {
+                            side,
+                            range,
+                            down: requested.iter().any(|&row| row < start),
+                            up: requested.iter().any(|&row| row >= line),
+                        },
+                    );
+                }
+                rows.push(DisplayRow {
+                    group_index: self.hunk.len(),
+                    text: "...".into(),
+                    source: forge_diff::DisplaySource::Gap,
+                    raw_id: None,
+                    comparison: Default::default(),
+                });
+            }
+            let coordinate = SourceCoordinate {
+                side,
+                line,
+                byte_column: 0,
+            };
+            rows.push(DisplayRow {
+                group_index: self.hunk.len(),
+                text: lines[line].into(),
+                source: forge_diff::DisplaySource::Context(coordinate),
+                raw_id: None,
+                comparison: Default::default(),
+            });
+            previous = Some(line);
+        }
+        let range = first..last + 1;
+        let (old_lines, new_lines) = if side == SourceSide::Old {
+            (range, 0..0)
+        } else {
+            (0..0, range)
+        };
+        self.hunk.push(ReviewHunk {
+            group: DisplayHunk::context(old_lines, new_lines),
+            row: rows,
+            contextual,
+        });
+    }
+}
+
+pub(super) enum ReviewGap {
+    Pair(forge_diff_view::cursor::DisplayGap),
+    Excerpt {
+        side: SourceSide,
+        range: std::ops::Range<usize>,
+        up: bool,
+        down: bool,
+    },
+}
+
+/// Extra rows have stable source addresses and consume no saved plan line.
+#[derive(Default)]
+pub(super) struct ExpandedRows {
+    pub(crate) extra: std::collections::HashMap<(usize, usize), String>,
+    pub(crate) control: std::collections::HashMap<(usize, usize), forge_buffer::block::DiffGap>,
 }
 
 /// Source rows and coordinates for one declaration display group.

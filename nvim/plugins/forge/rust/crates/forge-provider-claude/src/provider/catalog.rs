@@ -38,321 +38,317 @@ pub(super) fn invocation_roles(agents: &[AgentInfo]) -> BTreeSet<&str> {
     eligible
 }
 
-impl ClaudeProvider {
-    pub(super) async fn query_models(
-        &self,
-        context: OperationContext,
-        query: forge_provider_api::catalog::QueryContext,
-    ) -> Result<Vec<forge_provider_api::ProviderModel>, ProviderError> {
-        self.read_catalog(
-            ProviderOperation::ModelList,
-            context,
-            query,
-            |provider, context, query, cleanup| async move {
-                provider.list_models(context, query, cleanup).await
-            },
-        )
-        .await
-    }
+pub(super) async fn query_models(
+    adapter: &ClaudeProvider,
+    context: OperationContext,
+    query: forge_provider_api::catalog::QueryContext,
+) -> Result<Vec<forge_provider_api::ProviderModel>, ProviderError> {
+    read_catalog(adapter,
+        ProviderOperation::ModelList,
+        context,
+        query,
+        |provider, context, query, cleanup| async move {
+            list_models(&provider, context, query, cleanup).await
+        },
+    )
+    .await
+}
 
-    pub(super) async fn query_agents(
-        &self,
-        context: OperationContext,
-        query: QueryContext,
-    ) -> Result<Option<Vec<AgentDefinition>>, ProviderError> {
-        self.read_catalog(
-            ProviderOperation::Inspect,
-            context,
-            query,
-            |provider, context, query, cleanup| async move {
-                let mut applied_settings = BTreeMap::new();
-                let agents = match query {
-                    QueryContext::Binding(binding) => {
-                        let bound = provider
-                            .bindings
-                            .get(&binding, ProviderOperation::Inspect)?;
-                        bound.gate().ensure_admission(ProviderOperation::Inspect)?;
-                        applied_settings = bound.native.events.applied_agent_settings().await;
-                        bound.native.thread.agents().await
-                    }
-                    QueryContext::Workspace(workspace) => {
-                        provider
-                            .workspace_catalog(
-                                &context,
-                                &workspace.workspace,
-                                cleanup,
-                                ThreadLaunch::AgentCatalog,
-                            )
-                            .await?
-                            .agents
-                    }
-                };
-                Ok(agents.map(|agents| {
-                    let roles = invocation_roles(&agents);
-                    agents
-                        .iter()
-                        .map(|agent| {
-                            let eligible = roles.contains(agent.name.as_str());
-                            AgentDefinition {
-                                name: agent.name.clone(),
-                                description: agent.description.clone(),
-                                model: agent.model.clone(),
-                                effort: agent.effort.clone(),
-                                applied: applied_settings.remove(&agent.name).filter(|_| eligible),
-                                controls: forge_provider_api::catalog::AgentControls {
-                                    model_ids: eligible.then_some(crate::AGENT_MODELS),
-                                    enablement: eligible,
-                                    model: eligible,
-                                    effort: eligible,
-                                },
-                                ..Default::default()
-                            }
-                        })
-                        .collect()
-                }))
-            },
-        )
-        .await
-    }
-
-    async fn read_catalog<Output, Work>(
-        &self,
-        operation: ProviderOperation,
-        context: OperationContext,
-        query: QueryContext,
-        fetch: impl FnOnce(Self, OperationContext, QueryContext, ResourceCleanup) -> Work,
-    ) -> Result<Output, ProviderError>
-    where
-        Output: Send + 'static,
-        Work: Future<Output = Result<Output, ProviderError>> + Send + 'static,
-    {
-        // Workspace discovery owns a disposable native process; interruption must collect it.
-        let cleanup = self.bindings.cleanup.scope();
-        let on_interrupt = collect_processes(
-            cleanup.clone(),
-            operation,
-            ProviderPhase::ReadingResult,
-            FailureDisposition::Unchanged,
-        );
-        let work = fetch(self.clone(), context.clone(), query, cleanup);
-        self.bindings
-            .operations
-            .run(context, operation, work, on_interrupt)
-            .await
-    }
-
-    pub(super) async fn query_skills(
-        &self,
-        context: OperationContext,
-        query: forge_provider_api::catalog::QueryContext,
-    ) -> Result<Vec<forge_provider_api::catalog::SkillDefinition>, ProviderError> {
-        let provider = self.clone();
-        self.bindings
-            .operations
-            .run(
-                context,
-                ProviderOperation::SkillList,
-                async move { provider.list_skills(query).await },
-                without_cleanup(
-                    ProviderOperation::SkillList,
-                    ProviderPhase::ReadingResult,
-                    FailureDisposition::Unchanged,
-                ),
-            )
-            .await
-    }
-
-    pub(super) async fn query_mcp(
-        &self,
-        context: OperationContext,
-        query: forge_provider_api::catalog::McpQuery,
-    ) -> Result<Vec<forge_provider_api::catalog::McpDefinition>, ProviderError> {
-        let provider = self.clone();
-        self.bindings
-            .operations
-            .run(
-                context,
-                ProviderOperation::McpList,
-                async move { provider.list_mcp(query).await },
-                without_cleanup(
-                    ProviderOperation::McpList,
-                    ProviderPhase::ReadingResult,
-                    FailureDisposition::Unchanged,
-                ),
-            )
-            .await
-    }
-
-    async fn list_models(
-        &self,
-        context: OperationContext,
-        request: forge_provider_api::catalog::QueryContext,
-        cleanup: ResourceCleanup,
-    ) -> Result<Vec<forge_provider_api::ProviderModel>, ProviderError> {
-        match request {
-            forge_provider_api::catalog::QueryContext::Binding(binding) => {
-                let bound = self.bindings.get(&binding, ProviderOperation::ModelList)?;
-                bound
-                    .gate()
-                    .ensure_admission(ProviderOperation::ModelList)?;
-                Ok(bound.native.thread.models().await)
-            }
-            forge_provider_api::catalog::QueryContext::Workspace(workspace) => {
-                self.model_catalog
-                    .get_or_load(async {
-                        let initialized = self
-                            .workspace_catalog(
-                                &context,
-                                &workspace.workspace,
-                                cleanup,
-                                ThreadLaunch::Ephemeral,
-                            )
-                            .await?;
-                        Ok(crate::transport::thread::provider_models(
-                            &initialized,
-                            "default",
-                        ))
+pub(super) async fn query_agents(
+    adapter: &ClaudeProvider,
+    context: OperationContext,
+    query: QueryContext,
+) -> Result<Option<Vec<AgentDefinition>>, ProviderError> {
+    read_catalog(adapter,
+        ProviderOperation::Inspect,
+        context,
+        query,
+        |provider, context, query, cleanup| async move {
+            let mut applied_settings = BTreeMap::new();
+            let agents = match query {
+                QueryContext::Binding(binding) => {
+                    let bound = provider
+                        .bindings
+                        .get(&binding, ProviderOperation::Inspect)?;
+                    bound.gate().ensure_admission(ProviderOperation::Inspect)?;
+                    applied_settings = bound.native.events.applied_agent_settings().await;
+                    bound.native.thread.agents().await
+                }
+                QueryContext::Workspace(workspace) => {
+                    workspace_catalog(&provider,
+                            &context,
+                            &workspace.workspace,
+                            cleanup,
+                            ThreadLaunch::AgentCatalog,
+                        )
+                        .await?
+                        .agents
+                }
+            };
+            Ok(agents.map(|agents| {
+                let roles = invocation_roles(&agents);
+                agents
+                    .iter()
+                    .map(|agent| {
+                        let eligible = roles.contains(agent.name.as_str());
+                        AgentDefinition {
+                            name: agent.name.clone(),
+                            description: agent.description.clone(),
+                            model: agent.model.clone(),
+                            effort: agent.effort.clone(),
+                            applied: applied_settings.remove(&agent.name).filter(|_| eligible),
+                            controls: forge_provider_api::catalog::AgentControls {
+                                model_ids: eligible.then_some(crate::AGENT_MODELS),
+                                enablement: eligible,
+                                model: eligible,
+                                effort: eligible,
+                            },
+                            ..Default::default()
+                        }
                     })
-                    .await
-            }
-        }
-    }
+                    .collect()
+            }))
+        },
+    )
+    .await
+}
 
-    async fn workspace_catalog(
-        &self,
-        context: &OperationContext,
-        workspace: &str,
-        cleanup: ResourceCleanup,
-        start: ThreadLaunch,
-    ) -> Result<InitializeResponse, ProviderError> {
-        self.validate_runtime(context).await?;
-        let result = crate::transport::thread::workspace_catalog(
-            &*self.launcher,
-            workspace,
-            &cleanup,
-            start,
+async fn read_catalog<Output, Work>(
+    adapter: &ClaudeProvider,
+    operation: ProviderOperation,
+    context: OperationContext,
+    query: QueryContext,
+    fetch: impl FnOnce(ClaudeProvider, OperationContext, QueryContext, ResourceCleanup) -> Work,
+) -> Result<Output, ProviderError>
+where
+    Output: Send + 'static,
+    Work: Future<Output = Result<Output, ProviderError>> + Send + 'static,
+{
+    // Workspace discovery owns a disposable native process; interruption must collect it.
+    let cleanup = adapter.bindings.cleanup.scope();
+    let on_interrupt = collect_processes(
+        cleanup.clone(),
+        operation,
+        ProviderPhase::ReadingResult,
+        FailureDisposition::Unchanged,
+    );
+    let work = fetch(adapter.clone(), context.clone(), query, cleanup);
+    adapter.bindings
+        .operations
+        .run(context, operation, work, on_interrupt)
+        .await
+}
+
+pub(super) async fn query_skills(
+    adapter: &ClaudeProvider,
+    context: OperationContext,
+    query: forge_provider_api::catalog::QueryContext,
+) -> Result<Vec<forge_provider_api::catalog::SkillDefinition>, ProviderError> {
+    let provider = adapter.clone();
+    adapter.bindings
+        .operations
+        .run(
+            context,
+            ProviderOperation::SkillList,
+            async move { list_skills(&provider, query).await },
+            without_cleanup(
+                ProviderOperation::SkillList,
+                ProviderPhase::ReadingResult,
+                FailureDisposition::Unchanged,
+            ),
         )
-        .await;
-        match (result, cleanup.shutdown().await) {
-            (Ok(catalog), Ok(())) => Ok(catalog),
-            (Err(cause), Ok(())) => Err(cause),
-            (Ok(_), Err(cleanup)) => Err(cleanup),
-            (Err(cause), Err(cleanup)) => Err(cause.with_secondary(cleanup)),
+        .await
+}
+
+pub(super) async fn query_mcp(
+    adapter: &ClaudeProvider,
+    context: OperationContext,
+    query: forge_provider_api::catalog::McpQuery,
+) -> Result<Vec<forge_provider_api::catalog::McpDefinition>, ProviderError> {
+    let provider = adapter.clone();
+    adapter.bindings
+        .operations
+        .run(
+            context,
+            ProviderOperation::McpList,
+            async move { list_mcp(&provider, query).await },
+            without_cleanup(
+                ProviderOperation::McpList,
+                ProviderPhase::ReadingResult,
+                FailureDisposition::Unchanged,
+            ),
+        )
+        .await
+}
+
+async fn list_models(
+    adapter: &ClaudeProvider,
+    context: OperationContext,
+    request: forge_provider_api::catalog::QueryContext,
+    cleanup: ResourceCleanup,
+) -> Result<Vec<forge_provider_api::ProviderModel>, ProviderError> {
+    match request {
+        forge_provider_api::catalog::QueryContext::Binding(binding) => {
+            let bound = adapter.bindings.get(&binding, ProviderOperation::ModelList)?;
+            bound
+                .gate()
+                .ensure_admission(ProviderOperation::ModelList)?;
+            Ok(bound.native.thread.models().await)
+        }
+        forge_provider_api::catalog::QueryContext::Workspace(workspace) => {
+            adapter.model_catalog
+                .get_or_load(async {
+                    let initialized = workspace_catalog(adapter,
+                            &context,
+                            &workspace.workspace,
+                            cleanup,
+                            ThreadLaunch::Ephemeral,
+                        )
+                        .await?;
+                    Ok(crate::transport::thread::provider_models(
+                        &initialized,
+                        "default",
+                    ))
+                })
+                .await
         }
     }
+}
 
-    async fn list_skills(
-        &self,
-        request: forge_provider_api::catalog::QueryContext,
-    ) -> Result<Vec<forge_provider_api::catalog::SkillDefinition>, ProviderError> {
-        let binding = match request {
-            forge_provider_api::catalog::QueryContext::Binding(binding) => binding,
-            forge_provider_api::catalog::QueryContext::Workspace(_) => {
-                return Err(forge_provider_api::capability::UnsupportedCapabilityError(
-                    forge_provider_api::capability::ProviderFeature::SkillCatalog,
-                )
-                .into());
-            }
-        };
-        let bound = self.bindings.get(&binding, ProviderOperation::SkillList)?;
-        bound
-            .gate()
-            .ensure_admission(ProviderOperation::SkillList)?;
-        let loaded = bound.native.thread.skills().await.ok_or_else(|| {
-            forge_provider_api::capability::UnsupportedCapabilityError(
+async fn workspace_catalog(
+    adapter: &ClaudeProvider,
+    context: &OperationContext,
+    workspace: &str,
+    cleanup: ResourceCleanup,
+    start: ThreadLaunch,
+) -> Result<InitializeResponse, ProviderError> {
+    super::open::validate_runtime(adapter, context).await?;
+    let result = crate::transport::thread::workspace_catalog(
+        &*adapter.launcher,
+        workspace,
+        &cleanup,
+        start,
+    )
+    .await;
+    match (result, cleanup.shutdown().await) {
+        (Ok(catalog), Ok(())) => Ok(catalog),
+        (Err(cause), Ok(())) => Err(cause),
+        (Ok(_), Err(cleanup)) => Err(cleanup),
+        (Err(cause), Err(cleanup)) => Err(cause.with_secondary(cleanup)),
+    }
+}
+
+async fn list_skills(
+    adapter: &ClaudeProvider,
+    request: forge_provider_api::catalog::QueryContext,
+) -> Result<Vec<forge_provider_api::catalog::SkillDefinition>, ProviderError> {
+    let binding = match request {
+        forge_provider_api::catalog::QueryContext::Binding(binding) => binding,
+        forge_provider_api::catalog::QueryContext::Workspace(_) => {
+            return Err(forge_provider_api::capability::UnsupportedCapabilityError(
                 forge_provider_api::capability::ProviderFeature::SkillCatalog,
             )
-        })?;
-        Ok(loaded
-            .into_iter()
-            .map(|name| SkillDefinition {
-                resource_id: None,
-                scope: None,
-                path: None,
-                name,
-                description: String::new(),
-                user_invocable: true,
-                source: None,
-                argument_hint: None,
-                enabled: true,
-            })
-            .collect())
-    }
+            .into());
+        }
+    };
+    let bound = adapter.bindings.get(&binding, ProviderOperation::SkillList)?;
+    bound
+        .gate()
+        .ensure_admission(ProviderOperation::SkillList)?;
+    let loaded = bound.native.thread.skills().await.ok_or_else(|| {
+        forge_provider_api::capability::UnsupportedCapabilityError(
+            forge_provider_api::capability::ProviderFeature::SkillCatalog,
+        )
+    })?;
+    Ok(loaded
+        .into_iter()
+        .map(|name| SkillDefinition {
+            resource_id: None,
+            scope: None,
+            path: None,
+            name,
+            description: String::new(),
+            user_invocable: true,
+            source: None,
+            argument_hint: None,
+            enabled: true,
+        })
+        .collect())
+}
 
-    async fn list_mcp(
-        &self,
-        query: forge_provider_api::catalog::McpQuery,
-    ) -> Result<Vec<forge_provider_api::catalog::McpDefinition>, ProviderError> {
-        use crate::transport::wire::control::{McpConnectionStatus, McpStatusResponse};
-        use forge_provider_api::catalog::McpQuery;
-        let binding = match query.context() {
-            forge_provider_api::catalog::QueryContext::Binding(binding) => binding,
-            forge_provider_api::catalog::QueryContext::Workspace(_) => {
-                return Err(forge_provider_api::capability::UnsupportedCapabilityError(
-                    forge_provider_api::capability::ProviderFeature::McpCatalog,
-                )
-                .into());
-            }
-        };
-        let bound = self.bindings.get(binding, ProviderOperation::McpList)?;
-        bound.gate().ensure_admission(ProviderOperation::McpList)?;
-        let details = match query {
-            McpQuery::Configured(_) | McpQuery::Active(_) => None,
-            McpQuery::Details { name, .. } => Some(name),
-        };
-        let reply = bound
-            .native
-            .thread
-            .request(ProviderOperation::McpList, OutboundControl::McpStatus {})
-            .await?;
-        let reply: McpStatusResponse = reply.map_err(|error| {
-            failure(ProviderOperation::McpList, ProviderErrorKind::Protocol).with_source(error)
-        })?;
-        let mut definitions = BTreeMap::new();
-        for row in reply.mcp_servers {
-            if row.name == crate::tools::targets::HOST_TOOL_SERVER {
-                continue;
-            }
-            let definition = definitions
-                .entry(row.name.clone())
-                .or_insert_with(|| mcp_definition(&row.name));
-            if let Some(config) = row.config {
-                definition.transport = match config.kind.as_deref() {
-                    Some("stdio") => McpTransportKind::Stdio,
-                    Some("http") => McpTransportKind::Http,
-                    Some("sse") => McpTransportKind::Sse,
-                    _ => definition.transport,
-                };
-            }
-            definition.status = match row.status {
-                McpConnectionStatus::Connected => McpStatus::Connected,
-                McpConnectionStatus::Failed => McpStatus::Failed,
-                McpConnectionStatus::NeedsAuth => McpStatus::NeedsAuthentication,
-                McpConnectionStatus::Pending => McpStatus::Loading,
-                McpConnectionStatus::Disabled => McpStatus::Disabled,
-                McpConnectionStatus::Unknown => McpStatus::Unavailable,
+async fn list_mcp(
+    adapter: &ClaudeProvider,
+    query: forge_provider_api::catalog::McpQuery,
+) -> Result<Vec<forge_provider_api::catalog::McpDefinition>, ProviderError> {
+    use crate::transport::wire::control::{McpConnectionStatus, McpStatusResponse};
+    use forge_provider_api::catalog::McpQuery;
+    let binding = match query.context() {
+        forge_provider_api::catalog::QueryContext::Binding(binding) => binding,
+        forge_provider_api::catalog::QueryContext::Workspace(_) => {
+            return Err(forge_provider_api::capability::UnsupportedCapabilityError(
+                forge_provider_api::capability::ProviderFeature::McpCatalog,
+            )
+            .into());
+        }
+    };
+    let bound = adapter.bindings.get(binding, ProviderOperation::McpList)?;
+    bound.gate().ensure_admission(ProviderOperation::McpList)?;
+    let details = match query {
+        McpQuery::Configured(_) | McpQuery::Active(_) => None,
+        McpQuery::Details { name, .. } => Some(name),
+    };
+    let reply = bound
+        .native
+        .thread
+        .request(ProviderOperation::McpList, OutboundControl::McpStatus {})
+        .await?;
+    let reply: McpStatusResponse = reply.map_err(|error| {
+        failure(ProviderOperation::McpList, ProviderErrorKind::Protocol).with_source(error)
+    })?;
+    let mut definitions = BTreeMap::new();
+    for row in reply.mcp_servers {
+        if row.name == crate::tools::targets::HOST_TOOL_SERVER {
+            continue;
+        }
+        let definition = definitions
+            .entry(row.name.clone())
+            .or_insert_with(|| mcp_definition(&row.name));
+        if let Some(config) = row.config {
+            definition.transport = match config.kind.as_deref() {
+                Some("stdio") => McpTransportKind::Stdio,
+                Some("http") => McpTransportKind::Http,
+                Some("sse") => McpTransportKind::Sse,
+                _ => definition.transport,
             };
-            definition.enabled = definition.status != McpStatus::Disabled;
-            definition.status_detail = row
-                .error
-                .as_ref()
-                .and_then(forge_provider_runtime::error::McpError::detail);
-            if details.as_ref() == Some(&row.name) {
-                match row.tools {
-                    Some(tools) => definition.tools = tools,
-                    None => {
-                        definition.tool_error = forge_provider_api::SanitizedMessage::mcp_detail(
-                            "Claude did not report a tool list",
-                        )
-                    }
+        }
+        definition.status = match row.status {
+            McpConnectionStatus::Connected => McpStatus::Connected,
+            McpConnectionStatus::Failed => McpStatus::Failed,
+            McpConnectionStatus::NeedsAuth => McpStatus::NeedsAuthentication,
+            McpConnectionStatus::Pending => McpStatus::Loading,
+            McpConnectionStatus::Disabled => McpStatus::Disabled,
+            McpConnectionStatus::Unknown => McpStatus::Unavailable,
+        };
+        definition.enabled = definition.status != McpStatus::Disabled;
+        definition.status_detail = row
+            .error
+            .as_ref()
+            .and_then(forge_provider_runtime::error::McpError::detail);
+        if details.as_ref() == Some(&row.name) {
+            match row.tools {
+                Some(tools) => definition.tools = tools,
+                None => {
+                    definition.tool_error = forge_provider_api::SanitizedMessage::mcp_detail(
+                        "Claude did not report a tool list",
+                    )
                 }
             }
         }
-        if let Some(name) = details {
-            return Ok(definitions.remove(&name).into_iter().collect());
-        }
-        Ok(definitions.into_values().collect())
     }
+    if let Some(name) = details {
+        return Ok(definitions.remove(&name).into_iter().collect());
+    }
+    Ok(definitions.into_values().collect())
 }
 
 fn mcp_definition(name: &str) -> McpDefinition {

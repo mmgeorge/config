@@ -11,6 +11,18 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 
+use crate::comment::{CommentResult, CommentTarget};
+use crate::draft::{DraftFields, DraftStore, ReviewPartition, validate_patch};
+use crate::notification::{
+    GithubNotificationRemote, NotificationAction, NotificationActionParams, NotificationActionResult,
+    NotificationChange, NotificationPage, NotificationReadRequest, thread_id,
+};
+use crate::recovery::{RecoveryRecord, RecoveryResource, RecoveryResourceKind};
+use crate::review_api::{ReviewPage, ReviewReadRequest};
+use crate::review_mutation::{
+    self, RecoveryResolution, ReviewCreationRequest, ReviewCreationResult, ReviewMutation,
+    ReviewMutationRequest,
+};
 use crate::issue_store::IssueStore;
 use crate::lease::RepositoryLease;
 use crate::metadata::{MetadataRequest, MetadataStore, RepositoryMetadata};
@@ -178,8 +190,8 @@ impl GithubService {
     /// Reads durable uncertainty through the existing bounded storage owner without issuing a write.
     pub async fn recovery_inspect(
         &self,
-        resource: crate::recovery::RecoveryResource,
-    ) -> Result<Option<crate::recovery::RecoveryRecord>> {
+        resource: RecoveryResource,
+    ) -> Result<Option<RecoveryRecord>> {
         let store = self.recovery_store()?;
         self.submit(move || store.inspect(&resource))?
             .await
@@ -189,7 +201,7 @@ impl GithubService {
     /// Retires a terminal operation only after its matching durable draft acknowledgement.
     pub async fn recovery_acknowledge(
         &self,
-        resource: crate::recovery::RecoveryResource,
+        resource: RecoveryResource,
         operation_id: String,
     ) -> Result<()> {
         let store = self.recovery_store()?;
@@ -206,29 +218,29 @@ impl GithubService {
         .context("GitHub recovery acknowledgement ended without collection")?
     }
 
-    pub async fn recovery_settle_draft<Review: crate::draft::ReviewPartition>(
+    pub async fn recovery_settle_draft<Review: ReviewPartition>(
         &self,
-        resource: crate::recovery::RecoveryResource,
+        resource: RecoveryResource,
         operation_id: String,
-        draft: crate::draft::DraftFields<Review>,
+        draft: DraftFields<Review>,
     ) -> Result<()> {
-        crate::draft::validate_patch(&resource, &draft)?;
+        validate_patch(&resource, &draft)?;
         self.recovery_settle_draft_update(resource, operation_id, move |fields| fields.merge(draft))
             .await
     }
 
     /// Write the settled fields, then retire the recovery record and get what `apply` returned.
     pub async fn recovery_settle_draft_update<
-        Review: crate::draft::ReviewPartition,
+        Review: ReviewPartition,
         Settled: Send + 'static,
     >(
         &self,
-        resource: crate::recovery::RecoveryResource,
+        resource: RecoveryResource,
         operation_id: String,
-        apply: impl FnOnce(&mut crate::draft::DraftFields<Review>) -> Result<Settled> + Send + 'static,
+        apply: impl FnOnce(&mut DraftFields<Review>) -> Result<Settled> + Send + 'static,
     ) -> Result<Settled> {
         let store = self.recovery_store()?;
-        let draft = crate::draft::DraftStore::new(&store, &resource)?;
+        let draft = DraftStore::new(&store, &resource)?;
         self.submit(move || {
             store.acknowledge(&resource, &operation_id, |record| {
                 ensure!(
@@ -280,8 +292,7 @@ impl GithubService {
         let guard_baseline = number.is_some();
         let number = match number {
             Some(number) => number,
-            None => remote
-                .project_target_number(&repository, &request.change)
+            None => crate::remote::project_target_number(&remote, &repository, &request.change)
                 .await
                 .map_err(|failure| not_started(failure.into()))?,
         };
@@ -736,6 +747,300 @@ impl GithubService {
         });
         Ok(receiver)
     }
+
+    /// Reads one bounded native page. Failed reads never become empty successful documents.
+    pub async fn review_page(
+        &self,
+        directory: std::path::PathBuf,
+        remote: Arc<dyn GithubRemote>,
+        request: ReviewReadRequest,
+    ) -> Result<ReviewPage> {
+        request.validate()?;
+        self.run_remote(directory, "review read", move |_| async move {
+            remote.read_review(request).await.map_err(GithubError::from)
+        })
+        .await
+    }
+
+    /// Read one comment after earlier writes to its pull request settle.
+    pub async fn reconcile_comment(
+        &self,
+        remote: Arc<dyn GithubRemote>,
+        target: CommentTarget,
+    ) -> Result<CommentResult> {
+        target.validate().map_err(not_started)?;
+        let resource = RemoteResource::new(
+            target.pull_request.repository.clone(),
+            target.pull_request.number,
+        )
+        .map_err(not_started)?;
+        let scope = RemoteScope::Comment(target.node_id.clone().into_boxed_str());
+        self.run_mutation(
+            resource,
+            scope,
+            RemoteIntent::Reconcile,
+            move |operation| async move {
+                let state = remote.read_comment(target.clone()).await?;
+                if let Some(state) = &state {
+                    state.validate(&target)?;
+                }
+                operation.reconcile()?;
+                Ok(CommentResult::Reconciled { state })
+            },
+        )
+        .await
+    }
+
+    /// Read a comment count or change one thread. Every action is safe to repeat after a failure.
+    pub async fn notification_action(
+        &self,
+        remote: Arc<dyn GithubNotificationRemote>,
+        params: NotificationActionParams,
+    ) -> Result<NotificationActionResult> {
+        let NotificationActionParams {
+            directory,
+            repository,
+            id,
+            action,
+            number,
+        } = params;
+        let thread = thread_id(&id)?;
+        let change = match action {
+            NotificationAction::Count => {
+                let number = number.context("notification count requires a subject number")?;
+                let comments = self
+                    .run_remote(directory, "notification count", move |_| async move {
+                        remote
+                            .notification_count(repository, number)
+                            .await
+                            .map_err(GithubError::from)
+                    })
+                    .await?;
+                return Ok(NotificationActionResult {
+                    comments: Some(comments),
+                });
+            }
+            NotificationAction::Read => NotificationChange::Read,
+            NotificationAction::Done => NotificationChange::Done,
+            NotificationAction::Unsubscribe => NotificationChange::Unsubscribe,
+        };
+        ensure!(
+            number.is_none(),
+            "notification writes use only the thread ID"
+        );
+        self.run_remote(directory, "notification change", move |_| async move {
+            remote
+                .change_notification(repository, thread, change)
+                .await
+                .map_err(GithubError::from)
+        })
+        .await?;
+        Ok(NotificationActionResult { comments: None })
+    }
+
+    /// Read one participating page with shared remote job admission.
+    pub async fn notification_page(
+        &self,
+        directory: PathBuf,
+        remote: Arc<dyn GithubNotificationRemote>,
+        request: NotificationReadRequest,
+    ) -> Result<NotificationPage> {
+        self.run_remote(directory, "notification read", move |_| async move {
+            remote
+                .notification_page(request)
+                .await
+                .map_err(GithubError::from)
+        })
+        .await
+    }
+
+    pub async fn review_draft<Review: ReviewPartition>(
+        &self,
+        resource: RecoveryResource,
+    ) -> Result<Option<DraftFields<Review>>> {
+        let store = DraftStore::new(&self.recovery_store()?, &resource)?;
+        self.submit(move || store.read())?
+            .await
+            .context("review draft read ended without collection")?
+    }
+
+    pub async fn review_draft_write<Review: ReviewPartition>(
+        &self,
+        resource: RecoveryResource,
+        draft: DraftFields<Review>,
+    ) -> Result<()> {
+        validate_patch(&resource, &draft)?;
+        let store = DraftStore::new(&self.recovery_store()?, &resource)?;
+        self.submit(move || store.merge(draft))?
+            .await
+            .context("review draft publication ended without collection")?
+    }
+
+    /// Run one owner-scoped read-validate-write of a review draft on the bounded storage pool.
+    /// `apply` sees the stored fields under the draft-file lock and changes only the fields its caller owns.
+    pub async fn review_draft_update<Review: ReviewPartition, T: Send + 'static>(
+        &self,
+        resource: RecoveryResource,
+        apply: impl FnOnce(&mut DraftFields<Review>) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        resource.validate()?;
+        let store = DraftStore::new(&self.recovery_store()?, &resource)?;
+        self.submit(move || store.update(apply))?
+            .await
+            .context("review draft update ended without collection")?
+    }
+
+    /// Save a new form, capture the actor and dispatch once. Keep a prior operation distinct
+    /// from this submission, even when the two forms have identical content.
+    pub async fn create_review_item<Review: ReviewPartition>(
+        &self,
+        remote: Arc<dyn GithubRemote>,
+        intent: ReviewCreationRequest,
+    ) -> Result<ReviewCreationResult> {
+        let ReviewCreationRequest { resource, parent_node_id, mutation } = intent;
+        resource.validate()?;
+        let queue = review_mutation::queue_resource(&resource)?;
+        let store = self.recovery_store()?;
+        let edit_sequence = match &mutation {
+            ReviewMutation::PullRequestCreate { .. } => {
+                ensure!(
+                    resource.kind == RecoveryResourceKind::Repository && resource.number == 0
+                        && parent_node_id.is_none(),
+                    "PR creation requires a repository resource"
+                );
+                let repository = resource.repository.clone();
+                let form = mutation.clone();
+                Some(self.review_draft_update(
+                    resource.clone(),
+                    move |fields: &mut DraftFields<Review>| fields.save_creation(&repository, form),
+                ).await?)
+            }
+            ReviewMutation::ConversationCreate { body } => {
+                ensure!(
+                    resource.kind == RecoveryResourceKind::PullRequest
+                        && parent_node_id.is_some() && !body.trim().is_empty(),
+                    "PR comment requires a parent identity and body"
+                );
+                None
+            }
+            _ => return Err(GithubError::Invalid("unsupported review creation".into())),
+        };
+        if let Some(record) = self.recovery_inspect(resource.clone()).await? {
+            ensure!(review_mutation::is_creation(&record), "Resolve the pending document update before posting");
+            return Ok(ReviewCreationResult::RecoveryRequired { record });
+        }
+        let service = self.clone();
+        self.run_mutation(
+            queue,
+            RemoteScope::PullRequest,
+            RemoteIntent::Mutation,
+            move |operation| async move {
+                let actor = remote.read_actor(resource.repository.clone()).await?;
+                let request = ReviewMutationRequest {
+                    resource,
+                    parent_node_id,
+                    operation_id: uuid::Uuid::new_v4().to_string(),
+                    actor_node_id: actor.node_id,
+                    edit_sequence,
+                    draft_target: edit_sequence.map(|_| "pr:create".into()),
+                    mutation,
+                };
+                request.validate()?;
+                let record = review_mutation::write_review(&service, remote, store, operation, request).await?;
+                if record.state.is_terminal()
+                    && let Err(failure) = review_mutation::settle_creation::<Review>(&service, &record).await
+                {
+                    return Ok(ReviewCreationResult::SettlementFailed {
+                        record,
+                        diagnostic: failure.to_string(),
+                    });
+                }
+                Ok(ReviewCreationResult::Submitted { record })
+            },
+        )
+        .await
+    }
+
+    /// Resolve or retry settlement of an existing creation. Never dispatch its captured write.
+    pub async fn recover_review_creation<Review: ReviewPartition>(
+        &self,
+        remote: Arc<dyn GithubRemote>,
+        resource: RecoveryResource,
+        operation_id: String,
+        decision: Option<RecoveryResolution>,
+    ) -> Result<RecoveryRecord> {
+        let store = self.recovery_store()?;
+        resource.validate()?;
+        let queue = review_mutation::queue_resource(&resource)?;
+        let service = self.clone();
+        self.run_mutation(
+            queue,
+            RemoteScope::PullRequest,
+            RemoteIntent::Reconcile,
+            move |operation| async move {
+                let lease = review_mutation::resume_review(&service, store, resource, operation_id).await?;
+                ensure!(
+                    review_mutation::is_creation(lease.record()),
+                    "recovery is not a PR creation or conversation comment"
+                );
+                let record = match decision {
+                    Some(resolution) => review_mutation::resolve_review(&service, remote, lease, resolution).await?,
+                    None => lease.into_record(),
+                };
+                review_mutation::settle_creation::<Review>(&service, &record).await?;
+                operation.reconcile()?;
+                Ok(record)
+            },
+        )
+        .await
+    }
+
+    /// Resolve a captured mutation for a document that owns its draft settlement.
+    pub async fn recovery_resolve(
+        &self,
+        remote: Arc<dyn GithubRemote>,
+        resource: RecoveryResource,
+        operation_id: String,
+        resolution: RecoveryResolution,
+    ) -> Result<RecoveryRecord> {
+        let store = self.recovery_store()?;
+        resource.validate()?;
+        let queue = review_mutation::queue_resource(&resource)?;
+        let service = self.clone();
+        self.run_mutation(
+            queue,
+            RemoteScope::PullRequest,
+            RemoteIntent::Reconcile,
+            move |operation| async move {
+                let lease = review_mutation::resume_review(&service, store, resource, operation_id).await?;
+                let record = review_mutation::resolve_review(&service, remote, lease, resolution).await?;
+                operation.reconcile()?;
+                Ok(record)
+            },
+        )
+        .await
+    }
+
+    /// Retains immutable intent and resource ownership through durable outcome publication.
+    pub async fn review_mutation(
+        &self,
+        remote: Arc<dyn GithubRemote>,
+        request: ReviewMutationRequest,
+    ) -> Result<RecoveryRecord> {
+        request.validate()?;
+        let store = self.recovery_store()?;
+        let resource = review_mutation::queue_resource(&request.resource)?;
+        let service = self.clone();
+        self.run_mutation(
+            resource,
+            RemoteScope::PullRequest,
+            RemoteIntent::Mutation,
+            move |operation| async move {
+                review_mutation::write_review(&service, remote, store, operation, request).await
+            },
+        )
+        .await
+    }
 }
 
 async fn reconcile_or_apply_project_edit(
@@ -752,7 +1057,7 @@ async fn reconcile_or_apply_project_edit(
         mode,
     } = request;
     if guard_baseline || matches!(mode, ProjectEditMode::Reconcile) {
-        let projects = remote.projects_for_write(&repository, number).await?;
+        let projects = crate::remote::projects::projects_for_write(&remote, &repository, number).await?;
         let outcome = change.observe(&projects, baseline.as_ref())?;
         if matches!(mode, ProjectEditMode::Reconcile) {
             operation.reconcile()?;
@@ -762,8 +1067,7 @@ async fn reconcile_or_apply_project_edit(
             return Ok(outcome);
         }
     }
-    let result = remote
-        .project_change(&repository, number, change, operation)
+    let result = crate::remote::project_change(&remote, &repository, number, change, operation)
         .await?;
     Ok(ProjectEditOutcome::Applied {
         item_id: result.item_id,
@@ -779,7 +1083,7 @@ async fn refresh_project_scope(
     let Some((project, field)) = operation.project_uncertainty() else {
         return Ok(remote.projects(&repository, number).await?);
     };
-    let projects = remote.projects_for_write(&repository, number).await?;
+    let projects = crate::remote::projects::projects_for_write(&remote, &repository, number).await?;
     if let (Some((project, _)), Some(field)) = (projects.membership(&project), field) {
         project.field(&field)?;
     }

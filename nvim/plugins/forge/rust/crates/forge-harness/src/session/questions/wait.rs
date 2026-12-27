@@ -14,7 +14,7 @@ use tokio::{
 use crate::session::question_event::QuestionEventError;
 
 use super::{
-    AskingTool, QuestionDraft, QuestionId, QuestionMessageKind, QuestionOrigin, QuestionRecord,
+    AskingTool, QuestionId, QuestionMessageKind, QuestionRecord,
     QuestionRuntime, SessionQuestions, pending_replies,
 };
 
@@ -262,7 +262,7 @@ impl QuestionWaits {
             self.pending.pop_front();
             return Ok(());
         };
-        let answers = match questions.retire_wait(&registration.questions, &wait.end, self.policy) {
+        let answers = match retire_wait(questions, &registration.questions, &wait.end, self.policy) {
             Ok(answers) => answers,
             Err(error) => {
                 // Retry the write without keeping the tool callback blocked.
@@ -507,150 +507,120 @@ impl QuestionWaitError {
     }
 }
 
-impl SessionQuestions {
-    /// Register a wait before publishing the tool's questions.
-    pub(crate) fn prepare_tool_wait(
-        self: &Arc<Self>,
-        operation_id: &str,
-        exchange_id: &str,
-        task: Option<&crate::task::Task>,
-        drafts: Vec<QuestionDraft>,
-        permit: Option<&crate::session::tasks::TaskCallbackPermit>,
-        call: Option<&crate::session::QuestionToolCall>,
-    ) -> crate::error::Result<LocalQuestionWait> {
-        let ids = (0..drafts.len())
-            .map(|index| QuestionId::for_operation(operation_id, index))
-            .collect::<Vec<_>>();
-        let wait = self.register_tool_wait(ids)?;
-        let publish = || {
-            self.ask_with_tool(
-                operation_id,
-                exchange_id,
-                QuestionOrigin::Tool(task),
-                drafts,
-                call,
-            )
-        };
-        match permit {
-            Some(permit) => permit.while_current(publish)?,
-            None => publish()?,
-        };
-        Ok(wait)
-    }
-
+impl LocalQuestionWait {
     /// Register a tool wait and reuse any answers it already returned.
-    pub(crate) fn register_tool_wait(
-        self: &Arc<Self>,
+    pub(crate) fn register(
+        questions: &Arc<SessionQuestions>,
         ids: Vec<QuestionId>,
-    ) -> crate::error::Result<LocalQuestionWait> {
-        let changed = self.changed.subscribe();
-        let result = self.runtime().wait_results.get(&ids).cloned();
-        self.waiting
+    ) -> crate::error::Result<Self> {
+        let changed = questions.changed.subscribe();
+        let result = questions.runtime().wait_results.get(&ids).cloned();
+        questions.waiting
             .lock()
             .map_err(|_| {
                 crate::error::HarnessError::Rejected("question wait registry poisoned".to_owned())
             })?
             .extend(ids.iter().cloned());
-        Ok(LocalQuestionWait {
+        Ok(Self {
             wait: Some(WaitingQuestions {
-                questions: self.clone(),
+                questions: questions.clone(),
                 ids,
                 changed,
                 result,
             }),
         })
     }
+}
 
-    /// Record the returned answers or release one tool's registration.
-    ///
-    /// A closing session cannot wait for storage to recover. A failed commit releases
-    /// the registration and leaves the answers in the question discussion.
-    pub(super) fn retire_wait(
-        &self,
-        ids: &[QuestionId],
-        end: &QuestionWaitEnd,
-        policy: QuestionWaitPolicy,
-    ) -> std::result::Result<Option<Vec<QuestionRecord>>, QuestionWaitError> {
-        match (self.retire_wait_durably(ids, end), policy) {
-            (Err(_), QuestionWaitPolicy::Closing) => {
-                release_waiting(self, ids)?;
-                Ok(None)
-            }
-            (result, _) => result,
+/// Record the returned answers or release one tool's registration.
+///
+/// A closing session cannot wait for storage to recover. A failed commit releases
+/// the registration and leaves the answers in the question discussion.
+pub(super) fn retire_wait(
+    questions: &SessionQuestions,
+    ids: &[QuestionId],
+    end: &QuestionWaitEnd,
+    policy: QuestionWaitPolicy,
+) -> std::result::Result<Option<Vec<QuestionRecord>>, QuestionWaitError> {
+    match (retire_wait_durably(questions, ids, end), policy) {
+        (Err(_), QuestionWaitPolicy::Closing) => {
+            release_waiting(questions, ids)?;
+            Ok(None)
         }
+        (result, _) => result,
     }
+}
 
-    /// Release the wait and hold its returned replies until tool confirmation.
-    fn retire_wait_durably(
-        &self,
-        ids: &[QuestionId],
-        end: &QuestionWaitEnd,
-    ) -> std::result::Result<Option<Vec<QuestionRecord>>, QuestionWaitError> {
-        // Serialize with answer admission before touching the live registry.
-        let mut history = self
-            .writer
-            .lease()
-            .map_err(|_| QuestionWaitError::StateUnavailable)?;
-        let transaction = history.edit_questions(&self.session_id)?;
-        let mut waiting = self
-            .waiting
-            .lock()
-            .map_err(|_| QuestionWaitError::RegistryUnavailable)?;
-        if ids.iter().any(|id| !waiting.contains(id)) {
-            return Err(QuestionWaitError::RegistryMismatch);
-        }
-        let QuestionWaitEnd::Returned(answers) = end else {
-            transaction.commit()?;
-            release_registered(&mut waiting, ids);
-            let revision = *self.changed.borrow();
-            self.changed.send_replace(revision);
-            return Ok(None);
-        };
-        if answers.len() != ids.len()
-            || answers
-                .iter()
-                .zip(ids)
-                .any(|(question, id)| &question.id != id)
-        {
-            return Err(QuestionWaitError::AnswerMismatch);
-        }
+/// Release the wait and hold its returned replies until tool confirmation.
+fn retire_wait_durably(
+    questions: &SessionQuestions,
+    ids: &[QuestionId],
+    end: &QuestionWaitEnd,
+) -> std::result::Result<Option<Vec<QuestionRecord>>, QuestionWaitError> {
+    // Serialize with answer admission before touching the live registry.
+    let mut history = questions
+        .writer
+        .lease()
+        .map_err(|_| QuestionWaitError::StateUnavailable)?;
+    let transaction = crate::history::question::edit_questions(&mut history, &questions.session_id)?;
+    let mut waiting = questions
+        .waiting
+        .lock()
+        .map_err(|_| QuestionWaitError::RegistryUnavailable)?;
+    if ids.iter().any(|id| !waiting.contains(id)) {
+        return Err(QuestionWaitError::RegistryMismatch);
+    }
+    let QuestionWaitEnd::Returned(answers) = end else {
         transaction.commit()?;
-        let mut runtime = self.runtime();
-        let QuestionRuntime {
-            wait_results,
-            asking_tools,
-            ..
-        } = &mut *runtime;
-        let result = wait_results
-            .entry(ids.to_vec())
-            .or_insert_with(|| Arc::from(answers.as_slice()))
-            .clone();
-        let mut confirmations = BTreeMap::<&AskingTool, Vec<String>>::new();
-        for question in result.iter() {
-            let Some(tool) = asking_tools.get(&question.id) else {
-                continue;
-            };
-            let answers = question.discussion.iter().filter(|message| {
-                matches!(
-                    message.kind,
-                    QuestionMessageKind::Answer | QuestionMessageKind::Correction
-                )
-            });
-            for answer in answers {
-                confirmations
-                    .entry(tool)
-                    .or_default()
-                    .push(pending_replies::pending_key(&self.session_id, &answer.id));
-            }
-        }
-        for (tool, ids) in confirmations {
-            self.pending_inputs
-                .hold_for_tool_confirmation(&tool.turn_id, &tool.item_id, ids);
-        }
-        drop(runtime);
         release_registered(&mut waiting, ids);
-        Ok(Some(result.to_vec()))
+        let revision = *questions.changed.borrow();
+        questions.changed.send_replace(revision);
+        return Ok(None);
+    };
+    if answers.len() != ids.len()
+        || answers
+            .iter()
+            .zip(ids)
+            .any(|(question, id)| &question.id != id)
+    {
+        return Err(QuestionWaitError::AnswerMismatch);
     }
+    transaction.commit()?;
+    let mut runtime = questions.runtime();
+    let QuestionRuntime {
+        wait_results,
+        asking_tools,
+        ..
+    } = &mut *runtime;
+    let result = wait_results
+        .entry(ids.to_vec())
+        .or_insert_with(|| Arc::from(answers.as_slice()))
+        .clone();
+    let mut confirmations = BTreeMap::<&AskingTool, Vec<String>>::new();
+    for question in result.iter() {
+        let Some(tool) = asking_tools.get(&question.id) else {
+            continue;
+        };
+        let answers = question.discussion.iter().filter(|message| {
+            matches!(
+                message.kind,
+                QuestionMessageKind::Answer | QuestionMessageKind::Correction
+            )
+        });
+        for answer in answers {
+            confirmations
+                .entry(tool)
+                .or_default()
+                .push(pending_replies::pending_key(&questions.session_id, &answer.id));
+        }
+    }
+    for (tool, ids) in confirmations {
+        questions.pending_inputs
+            .hold_for_tool_confirmation(&tool.turn_id, &tool.item_id, ids);
+    }
+    drop(runtime);
+    release_registered(&mut waiting, ids);
+    Ok(Some(result.to_vec()))
 }
 
 /// Release only this guard's registrations, preserving another wait for the same question identities.

@@ -16,7 +16,7 @@ Harness runs sessions and controls permissions and tool access. Providers own na
 
 The host server owns request tasks and runs one editor connection. Transport and embedded clients reach Harness through the same service. Harness looks up the selected session in its registry and sends live work to that session's queue. [Server](../../rust/crates/forge-host/src/server.rs) · [Harness host](../../rust/crates/forge-harness/src/harness/sessions.rs)
 
-Each open session runs one `Session::run` loop and owns its active exchange. The loop schedules input, applies provider events and sends editor updates. The timeline orders the session's records and the transcript renders live records, saved rows and detail pages into a revisioned document. Saved previews read through History without opening a live session. [Harness](harness.md#process-and-session-ownership) · [Timeline](timeline.md)
+Each open session runs one `SessionLoop` and owns its active exchange. The loop schedules input, applies provider events and sends editor updates. The timeline orders the session's records and the transcript renders live records, saved rows and detail pages into a revisioned document. Saved previews read through History without opening a live session. [Harness](harness.md#process-and-session-ownership) · [Timeline](timeline.md)
 
 ## Subsystem documents
 

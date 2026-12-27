@@ -9,7 +9,7 @@ use forge_provider_api::SubmissionId;
 use futures_util::StreamExt;
 
 use super::{
-    InputKind, InputKindExt as _, InputMatch, InputMessage, InputRoute, InputStatus, InputUpdate,
+    can_send, InputKind, InputKindExt as _, InputMatch, InputMessage, InputRoute, InputStatus, InputUpdate,
 };
 use crate::session::provider::submission::{
     RetiredFor, Submission, SubmissionRetirement, SubmissionStatus,
@@ -120,8 +120,7 @@ impl InputSubmissions {
                 .map_err(InputSubmissionError::Queue)?
                 .ok_or(InputSubmissionError::StaleInput)?,
         };
-        if !services
-            .can_send(&message, tracked.source.is_direct())
+        if !can_send(&services.view, &message, tracked.source.is_direct())
             .map_err(InputSubmissionError::Queue)?
         {
             return Err(InputSubmissionError::StaleInput);
@@ -763,12 +762,6 @@ pub(crate) enum InputSubmissionError {
     /// The host clock cannot produce the persisted event timestamp.
     #[error("input receipt timestamp is unavailable")]
     Clock,
-}
-
-impl From<InputSubmissionError> for crate::error::HarnessError {
-    fn from(error: InputSubmissionError) -> Self {
-        Self::External(Box::new(error))
-    }
 }
 
 impl InputSubmissionError {

@@ -1,4 +1,4 @@
-//! Share typed operation failure classes across caller commands and internal input work.
+//! Classify errors from session commands, queued input and Stop.
 
 use super::command::{CommandError, ContextCompactionError};
 use super::provider::ProviderError;

@@ -27,8 +27,8 @@ fn deletion_sweep_resumes_failed_cleanup_and_preserves_other_tombstones() -> Res
     session(&transaction, "child", Some(("source", Some(1))))?;
     session(&transaction, "grandchild", Some(("child", None)))?;
     transaction.commit()?;
-    store.mark_session_deleted("source", 4)?;
-    store.mark_session_deleted("child", 5)?;
+    super::mark_session_deleted(&store, "source", 4)?;
+    super::mark_session_deleted(&store, "child", 5)?;
     sweep_candidates(
         &mut store,
         [("source".into(), || {
@@ -40,7 +40,7 @@ fn deletion_sweep_resumes_failed_cleanup_and_preserves_other_tombstones() -> Res
     assert!(retained.exchanges.contains(&1));
     transaction.commit()?;
 
-    store.mark_session_deleted("grandchild", 6)?;
+    super::mark_session_deleted(&store, "grandchild", 6)?;
     assert!(
         sweep_candidates(
             &mut store,
@@ -137,7 +137,7 @@ fn deletion_reclaims_only_unreachable_submitted_revision_files_after_retry() -> 
     fs::remove_file(&clipped_rendered)?;
     fs::create_dir(&clipped_rendered)?;
 
-    store.mark_session_deleted("source", 4)?;
+    super::mark_session_deleted(&store, "source", 4)?;
     drop(files);
     drop(store);
     let error = prune_history(root.path()).unwrap_err();

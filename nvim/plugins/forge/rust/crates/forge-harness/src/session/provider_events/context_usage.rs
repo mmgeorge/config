@@ -66,7 +66,7 @@ pub(in crate::session) fn apply_context_report(
     drop(timeline);
     let patch = match patch {
         Some(patch) => patch,
-        None => live.update_shared_exchange(active.shared_mut())?,
+        None => crate::session::exchange::timeline_updates::update_shared_exchange(live, active.shared_mut())?,
     };
     Ok((update, Some(patch)))
 }

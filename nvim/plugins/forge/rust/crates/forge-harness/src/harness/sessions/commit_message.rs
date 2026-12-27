@@ -130,16 +130,15 @@ impl Default for UtilityAdmission {
     }
 }
 
-impl HarnessHost {
+impl UtilityAdmission {
     /// Register or cancel generation in transport order before request tasks can run.
-    pub fn admit_generation(
+    pub(super) fn admit(
         &self,
         id: u64,
         request: GenerationRequest,
     ) -> Result<AdmittedGeneration> {
         let reserve = || -> Result<GenerationLease> {
             let mut registry = self
-                .utility
                 .cancellation
                 .lock()
                 .expect("generation cancellation registry poisoned");
@@ -152,13 +151,12 @@ impl HarnessHost {
             Ok(GenerationLease {
                 request_id: id,
                 cancellation,
-                registry: Arc::clone(&self.utility.cancellation),
+                registry: Arc::clone(&self.cancellation),
             })
         };
         let work = match request {
             GenerationRequest::Cancel { request_id } => {
                 let registry = self
-                    .utility
                     .cancellation
                     .lock()
                     .expect("generation cancellation registry poisoned");
@@ -181,27 +179,47 @@ impl HarnessHost {
     }
 
     /// Bound concurrent Utility work independently of the session that requested it.
-    fn utility_permit(&self) -> Result<GenerationPermit> {
+    fn permit(&self) -> Result<GenerationPermit> {
         Ok(GenerationPermit {
             permit: Some(
-                Arc::clone(&self.utility.admission)
+                Arc::clone(&self.admission)
                     .try_acquire_owned()
                     .context("detached generation admission is full or closed")?,
             ),
-            completed: Arc::clone(&self.utility.completed),
+            completed: Arc::clone(&self.completed),
         })
     }
 
-    /// Execute admitted work using shared repository and provider services.
-    pub async fn generate_commit_message(
-        &self,
-        admitted: AdmittedGeneration,
-    ) -> Result<GenerationResponse> {
-        let (request, lease) = match admitted.0 {
+    /// Close utility admission before draining outstanding requests.
+    pub(super) fn close(&self) {
+        self.admission.close();
+    }
+
+    /// Wait for utility jobs to release their permits.
+    pub(super) async fn drain(&self, timeout: Duration) -> Result<()> {
+        self.close();
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let completed = self.completed.notified();
+            tokio::pin!(completed);
+            completed.as_mut().enable();
+            if self.admission.available_permits() == UTILITY_CONCURRENCY {
+                return Ok(());
+            }
+            tokio::time::timeout_at(deadline, completed)
+                .await
+                .context("detached generation drain deadline exceeded")?;
+        }
+    }
+}
+
+impl AdmittedGeneration {
+    pub(super) async fn run(self, host: &HarnessHost) -> Result<GenerationResponse> {
+        let (request, lease) = match self.0 {
             GenerationWork::WorktreeBranch(input, lease) => {
-                let _permit = self.utility_permit()?;
+                let _permit = host.utility.permit()?;
                 let purpose = TextGeneration::WorktreeBranch;
-                let name = self
+                let name = host
                     .generate_text(
                         input.generation,
                         &input.workspace,
@@ -245,9 +263,9 @@ impl HarnessHost {
             !preview || request.generation.is_none(),
             "prompt preview does not accept provider configuration"
         );
-        let _permit = self.utility_permit()?;
+        let _permit = host.utility.permit()?;
         let context =
-            match context::collect(&self.repositories, &self.diff, &self.syntax, &request).await {
+            match context::collect(&host.repositories, &host.diff, &host.syntax, &request).await {
                 Ok(context) => context,
                 Err(failure) if context::generation_was_superseded(&failure) => {
                     return Ok(GenerationResponse {
@@ -286,7 +304,7 @@ impl HarnessHost {
             return Ok(response);
         }
         response.message = Some(
-            self.generate_text(
+            host.generate_text(
                 request
                     .generation
                     .context("Missing commit provider configuration")?,
@@ -298,28 +316,6 @@ impl HarnessHost {
             .await?,
         );
         Ok(response)
-    }
-
-    /// Close utility admission before draining outstanding requests.
-    pub fn close_generation(&self) {
-        self.utility.admission.close();
-    }
-
-    /// Wait for utility jobs to release their permits.
-    pub async fn drain_generation(&self, timeout: Duration) -> Result<()> {
-        self.close_generation();
-        let deadline = tokio::time::Instant::now() + timeout;
-        loop {
-            let completed = self.utility.completed.notified();
-            tokio::pin!(completed);
-            completed.as_mut().enable();
-            if self.utility.admission.available_permits() == UTILITY_CONCURRENCY {
-                return Ok(());
-            }
-            tokio::time::timeout_at(deadline, completed)
-                .await
-                .context("detached generation drain deadline exceeded")?;
-        }
     }
 }
 

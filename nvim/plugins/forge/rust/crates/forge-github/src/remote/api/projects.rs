@@ -124,7 +124,7 @@ impl Field {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum ProjectRead {
+pub(super) enum ProjectRead {
     Picker,
     WriteEvidence,
 }
@@ -271,265 +271,252 @@ struct SchemaExtension {
     field_name: Option<String>,
 }
 
-impl GithubClient {
-    /// Load memberships, including closed projects, and the repository and owner catalogs.
-    /// Credentials without project scope can still identify the issue or PR.
-    pub async fn projects(
-        &self,
-        repository: &GithubRepositoryId,
-        number: u64,
-    ) -> Result<Projects, RemoteError> {
-        self.read_projects(repository, number, ProjectRead::Picker)
-            .await
-    }
+/// Load authoritative project memberships and field values after a write.
+pub(crate) async fn projects_for_write(
+    client: &GithubClient,
+    repository: &GithubRepositoryId,
+    number: u64,
+) -> Result<Projects, RemoteError> {
+    read_projects(client, repository, number, ProjectRead::WriteEvidence)
+        .await
+}
 
-    /// Load authoritative project memberships and field values after a write.
-    pub(crate) async fn projects_for_write(
-        &self,
-        repository: &GithubRepositoryId,
-        number: u64,
-    ) -> Result<Projects, RemoteError> {
-        self.read_projects(repository, number, ProjectRead::WriteEvidence)
-            .await
+pub(super) async fn read_projects(
+    client: &GithubClient,
+    repository: &GithubRepositoryId,
+    number: u64,
+    purpose: ProjectRead,
+) -> Result<Projects, RemoteError> {
+    if number == 0 || i32::try_from(number).is_err() {
+        return Err(invalid("Invalid GitHub issue or pull request number"));
     }
-
-    async fn read_projects(
-        &self,
-        repository: &GithubRepositoryId,
-        number: u64,
-        purpose: ProjectRead,
-    ) -> Result<Projects, RemoteError> {
-        if number == 0 || i32::try_from(number).is_err() {
-            return Err(invalid("Invalid GitHub issue or pull request number"));
-        }
-        let host = repository.hostname();
-        let mut fields = format!("{FIELDS} {MULTI_FIELD}");
-        let mut values = format!("{VALUES} {MULTI_VALUE}");
-        let request = |query: &str| {
-            ApiRequest::graphql(
-                host,
-                &GraphQuery {
-                    query,
-                    variables: Variables {
-                        owner: repository.owner(),
-                        name: repository.name(),
-                        number,
-                    },
-                },
-            )
-        };
-        let (project, item, data) = loop {
-            let project = format!("id title closed {}", connection("fields", &fields));
-            let item = format!(
-                "id project {{ {project} }} {}",
-                connection("fieldValues", &values)
-            );
-            let items = connection("projectItems", &item);
-            let catalog = connection("projectsV2", &project);
-            let query = format!(
-                "query($owner:String!, $name:String!, $number:Int!) {{
-              repository(owner:$owner, name:$name) {{
-                id {catalog}
-                owner {{ ... on ProjectV2Owner {{ id {catalog} }} }}
-                issueOrPullRequest(number:$number) {{
-                  __typename
-                  ... on Issue {{ id {items} }}
-                  ... on PullRequest {{ id {items} }}
-                }}
-              }}
-            }}"
-            );
-            let response = remote_result(self.send(request(&query), Ok).await)?;
-            if fields != FIELDS && unsupported_multi_select(&response) {
-                fields = FIELDS.into();
-                values = VALUES.into();
-                continue;
-            }
-            let decoded = if purpose == ProjectRead::WriteEvidence {
-                response
-                    .into_json::<GraphResponse<Data>>()?
-                    .data
-                    .map(Some)
-                    .ok_or_else(|| invalid("GitHub omitted project evidence"))?
-            } else {
-                decode(response)?
-            };
-            break (project, item, decoded);
-        };
-        let data = match data {
-            Some(data) => data,
-            None => {
-                // GitHub can reject the whole query during scope validation, before resolving id.
-                let identity = request(
-                    "query($owner:String!, $name:String!, $number:Int!) {
-                  repository(owner:$owner, name:$name) {
-                    id issueOrPullRequest(number:$number) { __typename ... on Node { id } }
-                  }
-                }",
-                );
-                remote_result(
-                    self.send(identity, |response| {
-                        response.into_json::<GraphResponse<Data>>()
-                    })
-                    .await,
-                )?
-                .data
-                .ok_or_else(|| invalid("GitHub omitted the issue or PR identity"))?
-            }
-        };
-        let missing = || RemoteError {
-            kind: RemoteFailureKind::NotFound,
-            message: format!("GitHub returned no issue or PR #{number}"),
-            source: None,
-        };
-        let mut repository = data.repository.ok_or_else(missing)?;
-        let mut content = repository.content.ok_or_else(missing)?;
-        if !matches!(content.object.as_str(), "Issue" | "PullRequest") || content.id.is_empty() {
-            return Err(invalid("Invalid GitHub issue or PR identity"));
-        }
-        let mut result = Projects {
-            content_id: content.id,
-            projects: Vec::new(),
-        };
-        let mut seen = HashSet::new();
-        if purpose == ProjectRead::WriteEvidence && content.items.is_none() {
-            return Err(invalid("GitHub omitted project memberships"));
-        }
-        if let Some(items) = &mut content.items {
-            self.complete_connection(
-                host,
-                &result.content_id,
-                &content.object,
-                "projectItems",
-                &item,
-                items,
-            )
-            .await?;
-            require_complete_nodes(purpose, &items.nodes)?;
-            for mut membership in items.nodes.drain(..).flatten() {
-                if !seen.insert(membership.project.id.clone()) {
-                    if purpose == ProjectRead::WriteEvidence {
-                        return Err(invalid("GitHub returned ambiguous project membership"));
-                    }
-                    continue;
-                }
-                self.complete_connection(
-                    host,
-                    &membership.id,
-                    "ProjectV2Item",
-                    "fieldValues",
-                    &values,
-                    &mut membership.values,
-                )
-                .await?;
-                require_complete_nodes(purpose, &membership.values.nodes)?;
-                let mut values = HashMap::new();
-                for mut value in membership.values.nodes.into_iter().flatten() {
-                    let Some(reference) = value.field.take() else {
-                        if purpose == ProjectRead::WriteEvidence {
-                            return Err(invalid("GitHub omitted a project value's field identity"));
-                        }
-                        continue;
-                    };
-                    if values.insert(reference.id, value).is_some()
-                        && purpose == ProjectRead::WriteEvidence
-                    {
-                        return Err(invalid("GitHub returned ambiguous project field values"));
-                    }
-                }
-                result.projects.push(
-                    self.read_project(
-                        host,
-                        &fields,
-                        membership.project,
-                        Some(membership.id),
-                        values,
-                        purpose,
-                    )
-                    .await?,
-                );
-            }
-        }
-        let mut available = Vec::new();
-        if let Some(linked) = &mut repository.linked {
-            self.complete_connection(
-                host,
-                &repository.id,
-                "Repository",
-                "projectsV2",
-                &project,
-                linked,
-            )
-            .await?;
-            available.append(&mut linked.nodes);
-        }
-        if let Some(mut owner) = repository.owner {
-            self.complete_connection(
-                host,
-                &owner.id,
-                "ProjectV2Owner",
-                "projectsV2",
-                &project,
-                &mut owner.projects,
-            )
-            .await?;
-            available.append(&mut owner.projects.nodes);
-        }
-        for candidate in available
-            .into_iter()
-            .flatten()
-            .filter(|candidate| !candidate.closed && seen.insert(candidate.id.clone()))
-        {
-            result.projects.push(
-                self.read_project(host, &fields, candidate, None, HashMap::new(), purpose)
-                    .await?,
-            );
-        }
-        Ok(result)
-    }
-
-    /// Resolve field pages only for projects retained after deduplication.
-    async fn read_project(
-        &self,
-        host: &str,
-        selection: &str,
-        mut project: Definition,
-        item_id: Option<String>,
-        mut values: HashMap<String, ValueNode>,
-        purpose: ProjectRead,
-    ) -> Result<Project, RemoteError> {
-        self.complete_connection(
+    let host = repository.hostname();
+    let mut fields = format!("{FIELDS} {MULTI_FIELD}");
+    let mut values = format!("{VALUES} {MULTI_VALUE}");
+    let request = |query: &str| {
+        ApiRequest::graphql(
             host,
-            &project.id,
-            "ProjectV2",
-            "fields",
-            selection,
-            &mut project.fields,
+            &GraphQuery {
+                query,
+                variables: Variables {
+                    owner: repository.owner(),
+                    name: repository.name(),
+                    number,
+                },
+            },
+        )
+    };
+    let (project, item, data) = loop {
+        let project = format!("id title closed {}", connection("fields", &fields));
+        let item = format!(
+            "id project {{ {project} }} {}",
+            connection("fieldValues", &values)
+        );
+        let items = connection("projectItems", &item);
+        let catalog = connection("projectsV2", &project);
+        let query = format!(
+            "query($owner:String!, $name:String!, $number:Int!) {{
+          repository(owner:$owner, name:$name) {{
+            id {catalog}
+            owner {{ ... on ProjectV2Owner {{ id {catalog} }} }}
+            issueOrPullRequest(number:$number) {{
+              __typename
+              ... on Issue {{ id {items} }}
+              ... on PullRequest {{ id {items} }}
+            }}
+          }}
+        }}"
+        );
+        let response = remote_result(client.send(request(&query), Ok).await)?;
+        if fields != FIELDS && unsupported_multi_select(&response) {
+            fields = FIELDS.into();
+            values = VALUES.into();
+            continue;
+        }
+        let decoded = if purpose == ProjectRead::WriteEvidence {
+            response
+                .into_json::<GraphResponse<Data>>()?
+                .data
+                .map(Some)
+                .ok_or_else(|| invalid("GitHub omitted project evidence"))?
+        } else {
+            decode(response)?
+        };
+        break (project, item, decoded);
+    };
+    let data = match data {
+        Some(data) => data,
+        None => {
+            // GitHub can reject the whole query during scope validation, before resolving id.
+            let identity = request(
+                "query($owner:String!, $name:String!, $number:Int!) {
+              repository(owner:$owner, name:$name) {
+                id issueOrPullRequest(number:$number) { __typename ... on Node { id } }
+              }
+            }",
+            );
+            remote_result(
+                client.send(identity, |response| {
+                    response.into_json::<GraphResponse<Data>>()
+                })
+                .await,
+            )?
+            .data
+            .ok_or_else(|| invalid("GitHub omitted the issue or PR identity"))?
+        }
+    };
+    let missing = || RemoteError {
+        kind: RemoteFailureKind::NotFound,
+        message: format!("GitHub returned no issue or PR #{number}"),
+        source: None,
+    };
+    let mut repository = data.repository.ok_or_else(missing)?;
+    let mut content = repository.content.ok_or_else(missing)?;
+    if !matches!(content.object.as_str(), "Issue" | "PullRequest") || content.id.is_empty() {
+        return Err(invalid("Invalid GitHub issue or PR identity"));
+    }
+    let mut result = Projects {
+        content_id: content.id,
+        projects: Vec::new(),
+    };
+    let mut seen = HashSet::new();
+    if purpose == ProjectRead::WriteEvidence && content.items.is_none() {
+        return Err(invalid("GitHub omitted project memberships"));
+    }
+    if let Some(items) = &mut content.items {
+        super::detail::complete_connection(client,
+            host,
+            &result.content_id,
+            &content.object,
+            "projectItems",
+            &item,
+            items,
         )
         .await?;
-        require_complete_nodes(purpose, &project.fields.nodes)?;
-        let mut fields = Vec::new();
-        let mut seen = HashSet::new();
-        for field in project.fields.nodes.into_iter().flatten() {
-            if purpose == ProjectRead::WriteEvidence && !seen.insert(field.id.clone()) {
-                return Err(invalid("GitHub returned ambiguous project fields"));
-            }
-            let value = values.remove(&field.id);
-            let had_value = value.is_some();
-            if let Some(field) = field.resolve(value) {
-                if purpose == ProjectRead::WriteEvidence && had_value && field.value.is_none() {
-                    return Err(invalid("GitHub omitted the value of a project field"));
+        require_complete_nodes(purpose, &items.nodes)?;
+        for mut membership in items.nodes.drain(..).flatten() {
+            if !seen.insert(membership.project.id.clone()) {
+                if purpose == ProjectRead::WriteEvidence {
+                    return Err(invalid("GitHub returned ambiguous project membership"));
                 }
-                fields.push(field);
+                continue;
             }
+            super::detail::complete_connection(client,
+                host,
+                &membership.id,
+                "ProjectV2Item",
+                "fieldValues",
+                &values,
+                &mut membership.values,
+            )
+            .await?;
+            require_complete_nodes(purpose, &membership.values.nodes)?;
+            let mut values = HashMap::new();
+            for mut value in membership.values.nodes.into_iter().flatten() {
+                let Some(reference) = value.field.take() else {
+                    if purpose == ProjectRead::WriteEvidence {
+                        return Err(invalid("GitHub omitted a project value's field identity"));
+                    }
+                    continue;
+                };
+                if values.insert(reference.id, value).is_some()
+                    && purpose == ProjectRead::WriteEvidence
+                {
+                    return Err(invalid("GitHub returned ambiguous project field values"));
+                }
+            }
+            result.projects.push(
+                read_project(client,
+                    host,
+                    &fields,
+                    membership.project,
+                    Some(membership.id),
+                    values,
+                    purpose,
+                )
+                .await?,
+            );
         }
-        Ok(Project {
-            id: project.id,
-            title: project.title,
-            item_id,
-            fields,
-        })
     }
+    let mut available = Vec::new();
+    if let Some(linked) = &mut repository.linked {
+        super::detail::complete_connection(client,
+            host,
+            &repository.id,
+            "Repository",
+            "projectsV2",
+            &project,
+            linked,
+        )
+        .await?;
+        available.append(&mut linked.nodes);
+    }
+    if let Some(mut owner) = repository.owner {
+        super::detail::complete_connection(client,
+            host,
+            &owner.id,
+            "ProjectV2Owner",
+            "projectsV2",
+            &project,
+            &mut owner.projects,
+        )
+        .await?;
+        available.append(&mut owner.projects.nodes);
+    }
+    for candidate in available
+        .into_iter()
+        .flatten()
+        .filter(|candidate| !candidate.closed && seen.insert(candidate.id.clone()))
+    {
+        result.projects.push(
+            read_project(client, host, &fields, candidate, None, HashMap::new(), purpose)
+                .await?,
+        );
+    }
+    Ok(result)
+}
+
+/// Resolve field pages only for projects retained after deduplication.
+async fn read_project(
+    client: &GithubClient,
+    host: &str,
+    selection: &str,
+    mut project: Definition,
+    item_id: Option<String>,
+    mut values: HashMap<String, ValueNode>,
+    purpose: ProjectRead,
+) -> Result<Project, RemoteError> {
+    super::detail::complete_connection(client,
+        host,
+        &project.id,
+        "ProjectV2",
+        "fields",
+        selection,
+        &mut project.fields,
+    )
+    .await?;
+    require_complete_nodes(purpose, &project.fields.nodes)?;
+    let mut fields = Vec::new();
+    let mut seen = HashSet::new();
+    for field in project.fields.nodes.into_iter().flatten() {
+        if purpose == ProjectRead::WriteEvidence && !seen.insert(field.id.clone()) {
+            return Err(invalid("GitHub returned ambiguous project fields"));
+        }
+        let value = values.remove(&field.id);
+        let had_value = value.is_some();
+        if let Some(field) = field.resolve(value) {
+            if purpose == ProjectRead::WriteEvidence && had_value && field.value.is_none() {
+                return Err(invalid("GitHub omitted the value of a project field"));
+            }
+            fields.push(field);
+        }
+    }
+    Ok(Project {
+        id: project.id,
+        title: project.title,
+        item_id,
+        fields,
+    })
 }
 
 impl FieldNode {

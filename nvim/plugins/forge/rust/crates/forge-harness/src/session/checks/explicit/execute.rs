@@ -1,13 +1,12 @@
-use super::{Builtin, Definition, Invocation, ScopeBinding, Selector};
+use super::{BoundInvocation, Definition, Invocation, Operation, Selector};
 use crate::session::checks::{
     adapter::{
-        AdapterConfig, AdapterContext, AdapterError, AdapterProcesses, AdapterProgress,
+        AdapterContext, AdapterError, AdapterProcesses, AdapterProgress,
         AdapterResult, CargoAdapter, PathSelection, ProcessSpec, RunExit, RustFormatAdapter,
         RustNextestAdapter, TestSelection, VitestAdapter,
         events::{DiagnosticSink, FormatOperation, FormatSink, TestEventSink},
     },
     invocation::CheckInvocation,
-    model::CheckCommand,
 };
 use std::path::PathBuf;
 
@@ -64,33 +63,34 @@ pub(in crate::session::checks) enum Outcome {
 /// Run setup commands in order, then the admitted check's own command or builtin adapter.
 pub(in crate::session::checks) async fn execute(
     definition: &Definition,
-    command: &CheckCommand,
+    bound: &BoundInvocation,
+    invocation: &Invocation,
     context: &ExecutionContext<'_>,
 ) -> Result<ExecutionResult, AdapterError> {
     if let Some(stopped) = run_setup(definition, context).await? {
         return Ok(stopped);
     }
-    let request = &command.selection;
-    if let Some(argv) = &command.invocation {
-        return run_command(argv, context).await;
-    }
-    match definition.builtin() {
-        Some(Builtin::RustNextest) => run_nextest(request, context).await,
-        Some(Builtin::Vitest) => run_vitest(request, context).await,
-        _ => match definition.cargo_config(&request.select)? {
-            AdapterConfig::RustBuild(options) => {
-                run_diagnostics(CargoAdapter::Build(options), request, context).await
-            }
-            AdapterConfig::RustCheck(options) => {
-                run_diagnostics(CargoAdapter::Check(options), request, context).await
-            }
-            AdapterConfig::RustClippy(options) => {
-                run_diagnostics(CargoAdapter::Clippy(options), request, context).await
-            }
-            AdapterConfig::RustFormat(options) => {
-                run_format(RustFormatAdapter::new(options), request, context).await
-            }
-        },
+    match bound {
+        BoundInvocation::Command(argv) => run_command(argv, context).await,
+        BoundInvocation::RustBuild(options) => {
+            run_diagnostics(CargoAdapter::Build(options.clone()), Operation::Run, context).await
+        }
+        BoundInvocation::RustCheck(options) => {
+            run_diagnostics(CargoAdapter::Check(options.clone()), Operation::Check, context).await
+        }
+        BoundInvocation::RustClippy { options, operation } => {
+            run_diagnostics(CargoAdapter::Clippy(options.clone()), *operation, context).await
+        }
+        BoundInvocation::RustFormat { options, files, operation } => {
+            let adapter = RustFormatAdapter::new(options.clone());
+            run_format(adapter, files, *operation, context).await
+        }
+        BoundInvocation::RustNextest(selection) => {
+            run_nextest(&invocation.select, selection, context).await
+        }
+        BoundInvocation::Vitest(selection) => {
+            run_vitest(&invocation.select, selection, context).await
+        }
     }
 }
 
@@ -175,24 +175,18 @@ async fn run_command(
 /// Keep file status and progress for an explicit check or fix.
 async fn run_format(
     adapter: RustFormatAdapter,
-    request: &Invocation,
+    selection: &PathSelection,
+    operation: Operation,
     context: &ExecutionContext<'_>,
 ) -> Result<ExecutionResult, AdapterError> {
-    let selection = match &request.select {
-        Selector::All => PathSelection::default(),
-        Selector::File(files) => PathSelection {
-            paths: files.values().to_vec(),
-        },
-        _ => return Err(AdapterError::Unsupported("expected all or file".into())),
-    };
-    let operation = if request.operation == super::Operation::Fix {
+    let operation = if operation == Operation::Fix {
         FormatOperation::Apply
     } else {
         FormatOperation::Check
     };
     let mut events = FormatSink::new(operation);
     let progress = events.progress_subscribe();
-    let run = adapter.run(&context.adapter, &selection, &mut events, operation);
+    let run = adapter.run(&context.adapter, selection, &mut events, operation);
     let result = context
         .observe(run, progress, AdapterProgress::Format)
         .await;
@@ -215,12 +209,12 @@ async fn run_format(
 /// Retain partial findings and final counts even on cancellation or protocol failure.
 async fn run_diagnostics(
     adapter: CargoAdapter,
-    request: &Invocation,
+    operation: Operation,
     context: &ExecutionContext<'_>,
 ) -> Result<ExecutionResult, AdapterError> {
     let mut events = DiagnosticSink::new();
     let progress = events.progress_subscribe();
-    let run = adapter.run(&context.adapter, &mut events, request.operation);
+    let run = adapter.run(&context.adapter, &mut events, operation);
     let result = context
         .observe(run, progress, AdapterProgress::Diagnostics)
         .await;
@@ -242,14 +236,11 @@ async fn run_diagnostics(
 
 /// Run the selected cases, releasing Cargo's build queue after archiving when the run shares it.
 async fn run_nextest(
-    request: &Invocation,
+    selector: &Selector,
+    selection: &TestSelection,
     context: &ExecutionContext<'_>,
 ) -> Result<ExecutionResult, AdapterError> {
-    let selection = match &request.select {
-        Selector::Filter(_) => TestSelection::default(),
-        selector => selector.nextest_selection()?,
-    };
-    let selector = Some(&request.select);
+    let selector = Some(selector);
     let mut events = TestEventSink::new(selection.clone());
     let progress = events.progress_subscribe();
     let run = async {
@@ -258,7 +249,7 @@ async fn run_nextest(
             .and_then(|ticket| Some((ticket, ticket.workers()?)))
         else {
             return RustNextestAdapter
-                .run_selected(&context.adapter, &selection, selector, &mut events)
+                .run_selected(&context.adapter, selection, selector, &mut events)
                 .await;
         };
         let ready = |cases| async move {
@@ -270,7 +261,7 @@ async fn run_nextest(
             }
         };
         RustNextestAdapter
-            .run_archived(&context.adapter, &selection, selector, &mut events, ready)
+            .run_archived(&context.adapter, selection, selector, &mut events, ready)
             .await
     };
     let result = context.observe(run, progress, AdapterProgress::Tests).await;
@@ -278,22 +269,17 @@ async fn run_nextest(
 }
 
 async fn run_vitest(
-    request: &Invocation,
+    selector: &Selector,
+    selection: &TestSelection,
     context: &ExecutionContext<'_>,
 ) -> Result<ExecutionResult, AdapterError> {
-    let selection = match &request.select {
-        Selector::Case(super::CaseAddress::Ids { ids }) => {
-            forge_checks::adapter::vitest_cases(ids)?
-        }
-        _ => TestSelection::default(),
-    };
-    let filters = request.select.filters().unwrap_or_default();
+    let filters = selector.filters().unwrap_or_default();
     let mut events = TestEventSink::new(selection.clone());
     let progress = events.progress_subscribe();
     let run = async {
-        let files = selected_files(request, context)?;
+        let files = selected_files(selector, context)?;
         VitestAdapter
-            .run_scoped(&context.adapter, &files, filters, &selection, &mut events)
+            .run_scoped(&context.adapter, &files, filters, selection, &mut events)
             .await
     };
     let result = context.observe(run, progress, AdapterProgress::Tests).await;
@@ -302,11 +288,10 @@ async fn run_vitest(
 
 /// Resolve selected files inside the workspace.
 fn selected_files(
-    request: &Invocation,
+    selector: &Selector,
     context: &ExecutionContext<'_>,
 ) -> Result<Vec<PathBuf>, AdapterError> {
-    request
-        .select
+    selector
         .paths()
         .unwrap_or_default()
         .iter()

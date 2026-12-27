@@ -2,7 +2,7 @@
 
 A check belongs to the exchange that requested it. The supervisor owns admission, execution, cancellation and result collection. The exchange owner controls when the result reaches the provider.
 
-The session owns the relationship between a check and its exchange. `forge-checks` defines selection and result records, `forge-check-adapters` interprets native command output and `forge-output` provides captured output shared with exchange tools. The session loop delivers collected check results alongside other exchange events. [Supervisor](../../rust/crates/forge-harness/src/session/checks/supervisor.rs) · [Check delivery](../../rust/crates/forge-harness/src/session/run/handlers/checks.rs)
+The session owns the relationship between a check and its exchange. `forge-checks` selects the operation and binds the inputs for execution. `forge-check-adapters` interprets native command output and `forge-output` provides captured output shared with exchange tools. The session loop delivers collected check results alongside other exchange events. [Supervisor](../../rust/crates/forge-harness/src/session/checks/supervisor.rs) · [Check delivery](../../rust/crates/forge-harness/src/session/run/handlers/checks.rs)
 
 ## Configuration and process ownership
 
@@ -13,6 +13,8 @@ Configuration updates validate the saved revision under a workspace lock. This p
 ## Explicit selection and execution
 
 The `check_run` tool starts a check. The caller names the check and selects its operation and target. Unsupported selections fail rather than expanding to a larger scope. The tool is available in chat and during plan implementation, and check setup and planning modes disable it. Cross-workspace runs require permission in the target workspace and are available outside Harness tasks.
+
+`forge-checks` uses the same selection rules for validation and execution. For a cross-workspace request, the tool validates the operation and selector before asking for permission. This step needs no file reads or case discovery. The supervisor then binds the selection to command arguments or built-in adapter inputs. Before launch it resolves the working directory again and asks `forge-checks` to bind configured commands against the admitted definition. Changed arguments prevent launch. [Check selection](../../rust/crates/forge-checks/src/explicit.rs)
 
 Verification runs can share repository access. Preparation that edits sources requires exclusive access among checks. Serial groups coordinate checks that contend for the same resource, such as Rust compilation.
 

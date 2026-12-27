@@ -4,7 +4,7 @@ use std::io::Write;
 use std::ops::Range;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use crate::error::{Result, ensure};
+use crate::error::{Context, Result, ensure};
 
 const INLINE_CHUNK_BYTES: usize = 16 * 1024;
 pub(crate) const INITIAL_INLINE_BYTES: usize = 64 * 1024;
@@ -111,7 +111,7 @@ impl ParsedOutput {
 }
 
 /// Owns the output reader for a standalone document.
-/// Capturing an in-memory stream shares its sealed raw chunks. Parsing starts when
+/// Capturing an in-memory stream shares all raw chunks. Parsing starts when
 /// the document demands rows, and its parser never shares mutable live indexes.
 pub struct ToolOutputSnapshot {
     source: Box<ToolOutputView>,
@@ -334,7 +334,7 @@ impl ToolOutputView {
         Self::from_stream(call_id, saved.into())
     }
 
-    /// Adopt a view's immutable output prefix and its own writable tail.
+    /// Adopt a snapshot of the committed output.
     pub(crate) fn from_stream(
         call_id: super::identity::DisplayId,
         saved: forge_exchange::turn::ToolOutputText,
@@ -401,13 +401,17 @@ impl ToolOutputView {
         }
     }
 
-    /// Extend the parsed prefix only if it reaches these saved bytes.
-    pub(crate) fn apply_append(&mut self, offset: usize, delta: &str) -> Result<bool> {
+    /// Advance the display parser only when the committed append follows this view.
+    pub(crate) fn apply_append(&mut self, append: &forge_exchange::ToolOutputAppend) -> Result<bool> {
         ensure!(
-            offset == self.saved.len(),
+            append.offset == self.saved.len(),
             "tool output patch has a discontinuous byte offset"
         );
-        self.append(delta)?;
+        let delta = append
+            .delta()
+            .context("tool output patch has an invalid byte offset")?;
+        self.advance_display(delta)?;
+        self.saved.clone_from(append.output());
         Ok(!delta.is_empty())
     }
 
@@ -417,17 +421,21 @@ impl ToolOutputView {
         self.saved.clone_from(output);
     }
 
+    /// Extend a standalone output view. Live tools receive committed exchange snapshots.
     pub fn append(&mut self, delta: &str) -> Result<()> {
+        self.advance_display(delta)?;
+        self.saved = self.saved.appended(delta);
+        Ok(())
+    }
+
+    fn advance_display(&mut self, delta: &str) -> Result<()> {
         let Some(parsed) = self.parsed.get_mut() else {
-            self.saved.push_str(delta);
             return Ok(());
         };
         let parsed = parsed
             .as_mut()
             .map_err(|error| crate::TranscriptError::Rejected(error.clone()))?;
-        parsed.append(delta)?;
-        self.saved.push_str(delta);
-        Ok(())
+        parsed.append(delta)
     }
 }
 

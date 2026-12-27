@@ -210,9 +210,13 @@ T["a new PR conversation comment requires confirmation and declining preserves t
     request:reply({ parent_node_id = "pr", latest_id = latest, latest_created_at = "2026-01-01T00:00:00Z" })
   end)
   local posted
-  stub(require("github.mutation"), "run", function(options, done)
-    posted = options
-    done({ state = { phase = "confirmed" } })
+  host:handle(github.review_mutate, function(request)
+    posted = request.spec.params.creation
+    request:reply({ outcome = "submitted", record = {
+      version = 1, resource = posted.resource,
+      capture = { operation_id = "comment", actor = "viewer", operation = "conversation_create" },
+      state = { phase = "confirmed" },
+    } })
   end)
   host:defer(github.review_document_section_get)
   keymap.invoke("C")

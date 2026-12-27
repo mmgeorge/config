@@ -46,6 +46,11 @@ pub struct ExecuteSelection {
     pub metadata: ReviewMetadata,
 }
 
+impl forge_protocol::RpcRequest for ExecuteSelection {
+    const METHOD: &'static str = "session.active.plan.accept";
+    type Response = crate::session::tasks::command::TaskReceipt;
+}
+
 /// Reject explicit null so only omission selects the default.
 pub(crate) fn specified<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
     input: D,
