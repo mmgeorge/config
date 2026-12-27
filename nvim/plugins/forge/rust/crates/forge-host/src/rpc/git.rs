@@ -1,17 +1,7 @@
 use {
-  crate::error::{Context, Result},
-  base64::{Engine, engine::general_purpose::STANDARD},
-  forge_git::{
-    command::{CommandProgress, CommandStream},
-    mutation::OperationId,
-    writer::{GitWriteAction, WriteOutcome, WriteTargetState},
-  },
-  forge_protocol::{
-    message::{Message, RequestEvent, Response},
-    outbound::MessageSender,
-  },
+  forge_git::writer::{GitWriteAction, WriteOutcome, WriteTargetState},
   serde::{Deserialize, Serialize},
-  std::{path::PathBuf, sync::Arc, time::Duration},
+  std::path::PathBuf,
 };
 
 #[derive(Deserialize, Serialize)]
@@ -51,78 +41,8 @@ impl forge_protocol::HostRequest for WriteRequest {
   }
 }
 
-#[derive(Serialize)]
-struct Progress {
-  operation_id: u64,
-  stream: &'static str,
-  sequence: u64,
-  bytes: String,
-}
-
-#[derive(Serialize)]
-struct Cancellation {
-  cancellation_requested: bool,
-}
-
-pub async fn request(
-  repositories: &forge_git::store::RepositoryStore,
-  writer: &forge_git::writer::GitWriteService,
-  request: WriteRequest,
-  request_id: u64,
-  sink: &MessageSender,
-) -> Result<Response> {
-  match request {
-    WriteRequest::Run { workspace, action } => {
-      let repository = repositories
-        .open(workspace)
-        .await?
-        .context("workspace is not a Git repository")?;
-      let mut intent = writer
-        .reserve_with_preconditions(repository, action.into_action())
-        .await?;
-      let operation_id = intent.operation().value();
-      let sink = sink.clone();
-      let runtime = tokio::runtime::Handle::current();
-      intent.set_progress(Arc::new(move |progress: CommandProgress| {
-        let stream = match progress.stream {
-          CommandStream::Stdout => "stdout",
-          CommandStream::Stderr => "stderr",
-        };
-        let message = Message::RequestEvent(RequestEvent::new(
-          request_id,
-          forge_protocol::contract::RequestEventName::RepositoryWriteProgress,
-          Progress {
-            operation_id,
-            stream,
-            sequence: progress.sequence,
-            bytes: STANDARD.encode(progress.bytes),
-          },
-        )?);
-        runtime.block_on(async {
-          tokio::time::timeout(Duration::from_secs(2), sink.send_wait(message))
-            .await
-            .map_err(|error| {
-              forge_git::GitError::external("Sending Git progress exceeded its bounded wait", error)
-            })??;
-          Ok(())
-        })
-      }));
-      let outcome = writer.submit(intent)?.finish().await?;
-      Ok(Response::success(request_id, receipt(&outcome))?)
-    },
-    WriteRequest::Cancel { operation_id } => {
-      repositories
-        .writes
-        .cancel(OperationId::from_value(operation_id)?);
-      Ok(Response::success(request_id, Cancellation {
-        cancellation_requested: true,
-      })?)
-    },
-  }
-}
-
 impl WriteAction {
-  fn into_action(self) -> GitWriteAction {
+  pub(crate) fn into_action(self) -> GitWriteAction {
     match self {
       Self::CreateBranch { name } => GitWriteAction::CreateBranch { name },
       Self::CommitEditor { command, amend } => GitWriteAction::CommitWithEditor { command, amend },

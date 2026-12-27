@@ -1,12 +1,14 @@
 use {
-  crate::{error::{Context, Result}, rpc::{CacheStatus, HandshakeRequest}},
+  crate::error::Result,
   forge_diff::engine::DiffEngine,
   forge_git::store::RepositoryStore,
   forge_github::{remote::GithubClient, service::GithubService},
   forge_github_view::service::ReviewService,
   forge_harness::{harness::sessions::HarnessHost, markdown_math::MarkdownMath},
   forge_protocol::outbound::MessageSender,
+  serde::{Deserialize, Serialize},
   std::{
+    path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
   },
@@ -18,6 +20,29 @@ pub const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(2);
 
 pub(crate) mod cache;
 mod status;
+
+/// Editor settings used to construct the host's services.
+#[derive(Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceConfig {
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub log_level: Option<forge_trace::LogLevel>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub history_data_root: Option<PathBuf>,
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub diagnostic_skip_line_stats: bool,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub math_converter: Option<Vec<String>>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub recovery_directory: Option<PathBuf>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub status_ignored_directory: Option<PathBuf>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub status_exit_log: Option<PathBuf>,
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  #[serde(rename = "status_delivery_timing")]
+  pub status_send_timing: bool,
+}
 
 /// Owns shared repository resources for one host without opening a repository
 /// at construction.
@@ -45,8 +70,22 @@ pub(crate) struct Services {
 }
 
 impl Services {
-  pub(crate) fn new() -> Result<Self> {
+  pub(crate) fn new(config: ServiceConfig) -> Result<Self> {
+    let markdown_math = Arc::new(MarkdownMath::default());
+    if let Some(command) = config.math_converter {
+      markdown_math.configure(command)?;
+    }
+    let github = GithubService::default();
+    if let Some(directory) = config.recovery_directory {
+      github.configure_recovery(directory)?;
+    }
+    let github_remote = Arc::new(GithubClient::new("gh".into())?);
+
     let repositories = Arc::new(RepositoryStore::default());
+    repositories.diagnostic_skip_line_stats.store(
+      config.diagnostic_skip_line_stats,
+      std::sync::atomic::Ordering::Relaxed,
+    );
     let writer = Arc::new(forge_git::writer::GitWriteService::new(Arc::clone(&repositories)));
     let pool = Arc::new(
       forge_syntax::workers::AnalysisPool::new(forge_syntax::workers::PoolLimits {
@@ -64,12 +103,14 @@ impl Services {
       Arc::clone(&syntax),
       Arc::clone(&writer),
     );
+    if let Some(directory) = config.status_ignored_directory {
+      status.configure_ignored_directory(directory)?;
+    }
     let sources = forge_source_view::source_document::SourceDocumentService::new(
       Arc::clone(&repositories),
       Arc::clone(&diff),
       Arc::clone(&syntax),
     );
-    let markdown_math = Arc::new(MarkdownMath::default());
     let harness = HarnessHost::new(
       forge_providers::catalog(),
       Arc::clone(&repositories),
@@ -77,7 +118,9 @@ impl Services {
       Arc::clone(&syntax),
     )
     .with_markdown_math(Arc::clone(&markdown_math));
-    let github = GithubService::default();
+    if let Some(level) = config.log_level {
+      let _ = harness.default_log_level.set(level);
+    }
     let review = ReviewService::with_engines(
       github.clone(),
       Arc::clone(&repositories),
@@ -89,10 +132,9 @@ impl Services {
       forge_buffer::edit::EditBudget::default(),
       pool,
     );
-    let github_remote = Arc::new(GithubClient::new("gh".into())?);
     Ok(Self {
       diagrams: Default::default(),
-      history_data_root: Default::default(),
+      history_data_root: config.history_data_root,
       stop_pruning: Default::default(),
       markdown_math,
       previews: Default::default(),
@@ -101,8 +143,8 @@ impl Services {
       syntax,
       status,
       status_events: Mutex::default(),
-      exit_log: None,
-      status_send_timing: false,
+      exit_log: config.status_exit_log,
+      status_send_timing: config.status_send_timing,
       sources,
       issues,
       repositories,
@@ -112,42 +154,6 @@ impl Services {
       review,
       github_remote,
     })
-  }
-
-  /// Apply the validated editor settings before sharing services with request tasks.
-  pub(crate) async fn configure(&mut self, request: HandshakeRequest) -> Result<Option<CacheStatus>> {
-    self.history_data_root = request.history_data_root;
-    self.exit_log = request.status_exit_log;
-    self.status_send_timing = request.status_send_timing;
-    self.repositories.diagnostic_skip_line_stats.store(
-      request.diagnostic_skip_line_stats,
-      std::sync::atomic::Ordering::Relaxed,
-    );
-    if let Some(level) = request.log_level {
-      let _ = self.harness.default_log_level.set(level);
-    }
-    if let Some(command) = request.math_converter {
-      self.markdown_math.configure(command)?;
-    }
-    if let Some(directory) = request.recovery_directory {
-      self.github.configure_recovery(directory)?;
-    }
-    if let Some(directory) = request.status_ignored_directory {
-      self.status.configure_ignored_directory(directory)?;
-    }
-    let Some(path) = request.git_config_cache_path else { return Ok(None) };
-    let configured = self.repositories.configure_location_cache(path).await;
-    Ok(Some(CacheStatus::from(configured)))
-  }
-
-  /// Release workers after a rejected configuration or a failed first response.
-  pub(crate) async fn abort_startup(self, cause: Option<crate::HostError>) -> Result<()> {
-    let cleanup = tokio::time::timeout(SHUTDOWN_DEADLINE, self.shutdown())
-      .await
-      .context("Forge runtime shutdown deadline expired")
-      .flatten();
-    let failures = cause.into_iter().chain(cleanup.err());
-    crate::HostError::combine_all(failures).map_or(Ok(()), Err)
   }
 
   /// Bind the editor before sharing services with request tasks.
@@ -169,13 +175,29 @@ impl Services {
     self.stop(None).await
   }
 
-  /// Check whether pending writes must settle after the editor disconnects.
-  pub(crate) fn has_exit_log(&self) -> bool {
-    self.exit_log.is_some()
+  /// Stop forwarding events and settle journaled writes when the editor leaves.
+  /// Clients without a receipt destination still drain their replies on input EOF.
+  pub(crate) fn detached_shutdown(&self) -> Option<impl Future<Output = Result<()>> + '_> {
+    let path = self.exit_log.as_deref()?;
+    Some(async move {
+      let forwarding = match self.finish_events() {
+        Some(task) => Self::abort_events(task).await
+          .map_err(|error| error.context("Forge event forwarding failed after editor exit")),
+        None => Ok(()),
+      };
+      let settled = self.stop(Some(path)).await;
+      let errors = [forwarding.err(), settled.err()].into_iter().flatten();
+      crate::HostError::combine_all(errors).map_or(Ok(()), Err)
+    })
   }
 
-  pub(crate) async fn editor_disconnected(&self) -> Result<()> {
-    self.stop(self.exit_log.as_deref()).await
+  pub(crate) async fn abort_events(task: JoinHandle<Result<()>>) -> Result<()> {
+    task.abort();
+    match task.await {
+      Ok(result) => result,
+      Err(error) if error.is_cancelled() => Ok(()),
+      Err(error) => Err(error.into()),
+    }
   }
 
   /// Keep repository workers available for journal-owned writes after an editor disconnects.

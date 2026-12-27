@@ -66,8 +66,12 @@ local function mock_host(on_request)
         if exited then return end
         local request = vim.json.decode(encoded)
         if request.method == "host.initialize" then
+          assert(request.params.git_config_cache_path == nil)
           host.emit({ id = request.id, result = { protocol_version = protocol_version,
             provider_registry = host.provider_registry } })
+        elseif request.method == "git.initialize" then
+          eq(request.params.cache_path, require("forge.git_config_cache").path())
+          host.emit({ id = request.id, result = { state = "bypassed" } })
         elseif request.method == "session.initialize" then
           host.initialize_params = request.params
           host.emit({ id = request.id, result = host.initial_session or {} })

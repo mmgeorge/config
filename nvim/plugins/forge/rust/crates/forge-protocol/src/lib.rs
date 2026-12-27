@@ -52,7 +52,6 @@ pub enum ResolutionSource {
 }
 
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
-pub const MAX_ACTIVE_REQUESTS: usize = 256;
 pub const MAX_PENDING_FRAMES: usize = 4096;
 pub const RESERVED_CONTROL_RECORDS: usize = 32;
 pub const MAX_SNAPSHOT_PART_BYTES: usize = 256 * 1024;

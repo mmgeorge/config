@@ -1426,6 +1426,8 @@ dependencies = [
  "serde_stacker",
  "thiserror",
  "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

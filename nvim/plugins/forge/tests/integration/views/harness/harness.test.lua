@@ -4553,6 +4553,8 @@ local function session_broker()
       if request.method == "host.initialize" then
         emit(options, { id = request.id, result = { protocol_version = require("forge.protocol").VERSION,
           provider_registry = dofile("nvim/plugins/forge/tests/support/provider_catalog.lua").registry() } })
+      elseif request.method == "git.initialize" then
+        emit(options, { id = request.id, result = { state = "bypassed" } })
       elseif request.method == "text.initialize" then
         emit(options, { id = request.id, result = {} })
       elseif request.method == "session.active.input.get" then

@@ -96,7 +96,7 @@ impl SessionEditor {
       .is_none_or(MessageSender::is_closed)
       && !transport.is_closed()
     {
-      output.transport = Some(transport.for_events());
+      output.transport = Some(transport);
       self.changed.notify_one();
     }
     Ok(())
@@ -346,7 +346,7 @@ impl SessionEditor {
       return Err(EditorError::ReconnectExpired);
     }
     if let Some(transport) = transport {
-      output.transport = Some(transport.for_events());
+      output.transport = Some(transport);
     }
     Ok(())
   }

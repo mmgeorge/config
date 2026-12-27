@@ -481,6 +481,11 @@
       "readiness": "host",
       "admission": "ordinary"
     },
+    "git.initialize": {
+      "session_context": "none",
+      "readiness": "host",
+      "admission": "ordinary"
+    },
     "history.prune": {
       "session_context": "none",
       "readiness": "host",

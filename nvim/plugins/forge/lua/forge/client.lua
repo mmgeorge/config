@@ -855,22 +855,34 @@ local function session_send_initialize(mode, initialize_options)
   send_request(nil, "session.initialize", params, initialized)
 end
 
----@param skip_line_stats boolean
-local function host_send_initialize(skip_line_stats)
+local function startup_request(method, params, callback)
   local client = host_state()
   client.next_id = client.next_id + 1
   local id = client.next_id
-  client.pending[id] = { method = "host.initialize", callback = function(result, failure, detail)
+  client.pending[id] = { method = method, callback = callback }
+  host_write_request(id, method, params)
+end
+
+local function initialize_git(client)
+  startup_request("git.initialize", { cache_path = require("forge.git_config_cache").path() }, function(cache, failure, detail)
+    if failure then host_finish_start(nil, failure, detail) return end
+    require("forge.startup_log").write("host.git_config_cache", cache)
+    if cache.warning then notifications.error(cache.warning, "Forge") end
+    client.host.ready = not client.draining
+    host_finish_start({ generation = client.generation })
+  end)
+end
+
+---@param skip_line_stats boolean
+local function host_send_initialize(skip_line_stats)
+  local client = host_state()
+  local function initialized(result, failure, detail)
     if failure then host_finish_start(nil, failure, detail) return end
     if type(result) ~= "table" or result.protocol_version ~= protocol.VERSION then
       local mismatch = "Forge client and host wire versions differ. Rebuild Forge and restart the client."
       host_finish_start(nil, mismatch)
       M.host_stop(mismatch)
       return
-    end
-    if type(result.git_config_cache) == "table" then
-      require("forge.startup_log").write("host.git_config_cache", result.git_config_cache)
-      if result.git_config_cache.warning then notifications.error(result.git_config_cache.warning, "Forge") end
     end
     local ok, provider_map = pcall(adopt_provider_registry, result.provider_registry)
     if not ok then
@@ -882,25 +894,19 @@ local function host_send_initialize(skip_line_stats)
     client.provider_registry = {
       generation = client.generation, registry = result.provider_registry, provider_map = provider_map,
     }
-    client.host.ready = not client.draining
-    host_finish_start({ generation = client.generation })
-  end }
-  local ok, failure = pcall(client.process.write, client.process, protocol.encode_request(id, "host.initialize", {
+    initialize_git(client)
+  end
+  startup_request("host.initialize", {
     protocol_version = protocol.VERSION,
     log_level = config.options.log_level,
     math_converter = require("forge.integrations.markdown_math").host_command(),
     recovery_directory = vim.fs.joinpath(vim.fn.stdpath("data"), "forge", "recovery", "github", "v1"),
     status_ignored_directory = vim.fs.joinpath(vim.fn.stdpath("data"), "forge", "status-ignored"),
-    git_config_cache_path = require("forge.git_config_cache").path(),
     status_delivery_timing = perf.enabled("diff") or nil,
     diagnostic_skip_line_stats = skip_line_stats or nil,
     history_data_root = history_data_root(),
     status_exit_log = require("forge.startup_log").path(),
-  }))
-  if not ok then
-    client.pending[id] = nil
-    host_finish_start(nil, "Failed to initialize Forge host: " .. tostring(failure))
-  end
+  }, initialized)
 end
 
 ---@param lease RustSidecarLease

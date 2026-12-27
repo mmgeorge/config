@@ -1,13 +1,18 @@
 use {
-  super::send_result,
+  super::reply,
   crate::{
     error::{Context, Result, ensure},
-    rpc::{RevisionPage, RevisionRequest},
+    rpc::{RevisionPage, RevisionRequest, git::{WriteRequest, receipt}},
   },
   base64::{Engine, engine::general_purpose::STANDARD},
-  forge_git::store::RepositoryStore,
-  forge_protocol::{message::Request, outbound::MessageSender},
-  std::sync::Arc,
+  forge_git::{
+    command::{CommandProgress, CommandStream},
+    mutation::OperationId,
+    store::RepositoryStore,
+  },
+  forge_protocol::{message::{Message, Request, RequestEvent}, outbound::MessageSender},
+  serde::Serialize,
+  std::{sync::Arc, time::Duration},
 };
 
 pub(crate) enum Route {
@@ -15,26 +20,95 @@ pub(crate) enum Route {
   RepositoryRevisionList,
 }
 
+/// Execute a repository request and encode its result.
 pub(super) async fn route(
   operation: Route,
   repositories: &Arc<RepositoryStore>,
   writer: &forge_git::writer::GitWriteService,
   mut request: Request,
   sink: &MessageSender,
-) -> Result<()> {
+) -> Result<reply::Payload> {
   match operation {
     Route::RepositoryWrite => {
       let params = request.take_params()?;
-      let response =
-        crate::rpc::git::request(repositories, writer, params, request.id, sink).await?;
-      sink.send_response(response).await?;
+      write(repositories, writer, params, request.id, sink).await
     },
     Route::RepositoryRevisionList => {
       let page = revision_page(repositories, request.take_params()?).await?;
-      send_result(sink, request.id, page).await?;
+      reply::encode(page)
     },
   }
-  Ok(())
+}
+
+#[derive(Serialize)]
+struct Progress {
+  operation_id: u64,
+  stream: &'static str,
+  sequence: u64,
+  bytes: String,
+}
+
+#[derive(Serialize)]
+struct Cancellation {
+  cancellation_requested: bool,
+}
+
+/// Execute or cancel a Git write and encode its result.
+async fn write(
+  repositories: &forge_git::store::RepositoryStore,
+  writer: &forge_git::writer::GitWriteService,
+  request: WriteRequest,
+  request_id: u64,
+  sink: &MessageSender,
+) -> Result<reply::Payload> {
+  match request {
+    WriteRequest::Run { workspace, action } => {
+      let repository = repositories
+        .open(workspace)
+        .await?
+        .context("workspace is not a Git repository")?;
+      let mut intent = writer
+        .reserve_with_preconditions(repository, action.into_action())
+        .await?;
+      let operation_id = intent.operation().value();
+      let sink = sink.clone();
+      let runtime = tokio::runtime::Handle::current();
+      intent.set_progress(Arc::new(move |progress: CommandProgress| {
+        let stream = match progress.stream {
+          CommandStream::Stdout => "stdout",
+          CommandStream::Stderr => "stderr",
+        };
+        let message = Message::RequestEvent(RequestEvent::new(
+          request_id,
+          forge_protocol::contract::RequestEventName::RepositoryWriteProgress,
+          Progress {
+            operation_id,
+            stream,
+            sequence: progress.sequence,
+            bytes: STANDARD.encode(progress.bytes),
+          },
+        )?);
+        runtime.block_on(async {
+          tokio::time::timeout(Duration::from_secs(2), sink.send_wait(message))
+            .await
+            .map_err(|error| {
+              forge_git::GitError::external("Sending Git progress exceeded its bounded wait", error)
+            })??;
+          Ok(())
+        })
+      }));
+      let outcome = writer.submit(intent)?.finish().await?;
+      reply::encode(receipt(&outcome))
+    },
+    WriteRequest::Cancel { operation_id } => {
+      repositories
+        .writes
+        .cancel(OperationId::from_value(operation_id)?);
+      reply::encode(Cancellation {
+        cancellation_requested: true,
+      })
+    },
+  }
 }
 
 const PAGE_BYTES: usize = 128 * 1024;

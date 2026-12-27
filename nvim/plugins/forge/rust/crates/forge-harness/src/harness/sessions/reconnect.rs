@@ -24,7 +24,7 @@ pub(super) async fn respond(
   if let Err(error) = handle
     .services
     .editor
-    .confirm_reconnect(&snapshot.lease, Some(sink.for_events()))
+    .confirm_reconnect(&snapshot.lease, Some(sink.clone()))
   {
     tracing::warn!(session_id = handle.services.view.session_id(), %error, "could not confirm editor reconnect");
   }

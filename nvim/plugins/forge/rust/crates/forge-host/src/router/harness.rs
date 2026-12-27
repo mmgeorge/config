@@ -1,15 +1,14 @@
 use {
-  super::send_result,
+  super::reply,
   crate::error::Result,
   forge_buffer::identity::DocumentId,
-  forge_protocol::{message::Request, outbound::MessageSender},
+  forge_protocol::message::Request,
   serde::Deserialize,
 };
 
 pub(crate) enum Route {
   SessionDocument,
   UtilitySettings,
-  SessionInitialize,
 }
 
 #[derive(Deserialize)]
@@ -27,8 +26,7 @@ pub(super) async fn route(
   sources: &forge_source_view::source_document::SourceDocumentService,
   session_id: Option<String>,
   mut request: Request,
-  sink: &MessageSender,
-) -> Result<()> {
+) -> Result<reply::Payload> {
   match operation {
     Route::SessionDocument => {
       #[derive(Deserialize)]
@@ -44,24 +42,17 @@ pub(super) async fn route(
         let result = sources
           .open_saved_diff(document, "Saved diff".into(), text)
           .await?;
-        send_result(sink, request.id, result).await?;
-        return Ok(());
+        return reply::encode(result);
       }
       let params = request.take_params()?;
       let result = harness.view(session_id, params).await?;
-      send_result(sink, request.id, result).await?;
+      reply::encode(result)
     },
     Route::UtilitySettings => {
       let result =
         forge_harness::settings::utility::apply_async(harness.providers, request.take_params()?)
           .await?;
-      send_result(sink, request.id, result).await?;
-    },
-    Route::SessionInitialize => {
-      harness
-        .initialize_session(request.id, request.take_params()?, sink)
-        .await?;
+      reply::encode(result)
     },
   }
-  Ok(())
 }

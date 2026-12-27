@@ -14,7 +14,8 @@ description: >-
 Apply these layout rules whenever adding, moving, or reordering Rust declarations:
 
 - **Top-down item ordering:** After imports, order items as constants, type aliases, enums, struct clusters, free functions, then `#[cfg(test)]`, placing exported items (`pub`, `pub(crate)`, `pub(super)`) before private ones in each group.
-- **Keep `impl` beside the type:** Follow each struct with its inherent `impl` (`pub`, restricted, then private, callers before helpers) and trait `impl`s (primary contracts, adapters, conversions, formatting) in its defining module, with supporting private types after the owner cluster. Never split `impl` blocks across modules.
+- **Keep one inherent `impl` beside the type:** Group methods in the defining module (`pub`, restricted, then private, callers before helpers). Follow with trait implementations and supporting private types. When extracting a child module, move a distinct responsibility with its own type or functions. Never move part of the parent's inherent implementation into the child.
+- **Check the whole module tree:** Before finishing a refactor, search for inherent `impl` blocks for each changed type, including generic forms. Consolidate split methods beside the type and remove visibility added only to reach them across modules.
 - **Narrow visibility:** Keep fields private and visibility as narrow as real consumers need. Never widen visibility for tests.
 - **Directory promotion and `#[path]`:** Start one owned concept in one file and promote to a directory only when distinct child responsibilities emerge (avoid `foo/foo.rs`, keep `mod.rs` to `mod` declarations and re-exports). Avoid `#[path]` except for mutually exclusive `#[cfg]` platform modules: put unit tests inline or in `foo/tests.rs`, integration helpers in `tests/support/mod.rs`, and shared fixtures behind `#[cfg(any(test, feature = "test-fixtures"))]`.
 

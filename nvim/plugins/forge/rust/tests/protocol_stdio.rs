@@ -125,16 +125,21 @@ impl HostProcess {
 }
 
 #[tokio::test]
+async fn closing_input_before_handshake_exits_without_a_reply() {
+  let (messages, status) = HostProcess::launch().finish().await;
+  assert!(status.success(), "{status}");
+  assert!(messages.is_empty());
+}
+
+#[tokio::test]
 async fn prune_preserves_a_live_session_and_works_before_harness_opens() {
   use {forge_harness::history::PruneReport, forge_host::rpc::PruneHistory};
 
   let data = tempfile::tempdir().unwrap();
   let workspace = tempfile::tempdir().unwrap();
   let mut host = HostProcess::launch();
-  let handshake = HandshakeRequest {
-    history_data_root: Some(data.path().to_owned()),
-    ..handshake_request()
-  };
+  let mut handshake = handshake_request();
+  handshake.config.history_data_root = Some(data.path().to_owned());
   host.send(routed(1, None, handshake)).await;
   let _: HandshakeResponse = result(&host.response(1).await);
   host.send(routed(2, None, PruneHistory {})).await;
@@ -236,12 +241,77 @@ async fn saturated_output_delays_rejections_without_closing_the_connection() {
 }
 
 #[tokio::test]
+async fn handshake_settings_stay_flat_and_reject_unknown_fields() {
+  let mut request = handshake_request();
+  request.config.status_send_timing = true;
+  let mut message = routed(9, None, request);
+  assert_eq!(message.request.params["status_delivery_timing"], true);
+  assert!(message.request.params.get("config").is_none());
+
+  message.request.params["unknown_option"] = true.into();
+  let mut host = HostProcess::launch();
+  host.send(message).await;
+  let (messages, status) = host.finish().await;
+  assert!(status.success());
+  let [Message::Response(response)] = messages.as_slice() else {
+    panic!("expected one rejection");
+  };
+  assert_eq!(response.id, 9);
+  assert_eq!(response.error().unwrap().code, "invalid_request");
+}
+
+#[tokio::test]
+async fn git_cache_initialization_is_a_separate_host_request() {
+  use forge_host::rpc::{CacheStatus, InitializeGit};
+
+  let mut host = HostProcess::start().await;
+  host.send(routed(8, None, InitializeGit { cache_path: "relative".into() })).await;
+  let failure = host.response(8).await;
+  assert_eq!(failure.error().unwrap().code, "request_failed");
+  let data = tempfile::tempdir().unwrap();
+  let request = InitializeGit { cache_path: data.path().join("location.json") };
+  host.send(routed(2, None, request)).await;
+  let _: CacheStatus = result(&host.response(2).await);
+  let (remaining, status) = host.finish().await;
+  assert!(status.success());
+  assert!(remaining.is_empty());
+}
+
+#[tokio::test]
+async fn handshake_parameters_cannot_initialize_a_different_method() {
+  let mut host = HostProcess::launch();
+  let mut request = routed(3, None, handshake_request());
+  request.request.method = "host.shutdown".into();
+  host.send(request).await;
+  let (messages, status) = host.finish().await;
+  assert!(status.success());
+  let [Message::Response(response)] = messages.as_slice() else {
+    panic!("expected one rejection");
+  };
+  assert_eq!(response.id, 3);
+  assert_eq!(response.error().unwrap().code, "invalid_request");
+}
+
+#[tokio::test]
+async fn invalid_converter_receives_a_rejection_before_exit() {
+  let mut host = HostProcess::launch();
+  let mut request = handshake_request();
+  request.config.math_converter = Some(vec!["relative-converter".into()]);
+  host.send(routed(7, None, request)).await;
+  let (messages, status) = host.finish().await;
+  assert!(status.success());
+  let [Message::Response(response)] = messages.as_slice() else {
+    panic!("expected one rejection");
+  };
+  assert_eq!(response.id, 7);
+  assert_eq!(response.error().unwrap().code, "invalid_request");
+}
+
+#[tokio::test]
 async fn relative_history_root_is_rejected_before_the_host_exits() {
   let mut host = HostProcess::launch();
-  let request = HandshakeRequest {
-    history_data_root: Some("local-history".into()),
-    ..handshake_request()
-  };
+  let mut request = handshake_request();
+  request.config.history_data_root = Some("local-history".into());
   host.send(routed(7, None, request)).await;
   let Message::Response(response) = host.read(false).await else {
     panic!("expected initialization rejection");

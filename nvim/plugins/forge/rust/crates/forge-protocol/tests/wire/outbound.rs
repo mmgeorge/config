@@ -2,40 +2,43 @@ use {
   forge_protocol::{
     MAX_FRAME_BYTES,
     message::{Message, Response, SessionEvent},
-    outbound::{FrameTrace, InlineSend, RequestTrace, SendTiming, channel, encode},
+    outbound::{FrameTrace, InlineSend, SendTiming, channel, encode},
   },
   serde::{Deserialize, Serialize},
-  std::{io, sync::Arc, time::Instant},
+  std::io,
+  tracing::{Instrument, instrument::WithSubscriber},
 };
 
 #[tokio::test]
-async fn responses_keep_request_trace_across_reordered_output() {
+async fn responses_keep_their_spans_across_reordered_output() {
+  check_reordered_response_spans()
+    .with_subscriber(tracing_subscriber::registry())
+    .await;
+}
+
+async fn check_reordered_response_spans() {
   let (sender, mut receiver) = channel();
-  let search = sender.for_request(Arc::new(RequestTrace {
-    request_id: 12,
-    session_id: Some("library".into()),
-    method: "catalog.search".into(),
-    received: Instant::now(),
-  }));
-  let update = sender.for_request(Arc::new(RequestTrace {
-    request_id: 13,
-    session_id: Some("archive".into()),
-    method: "catalog.update".into(),
-    received: Instant::now(),
-  }));
+  let search = tracing::info_span!("catalog.search", request_id = 12);
+  let update = tracing::info_span!("catalog.update", request_id = 13);
   let found = Response::success(12, vec!["atlas"]).unwrap();
   let rejected = Response::failure(13, "unknown_volume", "No matching volume");
-  search.send_response(found.clone()).await.unwrap();
-  update.try_send_control_response(rejected.clone()).unwrap();
+  sender
+    .send_response(found.clone())
+    .instrument(search.clone())
+    .await
+    .unwrap();
+  update
+    .in_scope(|| sender.try_send_control_response(rejected.clone()))
+    .unwrap();
 
-  for (response, session, method, code) in [
-    (rejected, "archive", "catalog.update", Some("unknown_volume")),
-    (found, "library", "catalog.search", None),
+  for (response, expected_span, code) in [
+    (rejected, update, Some("unknown_volume")),
+    (found, search, None),
   ] {
     let frame = receiver.recv().await.unwrap().unwrap();
     let FrameTrace::Response {
       request_id,
-      request: Some(request),
+      span,
       error_code,
       part: false,
     } = frame.trace()
@@ -43,8 +46,8 @@ async fn responses_keep_request_trace_across_reordered_output() {
       panic!("missing response trace");
     };
     assert_eq!(*request_id, response.id);
-    assert_eq!(request.session_id.as_deref(), Some(session));
-    assert_eq!(request.method, method);
+    assert!(expected_span.id().is_some());
+    assert_eq!(span.id(), expected_span.id());
     assert_eq!(error_code.as_deref(), code);
     assert_eq!(
       frame.bytes(),

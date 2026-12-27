@@ -1,5 +1,5 @@
 use {
-  super::send_result,
+  super::reply,
   crate::error::Result,
   forge_protocol::{message::Request, outbound::MessageSender},
   std::sync::Arc,
@@ -18,7 +18,7 @@ pub(super) async fn route(
   diff: &Arc<forge_diff::engine::DiffEngine>,
   mut request: Request,
   sink: &MessageSender,
-) -> Result<()> {
+) -> Result<reply::Payload> {
   match operation {
     Route::MarkdownPreview => {
       use crate::rpc::markdown_preview::{self, Operation};
@@ -34,19 +34,18 @@ pub(super) async fn route(
             params,
           )
           .await?;
-          send_result(sink, request.id, result).await?;
+          reply::encode(result)
         },
         Operation::Release(params) => {
           previews.release(params.id, params.release_generation);
-          send_result(sink, request.id, ()).await?;
+          reply::encode(())
         },
       }
     },
     Route::MarkdownSourceStyle => {
       let params = request.take_params()?;
       let result = crate::rpc::markdown_source_style::style(syntax, params).await?;
-      send_result(sink, request.id, result).await?;
+      reply::encode(result)
     },
   }
-  Ok(())
 }

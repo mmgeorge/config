@@ -64,7 +64,7 @@ pub(super) async fn send_attached(
   }
   let session = handle.services.view.session_id().to_owned();
   let runtime_epoch = handle.services.view.runtime_epoch().to_owned();
-  let sink = sink.for_events();
+  let sink = sink.clone();
   // The startup watch closes with the session. Never reopen it on behalf of
   // this view.
   tokio::spawn(async move {

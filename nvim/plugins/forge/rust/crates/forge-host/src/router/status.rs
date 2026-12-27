@@ -1,5 +1,5 @@
 use {
-  super::{reply, send_result, status_anchor},
+  super::{reply, status_anchor},
   crate::{
     error::{Result, ensure},
     rpc::git::receipt,
@@ -9,7 +9,7 @@ use {
   forge_git::worktree,
   forge_protocol::{
     contract::{DocumentEventName, RequestEventName},
-    message::{DocumentEvent, Message, Request, RequestEvent, Response},
+    message::{DocumentEvent, Message, Request, RequestEvent},
     outbound::MessageSender,
   },
   serde::Deserialize,
@@ -184,59 +184,58 @@ enum StatusContextRequest {
   },
 }
 
+/// Execute a Status request and encode its result.
 pub(super) async fn route(
   operation: Route,
   status: &forge_status::StatusService,
   repositories: &Arc<forge_git::store::RepositoryStore>,
   writer: &Arc<forge_git::writer::GitWriteService>,
   sources: &forge_source_view::source_document::SourceDocumentService,
-  event_sink: &MessageSender,
   mut request: Request,
   sink: &MessageSender,
-) -> Result<()> {
+) -> Result<reply::Payload> {
   match operation {
     Route::RepositoryStatusNavigate => {
       let params: StatusNavigationParams = request.take_params()?;
       let result = status.navigate(params.input, params.forward).await?;
-      send_result(sink, request.id, result).await?;
+      reply::encode(result)
     },
     Route::RepositoryStatusContext => {
       let params: StatusContextRequest = request.take_params()?;
-      let response = match params {
+      match params {
         StatusContextRequest::WorktreeBranches { workspace } => {
-          Response::success(request.id, worktree::branches(repositories, workspace).await?)?
+          reply::encode(worktree::branches(repositories, workspace).await?)
         },
         StatusContextRequest::WorktreeList { workspace } => {
-          Response::success(request.id, worktree::list(repositories, workspace).await?)?
+          reply::encode(worktree::list(repositories, workspace).await?)
         },
         StatusContextRequest::WorktreeCreate(create) => {
-          Response::success(request.id, create.run(writer).await?)?
+          reply::encode(create.run(writer).await?)
         },
         StatusContextRequest::BranchDelete(delete) => {
-          Response::success(request.id, delete.run(writer).await?)?
+          reply::encode(delete.run(writer).await?)
         },
         StatusContextRequest::WorktreeRemove(remove) => {
-          Response::success(request.id, remove.run(writer).await?)?
+          reply::encode(remove.run(writer).await?)
         },
         StatusContextRequest::WorktreeCopy(copy) => {
-          Response::success(request.id, copy.run(writer).await?)?
+          reply::encode(copy.run(writer).await?)
         },
         StatusContextRequest::WorktreeVerify {
           workspace,
           root,
           source,
           checkout,
-        } => Response::success(
-          request.id,
+        } => reply::encode(
           worktree::verify(repositories, workspace, root, source, checkout).await?,
-        )?,
+        ),
         StatusContextRequest::Action { input } => {
-          Response::success(request.id, status.context_action(input).await?)?
+          reply::encode(status.context_action(input).await?)
         },
         StatusContextRequest::Issues { input, text } => {
           let ticket = status.context_issues(input, &text).await?;
           let outcome = ticket.finish().await?;
-          Response::success(request.id, receipt(&outcome))?
+          reply::encode(receipt(&outcome))
         },
         StatusContextRequest::CommitMessage {
           document,
@@ -246,18 +245,16 @@ pub(super) async fn route(
           let title = format!("Commit {oid}");
           let mut text = status.context_commit_message(workspace, oid).await?;
           text.push_str("\n\n");
-          Response::success(request.id, sources.open_text(document, title, text.into_bytes())?)?
+          reply::encode(sources.open_text(document, title, text.into_bytes())?)
         },
-        StatusContextRequest::AboutMessage { document, text } => Response::success(
-          request.id,
+        StatusContextRequest::AboutMessage { document, text } => reply::encode(
           sources.open_text(document, "About".into(), text.into_bytes())?,
-        )?,
-      };
-      sink.send_response(response).await?;
+        ),
+      }
     },
     Route::RepositoryStatusDocument => {
       let params = request.take_params()?;
-      let response = match params {
+      match params {
         StatusRequest::Commit { document, message } => {
           let outcome = status.commit_message(&document, message).await?;
           let refresh = match status.refresh(&document).await {
@@ -268,10 +265,10 @@ pub(super) async fn route(
               refresh_error: format!("{error:#}"),
             },
           };
-          Response::success(request.id, reply::StatusWrite {
+          reply::encode(reply::StatusWrite {
             receipt: receipt(&outcome),
             refresh: Some(refresh),
-          })?
+          })
         },
         StatusRequest::Local {
           document,
@@ -279,12 +276,11 @@ pub(super) async fn route(
           diff_view,
         } => {
           ensure!(filename.is_absolute(), "local diff requires an absolute file path");
-          Response::success(
-            request.id,
+          reply::encode(
             status
               .open_local_with_view(document, filename, diff_view)
               .await?,
-          )?
+          )
         },
         StatusRequest::Comparison {
           document,
@@ -315,9 +311,9 @@ pub(super) async fn route(
             )
             .await?;
           if worktree {
-            watch_status(status, &snapshot.document, event_sink).await?;
+            watch_status(status, &snapshot.document, sink).await?;
           }
-          Response::success(request.id, snapshot)?
+          reply::encode(snapshot)
         },
         StatusRequest::Open {
           document,
@@ -327,9 +323,9 @@ pub(super) async fn route(
           let (snapshot, timing) = status
             .open_with_view(document, workspace, diff_view)
             .await?;
-          watch_status(status, &snapshot.document, event_sink).await?;
+          watch_status(status, &snapshot.document, sink).await?;
           let serialization_started = std::time::Instant::now();
-          let result = Response::success(request.id, snapshot)?;
+          let result = reply::encode(snapshot)?;
           sink.send_progress(Message::RequestEvent(RequestEvent::new(
             request.id,
             RequestEventName::RepositoryStatusDocumentProgress,
@@ -339,48 +335,47 @@ pub(super) async fn route(
               router_serialization_ms: serialization_started.elapsed().as_millis(),
             },
           )?))?;
-          result
+          Ok(result)
         },
         StatusRequest::RestoreBranchIndex { input, selection } => {
-          Response::success(request.id, status.restore_branch_index(input, selection).await?)?
+          reply::encode(status.restore_branch_index(input, selection).await?)
         },
         StatusRequest::Review { input, selection } => {
-          Response::success(request.id, status.review(input, selection).await?)?
+          reply::encode(status.review(input, selection).await?)
         },
         StatusRequest::CaptureDiscussion { source } => {
-          Response::success(request.id, source.capture(status).await?)?
+          reply::encode(source.capture(status).await?)
         },
         StatusRequest::MapDiscussion {
           source,
           blob,
           ranges,
-        } => Response::success(request.id, source.translate(status, blob, ranges).await?)?,
+        } => reply::encode(source.translate(status, blob, ranges).await?),
         StatusRequest::LineCounts { document, files } => {
-          Response::success(request.id, status.line_counts(&document, files).await?)?
+          reply::encode(status.line_counts(&document, files).await?)
         },
         StatusRequest::FilterFiles {
           document,
           revision,
           files,
           filters,
-        } => Response::success(
-          request.id,
+        } => reply::encode(
           status
             .filter_files(&document, revision, files, filters)
             .await?,
-        )?,
+        ),
         StatusRequest::WorktreePreview {
           document,
           workspace,
-        } => Response::success(request.id, status.worktree_preview(document, workspace).await?)?,
+        } => reply::encode(status.worktree_preview(document, workspace).await?),
         StatusRequest::Snapshot { document } => {
-          Response::success(request.id, status.snapshot(&document).await?)?
+          reply::encode(status.snapshot(&document).await?)
         },
         StatusRequest::Refresh { document } => {
-          Response::success(request.id, status.refresh(&document).await?)?
+          reply::encode(status.refresh(&document).await?)
         },
         StatusRequest::StashList { document } => {
-          Response::success(request.id, status.stash_list(&document).await?)?
+          reply::encode(status.stash_list(&document).await?)
         },
         StatusRequest::StashOpen {
           parent,
@@ -388,35 +383,34 @@ pub(super) async fn route(
           target,
           side,
           diff_view,
-        } => Response::success(
-          request.id,
+        } => reply::encode(
           status
             .stash_open(&parent, document, target, side, diff_view)
             .await?,
-        )?,
+        ),
         StatusRequest::StashWrite { document, action } => {
-          Response::success(request.id, status.stash_write(&document, action).await?)?
+          reply::encode(status.stash_write(&document, action).await?)
         },
         StatusRequest::Demand { input } => {
-          Response::success(request.id, status.demand(input).await?)?
+          reply::encode(status.demand(input).await?)
         },
         StatusRequest::DiffView { input, related } => {
-          Response::success(request.id, status.change_diff_views(input, related).await?)?
+          reply::encode(status.change_diff_views(input, related).await?)
         },
         StatusRequest::SourceSection { input } => {
-          Response::success(request.id, status.source_section(input).await?)?
+          reply::encode(status.source_section(input).await?)
         },
         StatusRequest::ExpandGap { input, gap } => {
-          Response::success(request.id, status.expand_gap(input, gap).await?)?
+          reply::encode(status.expand_gap(input, gap).await?)
         },
         StatusRequest::OpenTarget { input } => {
-          Response::success(request.id, status.open_target(input).await?)?
+          reply::encode(status.open_target(input).await?)
         },
         StatusRequest::RevealLine {
           input,
           filename,
           line,
-        } => Response::success(request.id, status.reveal_line(input, &filename, line).await?)?,
+        } => reply::encode(status.reveal_line(input, &filename, line).await?),
         StatusRequest::Input { input, selection } => {
           let discard =
             (input.action == "discard").then(|| (input.document.clone(), input.revision));
@@ -434,10 +428,10 @@ pub(super) async fn route(
               else {
                 reply::Acceptance::Inline(accepted)
               };
-              Response::success(request.id, reply::TimedAcceptance {
+              reply::encode(reply::TimedAcceptance {
                 accepted,
                 started: serialization_started,
-              })?
+              })
             },
             forge_status::StatusAction::Write(ticket) => {
               let outcome = ticket.finish().await?;
@@ -459,35 +453,33 @@ pub(super) async fn route(
                   },
                 }
               }
-              Response::success(request.id, value)?
+              reply::encode(value)
             },
             forge_status::StatusAction::Delta(patch) => {
-              Response::success(request.id, reply::StatusPatch {
+              reply::encode(reply::StatusPatch {
                 success: true,
                 patch,
-              })?
+              })
             },
           }
         },
         StatusRequest::CloseView { document, view } => {
           status.close_view(&document, &view).await?;
-          Response::success(request.id, ())?
+          reply::encode(())
         },
         StatusRequest::BodySnapshot {
           document,
           file,
           generation,
         } => {
-          Response::success(request.id, status.body_snapshot(&document, file, generation).await?)?
+          reply::encode(status.body_snapshot(&document, file, generation).await?)
         },
-        StatusRequest::Close { document } => Response::success(request.id, reply::Closed {
+        StatusRequest::Close { document } => reply::encode(reply::Closed {
           closed: status.close_collected(&document).await,
-        })?,
-      };
-      sink.send_response(response).await?;
+        }),
+      }
     },
   }
-  Ok(())
 }
 
 async fn watch_status(

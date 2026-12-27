@@ -333,3 +333,38 @@ async fn logging_preserves_async_span_context() {
   assert_eq!(payload.operation_id, "operation");
   assert_eq!(payload.error, "socket closed");
 }
+
+#[tokio::test]
+async fn queued_response_keeps_request_timing_and_session() {
+  use tracing::instrument::WithSubscriber;
+
+  let directory = tempdir().unwrap();
+  let trace = open(directory.path()).unwrap();
+  let request = tracing::dispatcher::with_default(&trace.dispatch(), || {
+    tracing::info_span!(target: "forge::record", "ipc.request", request_id = 17,
+      method = "catalog.lookup", session_id = "session", prompt = "private lookup")
+  });
+  tokio::spawn(
+    async move {
+      tracing::info!(target: "forge::record", parent: &request, event_name = "ipc.response");
+      tracing::info!(target: "forge::record", parent: &request, event_name = "catalog.queued");
+    }
+    .with_subscriber(trace.dispatch()),
+  )
+  .await
+  .unwrap();
+
+  let contents = session_log(&trace);
+  assert!(!contents.contains("private lookup"));
+  let records: Vec<Record<serde_json::Value>> = contents
+    .lines()
+    .map(|line| serde_json::from_str(line).unwrap())
+    .collect();
+  assert_eq!(records.len(), 2);
+  assert_eq!(records[0].event, "ipc.response");
+  assert_eq!(records[0].payload["request_id"], 17);
+  assert_eq!(records[0].payload["method"], "catalog.lookup");
+  assert!(records[0].payload["elapsed_ms"].is_u64());
+  assert_eq!(records[1].event, "catalog.queued");
+  assert!(records[1].payload.get("elapsed_ms").is_none());
+}

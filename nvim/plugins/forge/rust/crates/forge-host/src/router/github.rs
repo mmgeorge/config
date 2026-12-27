@@ -9,7 +9,6 @@ use {
     review_mutation::{RecoveryResolution, ReviewCreationRequest, ReviewMutationRequest},
   },
   forge_github_view::draft::DraftFields,
-  forge_protocol::message::Response,
   serde::Deserialize,
   std::path::PathBuf,
 };
@@ -135,24 +134,23 @@ pub(super) async fn route(
   repositories: &forge_git::store::RepositoryStore,
   operation: GithubRoute,
   mut request: forge_protocol::message::Request,
-) -> Result<Response> {
-  Ok(match operation {
+) -> Result<reply::Payload> {
+  match operation {
     GithubRoute::RepositoryMetadata => {
       let params: MetadataParams = request.take_params()?;
       let remote = std::sync::Arc::clone(remote);
       let metadata = github
         .metadata(remote, params.cache_directory, params.request)
         .await?;
-      Response::success(request.id, metadata)?
+      reply::encode(metadata)
     },
     GithubRoute::PullRequestCreationContext => {
       let params: CreationContextParams = request.decode_params()?;
-      Response::success(request.id, remote.creation_context(params.directory).await?)?
+      reply::encode(remote.creation_context(params.directory).await?)
     },
     GithubRoute::PullRequestCreationPrepare => {
       let params: CreationPrepareParams = request.decode_params()?;
-      Response::success(
-        request.id,
+      reply::encode(
         forge_github::pull_request::PullRequestEdit::prepare(
           repositories,
           params.directory,
@@ -160,46 +158,44 @@ pub(super) async fn route(
           params.head_commit,
         )
         .await?,
-      )?
+      )
     },
     GithubRoute::NotificationAction => {
       let params = request.decode_params()?;
       let remote = std::sync::Arc::clone(remote);
-      Response::success(request.id, github.notification_action(remote, params).await?)?
+      reply::encode(github.notification_action(remote, params).await?)
     },
     GithubRoute::NotificationList => {
       let params: NotificationPageParams = request.decode_params()?;
       let remote = std::sync::Arc::clone(remote);
-      Response::success(
-        request.id,
+      reply::encode(
         github
           .notification_page(params.directory, remote, params.request)
           .await?,
-      )?
+      )
     },
     GithubRoute::ActorGet => {
       let params: ActorParams = request.decode_params()?;
       let remote = std::sync::Arc::clone(remote);
-      Response::success(request.id, remote.read_actor(params.repository).await?)?
+      reply::encode(remote.read_actor(params.repository).await?)
     },
     GithubRoute::ReviewMutate => {
       let params: ReviewMutateParams = request.decode_params()?;
       let remote = std::sync::Arc::clone(remote);
       match params {
         ReviewMutateParams::Captured { request: capture } => {
-          Response::success(request.id, github.review_mutation(remote, capture).await?)?
+          reply::encode(github.review_mutation(remote, capture).await?)
         },
-        ReviewMutateParams::Creation { creation } => Response::success(
-          request.id,
+        ReviewMutateParams::Creation { creation } => reply::encode(
           github
             .create_review_item::<forge_github_view::review::ReviewFields>(remote, creation)
             .await?,
-        )?,
+        ),
       }
     },
     GithubRoute::RecoveryInspect => {
       let params: RecoveryInspectParams = request.decode_params()?;
-      Response::success(request.id, github.recovery_inspect(params.resource).await?)?
+      reply::encode(github.recovery_inspect(params.resource).await?)
     },
     GithubRoute::RecoveryResolve => {
       let params: RecoveryResolveParams = request.decode_params()?;
@@ -235,37 +231,36 @@ pub(super) async fn route(
             .await?
         },
       };
-      Response::success(request.id, record)?
+      reply::encode(record)
     },
     GithubRoute::RecoveryAcknowledge => {
       let params: RecoveryAcknowledgeParams = request.decode_params()?;
       github
         .recovery_acknowledge(params.resource, params.operation_id)
         .await?;
-      Response::success(request.id, reply::Acknowledged { acknowledged: true })?
+      reply::encode(reply::Acknowledged { acknowledged: true })
     },
     GithubRoute::RecoveryDraftSettle => {
       let params: RecoverySettleDraftParams = request.decode_params()?;
       github
         .recovery_settle_draft(params.resource, params.operation_id, params.draft)
         .await?;
-      Response::success(request.id, reply::Acknowledged { acknowledged: true })?
+      reply::encode(reply::Acknowledged { acknowledged: true })
     },
     GithubRoute::ReviewDraftGet => {
       let params: RecoveryInspectParams = request.decode_params()?;
-      Response::success(
-        request.id,
+      reply::encode(
         github
           .review_draft::<forge_github_view::review::ReviewFields>(params.resource)
           .await?,
-      )?
+      )
     },
     GithubRoute::ReviewDraftSave => {
       let params: ReviewDraftWriteParams = request.decode_params()?;
       github
         .review_draft_write(params.resource, params.draft)
         .await?;
-      Response::success(request.id, reply::Saved { saved: true })?
+      reply::encode(reply::Saved { saved: true })
     },
-  })
+  }
 }

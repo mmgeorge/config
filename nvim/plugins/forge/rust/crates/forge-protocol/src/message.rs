@@ -345,10 +345,12 @@ impl ProtocolError {
 impl Response {
   /// Encode a successful payload, including an explicit JSON null result.
   pub fn success<Payload: Serialize>(id: u64, result: Payload) -> serde_json::Result<Self> {
-    Ok(Self {
-      id,
-      outcome: Arc::new(Ok(serde_json::value::to_raw_value(&result)?)),
-    })
+    Ok(Self::from_encoded(id, serde_json::value::to_raw_value(&result)?))
+  }
+
+  /// Attach the request ID to an already encoded success without reserializing it.
+  pub fn from_encoded(id: u64, result: Box<RawValue>) -> Self {
+    Self { id, outcome: Arc::new(Ok(result)) }
   }
 
   /// Create a terminal failure without recovery metadata.

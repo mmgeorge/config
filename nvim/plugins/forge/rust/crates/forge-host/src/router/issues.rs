@@ -16,7 +16,7 @@ use {
   },
   forge_protocol::{
     contract::RequestEventName,
-    message::{Message, Request, RequestEvent, Response},
+    message::{Message, Request, RequestEvent},
     outbound::MessageSender,
   },
   serde::Deserialize,
@@ -135,9 +135,9 @@ pub(super) async fn route(
   route: Route,
   mut request: Request,
   sink: &MessageSender,
-) -> Result<Response> {
-  Ok(match route {
-    Route::Document => document(issues, github, remote, request).await?,
+) -> Result<reply::Payload> {
+  match route {
+    Route::Document => document(issues, github, remote, request).await,
     Route::Sync => {
       let params: IssueSyncRequest = request.take_params()?;
       let store = issue_store(params.database, &params.request.repository.repository_name())?;
@@ -161,15 +161,15 @@ pub(super) async fn route(
             }
         }
       };
-      Response::success(request.id, result)?
+      reply::encode(result)
     },
     Route::List => {
       let params: IssueListParams = request.take_params()?;
       let store = issue_store(params.database, &params.repo)?;
       let result = github.execute(store, params.request).await?;
-      Response::success(request.id, result)?
+      reply::encode(result)
     },
-  })
+  }
 }
 
 async fn document(
@@ -177,18 +177,18 @@ async fn document(
   github: &forge_github::service::GithubService,
   remote: &std::sync::Arc<forge_github::remote::GithubClient>,
   request: Request,
-) -> Result<Response> {
-  Ok(match request.decode_params()? {
+) -> Result<reply::Payload> {
+  match request.decode_params()? {
     IssueRequest::ConversationHead { repository, number } => {
-      Response::success(request.id, remote.conversation_head(&repository, number).await?)?
+      reply::encode(remote.conversation_head(&repository, number).await?)
     },
     IssueRequest::UploadImage {
       repository,
       path,
       digest,
-    } => Response::success(request.id, remote.upload_image(&repository, path, digest).await?)?,
+    } => reply::encode(remote.upload_image(&repository, path, digest).await?),
     IssueRequest::Projects { repository, number } => {
-      Response::success(request.id, github.projects(remote.clone(), repository, number).await?)?
+      reply::encode(github.projects(remote.clone(), repository, number).await?)
     },
     IssueRequest::ProjectChange {
       repository,
@@ -207,24 +207,25 @@ async fn document(
         .await
       {
         Ok(ProjectEditOutcome::Applied { item_id }) => {
-          Response::success(request.id, ProjectChangeResult { item_id })?
+          reply::encode(ProjectChangeResult { item_id })
         },
-        Ok(ProjectEditOutcome::Unchanged) => Response::failure(
-          request.id,
-          "project_change_unchanged",
-          "Original project state still present",
-        ),
-        Ok(ProjectEditOutcome::Conflict) => {
-          Response::failure(request.id, "project_change_conflict", "GitHub project state changed")
-        },
-        Err(error) if mode == ProjectEditMode::Apply && error.is_not_started() => {
-          Response::failure(request.id, "project_change_not_started", error.to_string())
-        },
-        Err(error) => return Err(error.into()),
+        Ok(ProjectEditOutcome::Unchanged) => Err(crate::HostError::Rpc {
+          code: "project_change_unchanged",
+          message: "Original project state still present".into(),
+        }),
+        Ok(ProjectEditOutcome::Conflict) => Err(crate::HostError::Rpc {
+          code: "project_change_conflict",
+          message: "GitHub project state changed".into(),
+        }),
+        Err(error) if mode == ProjectEditMode::Apply && error.is_not_started() => Err(crate::HostError::Rpc {
+          code: "project_change_not_started",
+          message: error.to_string(),
+        }),
+        Err(error) => Err(error.into()),
       }
     },
     IssueRequest::Choices { repository, field } => {
-      Response::success(request.id, remote.header_choices(&repository, field).await?)?
+      reply::encode(remote.header_choices(&repository, field).await?)
     },
     IssueRequest::Open {
       document,
@@ -234,12 +235,7 @@ async fn document(
     } => {
       let store = issue_store(database, &repository.repository_name())?;
       let remote = std::sync::Arc::clone(remote);
-      Response::success(
-        request.id,
-        issues
-          .open(document, store, repository, number, remote)
-          .await?,
-      )?
+      reply::encode(issues.open(document, store, repository, number, remote).await?)
     },
     IssueRequest::Preview {
       document,
@@ -254,10 +250,10 @@ async fn document(
       let snapshot = issues
         .preview(document, store, detail, summary.map(|item| *item), width)
         .await?;
-      Response::success(request.id, snapshot)?
+      reply::encode(snapshot)
     },
     IssueRequest::Snapshot { document } => {
-      Response::success(request.id, issues.snapshot(&document).await?)?
+      reply::encode(issues.snapshot(&document).await?)
     },
     IssueRequest::Save {
       document,
@@ -268,40 +264,35 @@ async fn document(
         Some(region) => issues.save_field(&document, region, capture).await?,
         None => issues.save(&document, capture).await?,
       };
-      Response::success(request.id, result)?
+      reply::encode(result)
     },
     IssueRequest::Reply {
       document,
       comment_id,
       body,
       operation_id,
-    } => Response::success(
-      request.id,
-      issues
-        .comment(&document, comment_id, body, operation_id)
-        .await?,
-    )?,
+    } => reply::encode(issues.comment(&document, comment_id, body, operation_id).await?),
     IssueRequest::Refresh { document } => {
-      Response::success(request.id, issues.refresh(&document).await?)?
+      reply::encode(issues.refresh(&document).await?)
     },
     IssueRequest::View {
       document,
       view,
       width,
-    } => Response::success(request.id, issues.view(&document, view, width).await?)?,
+    } => reply::encode(issues.view(&document, view, width).await?),
     IssueRequest::CloseView { document, view } => {
-      Response::success(request.id, issues.close_view(&document, &view).await?)?
+      reply::encode(issues.close_view(&document, &view).await?)
     },
-    IssueRequest::Act { input } => Response::success(request.id, issues.act(input).await?)?,
+    IssueRequest::Act { input } => reply::encode(issues.act(input).await?),
     IssueRequest::Resolve {
       document,
       operation_id,
       resolution,
-    } => Response::success(request.id, issues.resolve(&document, operation_id, resolution).await?)?,
-    IssueRequest::Close { document } => Response::success(request.id, reply::Collected {
+    } => reply::encode(issues.resolve(&document, operation_id, resolution).await?),
+    IssueRequest::Close { document } => reply::encode(reply::Collected {
       collected: issues.close_collected(&document).await,
-    })?,
-  })
+    }),
+  }
 }
 
 /// Open the repository's issue cache with the same lock deadline for editors

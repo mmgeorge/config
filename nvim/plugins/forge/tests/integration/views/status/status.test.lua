@@ -2319,6 +2319,8 @@ T["revision_commands"] = function()
           assert(request.params.provider == nil and request.params.data_root == nil)
           emit(request.id, { protocol_version = require("forge.protocol").VERSION,
             provider_registry = dofile("nvim/plugins/forge/tests/support/provider_catalog.lua").registry() })
+        elseif request.method == "git.initialize" then
+          emit(request.id, { state = "bypassed" })
         elseif request.method == "repository.revision.list" then
           page_count = page_count + 1
           local offset = request.params.offset or 0

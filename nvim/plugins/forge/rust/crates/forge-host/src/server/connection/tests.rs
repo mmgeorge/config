@@ -1,14 +1,12 @@
 use {
-  super::{Server, reader::Reader},
+  super::message_channel::Reader,
   crate::{
     error::{Context, Result},
-    router::IncomingRequest,
-    rpc::HandshakeRequest,
+    rpc::IncomingRequest,
     services::{SHUTDOWN_DEADLINE, Services},
   },
   forge_harness::session::ordering::SessionOrder,
-  tokio::{io::{AsyncWriteExt, BufReader}, sync::oneshot, time::timeout},
-  forge_protocol::{RpcRequest, message::Request},
+  tokio::{io::{AsyncBufReadExt, AsyncWriteExt, BufReader}, sync::oneshot, time::timeout},
 };
 
 /// A test-local gate holds the decoded question before reaching its owner.
@@ -17,10 +15,10 @@ use {
 async fn question_admission_precedes_later_mutations() -> Result<()> {
   use std::{future::poll_fn, task::Poll};
 
-  let services = Services::new()?;
+  let services = Services::new(Default::default())?;
   let mut session_order = SessionOrder::default();
   let mut ticket = |id, session: &str, method| -> Result<_> {
-    let operation = crate::router::admit(&services, IncomingRequest {
+    let operation = crate::router::prepare(&services, IncomingRequest {
       session_id: Some(session.to_owned()),
       request: forge_protocol::message::Request::new(id, method, ())?,
     })?;
@@ -65,43 +63,11 @@ async fn question_admission_precedes_later_mutations() -> Result<()> {
 #[tokio::test]
 async fn malformed_handshake_reports_decode_failure() {
   let mut reader = Reader::new(&b"malformed\n"[..]);
-  let error = Server::handshake(&mut reader)
+  let error = reader.next()
     .await
     .err()
     .expect("malformed request");
   assert!(matches!(error, crate::HostError::Json(_)));
-}
-
-#[tokio::test]
-async fn eof_before_handshake_reports_disconnect() {
-  let mut reader = Reader::new(tokio::io::empty());
-  let error = Server::handshake(&mut reader)
-    .await
-    .err()
-    .expect("missing handshake");
-  assert!(matches!(error, crate::HostError::Rejected(message) if message == "Client disconnected before handshake"));
-}
-
-/// Process exit would hide a failed configuration leaving repository admission open.
-#[tokio::test]
-async fn rejected_configuration_closes_runtime_admission() -> Result<()> {
-  let services = Services::new()?;
-  let repositories = services.repositories.clone();
-  let options = HandshakeRequest {
-    protocol_version: crate::WIRE_VERSION,
-    math_converter: Some(vec!["relative-converter".into()]),
-    ..HandshakeRequest::default()
-  };
-  let trace = IncomingRequest { request: handshake_request()?, session_id: None }.trace();
-  let connection = Server::connect(services, options, trace, tokio::io::sink()).await?;
-  assert!(connection.is_none());
-  let error = repositories
-    .open(std::env::current_dir()?)
-    .await
-    .err()
-    .expect("admission closed");
-  assert!(error.to_string().contains("closed"));
-  Ok(())
 }
 
 /// An editor that never drains output cannot hold shutdown past the
@@ -110,19 +76,20 @@ async fn rejected_configuration_closes_runtime_admission() -> Result<()> {
 /// the deadlines while the one-byte output pipe stays blocked.
 #[tokio::test(start_paused = true)]
 async fn shutdown_ends_after_cancellation_deadline_when_output_never_drains() -> Result<()> {
-  let reader = Reader::new(tokio::io::empty());
-  let incoming = IncomingRequest { request: handshake_request()?, session_id: None };
-  let trace = incoming.trace();
-  let request = HandshakeRequest::try_from(incoming.request)?;
+  let mut input = serde_json::to_vec(&forge_protocol::message::Request::new(
+    1,
+    "host.initialize",
+    serde_json::json!({ "protocol_version": crate::WIRE_VERSION }),
+  )?)?;
+  input.extend_from_slice(b"\n{\"id\":2,\"method\":\"host.shutdown\"}\n");
+  let reader = Reader::new(std::io::Cursor::new(input));
   let (output, _editor_frames) = tokio::io::duplex(1);
-  let (services, writer) = Server::connect(Services::new()?, request, trace, output)
-    .await?
-    .context("expected successful initialization")?;
-  let mut server = Server { services, reader, writer, tasks: Default::default() };
-  let shutdown = IncomingRequest { request: shutdown_request()?, session_id: None }.trace();
+  let channel = super::MessageChannel::new(reader, output);
+  let (mut connection, services) = super::Connection::initialize(channel).await?.context("expected handshake")?;
+  let shutdown = connection.receive().await?.context("expected shutdown")?.pending();
 
   // Outer guard on the paused clock; it fires only if shutdown never ends.
-  let ended = timeout(SHUTDOWN_DEADLINE * 10, server.shutdown(Ok(Some(shutdown))))
+  let ended = timeout(SHUTDOWN_DEADLINE * 10, connection.shutdown(&services, Ok(Some(shutdown))))
     .await
     .context("shutdown waited on undrained output forever")?;
   let error = ended.expect_err("an undrained terminal response is a shutdown failure");
@@ -130,16 +97,26 @@ async fn shutdown_ends_after_cancellation_deadline_when_output_never_drains() ->
   Ok(())
 }
 
-fn handshake_request() -> serde_json::Result<Request> {
-  HandshakeRequest {
-    protocol_version: crate::WIRE_VERSION,
-    ..HandshakeRequest::default()
-  }
-  .into_request(1)
-}
+/// A later request can complete while the first still owns its reply sender.
+#[tokio::test]
+async fn messages_reply_in_completion_order_with_their_own_ids() -> Result<()> {
+  let input = b"{\"id\":3,\"method\":\"garden\"}\n{\"id\":7,\"method\":\"harvest\"}\n";
+  let (output, stream) = tokio::io::duplex(1024);
+  let mut channel = super::MessageChannel::new(Reader::new(&input[..]), output);
+  let mut first = channel.receive().await?.context("first message")?;
+  let second = channel.receive().await?.context("second message")?;
+  let request = first.take_request();
+  second.reply(Err(crate::HostError::Rejected("unavailable".into()))).await?;
+  first.reply(Ok(Some(serde_json::value::to_raw_value(&request.request.method)?))).await?;
 
-fn shutdown_request() -> serde_json::Result<Request> {
-  Request::new(2, "host.shutdown", serde_json::json!({}))
+  let mut lines = BufReader::new(stream).lines();
+  let failure: serde_json::Value = serde_json::from_str(&lines.next_line().await?.context("error reply")?)?;
+  let success: serde_json::Value = serde_json::from_str(&lines.next_line().await?.context("success reply")?)?;
+  assert_eq!(failure["id"], 7);
+  assert_eq!(failure["error"]["code"], "request_failed");
+  assert_eq!(success["id"], 3);
+  assert_eq!(success["result"], "garden");
+  Ok(())
 }
 
 /// A process pipe cannot force one-byte reads or guarantee which requests arrive together.
@@ -151,10 +128,10 @@ async fn reads_utf8_and_a_final_unterminated_request() -> Result<()> {
   );
   for capacity in [1, input.len()] {
     let mut reader = Reader::new(BufReader::with_capacity(capacity, input.as_bytes()));
-    let first = reader.next_request().await?.expect("first request");
+    let first = reader.next().await?.expect("first request");
     assert_eq!(first.request.params, "\u{1F331}");
-    assert_eq!(reader.next_request().await?.expect("last request").request.id, 2);
-    assert!(reader.next_request().await?.is_none());
+    assert_eq!(reader.next().await?.expect("last request").request.id, 2);
+    assert!(reader.next().await?.is_none());
   }
   Ok(())
 }
@@ -168,11 +145,11 @@ async fn cancelled_read_retains_partial_request() -> Result<()> {
   writer.write_all(br#"{"id":1,"method":"gar"#).await?;
   tokio::select! {
     biased;
-    _ = reader.next_request() => panic!("partial request completed"),
+    _ = reader.next() => panic!("partial request completed"),
     _ = tokio::task::yield_now() => {}
   }
   writer.write_all(b"den\"}\n").await?;
-  let request = reader.next_request().await?.expect("completed request");
+  let request = reader.next().await?.expect("completed request");
   assert_eq!(request.request.method, "garden");
   Ok(())
 }

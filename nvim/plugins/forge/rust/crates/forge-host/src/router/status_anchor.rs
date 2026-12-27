@@ -131,7 +131,7 @@ mod tests {
     stage_and_commit(root, &["sample.txt"], "initial");
     let original = "one\ntwo\nthree\n";
     let edited = "above\none\ntwo\ninside\nthree\n";
-    let runtime = crate::services::Services::new().unwrap();
+    let runtime = crate::services::Services::new(Default::default()).unwrap();
     let status = &runtime.status;
     let mut opening = None;
     for (name, content, section, expected) in [
@@ -188,7 +188,7 @@ mod tests {
     std::fs::write(&path, "reviewed\n").unwrap();
     stage(root, &["sample.txt"]);
     std::fs::write(&path, "above\nreviewed\nbelow\n").unwrap();
-    let runtime = crate::services::Services::new().unwrap();
+    let runtime = crate::services::Services::new(Default::default()).unwrap();
     let status = &runtime.status;
     let mut blob = String::new();
     for (name, section) in [

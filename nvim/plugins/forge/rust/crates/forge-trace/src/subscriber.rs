@@ -5,7 +5,10 @@ use {
     writer::{Admission, TraceWriter},
   },
   serde_json::{Map, Value},
-  std::sync::{Arc, Weak},
+  std::{
+    sync::{Arc, Weak},
+    time::Instant,
+  },
   tracing::{
     Event, Metadata, Subscriber,
     field::{Field, Visit},
@@ -24,6 +27,8 @@ enum Destination {
     admission: Arc<Admission>,
   },
 }
+
+struct RequestStarted(Instant);
 
 /// Connect tracing instrumentation to the existing owned, rotating JSONL
 /// writer.
@@ -109,7 +114,12 @@ where
     let mut fields = DiagnosticFields::for_target(attributes.metadata().target());
     attributes.record(&mut fields);
     if let Some(span) = context.span(id) {
-      span.extensions_mut().insert(fields);
+      let mut extensions = span.extensions_mut();
+      extensions.insert(fields);
+      let metadata = span.metadata();
+      if metadata.target() == "forge::record" && metadata.name() == "ipc.request" {
+        extensions.insert(RequestStarted(Instant::now()));
+      }
     }
   }
 
@@ -138,10 +148,14 @@ where
     event.record(&mut fields);
     let mut span_path = Vec::new();
     let mut inherited = Map::new();
+    let mut started = None;
     if let Some(scope) = context.event_scope(event) {
       for span in scope.from_root() {
-        let mut retained = span
-          .extensions()
+        let extensions = span.extensions();
+        if let Some(request) = extensions.get::<RequestStarted>() {
+          started = Some(request.0);
+        }
+        let mut retained = extensions
           .get::<DiagnosticFields>()
           .map(|fields| fields.values.clone())
           .unwrap_or_default();
@@ -176,6 +190,22 @@ where
       .remove("event_name")
       .and_then(|value| value.as_str().map(str::to_owned))
       .unwrap_or_else(|| event.metadata().name().into());
+    if event.metadata().target() == "forge::record"
+      && matches!(
+        event_name.as_str(),
+        "ipc.response"
+          | "ipc.response.part"
+          | "ipc.response.write_failed"
+          | "ipc.request.failed"
+          | "ipc.request.unanswered"
+          | "ipc.response.delivery_failed"
+      )
+      && let Some(started) = started
+    {
+      inherited
+        .entry("elapsed_ms")
+        .or_insert_with(|| (started.elapsed().as_millis() as u64).into());
+    }
     inherited.insert(
       "level".into(),
       event

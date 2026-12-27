@@ -1,12 +1,9 @@
 use {
-  super::{reply, send_result},
+  super::reply,
   crate::error::{Context, Result},
   base64::{Engine, engine::general_purpose::STANDARD},
   forge_buffer::identity::DocumentId,
-  forge_protocol::{
-    message::{Request, Response},
-    outbound::MessageSender,
-  },
+  forge_protocol::message::Request,
   serde::Deserialize,
   std::path::PathBuf,
 };
@@ -54,13 +51,12 @@ pub(super) async fn route(
   text: &forge_spelling::TextCorrectionService,
   sources: &forge_source_view::source_document::SourceDocumentService,
   mut request: Request,
-  sink: &MessageSender,
-) -> Result<()> {
+) -> Result<reply::Payload> {
   match operation {
     Route::TextInitialize => {
       let params: forge_spelling::contract::InitializeRequest = request.take_params()?;
       let result = text.initialize(params).await?;
-      send_result(sink, request.id, result).await?;
+      reply::encode(result)
     },
     Route::EditorPreferences => {
       #[derive(serde::Deserialize)]
@@ -72,31 +68,30 @@ pub(super) async fn route(
         forge_harness::settings::PortableSettings::editor_preferences(params.paths)
       })
       .await??;
-      send_result(sink, request.id, result).await?;
+      reply::encode(result)
     },
     Route::HarperSettings => {
       let params: forge_harness::harper_settings::Request = request.take_params()?;
       let result = tokio::task::spawn_blocking(move || params.apply()).await??;
-      send_result(sink, request.id, result).await?;
+      reply::encode(result)
     },
     Route::TextCorrect => {
       let params: forge_spelling::contract::CorrectRequest = request.take_params()?;
       let result = text.correct(params).await?;
-      send_result(sink, request.id, result).await?;
+      reply::encode(result)
     },
     Route::RepositorySourceDocument => {
       let params: SourceRequest = request.take_params()?;
-      let response = match params {
+      match params {
         SourceRequest::BeforeAfter {
           document,
           directory,
           hide_rename_references,
-        } => Response::success(
-          request.id,
+        } => reply::encode(
           sources
             .open_before_after(document, directory, hide_rename_references)
             .await?,
-        )?,
+        ),
         SourceRequest::Open {
           document,
           workspace,
@@ -106,24 +101,22 @@ pub(super) async fn route(
           let path = STANDARD
             .decode(path)
             .context("source path is not valid base64")?;
-          Response::success(request.id, sources.open(document, workspace, revision, path).await?)?
+          reply::encode(sources.open(document, workspace, revision, path).await?)
         },
         SourceRequest::Demand { input } => {
-          Response::success(request.id, sources.demand(input).await?)?
+          reply::encode(sources.demand(input).await?)
         },
         SourceRequest::Snapshot { document } => {
-          Response::success(request.id, sources.snapshot_state(&document).await?)?
+          reply::encode(sources.snapshot_state(&document).await?)
         },
         SourceRequest::CloseView { document, view } => {
           sources.close_view(&document, &view).await?;
-          Response::success(request.id, reply::Closed { closed: true })?
+          reply::encode(reply::Closed { closed: true })
         },
-        SourceRequest::Close { document } => Response::success(request.id, reply::Closed {
+        SourceRequest::Close { document } => reply::encode(reply::Closed {
           closed: sources.close_collected(&document).await,
-        })?,
-      };
-      sink.send_response(response).await?;
+        }),
+      }
     },
   }
-  Ok(())
 }

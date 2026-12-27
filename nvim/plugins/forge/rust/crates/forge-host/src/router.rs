@@ -1,13 +1,12 @@
 use {
   crate::error::{Context, Result},
   forge_harness::protocol::RuntimeMethod,
-  forge_protocol::{message::Response, outbound::MessageSender},
-  serde::{Deserialize, Serialize},
+  forge_protocol::outbound::MessageSender,
 };
 pub(crate) mod reply;
 mod status_anchor;
 
-use {crate::services::Services, forge_protocol::message::Request};
+use crate::{rpc::IncomingRequest, services::Services};
 
 mod editor;
 mod git;
@@ -20,6 +19,7 @@ mod status;
 
 /// Host service and operation that handle one contract method.
 pub(crate) enum RoutedMethod {
+  InitializeGit,
   PruneHistory,
   RenderDiagram,
   CancelDiagram,
@@ -28,6 +28,7 @@ pub(crate) enum RoutedMethod {
   Git(git::Route),
   Editor(editor::Route),
   Harness(harness::Route),
+  SessionInitialize,
   Status(status::Route),
   Review(review::Route),
   Github(github::GithubRoute),
@@ -38,6 +39,7 @@ pub(crate) enum RoutedMethod {
 
 fn decode_method(method: &str) -> Result<RoutedMethod> {
   match method {
+    "git.initialize" => Ok(RoutedMethod::InitializeGit),
     "history.prune" => Ok(RoutedMethod::PruneHistory),
     "plan.diagram.render" => Ok(RoutedMethod::RenderDiagram),
     "plan.diagram.cancel" => Ok(RoutedMethod::CancelDiagram),
@@ -70,7 +72,7 @@ fn decode_method(method: &str) -> Result<RoutedMethod> {
     },
     "github.review.draft.get" => Ok(RoutedMethod::Github(github::GithubRoute::ReviewDraftGet)),
     "github.review.draft.save" => Ok(RoutedMethod::Github(github::GithubRoute::ReviewDraftSave)),
-    "session.initialize" => Ok(RoutedMethod::Harness(harness::Route::SessionInitialize)),
+    "session.initialize" => Ok(RoutedMethod::SessionInitialize),
     "session.active.document" => Ok(RoutedMethod::Harness(harness::Route::SessionDocument)),
     "repository.revision.list" => Ok(RoutedMethod::Git(git::Route::RepositoryRevisionList)),
     "repository.write" => Ok(RoutedMethod::Git(git::Route::RepositoryWrite)),
@@ -128,32 +130,12 @@ fn decode_method(method: &str) -> Result<RoutedMethod> {
   }
 }
 
-/// Wire request and its editor-supplied session scope.
-#[derive(Deserialize)]
-pub(crate) struct IncomingRequest {
-  #[serde(default)]
-  pub(crate) session_id: Option<String>,
-  #[serde(flatten)]
-  pub(crate) request: Request,
-}
-
-impl IncomingRequest {
-  pub(crate) fn validate_context(&self) -> Result<()> {
-    forge_protocol::contract::method_policy(&self.request.method)
-      .context("unknown Forge method")?
-      .validate_session(self.session_id.as_deref())
-      .map_err(crate::HostError::Rejected)
-  }
-}
-
 /// Classified request with any generation work already reserved.
 pub(crate) enum Operation {
   Diagram {
-    request_id: u64,
     render: crate::plan_flow_image::DiagramRender,
   },
   Generation {
-    request_id: u64,
     work: forge_harness::harness::sessions::commit_message::AdmittedGeneration,
   },
   Request(RoutedMethod, IncomingRequest),
@@ -171,12 +153,11 @@ impl Operation {
 }
 
 /// Validate the request before it enters the session queue.
-pub(crate) fn admit(services: &Services, mut request: IncomingRequest) -> Result<Operation> {
+pub(crate) fn prepare(services: &Services, mut request: IncomingRequest) -> Result<Operation> {
   request.validate_context()?;
   let method = decode_method(&request.request.method)?;
   if matches!(method, RoutedMethod::RenderDiagram) {
     return Ok(Operation::Diagram {
-      request_id: request.request.id,
       render: services.diagrams.prepare(request.request.take_params()?)?,
     });
   }
@@ -185,30 +166,42 @@ pub(crate) fn admit(services: &Services, mut request: IncomingRequest) -> Result
     let work = services
       .harness
       .admit_generation(request_id, request.request.take_params()?)?;
-    return Ok(Operation::Generation { request_id, work });
+    return Ok(Operation::Generation { work });
   }
   Ok(Operation::Request(method, request))
 }
 
-/// Dispatch one admitted request to its owning service.
-pub(crate) async fn route(
+/// Return the encoded result for the server to send. Session initialization and
+/// runtime operations send their own replies while holding session admission.
+pub(crate) async fn dispatch(
   services: &Services,
   operation: Operation,
   sink: &MessageSender,
-  event_sink: &MessageSender,
-) -> Result<()> {
+) -> Result<Option<reply::Payload>> {
   let (method, envelope) = match operation {
     Operation::Request(method, envelope) => (method, envelope),
-    Operation::Diagram { request_id, render } => {
-      return send_result(sink, request_id, render.render().await?).await;
-    },
-    Operation::Generation { request_id, work } => {
+    Operation::Diagram { render } => return reply::encode(render.render().await?).map(Some),
+    Operation::Generation { work } => {
       let result = services.harness.generate_commit_message(work).await?;
-      return send_result(sink, request_id, result).await;
+      return reply::encode(result).map(Some);
     },
   };
-  let request = envelope.request;
-  match method {
+  let mut request = envelope.request;
+  let payload = match method {
+    RoutedMethod::SessionInitialize => {
+      services.harness.initialize_session(request.id, request.take_params()?, sink).await?;
+      return Ok(None);
+    },
+    RoutedMethod::Runtime(method) => {
+      services.harness.handle_request(envelope.session_id, method, request, sink).await?;
+      return Ok(None);
+    },
+    RoutedMethod::InitializeGit => {
+      let params = request.decode_params::<crate::rpc::InitializeGit>()?;
+      crate::error::ensure!(params.cache_path.is_absolute(), "Git configuration cache must be an absolute path");
+      let cache = services.repositories.configure_location_cache(params.cache_path).await;
+      reply::encode(crate::rpc::CacheStatus::from(cache))?
+    },
     RoutedMethod::PruneHistory => {
       request.decode_params::<crate::rpc::PruneHistory>()?;
       let root = services
@@ -222,15 +215,15 @@ pub(crate) async fn route(
       })
       .await
       .context("Join history maintenance")??;
-      send_result(sink, request.id, report).await?;
+      reply::encode(report)?
     },
     RoutedMethod::RenderDiagram => unreachable!("register diagram before routing"),
     RoutedMethod::CancelDiagram => {
       services.diagrams.cancel(request.decode_params()?)?;
-      send_result(sink, request.id, serde_json::json!({})).await?;
+      reply::encode(serde_json::json!({}))?
     },
     RoutedMethod::CacheUsage => {
-      send_result(sink, request.id, crate::services::cache::usage(services).await).await?;
+      reply::encode(crate::services::cache::usage(services).await)?
     },
     RoutedMethod::Markdown(route) => {
       markdown::route(
@@ -242,10 +235,10 @@ pub(crate) async fn route(
         request,
         sink,
       )
-      .await?;
+      .await?
     },
     RoutedMethod::Editor(route) => {
-      editor::route(route, &services.text, &services.sources, request, sink).await?;
+      editor::route(route, &services.text, &services.sources, request).await?
     },
     RoutedMethod::Status(route) => {
       status::route(
@@ -254,11 +247,10 @@ pub(crate) async fn route(
         &services.repositories,
         &services.writer,
         &services.sources,
-        event_sink,
         request,
         sink,
       )
-      .await?;
+      .await?
     },
     RoutedMethod::Harness(route) => {
       harness::route(
@@ -267,24 +259,22 @@ pub(crate) async fn route(
         &services.sources,
         envelope.session_id,
         request,
-        sink,
       )
-      .await?;
+      .await?
     },
     RoutedMethod::Github(operation) => {
-      let result = github::route(
+      github::route(
         &services.github,
         &services.github_remote,
         &services.repositories,
         operation,
         request,
       )
-      .await?;
-      sink.send_response(result).await?;
+      .await?
     },
     RoutedMethod::RepositoryGeneration => unreachable!("admit generation before routing"),
     RoutedMethod::Issue(route) => {
-      let result = issues::route(
+      issues::route(
         &services.issues,
         &services.github,
         &services.github_remote,
@@ -292,31 +282,16 @@ pub(crate) async fn route(
         request,
         sink,
       )
-      .await?;
-      sink.send_response(result).await?;
+      .await?
     },
     RoutedMethod::Git(route) => {
-      git::route(route, &services.repositories, &services.writer, request, sink).await?;
+      git::route(route, &services.repositories, &services.writer, request, sink).await?
     },
     RoutedMethod::Review(route) => {
-      review::route(route, &services.review, &services.github_remote, request, sink).await?;
+      review::route(route, &services.review, &services.github_remote, request).await?
     },
-    RoutedMethod::Runtime(method) => {
-      services
-        .harness
-        .handle_request(envelope.session_id, method, request, sink)
-        .await?;
-    },
-  }
-  Ok(())
-}
-
-async fn send_result(sink: &MessageSender, request_id: u64, result: impl Serialize) -> Result<()> {
-  Ok(
-    sink
-      .send_response(Response::success(request_id, result)?)
-      .await?,
-  )
+  };
+  Ok(Some(payload))
 }
 
 #[cfg(test)]

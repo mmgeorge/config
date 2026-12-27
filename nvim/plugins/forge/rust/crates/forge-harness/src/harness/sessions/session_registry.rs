@@ -178,7 +178,7 @@ impl SessionRegistry {
       .lock()
       .unwrap_or_else(std::sync::PoisonError::into_inner);
     if client_sink.as_ref().is_none_or(MessageSender::is_closed) {
-      *client_sink = Some(message_sink.for_events());
+      *client_sink = Some(message_sink.clone());
     }
   }
 

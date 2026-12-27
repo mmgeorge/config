@@ -16,6 +16,9 @@ pub enum HostError {
   /// The operation rejected its input or current state.
   #[error("{0}")]
   Rejected(String),
+  /// A route rejected the request with a client-visible error code.
+  #[error("{message}")]
+  Rpc { code: &'static str, message: String },
   /// A host-owned deadline expired before an operation settled.
   #[error("{operation} deadline expired")]
   Deadline { operation: &'static str },
@@ -132,6 +135,16 @@ impl From<forge_github_view::error::GithubViewError> for HostError {
 pub type Result<T, E = HostError> = std::result::Result<T, E>;
 
 impl HostError {
+  /// Preserve client-visible error codes and Harness recovery metadata.
+  pub(crate) fn failure_response(&self, request_id: u64) -> forge_protocol::message::Response {
+    use forge_protocol::message::Response;
+    match self.kind() {
+      Self::Harness(error) => forge_harness::harness::sessions::request_failure_response(request_id, error),
+      Self::Rpc { code, message } => Response::failure(request_id, *code, message),
+      _ => Response::failure(request_id, "request_failed", self.diagnostic_message()),
+    }
+  }
+
   /// Attach diagnostic context without changing the recovery decision.
   pub fn context(self, message: impl Into<String>) -> Self {
     Self::Context {

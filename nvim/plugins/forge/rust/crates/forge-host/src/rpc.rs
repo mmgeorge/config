@@ -10,14 +10,39 @@ pub(crate) mod markdown_source_style;
 
 pub use {
   self::{markdown_preview::PreviewRequest, markdown_source_style::SourceStyleRequest},
+  crate::services::ServiceConfig,
   crate::plan_flow_image::{GridRequest, RenderRequest, RenderResult},
 };
 use {
   crate::{HostError, error::{Context, Result, ensure}},
-  forge_protocol::{RpcRequest, message::{Request, Response}},
+  forge_protocol::{RpcRequest, credit::Consumption, message::{Request, Response}},
   serde::{Deserialize, Serialize},
   std::path::PathBuf,
 };
+
+/// Wire request and its editor-supplied session scope.
+#[derive(Deserialize)]
+pub(crate) struct IncomingRequest {
+  #[serde(default)]
+  pub(crate) session_id: Option<String>,
+  #[serde(flatten)]
+  pub(crate) request: Request,
+}
+
+impl IncomingRequest {
+  /// Decode the acknowledgement count while draining output.
+  pub(crate) fn consumed_frames(&self) -> Result<usize> {
+    ensure!(self.request.method == Consumption::METHOD, "request arrived after shutdown");
+    Ok(self.request.decode_params::<Consumption>()?.frames)
+  }
+
+  pub(crate) fn validate_context(&self) -> Result<()> {
+    forge_protocol::contract::method_policy(&self.request.method)
+      .context("unknown Forge method")?
+      .validate_session(self.session_id.as_deref())
+      .map_err(crate::HostError::Rejected)
+  }
+}
 
 /// Prune only the history root configured by the editor handshake.
 #[derive(Serialize, Deserialize)]
@@ -34,32 +59,21 @@ impl RpcRequest for PruneHistory {
 #[derive(Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct HandshakeRequest {
-  #[serde(skip_serializing_if = "Option::is_none")]
-  pub log_level: Option<forge_trace::LogLevel>,
   pub protocol_version: u32,
-  #[serde(skip_serializing_if = "Option::is_none")]
-  pub history_data_root: Option<PathBuf>,
-  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-  pub diagnostic_skip_line_stats: bool,
-  #[serde(skip_serializing_if = "Option::is_none")]
-  pub math_converter: Option<Vec<String>>,
-  #[serde(skip_serializing_if = "Option::is_none")]
-  pub recovery_directory: Option<PathBuf>,
-  #[serde(skip_serializing_if = "Option::is_none")]
-  pub status_ignored_directory: Option<PathBuf>,
-  #[serde(skip_serializing_if = "Option::is_none")]
-  pub status_exit_log: Option<PathBuf>,
-  #[serde(skip_serializing_if = "Option::is_none")]
-  pub git_config_cache_path: Option<PathBuf>,
-  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-  #[serde(rename = "status_delivery_timing")]
-  pub status_send_timing: bool,
+  #[serde(flatten)]
+  pub config: ServiceConfig,
 }
 
-impl TryFrom<Request> for HandshakeRequest {
+impl TryFrom<IncomingRequest> for HandshakeRequest {
   type Error = HostError;
 
-  fn try_from(request: Request) -> Result<Self> {
+  fn try_from(incoming: IncomingRequest) -> Result<Self> {
+    ensure!(
+      incoming.request.method == Self::METHOD,
+      "first Forge request must initialize the host"
+    );
+    incoming.validate_context()?;
+    let request = incoming.request;
     // An incompatible editor may send fields the current schema rejects.
     let version = request
       .params
@@ -78,11 +92,10 @@ impl TryFrom<Request> for HandshakeRequest {
 impl HandshakeRequest {
   fn validate(self) -> Result<Self> {
     for (path, label) in [
-      (&self.git_config_cache_path, "Git configuration cache"),
-      (&self.recovery_directory, "GitHub recovery directory"),
-      (&self.status_ignored_directory, "Status ignored directory"),
-      (&self.status_exit_log, "Status exit log"),
-      (&self.history_data_root, "Harness data root"),
+      (&self.config.recovery_directory, "GitHub recovery directory"),
+      (&self.config.status_ignored_directory, "Status ignored directory"),
+      (&self.config.status_exit_log, "Status exit log"),
+      (&self.config.history_data_root, "Harness data root"),
     ] {
       if let Some(path) = path {
         ensure!(path.is_absolute(), "{label} must be an absolute path");
@@ -102,8 +115,6 @@ impl RpcRequest for HandshakeRequest {
 pub struct HandshakeResponse {
   pub(crate) provider_registry: serde_json::Value,
   pub protocol_version: u32,
-  #[serde(skip_serializing_if = "Option::is_none")]
-  pub(crate) git_config_cache: Option<CacheStatus>,
 }
 
 impl HandshakeResponse {
@@ -115,22 +126,32 @@ impl HandshakeResponse {
     Ok(Response::failure(id, "invalid_request", error.diagnostic_message()))
   }
 
-  pub(crate) fn success(id: u64, cache: Option<CacheStatus>) -> Result<Response> {
+  pub(crate) fn new() -> Self {
     let providers = forge_providers::catalog();
-    let response = Self {
+    Self {
       protocol_version: crate::WIRE_VERSION,
       provider_registry: serde_json::json!({
         "default_provider": providers.default_id(),
         "providers": providers.descriptors(),
       }),
-      git_config_cache: cache,
-    };
-    Ok(Response::success(id, response)?)
+    }
   }
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InitializeGit {
+  pub cache_path: PathBuf,
+}
+
+impl RpcRequest for InitializeGit {
+  type Response = CacheStatus;
+
+  const METHOD: &'static str = "git.initialize";
+}
+
 #[derive(Debug, Serialize, Deserialize)]
-pub(crate) struct CacheStatus {
+pub struct CacheStatus {
   pub(crate) state: String,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub(crate) warning: Option<String>,

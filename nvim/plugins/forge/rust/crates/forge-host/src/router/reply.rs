@@ -7,6 +7,13 @@ use {
   serde::Serialize,
 };
 
+/// Encode a route's typed result once, before the server attaches the request ID.
+pub(super) fn encode(value: impl Serialize) -> crate::Result<Payload> {
+  Ok(serde_json::value::to_raw_value(&value)?)
+}
+
+pub(crate) type Payload = Box<serde_json::value::RawValue>;
+
 #[derive(Serialize)]
 pub(super) struct Closed {
   pub(crate) closed: bool,
