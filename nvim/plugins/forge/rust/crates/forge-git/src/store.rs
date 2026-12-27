@@ -91,6 +91,14 @@ impl RepositoryStore {
     })
   }
 
+  /// Configure Git discovery on the repository read pool before serving requests.
+  pub async fn configure_location_cache(&self, path: PathBuf) -> Result<&'static str> {
+    self.reads
+      .submit(move |_| crate::config_location::configure(&path))?
+      .finish()
+      .await
+  }
+
   /// Discovers on the bounded blocking pool, then deduplicates the canonical
   /// worktree identity.
   pub async fn open(&self, path: PathBuf) -> Result<Option<Arc<RepositoryState>>> {

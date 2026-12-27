@@ -21,7 +21,7 @@ use {
   },
   forge_host::{
     WriteAction, WriteRequest,
-    rpc::{HostInitialize, Initialized, RevisionRequest},
+    rpc::{HandshakeRequest, HandshakeResponse, RevisionRequest},
   },
   forge_protocol::{
     RpcRequest,
@@ -37,7 +37,7 @@ use {
   forge_test::protocol::history::{ExchangeChoice, ListExchanges},
   forge_transcript::nodes::{NodeAction, NodeRequest},
   serde::Deserialize,
-  support::{SessionOpening, Shutdown, credit, host_initialize, initialize, result, routed},
+  support::{SessionOpening, Shutdown, credit, handshake_request, initialize, result, routed},
 };
 
 #[derive(Deserialize)]
@@ -91,12 +91,12 @@ impl Host {
       recovery: tempfile::tempdir().unwrap(),
     };
     let recovery_directory = host.recovery.path().join("forge/recovery/github/v1");
-    let request = HostInitialize {
+    let request = HandshakeRequest {
       recovery_directory: Some(recovery_directory),
-      ..host_initialize()
+      ..handshake_request()
     };
-    let initialized: Initialized = result(&host.request(1, None, request).await);
-    assert_eq!(initialized.protocol_version, forge_host::WIRE_VERSION);
+    let handshake: HandshakeResponse = result(&host.request(1, None, request).await);
+    assert_eq!(handshake.protocol_version, forge_host::WIRE_VERSION);
     host
   }
 

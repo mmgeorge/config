@@ -1,9 +1,9 @@
 use {
-  super::{Server, Writer, handshake, reader::Reader},
+  super::{Server, reader::Reader},
   crate::{
     error::{Context, Result},
     router::IncomingRequest,
-    rpc::HostInitialize,
+    rpc::HandshakeRequest,
     services::{SHUTDOWN_DEADLINE, Services},
   },
   forge_harness::session::ordering::SessionOrder,
@@ -65,11 +65,21 @@ async fn question_admission_precedes_later_mutations() -> Result<()> {
 #[tokio::test]
 async fn malformed_handshake_reports_decode_failure() {
   let mut reader = Reader::new(&b"malformed\n"[..]);
-  let error = handshake::initialize(&mut reader, &mut tokio::io::sink())
+  let error = Server::handshake(&mut reader)
     .await
     .err()
     .expect("malformed request");
-  assert!(error.to_string().contains("decode Forge initialize request"));
+  assert!(matches!(error, crate::HostError::Json(_)));
+}
+
+#[tokio::test]
+async fn eof_before_handshake_reports_disconnect() {
+  let mut reader = Reader::new(tokio::io::empty());
+  let error = Server::handshake(&mut reader)
+    .await
+    .err()
+    .expect("missing handshake");
+  assert!(matches!(error, crate::HostError::Rejected(message) if message == "Client disconnected before handshake"));
 }
 
 /// Process exit would hide a failed configuration leaving repository admission open.
@@ -77,14 +87,14 @@ async fn malformed_handshake_reports_decode_failure() {
 async fn rejected_configuration_closes_runtime_admission() -> Result<()> {
   let services = Services::new()?;
   let repositories = services.repositories.clone();
-  let options = HostInitialize {
+  let options = HandshakeRequest {
     protocol_version: crate::WIRE_VERSION,
     math_converter: Some(vec!["relative-converter".into()]),
-    ..HostInitialize::default()
+    ..HandshakeRequest::default()
   };
-  let trace = IncomingRequest { request: initialize_request()?, session_id: None }.trace();
-  let handshake = handshake::finish(services, options, trace, &mut tokio::io::sink()).await?;
-  assert!(handshake.is_none());
+  let trace = IncomingRequest { request: handshake_request()?, session_id: None }.trace();
+  let connection = Server::connect(services, options, trace, tokio::io::sink()).await?;
+  assert!(connection.is_none());
   let error = repositories
     .open(std::env::current_dir()?)
     .await
@@ -100,14 +110,14 @@ async fn rejected_configuration_closes_runtime_admission() -> Result<()> {
 /// the deadlines while the one-byte output pipe stays blocked.
 #[tokio::test(start_paused = true)]
 async fn shutdown_ends_after_cancellation_deadline_when_output_never_drains() -> Result<()> {
-  let input = forge_protocol::codec::to_vec(&initialize_request()?)?;
-  let mut reader = Reader::new(std::io::Cursor::new(input));
-  let handshake = handshake::initialize(&mut reader, &mut tokio::io::sink())
+  let reader = Reader::new(tokio::io::empty());
+  let incoming = IncomingRequest { request: handshake_request()?, session_id: None };
+  let trace = incoming.trace();
+  let request = HandshakeRequest::try_from(incoming.request)?;
+  let (output, _editor_frames) = tokio::io::duplex(1);
+  let (services, writer) = Server::connect(Services::new()?, request, trace, output)
     .await?
     .context("expected successful initialization")?;
-  let (output, _editor_frames) = tokio::io::duplex(1);
-  let writer = Writer::start(output, handshake.bytes, handshake.trace);
-  let services = handshake.services.connect(writer.sink(), handshake.events);
   let mut server = Server { services, reader, writer, tasks: Default::default() };
   let shutdown = IncomingRequest { request: shutdown_request()?, session_id: None }.trace();
 
@@ -120,10 +130,10 @@ async fn shutdown_ends_after_cancellation_deadline_when_output_never_drains() ->
   Ok(())
 }
 
-fn initialize_request() -> serde_json::Result<Request> {
-  HostInitialize {
+fn handshake_request() -> serde_json::Result<Request> {
+  HandshakeRequest {
     protocol_version: crate::WIRE_VERSION,
-    ..HostInitialize::default()
+    ..HandshakeRequest::default()
   }
   .into_request(1)
 }

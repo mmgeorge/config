@@ -10,6 +10,9 @@ pub enum HostError {
     #[source]
     source: Box<dyn std::error::Error + Send + Sync>,
   },
+  /// The editor and host must agree on the initialization schema.
+  #[error("Forge client and host wire versions differ. Rebuild Forge and restart the client.")]
+  ProtocolMismatch,
   /// The operation rejected its input or current state.
   #[error("{0}")]
   Rejected(String),

@@ -7,7 +7,7 @@ use {
       provider::{ProviderId, ProviderLaunch},
     },
   },
-  forge_host::rpc::{HostInitialize, ShutdownResult},
+  forge_host::rpc::{HandshakeRequest, ShutdownResult},
   forge_protocol::{
     RpcRequest,
     credit::Consumption,
@@ -57,10 +57,10 @@ pub(crate) fn result<T: DeserializeOwned>(response: &Response) -> T {
 }
 
 /// Negotiate the protocol version embedded in the host.
-pub(crate) fn host_initialize() -> HostInitialize {
-  HostInitialize {
+pub(crate) fn handshake_request() -> HandshakeRequest {
+  HandshakeRequest {
     protocol_version: forge_host::WIRE_VERSION,
-    ..HostInitialize::default()
+    ..HandshakeRequest::default()
   }
 }
 

@@ -15,7 +15,7 @@ use {
       timeline::ViewRequest,
     },
   },
-  forge_host::rpc::{Initialized, ShutdownResult},
+  forge_host::rpc::{HandshakeResponse, ShutdownResult},
   forge_protocol::message::{Message, Request, Response},
   forge_test::protocol::{input::GetInput, task::TaskCommand},
   std::{
@@ -24,7 +24,7 @@ use {
     process::{Child, ChildStdin, Command, Stdio},
   },
   support::{
-    Envelope, SessionOpening, Shutdown, credit, host_initialize, initialize, result, routed,
+    Envelope, SessionOpening, Shutdown, credit, handshake_request, initialize, result, routed,
   },
 };
 
@@ -103,8 +103,8 @@ impl BrokerProcess {
       provider_notices: Vec::new(),
       next_query_id: 10_000,
     };
-    broker.request(routed(0, None, host_initialize()));
-    let handshake: Initialized = result(&broker.read_response(0));
+    broker.request(routed(0, None, handshake_request()));
+    let handshake: HandshakeResponse = result(&broker.read_response(0));
     assert_eq!(handshake.protocol_version, forge_host::WIRE_VERSION);
     broker
   }

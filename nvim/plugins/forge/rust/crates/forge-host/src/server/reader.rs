@@ -35,9 +35,7 @@ impl Reader {
       return Ok(None);
     };
     let request: IncomingRequest = forge_protocol::codec::from_slice(&bytes)?;
-    if request.request.method != "host.transport.consumed" {
-      request.log(bytes.len());
-    }
+    request.log(bytes.len());
     Ok(Some(request))
   }
 }

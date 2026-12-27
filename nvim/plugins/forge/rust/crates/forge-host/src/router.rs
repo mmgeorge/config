@@ -213,7 +213,7 @@ pub(crate) async fn route(
       request.decode_params::<crate::rpc::PruneHistory>()?;
       let root = services
         .history_data_root
-        .get()
+        .as_ref()
         .context("Missing history data root")?
         .clone();
       let stop = services.stop_pruning.clone();

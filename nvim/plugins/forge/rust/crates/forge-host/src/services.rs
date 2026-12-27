@@ -1,5 +1,5 @@
 use {
-  crate::error::Result,
+  crate::{error::{Context, Result}, rpc::{CacheStatus, HandshakeRequest}},
   forge_diff::engine::DiffEngine,
   forge_git::store::RepositoryStore,
   forge_github::{remote::GithubClient, service::GithubService},
@@ -19,18 +19,11 @@ pub const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(2);
 pub(crate) mod cache;
 mod status;
 
-/// Feature event options for one editor connection.
-pub(crate) struct EventOptions {
-  pub(crate) exit_log: Option<std::path::PathBuf>,
-  /// Timing diagnostics for accepted and settled Git Status updates.
-  pub(crate) status_send_timing: bool,
-}
-
 /// Owns shared repository resources for one host without opening a repository
 /// at construction.
 pub(crate) struct Services {
   pub(crate) diagrams: crate::plan_flow_image::Diagrams,
-  pub(crate) history_data_root: std::sync::OnceLock<std::path::PathBuf>,
+  pub(crate) history_data_root: Option<std::path::PathBuf>,
   pub(crate) stop_pruning: Arc<std::sync::atomic::AtomicBool>,
   pub(crate) markdown_math: Arc<MarkdownMath>,
   pub(crate) previews: forge_diff_view::view::suggestion::SuggestionStore,
@@ -40,6 +33,7 @@ pub(crate) struct Services {
   pub status: forge_status::StatusService,
   status_events: Mutex<Option<status::StatusEvents>>,
   exit_log: Option<std::path::PathBuf>,
+  status_send_timing: bool,
   pub sources: forge_source_view::source_document::SourceDocumentService,
   pub issues: forge_github_view::issues::editor::IssueDocumentService,
   pub(crate) repositories: Arc<RepositoryStore>,
@@ -108,6 +102,7 @@ impl Services {
       status,
       status_events: Mutex::default(),
       exit_log: None,
+      status_send_timing: false,
       sources,
       issues,
       repositories,
@@ -119,11 +114,46 @@ impl Services {
     })
   }
 
+  /// Apply the validated editor settings before sharing services with request tasks.
+  pub(crate) async fn configure(&mut self, request: HandshakeRequest) -> Result<Option<CacheStatus>> {
+    self.history_data_root = request.history_data_root;
+    self.exit_log = request.status_exit_log;
+    self.status_send_timing = request.status_send_timing;
+    self.repositories.diagnostic_skip_line_stats.store(
+      request.diagnostic_skip_line_stats,
+      std::sync::atomic::Ordering::Relaxed,
+    );
+    if let Some(level) = request.log_level {
+      let _ = self.harness.default_log_level.set(level);
+    }
+    if let Some(command) = request.math_converter {
+      self.markdown_math.configure(command)?;
+    }
+    if let Some(directory) = request.recovery_directory {
+      self.github.configure_recovery(directory)?;
+    }
+    if let Some(directory) = request.status_ignored_directory {
+      self.status.configure_ignored_directory(directory)?;
+    }
+    let Some(path) = request.git_config_cache_path else { return Ok(None) };
+    let configured = self.repositories.configure_location_cache(path).await;
+    Ok(Some(CacheStatus::from(configured)))
+  }
+
+  /// Release workers after a rejected configuration or a failed first response.
+  pub(crate) async fn abort_startup(self, cause: Option<crate::HostError>) -> Result<()> {
+    let cleanup = tokio::time::timeout(SHUTDOWN_DEADLINE, self.shutdown())
+      .await
+      .context("Forge runtime shutdown deadline expired")
+      .flatten();
+    let failures = cause.into_iter().chain(cleanup.err());
+    crate::HostError::combine_all(failures).map_or(Ok(()), Err)
+  }
+
   /// Bind the editor before sharing services with request tasks.
-  pub(crate) fn connect(mut self, sink: &MessageSender, options: EventOptions) -> Arc<Self> {
-    let events = status::StatusEvents::start(&self.status, sink, options.status_send_timing);
+  pub(crate) fn connect(mut self, sink: &MessageSender) -> Arc<Self> {
+    let events = status::StatusEvents::start(&self.status, sink, self.status_send_timing);
     self.status_events = Mutex::new(Some(events));
-    self.exit_log = options.exit_log;
     Arc::new(self)
   }
 

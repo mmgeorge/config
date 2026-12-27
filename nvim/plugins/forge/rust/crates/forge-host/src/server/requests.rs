@@ -166,6 +166,9 @@ impl IncomingRequest {
   }
 
   pub(super) fn log(&self, bytes: usize) {
+    if self.request.method == Consumption::METHOD {
+      return;
+    }
     tracing::trace!(
         target: "forge::record",
         event_name = "ipc.request",
@@ -242,7 +245,7 @@ impl RequestFailure {
     }
   }
 
-  fn log_response(request: &RequestTrace, response: &Response, event: &'static str) {
+  pub(super) fn log_response(request: &RequestTrace, response: &Response, event: &'static str) {
     let error_code = response
       .error()
       .map_or("unknown", |error| error.code.as_str());

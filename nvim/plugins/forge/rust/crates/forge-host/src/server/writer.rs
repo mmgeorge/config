@@ -17,20 +17,41 @@ pub(super) struct Writer {
 }
 
 impl Writer {
+  /// Queue the first response before any other producer can send or overtake it.
   pub(super) fn start(
     output: impl AsyncWrite + Unpin + Send + 'static,
-    handshake: Vec<u8>,
+    first: Response,
     trace: Arc<RequestTrace>,
-  ) -> Self {
+  ) -> Result<Self> {
     let (sink, stream) = outbound::channel();
+    sink.for_request(trace).try_send_control_response(first)?;
     let window = Arc::new(Semaphore::new(MAX_PENDING_FRAMES));
-    let task = tokio::spawn(write_messages(output, stream, window.clone(), handshake, trace));
-    Self {
+    let task = tokio::spawn(write_messages(output, stream, window.clone()));
+    Ok(Self {
       sink: Some(sink),
       task: Some(task),
       window,
       rejections: VecDeque::new(),
-    }
+    })
+  }
+
+  /// Write a single reply and wait for the flush before closing the stream.
+  pub(super) async fn send_and_flush(
+    mut output: impl AsyncWrite + Unpin,
+    response: Response,
+    trace: &RequestTrace,
+  ) -> Result<()> {
+    let bytes = outbound::encode(&response, forge_protocol::MAX_FRAME_BYTES)?;
+    let written = write_bytes(&mut output, &bytes).await;
+    log_response(
+      response.id,
+      Some(trace),
+      response.error().map(|error| error.code.as_str()),
+      false,
+      bytes.len(),
+      written.is_ok(),
+    );
+    written
   }
 
   pub(super) fn sink(&self) -> &MessageSender {
@@ -115,28 +136,12 @@ async fn write_messages<Output: AsyncWrite + Unpin>(
   mut output: Output,
   mut stream: MessageReceiver,
   window: Arc<Semaphore>,
-  handshake: Vec<u8>,
-  initialize: Arc<RequestTrace>,
 ) -> Result<()> {
-  let written = write_frame(&mut output, &window, &handshake).await;
-  log_response(
-    initialize.request_id,
-    Some(&initialize),
-    None,
-    false,
-    handshake.len(),
-    written.is_ok(),
-  );
-  written?;
-  tracing::info!(
-      target: "forge::record",
-      event_name = "ipc.connection.established",
-      direction = "outgoing",
-      method = "host.initialize",
-  );
+  let mut first = true;
   while let Some(frame) = stream.recv().await? {
     let bytes = frame.bytes().len();
-    let written = write_frame(&mut output, &window, frame.bytes()).await;
+    window.acquire().await.expect("the writer never closes its semaphore").forget();
+    let written = write_bytes(&mut output, frame.bytes()).await;
     match frame.trace() {
       FrameTrace::Response {
         request_id,
@@ -172,6 +177,17 @@ async fn write_messages<Output: AsyncWrite + Unpin>(
       FrameTrace::Notification { .. } | FrameTrace::Other => {},
     }
     written?;
+    if first {
+      first = false;
+      if let FrameTrace::Response { request: Some(request), .. } = frame.trace() {
+        tracing::info!(
+          target: "forge::record",
+          event_name = "ipc.connection.established",
+          direction = "outgoing",
+          method = %request.method,
+        );
+      }
+    }
     if frame.is_terminal() {
       break;
     }
@@ -179,7 +195,7 @@ async fn write_messages<Output: AsyncWrite + Unpin>(
   Ok(())
 }
 
-pub(super) fn log_response(
+fn log_response(
   request_id: u64,
   request: Option<&RequestTrace>,
   error_code: Option<&str>,
@@ -211,12 +227,7 @@ pub(super) fn log_response(
   }
 }
 
-async fn write_frame<Output: AsyncWrite + Unpin>(
-  output: &mut Output,
-  window: &Semaphore,
-  frame: &[u8],
-) -> Result<()> {
-  window.acquire().await.expect("the writer never closes its semaphore").forget();
+async fn write_bytes(output: &mut (impl AsyncWrite + Unpin), frame: &[u8]) -> Result<()> {
   output.write_all(frame).await?;
   output.flush().await.context("flush Forge output")
 }

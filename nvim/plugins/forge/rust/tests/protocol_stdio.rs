@@ -9,12 +9,12 @@ use {
   },
   forge_harness::session::provider::mock_response::{MockReply, MockResponseCommand},
   forge_host::rpc::{
-    HostInitialize, Initialized, PreviewRequest, SourceStyleRequest, VersionMismatch,
+    HandshakeRequest, HandshakeResponse, PreviewRequest, SourceStyleRequest, VersionMismatch,
   },
   forge_protocol::message::{Message, Response},
   forge_test::protocol::input::GetState,
   support::{
-    HostRequest, SessionOpening, Shutdown, credit, host_initialize, initialize, result, routed,
+    HostRequest, SessionOpening, Shutdown, credit, handshake_request, initialize, result, routed,
   },
   tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
 };
@@ -41,9 +41,9 @@ impl HostProcess {
 
   async fn start() -> Self {
     let mut host = Self::launch();
-    host.send(routed(1, None, host_initialize())).await;
-    let initialized: Initialized = result(&host.response(1).await);
-    assert_eq!(initialized.protocol_version, forge_host::WIRE_VERSION);
+    host.send(routed(1, None, handshake_request())).await;
+    let handshake: HandshakeResponse = result(&host.response(1).await);
+    assert_eq!(handshake.protocol_version, forge_host::WIRE_VERSION);
     host
   }
 
@@ -131,12 +131,12 @@ async fn prune_preserves_a_live_session_and_works_before_harness_opens() {
   let data = tempfile::tempdir().unwrap();
   let workspace = tempfile::tempdir().unwrap();
   let mut host = HostProcess::launch();
-  let handshake = HostInitialize {
+  let handshake = HandshakeRequest {
     history_data_root: Some(data.path().to_owned()),
-    ..host_initialize()
+    ..handshake_request()
   };
   host.send(routed(1, None, handshake)).await;
-  let _: Initialized = result(&host.response(1).await);
+  let _: HandshakeResponse = result(&host.response(1).await);
   host.send(routed(2, None, PruneHistory {})).await;
   let cold: PruneReport = result(&host.response(2).await);
   assert_eq!(cold.removed_objects, Some(0));
@@ -236,6 +236,24 @@ async fn saturated_output_delays_rejections_without_closing_the_connection() {
 }
 
 #[tokio::test]
+async fn relative_history_root_is_rejected_before_the_host_exits() {
+  let mut host = HostProcess::launch();
+  let request = HandshakeRequest {
+    history_data_root: Some("local-history".into()),
+    ..handshake_request()
+  };
+  host.send(routed(7, None, request)).await;
+  let Message::Response(response) = host.read(false).await else {
+    panic!("expected initialization rejection");
+  };
+  assert_eq!(response.id, 7);
+  let error = response.error().expect("relative root was accepted");
+  assert_eq!(error.code, "invalid_request");
+  assert!(error.message.contains("absolute path"));
+  assert!(host.process.wait().await.unwrap().success());
+}
+
+#[tokio::test]
 async fn mismatched_editors_receive_the_embedded_version_before_host_exit() {
   let version = forge_host::WIRE_VERSION;
   for editor_version in [version.checked_sub(1), Some(version + 1)]
@@ -244,12 +262,15 @@ async fn mismatched_editors_receive_the_embedded_version_before_host_exit() {
   {
     let mut host = HostProcess::launch();
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
-      host
-        .send(routed(1, None, HostInitialize {
-          protocol_version: editor_version,
-          ..HostInitialize::default()
-        }))
-        .await;
+      let mut request = routed(1, None, HandshakeRequest {
+        protocol_version: editor_version,
+        ..HandshakeRequest::default()
+      });
+      // A newer editor may send fields that this host cannot deserialize.
+      if editor_version > version {
+        request.request.params["future_option"] = true.into();
+      }
+      host.send(request).await;
       // Rejection ends the connection before transport credit starts.
       let Message::Response(response) = host.read(false).await
       else {
