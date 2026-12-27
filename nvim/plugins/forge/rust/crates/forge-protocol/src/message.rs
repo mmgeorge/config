@@ -114,7 +114,7 @@ pub struct DocumentEvent {
   pub(crate) payload: Box<RawValue>,
 }
 
-/// An outbound reply, progress event, or asynchronous update.
+/// Decode a mixed stream of replies and events in Rust clients.
 #[derive(Clone, Debug)]
 pub enum OutboundMessage {
   Response(Response),
@@ -196,20 +196,6 @@ fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
   input: D,
 ) -> Result<Option<T>, D::Error> {
   T::deserialize(input).map(Some)
-}
-
-impl Serialize for OutboundMessage {
-  fn serialize<Serialization: Serializer>(
-    &self,
-    serializer: Serialization,
-  ) -> Result<Serialization::Ok, Serialization::Error> {
-    match self {
-      Self::Response(response) => response.serialize(serializer),
-      Self::Event(event) => event.serialize(serializer),
-      Self::RequestEvent(event) => event.serialize(serializer),
-      Self::DocumentEvent(event) => event.serialize(serializer),
-    }
-  }
 }
 
 impl Request {

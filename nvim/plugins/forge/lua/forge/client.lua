@@ -17,7 +17,7 @@ local launcher_for_test = nil
 local shutdown_autocmd = false
 local exiting = false
 local lsp_event, close_lsp
-local host_drain_timeout_ms = 3000
+local host_exit_timeout_ms = 3000
 local host_unix_collection_timeout_ms = 1000
 local host_windows_collection_timeout_ms = 2000
 local send_request
@@ -66,7 +66,7 @@ local max_startup_waiters = 64
 ---@field shutdown_timer uv.uv_timer_t?
 ---@field taskkill_process table?
 ---@field stderr string
----@field draining boolean
+---@field stopping boolean
 ---@field stop_reason string?
 ---@field start_started? integer
 ---@field host ForgeStartupLane
@@ -105,7 +105,7 @@ local function host_state()
     shutdown_timer = nil,
     taskkill_process = nil,
     stderr = "",
-    draining = false,
+    stopping = false,
     event_cursor_by_session = {},
     live_notice_cursor_by_session = {},
     host = new_startup_lane(),
@@ -152,7 +152,7 @@ end
 local function host_admit_request(method, callback)
   local client = host_state()
   if exiting then callback(nil, "Forge host is exiting", { code = "not_admitted" }) return nil end
-  if client.draining then callback(nil, "Forge host is draining", { code = "not_admitted" }) return nil end
+  if client.stopping then callback(nil, "Forge host is stopping", { code = "not_admitted" }) return nil end
   if client.next_id >= 9007199254740991 then
     callback(nil, "Forge request identity space is exhausted", { code = "not_admitted" })
     return nil
@@ -193,7 +193,7 @@ local function awaits_composer_write(client, id, pending)
 end
 
 pump_admission = function(client)
-  if client.draining or exiting then return end
+  if client.stopping or exiting then return end
   local index = 1
   while index <= #client.admission_queue do
     local count, ordinary = admission_counts(client)
@@ -220,10 +220,10 @@ end
 ---@param params table
 ---@param session_id? string
 local function host_write_request(id, method, params, session_id)
+  local client = host_state()
+  if exiting or client.stopping or not client.pending[id] then return end
   require("forge.startup_log").write("host.request.send", { id = id, method = method, operation = params and params.operation,
     document = params and params.document })
-  local client = host_state()
-  if not client.pending[id] then return end
   local ok, failure = pcall(function()
     local encoded = protocol.encode_request(id, method, params, session_id)
     assert(client.process, "Forge host is not running")
@@ -371,7 +371,7 @@ local function host_finish_stop(client, failure)
     client[mode] = new_startup_lane()
     finish_startup(lane, nil, failure, { code = "outcome_unknown" })
   end
-  client.draining = false
+  client.stopping = false
   client.stop_reason = nil
 end
 
@@ -386,8 +386,8 @@ end
 local function host_stop_for_exit()
   exiting = true
   local client = host_state()
-  if client.process and not client.draining then
-    client.draining = true
+  if client.process and not client.stopping then
+    client.stopping = true
     client.stop_reason = "Forge editor exited"
     if close_lsp then close_lsp() end
     local ok, failure = pcall(client.process.write, client.process, nil)
@@ -866,7 +866,7 @@ local function initialize_git(client)
     if failure then host_finish_start(nil, failure, detail) return end
     require("forge.startup_log").write("host.git_config_cache", cache)
     if cache.warning then notifications.error(cache.warning, "Forge") end
-    client.host.ready = not client.draining
+    client.host.ready = not client.stopping
     host_finish_start({ generation = client.generation })
   end)
 end
@@ -955,7 +955,7 @@ local function host_spawn(lease, launch_token)
     if current.receiver == receiver then current.receiver = nil end
     mark_unready(current)
     current.initial_session_id, current.initial_session_stopped = nil, nil
-    current.draining = true
+    current.stopping = true
     if close_lsp and not current.stop_reason then close_lsp() end
     local stop_reason = current.stop_reason or ("Forge host stopped (exit " .. tostring(result.code) .. ")")
     for _, subscriber in pairs(current.subscriber) do
@@ -974,15 +974,14 @@ local function host_spawn(lease, launch_token)
     measure_decode = function() return perf.enabled("diff") end,
     handle_message = handle_message,
     consumed = function(frames)
-      if exiting or generation ~= host_state().generation or not client.process then return end
+      if exiting or client.stopping or generation ~= host_state().generation or not client.process then return end
       client.process:write(protocol.encode_request(0, "host.transport.consumed", {
         frames = frames,
       }))
     end,
     failed = function(message, exit_result)
       -- A receiver that fails after the process exited, such as on a frame cut off by the exit,
-      -- finishes that exit directly. `host_stop` would drain a process that can no longer answer
-      -- and wait on a forced collection that cannot succeed, leaving the client draining.
+      -- finishes that exit directly. The process exit already closed stdin.
       if exit_result then finish_exit(exit_result) else M.host_stop() end
       if not pcall(notifications.error, message, "ForgeHarness") then pcall(vim.api.nvim_echo, { { message, "ErrorMsg" } }, true, { err = true }) end
     end,
@@ -997,7 +996,7 @@ local function host_spawn(lease, launch_token)
           if M._client == client and generation == client.generation then finish_exit(result) end
         end)
       else
-        receive.finish(receiver, result)
+        receive.finish(receiver, result, client.stopping)
       end
     elseif lease then
       vim.schedule(function()
@@ -1030,7 +1029,7 @@ function M.host_start(callback, control_admission)
   local client = host_state()
   if exiting then callback(nil, "Forge host is exiting", { code = "not_admitted" }) return end
   host_ensure_shutdown_autocmd()
-  if client.draining then callback(nil, "Forge host is draining") return end
+  if client.stopping then callback(nil, "Forge host is stopping") return end
   local lane = client.host
   if lane.ready and client.process then
     local generation = client.generation
@@ -1183,6 +1182,7 @@ send_request = function(session_id, method, params, callback, progress)
     client.pending[id].start = function()
       vim.schedule(function()
         if M._client ~= client or client.generation ~= generation or not client.pending[id] then return end
+        if client.stopping or exiting then return end
         client.pending[id].sent = true
         host_write_request(id, method, params, session_id)
       end)
@@ -1283,14 +1283,15 @@ function M.document_events_subscribe(document, callback)
   return function() client.document_subscriber[subscriber_id] = nil end
 end
 
----Drain admitted requests and stop the host.
+---Close host stdin and collect the process.
 ---@param reason string?
 function M.host_stop(reason)
   reason = reason or "Forge host stopped"
   local client = host_state()
   local process = client.process
-  if client.draining then return end
-  client.draining = true
+  if client.stopping then return end
+  client.stopping = true
+  client.stop_reason = reason
   local waiting = {}
   for id, pending in pairs(client.pending) do
     if pending.admitted == false then waiting[#waiting + 1] = { id = id, request = pending } client.pending[id] = nil end
@@ -1299,27 +1300,26 @@ function M.host_stop(reason)
   for _, entry in ipairs(waiting) do
     entry.request.callback(nil, reason, { code = "not_admitted", request_id = entry.id, method = entry.request.method })
   end
-  client.stop_reason = reason
   if close_lsp then close_lsp() end
   mark_unready(client)
   if process then
     local function still_running() return M._client == client and client.process == process end
-    local sent, failure = pcall(process.write, process, protocol.encode_request(0, "host.shutdown", {}))
-    if not sent then notifications.error("Forge shutdown request failed: " .. tostring(failure), "Forge") end
+    local closed, failure = pcall(process.write, process, nil)
+    if not closed then notifications.error("Forge could not close host stdin: " .. tostring(failure), "Forge") end
     local shutdown_timer = assert(vim.uv.new_timer(), "Unable to create Forge shutdown timer")
     client.shutdown_timer = shutdown_timer
-    shutdown_timer:start(host_drain_timeout_ms, 0, vim.schedule_wrap(function()
+    shutdown_timer:start(host_exit_timeout_ms, 0, vim.schedule_wrap(function()
       if client.shutdown_timer ~= shutdown_timer then return end
       host_cancel_shutdown_timer(client)
       notifications.error(("The Forge host did not stop within %d seconds. Forge is trying to end its process. "
-        .. "Requests it had not answered may or may not have taken effect."):format(host_drain_timeout_ms / 1000), "Forge")
+        .. "Requests it had not answered may or may not have taken effect."):format(host_exit_timeout_ms / 1000), "Forge")
       local signalled, signal_failure = pcall(process.kill, process, 15)
       if not signalled then
         notifications.error("Forge forced shutdown could not terminate its process: " .. tostring(signal_failure), "Forge")
       end
       host_collect_process(client, process, still_running, function(collected)
         if not still_running() then return end
-        if collected and client.receiver then receive.finish(client.receiver, collected) end
+        if collected and client.receiver then receive.finish(client.receiver, collected, client.stopping) end
       end)
     end))
     return
@@ -1337,7 +1337,7 @@ end
 
 function M.host_is_accepting()
   local client = host_state()
-  return client.process ~= nil and not client.draining
+  return client.process ~= nil and not client.stopping
 end
 
 function M._host_set_launcher_for_test(launcher) launcher_for_test = launcher end

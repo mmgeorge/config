@@ -147,7 +147,6 @@ def main [--probe: path] {
       assert (not ($owned.child_pid in (ps | get pid))) 'Child survived terminal publication'
       print $"Verified ($ending) collection after root exit"
     }
-    host_request 'host.shutdown' | ignore
     '' | save ($env.FORGE_ADAPTER_HOST.input | path join 'eof')
     host_stopped
     assert equal ($scratch | path dirname) ($nu.temp-dir | path expand)
@@ -155,7 +154,6 @@ def main [--probe: path] {
     print 'Verified root exit does not release ownership before descendant collection'
   } catch {|error|
     '' | save --force $release
-    try { host_request 'host.shutdown' | ignore } catch { null }
     try { '' | save ($env.FORGE_ADAPTER_HOST.input | path join 'eof') } catch { null }
     try { host_stopped } catch { null }
     error make {msg: $"($error.msg); evidence retained at ($scratch)"}

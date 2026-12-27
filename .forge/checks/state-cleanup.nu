@@ -30,7 +30,6 @@ def --env main [] {
     assert equal $snapshot.outcome.kind 'succeeded' $snapshot.output
     let run = host_request 'session.active.check.status' {run_id: ($snapshot.output | from json | get run_id), wait_for_completion: true}
     assert equal ($run.commands | where selected == true | first | get state) 'passed'
-    host_request 'host.shutdown' | ignore
     touch ($env.FORGE_ADAPTER_HOST.input | path join 'eof')
     host_stopped
   } catch {|failure|

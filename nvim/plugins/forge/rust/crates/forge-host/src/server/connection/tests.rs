@@ -1,5 +1,5 @@
 use {
-  super::{Connection, message_channel::{Reader, test_channel}},
+  super::{Connection, Reader, Writer},
   crate::{
     error::{Context, Result},
     services::SHUTDOWN_DEADLINE,
@@ -17,15 +17,14 @@ async fn malformed_handshake_reports_decode_failure() {
   ));
 }
 
-/// A one-byte pipe keeps the writer blocked until the shutdown deadline.
+/// EOF must release the host even if the client never reads the handshake.
 #[tokio::test(start_paused = true)]
-async fn shutdown_reports_a_stalled_writer_at_the_output_deadline() -> Result<()> {
-  let mut input = serde_json::to_vec(&forge_protocol::message::Request::new(
+async fn eof_abandons_a_stalled_writer() -> Result<()> {
+  let input = serde_json::to_vec(&forge_protocol::message::Request::new(
     1,
     "host.initialize",
     serde_json::json!({ "protocol_version": crate::WIRE_VERSION }),
   )?)?;
-  input.extend_from_slice(b"\n{\"id\":2,\"method\":\"host.shutdown\"}\n");
   let reader = Reader::new(std::io::Cursor::new(input));
   let (output, _editor_frames) = tokio::io::duplex(1);
   let mut connection = test_connection(reader, output);
@@ -39,11 +38,32 @@ async fn shutdown_reports_a_stalled_writer_at_the_output_deadline() -> Result<()
   };
 
   // Outer guard on the paused clock; it fires only if shutdown never ends.
-  let ended = timeout(SHUTDOWN_DEADLINE * 10, run)
+  timeout(SHUTDOWN_DEADLINE * 10, run)
     .await
-    .context("shutdown waited on undrained output forever")?;
-  let error = ended.expect_err("an undrained terminal response is a shutdown failure");
-  assert!(format!("{error:#}").contains("output deadline"), "{error:#}");
+    .context("shutdown waited on undrained output forever")?
+}
+
+#[tokio::test]
+async fn rejected_requests_follow_reserved_frames() -> Result<()> {
+  use forge_protocol::{RESERVED_CONTROL_RECORDS, message::Response};
+  let (output, stream) = tokio::io::duplex(4096);
+  let connection = test_connection(Reader::new(tokio::io::empty()), output);
+  for id in 0..RESERVED_CONTROL_RECORDS {
+    connection.sender().try_send_control(id)?;
+  }
+  assert_eq!(connection.sender().try_send_control(0).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+  for id in [41, 42] {
+    connection.writer.reject(Response::failure(id, "invalid_request", "missing title"))?;
+  }
+  let mut lines = BufReader::new(stream).lines();
+  for id in 0..RESERVED_CONTROL_RECORDS {
+    assert_eq!(lines.next_line().await?.unwrap(), id.to_string());
+  }
+  for id in [41, 42] {
+    let reply: Response = serde_json::from_str(&lines.next_line().await?.unwrap())?;
+    assert_eq!(reply.id, id);
+    assert_eq!(reply.error().unwrap().code, "invalid_request");
+  }
   Ok(())
 }
 
@@ -141,6 +161,5 @@ async fn cancelled_read_retains_partial_request() -> Result<()> {
 }
 
 fn test_connection(reader: Reader, output: impl tokio::io::AsyncWrite + Unpin + Send + 'static) -> Connection {
-  let channel = test_channel(reader, output);
-  Connection { channel, tasks: tokio_util::task::JoinMap::new() }
+  Connection { reader, writer: Writer::new(output), tasks: tokio_util::task::JoinMap::new() }
 }

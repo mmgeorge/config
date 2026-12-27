@@ -1,49 +1,22 @@
-//! Output admission bounds encoded storage before serialization starts.
+//! Encode outbound messages into bounded Tokio queues.
 
 use {
   crate::{
     MAX_FRAME_BYTES, MAX_PENDING_FRAMES, RESERVED_CONTROL_RECORDS,
-    message::{OutboundMessage, RequestEvent, Response, SessionEvent},
+    message::{DocumentEvent, Response, SessionEvent},
+    transfer::{self, DocumentSend},
   },
   serde::Serialize,
   std::{
     io::{self, Write},
     sync::{
-      Arc, Mutex,
+      Arc,
       atomic::{AtomicU64, Ordering},
     },
     time::Instant,
   },
-  tokio::sync::{mpsc, watch},
+  tokio::sync::{Semaphore, mpsc, watch},
 };
-
-#[derive(Serialize)]
-struct EventPart<'a, Part> {
-  transfer_id: &'a str,
-  part: Part,
-}
-
-#[derive(Serialize)]
-struct TransferComplete {
-  part_count: usize,
-  total_bytes: usize,
-}
-
-impl From<&crate::transfer::JsonTransfer> for TransferComplete {
-  fn from(transfer: &crate::transfer::JsonTransfer) -> Self {
-    Self {
-      part_count: transfer.part_count(),
-      total_bytes: transfer.total_bytes(),
-    }
-  }
-}
-
-#[derive(Default)]
-struct Budget {
-  bytes: usize,
-  frames: usize,
-  normal: usize,
-}
 
 /// Aggregate framing and capacity waits across the frames of one logical
 /// message.
@@ -64,41 +37,6 @@ pub enum InlineSend {
   NeedsTransfer { probe_us: u128 },
 }
 
-#[derive(Clone)]
-pub struct MessageSender {
-  sender: mpsc::Sender<EncodedFrame>,
-  control_sender: mpsc::UnboundedSender<Control>,
-  budget: Arc<Mutex<Budget>>,
-  failure: watch::Sender<Option<Arc<io::Error>>>,
-  capacity: watch::Sender<()>,
-  transfer: Arc<tokio::sync::Semaphore>,
-  event_sequence: Arc<AtomicU64>,
-}
-
-pub struct MessageReceiver {
-  receiver: mpsc::Receiver<EncodedFrame>,
-  control_receiver: mpsc::UnboundedReceiver<Control>,
-  failure: watch::Receiver<Option<Arc<io::Error>>>,
-}
-
-pub struct EncodedFrame {
-  bytes: Vec<u8>,
-  trace: FrameTrace,
-  _reservation: Option<Reservation>,
-}
-
-enum Control {
-  Frame(EncodedFrame),
-  Rejection(Response, FrameTrace),
-}
-
-struct Reservation {
-  bytes: usize,
-  control: bool,
-  budget: Arc<Mutex<Budget>>,
-  capacity: watch::Sender<()>,
-}
-
 /// Describe safe correlation fields for one encoded IPC message.
 #[derive(Clone, Default)]
 pub enum FrameTrace {
@@ -117,13 +55,367 @@ pub enum FrameTrace {
 }
 
 impl FrameTrace {
-  fn response(response: &Response, part: bool) -> Self {
+  pub(crate) fn response(response: &Response, part: bool) -> Self {
     Self::Response {
       request_id: response.id,
       span: tracing::Span::current(),
       error_code: response.error().map(|error| Arc::from(error.code.as_str())),
       part,
     }
+  }
+}
+
+/// Enqueue frames on the ordinary or reserved control lane.
+#[derive(Clone)]
+pub struct MessageSender {
+  sender: mpsc::Sender<EncodedFrame>,
+  control: mpsc::Sender<EncodedFrame>,
+  failure: watch::Sender<Option<Arc<io::Error>>>,
+  transfer: Arc<Semaphore>,
+  event_sequence: Arc<AtomicU64>,
+}
+
+impl MessageSender {
+  /// Send a frame on the ordinary lane, waiting for space before encoding.
+  pub async fn send(&self, message: impl Serialize) -> io::Result<()> {
+    self.send_traced(message, FrameTrace::Other, None).await
+  }
+
+  /// Send a control frame, waiting for reserved capacity.
+  pub async fn send_control(&self, message: impl Serialize) -> io::Result<()> {
+    self.send_frame(&self.control, message, FrameTrace::Other, None).await
+  }
+
+  /// Offer an ordinary frame without waiting for space.
+  pub fn try_send(&self, message: impl Serialize) -> io::Result<()> {
+    self.try_send_frame(&self.sender, &message)
+  }
+
+  /// Offer a control frame without waiting for reserved capacity.
+  pub fn try_send_control(&self, message: impl Serialize) -> io::Result<()> {
+    self.try_send_frame(&self.control, &message)
+  }
+
+  /// Send advisory progress when there is space in the ordinary queue.
+  pub fn send_progress(&self, message: impl Serialize) -> io::Result<()> {
+    match self.try_send(message) {
+      Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(()),
+      result => result,
+    }
+  }
+
+  /// Send a complete response or its multipart transfer.
+  pub async fn send_response(&self, response: Response) -> io::Result<()> {
+    self.send_reply(response, &self.sender).await
+  }
+
+  /// Use reserved capacity for an inline response. Large results use ordinary parts.
+  pub async fn send_control_response(&self, response: Response) -> io::Result<()> {
+    self.send_reply(response, &self.control).await
+  }
+
+  /// Send a complete event or its multipart transfer.
+  pub async fn send_event(&self, event: SessionEvent) -> io::Result<()> {
+    self.send_session_event(event, &self.sender).await
+  }
+
+  /// Use reserved capacity for an inline event. Large events use ordinary parts.
+  pub async fn send_reserved_event(&self, event: SessionEvent) -> io::Result<()> {
+    self.send_session_event(event, &self.control).await
+  }
+
+  /// Offer one inline event, leaving retry and transfer decisions to its owner.
+  pub fn try_send_event(&self, event: &SessionEvent) -> io::Result<()> {
+    let permit = self.try_reserve(&self.sender)?;
+    permit.send(EncodedFrame::encode(event, event_trace(event))?);
+    Ok(())
+  }
+
+  /// Send a document update and split it into parts when necessary.
+  pub async fn send_document(
+    &self,
+    event: DocumentEvent,
+    timing: Option<&mut SendTiming>,
+  ) -> io::Result<DocumentSend> {
+    transfer::document(self, event, timing).await
+  }
+
+  /// Send one frame if it fits, preserving the source for an oversized transfer.
+  pub async fn send_inline(
+    &self,
+    message: &impl Serialize,
+    timing: Option<&mut SendTiming>,
+  ) -> io::Result<InlineSend> {
+    let waiting = Instant::now();
+    let permit = self.reserve(&self.sender).await?;
+    let capacity_wait = waiting.elapsed();
+    let encoding = Instant::now();
+    let frame = EncodedFrame::encode(message, FrameTrace::Other);
+    let elapsed = encoding.elapsed();
+    if let Some(timing) = timing {
+      timing.capacity_wait_us += capacity_wait.as_micros();
+      if let Ok(frame) = &frame {
+        timing.frame_encode_us += elapsed.as_micros();
+        timing.frames += 1;
+        timing.wire_bytes += frame.bytes.len();
+      }
+    }
+    match frame {
+      Ok(frame) => {
+        let bytes = frame.bytes.len();
+        permit.send(frame);
+        Ok(InlineSend::Sent { bytes })
+      }
+      Err(error) if error.kind() == io::ErrorKind::FileTooLarge => {
+        Ok(InlineSend::NeedsTransfer { probe_us: elapsed.as_micros() })
+      }
+      Err(error) => Err(error),
+    }
+  }
+
+  /// Get whether the ordinary output lane has stopped accepting frames.
+  pub fn is_closed(&self) -> bool {
+    self.sender.is_closed() || self.failure.borrow().is_some()
+  }
+
+  /// Wait until the receiver closes the ordinary lane.
+  pub async fn closed(&self) {
+    self.sender.closed().await;
+  }
+
+  /// Wait for the first terminal producer failure.
+  pub async fn failed(&self) -> io::Error {
+    wait_failure(&mut self.failure.subscribe()).await
+  }
+
+  /// Forward one encoded part, retaining its trace and optional send timings.
+  pub(crate) async fn send_traced(
+    &self,
+    message: impl Serialize,
+    trace: FrameTrace,
+    timing: Option<&mut SendTiming>,
+  ) -> io::Result<()> {
+    self.send_frame(&self.sender, message, trace, timing).await
+  }
+
+  /// Reserve one of the peer's two concurrent multipart transfers.
+  pub(crate) async fn begin_transfer(&self) -> io::Result<tokio::sync::SemaphorePermit<'_>> {
+    tokio::select! {
+      biased;
+      error = self.failed() => Err(error),
+      _ = self.sender.closed() => Err(output_closed()),
+      permit = self.transfer.acquire() => permit.map_err(io::Error::other),
+    }
+  }
+
+  /// Allocate the next per-connection session event transfer identity.
+  pub(crate) fn event_sequence(&self) -> u64 {
+    self.event_sequence.fetch_add(1, Ordering::Relaxed)
+  }
+
+  async fn send_reply(
+    &self,
+    response: Response,
+    lane: &mpsc::Sender<EncodedFrame>,
+  ) -> io::Result<()> {
+    let permit = self.reserve(lane).await?;
+    let encoded = match encode_line(&response) {
+      Ok(encoded) => encoded,
+      Err(error) => {
+        drop(permit);
+        let failure = Response::failure(
+          response.id,
+          "result_encoding_failed",
+          format!("Forge operation completed, but its result cannot be transferred: {error}"),
+        );
+        let trace = FrameTrace::response(&failure, false);
+        return self.send_traced(failure, trace, None).await;
+      }
+    };
+    if encoded.len() <= MAX_FRAME_BYTES {
+      permit.send(EncodedFrame {
+        bytes: encoded.into_bytes(),
+        trace: FrameTrace::response(&response, false),
+      });
+      return Ok(());
+    }
+    drop(permit);
+    transfer::response(self, response, encoded).await
+  }
+
+  async fn send_session_event(
+    &self,
+    event: SessionEvent,
+    lane: &mpsc::Sender<EncodedFrame>,
+  ) -> io::Result<()> {
+    let permit = self.reserve(lane).await?;
+    let encoded = encode_line(&event)?;
+    if encoded.len() <= MAX_FRAME_BYTES {
+      permit.send(EncodedFrame { bytes: encoded.into_bytes(), trace: event_trace(&event) });
+      return Ok(());
+    }
+    drop(permit);
+    transfer::event(self, &event, encoded).await
+  }
+
+  async fn send_frame(
+    &self,
+    lane: &mpsc::Sender<EncodedFrame>,
+    message: impl Serialize,
+    trace: FrameTrace,
+    timing: Option<&mut SendTiming>,
+  ) -> io::Result<()> {
+    let waiting = timing.as_ref().map(|_| Instant::now());
+    let permit = self.reserve(lane).await?;
+    let capacity_wait = waiting.map(|waiting| waiting.elapsed());
+    let encoding = timing.as_ref().map(|_| Instant::now());
+    let frame = EncodedFrame::encode(&message, trace).map_err(|error| self.record_failure(error))?;
+    if let (Some(timing), Some(capacity_wait), Some(encoding)) = (timing, capacity_wait, encoding) {
+      timing.capacity_wait_us += capacity_wait.as_micros();
+      timing.frame_encode_us += encoding.elapsed().as_micros();
+      timing.frames += 1;
+      timing.wire_bytes += frame.bytes.len();
+    }
+    permit.send(frame);
+    Ok(())
+  }
+
+  fn try_send_frame(
+    &self,
+    lane: &mpsc::Sender<EncodedFrame>,
+    message: &impl Serialize,
+  ) -> io::Result<()> {
+    let permit = self.try_reserve(lane)?;
+    let frame = EncodedFrame::encode(message, FrameTrace::Other)
+      .map_err(|error| self.record_failure(error))?;
+    permit.send(frame);
+    Ok(())
+  }
+
+  async fn reserve<'a>(
+    &self,
+    lane: &'a mpsc::Sender<EncodedFrame>,
+  ) -> io::Result<mpsc::Permit<'a, EncodedFrame>> {
+    tokio::select! {
+      biased;
+      error = self.failed() => Err(error),
+      permit = lane.reserve() => permit.map_err(|_| output_closed()),
+    }
+  }
+
+  fn try_reserve<'a>(
+    &self,
+    lane: &'a mpsc::Sender<EncodedFrame>,
+  ) -> io::Result<mpsc::Permit<'a, EncodedFrame>> {
+    if let Some(error) = self.failure.borrow().clone() {
+      return Err(shared_failure(error));
+    }
+    lane.try_reserve().map_err(queue_error)
+  }
+
+  fn record_failure(&self, error: io::Error) -> io::Error {
+    let failure = Arc::new(error);
+    self.failure.send_if_modified(|current| {
+      if current.is_some() {
+        return false;
+      }
+      *current = Some(failure.clone());
+      true
+    });
+    shared_failure(failure)
+  }
+}
+
+/// Read control frames before ordinary frames when both are ready.
+pub struct MessageReceiver {
+  receiver: mpsc::Receiver<EncodedFrame>,
+  control: mpsc::Receiver<EncodedFrame>,
+  failure: watch::Receiver<Option<Arc<io::Error>>>,
+}
+
+impl MessageReceiver {
+  /// Stop accepting new sends while preserving accepted frames.
+  pub fn close(&mut self) {
+    self.control.close();
+    self.receiver.close();
+  }
+
+  /// Read the next frame without blocking.
+  pub fn try_recv(&mut self) -> io::Result<EncodedFrame> {
+    self.check()?;
+    let priority = self.control.try_recv();
+    if let Ok(frame) = priority {
+      return Ok(frame);
+    }
+    self.receiver.try_recv().map_err(|normal| {
+      let kind = if matches!(normal, mpsc::error::TryRecvError::Disconnected)
+        && matches!(priority, Err(mpsc::error::TryRecvError::Disconnected))
+      {
+        io::ErrorKind::UnexpectedEof
+      } else {
+        io::ErrorKind::WouldBlock
+      };
+      io::Error::new(kind, normal)
+    })
+  }
+
+  /// Wait for a frame, producer failure, or closure of both lanes.
+  pub async fn recv(&mut self) -> io::Result<Option<EncodedFrame>> {
+    let normal = &mut self.receiver;
+    let priority = &mut self.control;
+    let frame = tokio::select! {
+      biased;
+      error = wait_failure(&mut self.failure) => return Err(error),
+      frame = async {
+        tokio::select! {
+          biased;
+          frame = priority.recv() => match frame {
+            Some(frame) => Some(frame),
+            None => normal.recv().await,
+          },
+          frame = normal.recv() => match frame {
+            Some(frame) => Some(frame),
+            None => priority.recv().await,
+          },
+        }
+      } => frame,
+    };
+    self.check()?;
+    Ok(frame)
+  }
+
+  fn check(&self) -> io::Result<()> {
+    match self.failure.borrow().clone() {
+      Some(failure) => Err(shared_failure(failure)),
+      None => Ok(()),
+    }
+  }
+}
+
+/// A serialized frame with its request or event tracing context.
+pub struct EncodedFrame {
+  bytes: Vec<u8>,
+  trace: FrameTrace,
+}
+
+impl EncodedFrame {
+  /// Get the safe correlation metadata attached to this frame.
+  pub fn trace(&self) -> &FrameTrace {
+    &self.trace
+  }
+
+  /// Decode the frame for an in-process receiver.
+  pub fn decode<T: serde::de::DeserializeOwned>(&self) -> serde_json::Result<T> {
+    crate::codec::from_slice(self.bytes())
+  }
+
+  /// Borrow the serialized frame, including its newline.
+  pub fn bytes(&self) -> &[u8] {
+    &self.bytes
+  }
+
+  fn encode(message: &impl Serialize, trace: FrameTrace) -> io::Result<Self> {
+    Ok(Self { bytes: encode(message, MAX_FRAME_BYTES)?, trace })
   }
 }
 
@@ -151,31 +443,24 @@ fn shared_failure(failure: Arc<io::Error>) -> io::Error {
   io::Error::new(failure.kind(), SharedIoError(failure))
 }
 
+/// Create bounded queues with reserved capacity for control frames.
 pub fn channel() -> (MessageSender, MessageReceiver) {
-  let (sender, receiver) = mpsc::channel(MAX_PENDING_FRAMES);
-  // Encoded controls still require a budget reservation. The reader must be
-  // able to queue a rejection while waiting for the next acknowledgement.
-  let (control_sender, control_receiver) = mpsc::unbounded_channel();
+  let (sender, receiver) = mpsc::channel(MAX_PENDING_FRAMES - RESERVED_CONTROL_RECORDS);
+  let (control, control_receiver) = mpsc::channel(RESERVED_CONTROL_RECORDS);
   let (failure, failed) = watch::channel(None);
-  let (capacity, _) = watch::channel(());
   (
     MessageSender {
       sender,
-      control_sender,
-      budget: Arc::new(Mutex::new(Budget::default())),
+      control,
       failure,
-      capacity,
-      transfer: Arc::new(tokio::sync::Semaphore::new(2)),
+      transfer: Arc::new(Semaphore::new(2)),
       event_sequence: Arc::new(AtomicU64::new(0)),
     },
-    MessageReceiver {
-      receiver,
-      control_receiver,
-      failure: failed,
-    },
+    MessageReceiver { receiver, control: control_receiver, failure: failed },
   )
 }
 
+/// Encode exactly one newline-delimited message within the frame limit.
 pub fn encode(message: &impl Serialize, limit: usize) -> io::Result<Vec<u8>> {
   let mut output = LimitedWriter {
     bytes: Vec::new(),
@@ -186,525 +471,36 @@ pub fn encode(message: &impl Serialize, limit: usize) -> io::Result<Vec<u8>> {
   Ok(output.bytes)
 }
 
-impl MessageSender {
-  /// Get whether this output can no longer admit frames, without sending or
-  /// recording a failure.
-  pub fn is_closed(&self) -> bool {
-    self.sender.is_closed() || self.failure.borrow().is_some()
-  }
-
-  /// Attempt one session-event frame without poisoning the connection when
-  /// output capacity is unavailable. A caller retaining the event may retry;
-  /// this method never waits or begins a multipart transfer.
-  pub fn try_send_event(&self, event: &SessionEvent) -> io::Result<()> {
-    self.try_admit(event, false, FrameTrace::Notification {
-      session_id: event.session_id.clone(),
-      event: event.event.clone(),
-    })
-  }
-
-  /// Use reserved capacity up to the frame ceiling and transfer larger
-  /// responses losslessly.
-  pub async fn send_control_response(&self, response: Response) -> io::Result<()> {
-    let trace = FrameTrace::response(&response, false);
-    let mut encoded = serde_json::to_string(&response).map_err(io::Error::other)?;
-    encoded.push('\n');
-    if encoded.len() <= MAX_FRAME_BYTES {
-      return self
-        .send_encoded_wait(encoded.into_bytes(), true, trace)
-        .await;
-    }
-    self.send_response_encoded(response, encoded).await
-  }
-
-  /// Queue an immediate reply. Defer encoding rejections so the reader can
-  /// continue to receive acknowledgements even when every slot is reserved.
-  pub fn queue_control_response(&self, response: Response) -> io::Result<()> {
-    let trace = FrameTrace::response(&response, false);
-    if response.error().is_none() {
-      return self.admit_traced(OutboundMessage::Response(response), true, trace);
-    }
-    if let Some(failure) = self.failure.borrow().clone() {
-      return Err(shared_failure(failure));
-    }
-    self.control_sender.send(Control::Rejection(response, trace))
-      .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "control output closed"))
-  }
-
-  /// Deliver a session receipt on reserved output capacity while preserving
-  /// large event support.
-  pub async fn send_reserved_event(&self, event: SessionEvent) -> io::Result<()> {
-    let trace = FrameTrace::Notification {
-      session_id: event.session_id.clone(),
-      event: event.event.clone(),
-    };
-    if let Ok(encoded) = encode(&event, MAX_FRAME_BYTES) {
-      return self.send_encoded_wait(encoded, true, trace).await;
-    }
-    self.send_event(event).await
-  }
-
-  /// Transfers a session event atomically through bounded frames without
-  /// discarding its payload.
-  pub async fn send_event(&self, event: SessionEvent) -> io::Result<()> {
-    let session_id = event.session_id.clone();
-    let trace = FrameTrace::Notification {
-      session_id: event.session_id.clone(),
-      event: event.event.clone(),
-    };
-    let message = OutboundMessage::Event(event);
-    let mut encoded = serde_json::to_string(&message).map_err(io::Error::other)?;
-    encoded.push('\n');
-    if encoded.len() <= MAX_FRAME_BYTES {
-      return self
-        .send_encoded_wait(encoded.into_bytes(), false, trace)
-        .await;
-    }
-    let _permit = self.begin_transfer().await?;
-    let transfer = crate::transfer::JsonTransfer::from_encoded(encoded);
-    let transfer_id = self
-      .event_sequence
-      .fetch_add(1, Ordering::Relaxed)
-      .to_string();
-    let end = TransferComplete::from(&transfer);
-    for part in transfer {
-      self
-        .send_wait_traced(
-          OutboundMessage::Event(SessionEvent {
-            session_id: session_id.clone(),
-            event: "event.part".into(),
-            payload: serde_json::value::to_raw_value(&EventPart {
-              transfer_id: &transfer_id,
-              part,
-            })
-            .map_err(io::Error::other)?,
-          }),
-          trace.clone(),
-        )
-        .await?;
-    }
-    self
-      .send_wait_traced(
-        OutboundMessage::Event(SessionEvent {
-          session_id,
-          event: "event.complete".into(),
-          payload: serde_json::value::to_raw_value(&EventPart {
-            transfer_id: &transfer_id,
-            part: end,
-          })
-          .map_err(io::Error::other)?,
-        }),
-        trace,
-      )
-      .await
-  }
-
-  /// Queue a response behind previously admitted normal output.
-  pub fn try_send_response(&self, response: Response) -> io::Result<()> {
-    let trace = FrameTrace::response(&response, false);
-    self.admit_traced(OutboundMessage::Response(response), false, trace)
-  }
-
-  /// Transfers a complete response without exceeding individual frame limits.
-  pub async fn send_response(&self, response: Response) -> io::Result<()> {
-    let mut encoded = match serde_json::to_string(&response) {
-      Ok(encoded) => encoded,
-      Err(error) => {
-        let request_id = response.id;
-        let failure = Response::failure(
-          request_id,
-          "result_encoding_failed",
-          format!("Forge operation completed, but its result cannot be transferred: {error}"),
-        );
-        let trace = FrameTrace::response(&failure, false);
-        return self
-          .send_wait_traced(OutboundMessage::Response(failure), trace)
-          .await;
-      },
-    };
-    encoded.push('\n');
-    self.send_response_encoded(response, encoded).await
-  }
-
-  async fn send_response_encoded(&self, response: Response, encoded: String) -> io::Result<()> {
-    let request_id = response.id;
-    let trace = FrameTrace::response(&response, false);
-    if encoded.len() <= MAX_FRAME_BYTES {
-      self
-        .send_encoded_wait(encoded.into_bytes(), false, trace)
-        .await?;
-      return Ok(());
-    }
-    let _permit = self.begin_transfer().await?;
-    let transfer = crate::transfer::JsonTransfer::from_encoded(encoded);
-    let complete = TransferComplete::from(&transfer);
-    let part_trace = FrameTrace::response(&response, true);
-    for part in transfer {
-      self
-        .send_wait_traced(
-          OutboundMessage::RequestEvent(RequestEvent {
-            request_id,
-            event: "result.part".into(),
-            payload: serde_json::value::to_raw_value(&part).map_err(io::Error::other)?,
-          }),
-          part_trace.clone(),
-        )
-        .await?;
-      tokio::task::yield_now().await;
-    }
-    self
-      .send_wait_traced(
-        OutboundMessage::RequestEvent(RequestEvent {
-          request_id,
-          event: "result.complete".into(),
-          payload: serde_json::value::to_raw_value(&complete).map_err(io::Error::other)?,
-        }),
-        trace,
-      )
-      .await?;
-    Ok(())
-  }
-
-  /// Waits for an encoding slot while preserving transport shutdown handling.
-  pub async fn begin_transfer(&self) -> io::Result<tokio::sync::OwnedSemaphorePermit> {
-    tokio::select! {
-        permit = self.transfer.clone().acquire_owned() => permit.map_err(|_| {
-            io::Error::new(io::ErrorKind::BrokenPipe, "result transfer admission closed")
-        }),
-        _ = self.sender.closed() => Err(io::Error::new(io::ErrorKind::BrokenPipe, "output receiver closed")),
-        error = self.failed() => Err(error),
-    }
-  }
-
-  /// Waits for output capacity while the caller retains ownership of the source
-  /// value.
-  ///
-  /// Saturation does not poison the connection. Cancellation before admission
-  /// sends nothing.
-  pub async fn send_wait(&self, message: impl Serialize) -> io::Result<()> {
-    self.send_wait_with_timing(message, None).await
-  }
-
-  /// Wait for ordinary capacity, encode once, and publish those bytes if they
-  /// fit. Only a frame-size overflow requests a transfer. Other errors
-  /// propagate to the caller.
-  pub async fn send_inline(
-    &self,
-    message: &impl Serialize,
-    mut timing: Option<&mut SendTiming>,
-  ) -> io::Result<InlineSend> {
-    let frame = self
-      .reserve_frame_wait(false, timing.as_deref_mut())
-      .await?;
-    let started = Instant::now();
-    match self.encode_and_publish(frame, message, timing, FrameTrace::default()) {
-      Ok(bytes) => Ok(InlineSend::Sent { bytes }),
-      Err(error) if error.kind() == io::ErrorKind::FileTooLarge => Ok(InlineSend::NeedsTransfer {
-        probe_us: started.elapsed().as_micros(),
-      }),
-      Err(error) => Err(error),
-    }
-  }
-
-  /// Send under the usual admission policy and optionally accumulate successful
-  /// frame sizes and timings.
-  pub async fn send_wait_with_timing(
-    &self,
-    message: impl Serialize,
-    mut timing: Option<&mut SendTiming>,
-  ) -> io::Result<()> {
-    let frame = self
-      .reserve_frame_wait(false, timing.as_deref_mut())
-      .await?;
-    let result = self.encode_and_publish(frame, message, timing, FrameTrace::default());
-    result
-      .map(|_| ())
-      .map_err(|error| self.record_failure(error))
-  }
-
-  /// Admit one ordinary frame, or return `WouldBlock` without closing the
-  /// transport.
-  pub fn send(&self, message: impl Serialize) -> io::Result<()> {
-    self.admit_traced(message, false, FrameTrace::default())
-  }
-
-  /// Admit one advisory frame, such as request progress, that a later frame
-  /// supersedes.
-  ///
-  /// Saturation discards the frame instead of waiting, because a stalled
-  /// consumer must not hold the producing work. Encoding and transport failures
-  /// still return an error.
-  pub fn send_progress(&self, message: impl Serialize) -> io::Result<()> {
-    match self.send(message) {
-      Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(()),
-      result => result,
-    }
-  }
-
-  /// Admit one reserved control frame, or return `WouldBlock` without closing
-  /// the transport.
-  pub fn send_control(&self, message: impl Serialize) -> io::Result<()> {
-    self.admit_traced(message, true, FrameTrace::default())
-  }
-
-  pub async fn failed(&self) -> io::Error {
-    let mut failure = self.failure.subscribe();
-    loop {
-      if let Some(message) = failure.borrow().clone() {
-        return shared_failure(message);
-      }
-      if failure.changed().await.is_err() {
-        return io::Error::new(io::ErrorKind::BrokenPipe, "output failure channel closed");
-      }
-    }
-  }
-
-  fn admit_traced(
-    &self,
-    message: impl Serialize,
-    control: bool,
-    trace: FrameTrace,
-  ) -> io::Result<()> {
-    match self.try_admit(message, control, trace) {
-      Err(error) if error.kind() != io::ErrorKind::WouldBlock => Err(self.record_failure(error)),
-      result => result,
-    }
-  }
-
-  /// Publish a terminal producer failure to waiting senders and the receiver.
-  pub fn record_failure(&self, error: io::Error) -> io::Error {
-    let retained = Arc::new(error);
-    self.failure.send_if_modified(|slot| {
-      if slot.is_some() {
-        return false;
-      }
-      *slot = Some(Arc::clone(&retained));
-      true
-    });
-    shared_failure(retained)
-  }
-
-  /// Wait for a lane reservation while retaining the single successful
-  /// encoding.
-  async fn send_encoded_wait(
-    &self,
-    bytes: Vec<u8>,
-    control: bool,
-    trace: FrameTrace,
-  ) -> io::Result<()> {
-    let reservation = self.reserve_frame_wait(control, None).await?;
-    self.publish_frame(reservation, bytes, trace)
-  }
-
-  async fn send_wait_traced(&self, message: impl Serialize, trace: FrameTrace) -> io::Result<()> {
-    let frame = self.reserve_frame_wait(false, None).await?;
-    let result = self.encode_and_publish(frame, message, None, trace);
-    result
-      .map(|_| ())
-      .map_err(|error| self.record_failure(error))
-  }
-
-  /// Wait for a reservation before allocating the frame or running its
-  /// serializer.
-  async fn reserve_frame_wait(
-    &self,
-    control: bool,
-    mut timing: Option<&mut SendTiming>,
-  ) -> io::Result<Reservation> {
-    let mut capacity = self.capacity.subscribe();
-    loop {
-      match self.reserve_frame(control) {
-        Ok(frame) => return Ok(frame),
-        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {},
-        Err(error) => return Err(error),
-      }
-      let waiting = timing.as_ref().map(|_| Instant::now());
-      tokio::select! {
-          _ = capacity.changed() => {},
-          error = self.failed() => return Err(error),
-          _ = self.sender.closed() => return Err(io::Error::new(io::ErrorKind::BrokenPipe, "output receiver closed")),
-      }
-      if let (Some(timing), Some(started)) = (timing.as_deref_mut(), waiting) {
-        timing.capacity_wait_us += started.elapsed().as_micros();
-      }
-    }
-  }
-
-  /// Reserve one queue entry before allocating its encoded contents.
-  fn reserve_frame(&self, control: bool) -> io::Result<Reservation> {
-    if let Some(failure) = self.failure.borrow().clone() {
-      return Err(shared_failure(failure));
-    }
-    let limit = MAX_FRAME_BYTES;
-    {
-      let mut budget = self.budget.lock().expect("output budget lock");
-      if budget.frames == MAX_PENDING_FRAMES
-        || (control && budget.frames - budget.normal == RESERVED_CONTROL_RECORDS)
-        || (!control && budget.normal == MAX_PENDING_FRAMES - RESERVED_CONTROL_RECORDS)
-      {
-        return Err(io::Error::new(
-          io::ErrorKind::WouldBlock,
-          format!(
-            "output admission capacity exhausted: {} queued frames ({} normal), {} queued bytes, requested frame reservation {limit}",
-            budget.frames, budget.normal, budget.bytes
-          ),
-        ));
-      }
-      budget.bytes += limit;
-      budget.frames += 1;
-      budget.normal += usize::from(!control);
-    }
-    Ok(Reservation {
-      bytes: limit,
-      control,
-      budget: Arc::clone(&self.budget),
-      capacity: self.capacity.clone(),
-    })
-  }
-
-  fn publish_frame(
-    &self,
-    mut reservation: Reservation,
-    bytes: Vec<u8>,
-    trace: FrameTrace,
-  ) -> io::Result<()> {
-    let control = reservation.control;
-    self.budget.lock().expect("output budget lock").bytes -= reservation.bytes - bytes.len();
-    reservation.bytes = bytes.len();
-    let frame = EncodedFrame { bytes, trace, _reservation: Some(reservation) };
-    if control {
-      return self.control_sender.send(Control::Frame(frame))
-        .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "control output closed"));
-    }
-    self.sender.try_send(frame).map_err(|error| io::Error::new(io::ErrorKind::BrokenPipe, error))
-  }
-
-  fn try_admit(
-    &self,
-    message: impl Serialize,
-    control: bool,
-    trace: FrameTrace,
-  ) -> io::Result<()> {
-    let frame = self.reserve_frame(control)?;
-    self
-      .encode_and_publish(frame, message, None, trace)
-      .map(|_| ())
-  }
-
-  fn encode_and_publish(
-    &self,
-    reservation: Reservation,
-    message: impl Serialize,
-    timing: Option<&mut SendTiming>,
-    trace: FrameTrace,
-  ) -> io::Result<usize> {
-    let started = timing.as_ref().map(|_| Instant::now());
-    let bytes = encode(&message, MAX_FRAME_BYTES)?;
-    if let (Some(timing), Some(started)) = (timing, started) {
-      timing.frame_encode_us += started.elapsed().as_micros();
-      timing.wire_bytes += bytes.len();
-      timing.frames += 1;
-    }
-    let len = bytes.len();
-    self.publish_frame(reservation, bytes, trace)?;
-    Ok(len)
-  }
+fn encode_line(message: &impl Serialize) -> io::Result<String> {
+  let mut encoded = serde_json::to_string(message).map_err(io::Error::other)?;
+  encoded.push('\n');
+  Ok(encoded)
 }
 
-impl Control {
-  fn into_frame(self) -> io::Result<EncodedFrame> {
-    match self {
-      Self::Frame(frame) => Ok(frame),
-      Self::Rejection(response, trace) => Ok(EncodedFrame {
-        bytes: encode(&OutboundMessage::Response(response), MAX_FRAME_BYTES)?,
-        trace,
-        _reservation: None,
-      }),
+fn event_trace(event: &SessionEvent) -> FrameTrace {
+  FrameTrace::Notification { session_id: event.session_id.clone(), event: event.event.clone() }
+}
+
+async fn wait_failure(receiver: &mut watch::Receiver<Option<Arc<io::Error>>>) -> io::Error {
+  loop {
+    if let Some(error) = receiver.borrow_and_update().clone() {
+      return shared_failure(error);
+    }
+    if receiver.changed().await.is_err() {
+      return std::future::pending().await;
     }
   }
 }
 
-impl MessageReceiver {
-  /// Stop both lanes accepting new frames while retaining queued output.
-  pub fn close(&mut self) {
-    self.control_receiver.close();
-    self.receiver.close();
-  }
-
-  pub fn check(&self) -> io::Result<()> {
-    match self.failure.borrow().clone() {
-      Some(failure) => Err(shared_failure(failure)),
-      None => Ok(()),
-    }
-  }
-
-  pub fn try_recv(&mut self) -> io::Result<EncodedFrame> {
-    self.check()?;
-    if let Ok(frame) = self.control_receiver.try_recv() {
-      return frame.into_frame();
-    }
-    self.receiver.try_recv().map_err(|error| {
-      if let Err(failure) = self.check() {
-        return failure;
-      }
-      let kind = match error {
-        mpsc::error::TryRecvError::Empty => io::ErrorKind::WouldBlock,
-        mpsc::error::TryRecvError::Disconnected => io::ErrorKind::UnexpectedEof,
-      };
-      io::Error::new(kind, error)
-    })
-  }
-
-  pub async fn recv(&mut self) -> io::Result<Option<EncodedFrame>> {
-    if let Some(failure) = self.failure.borrow().clone() {
-      return Err(shared_failure(failure));
-    }
-    if let Ok(frame) = self.control_receiver.try_recv() {
-      return frame.into_frame().map(Some);
-    }
-    let frame = tokio::select! {
-        biased;
-        changed = self.failure.changed() => {
-            if changed.is_ok() {
-                self.check()?;
-            }
-            self.receiver.recv().await
-        }
-        frame = self.control_receiver.recv() => match frame {
-            Some(frame) => Some(frame.into_frame()?),
-            None => self.receiver.recv().await,
-        },
-        frame = self.receiver.recv() => frame,
-    };
-    self.check()?;
-    Ok(frame)
+fn queue_error(error: mpsc::error::TrySendError<()>) -> io::Error {
+  match error {
+    mpsc::error::TrySendError::Full(()) => io::Error::new(io::ErrorKind::WouldBlock, "output queue full"),
+    mpsc::error::TrySendError::Closed(()) => output_closed(),
   }
 }
 
-impl EncodedFrame {
-  /// Get the safe correlation metadata attached to this encoded frame.
-  pub fn trace(&self) -> &FrameTrace {
-    &self.trace
-  }
-
-  pub fn decode<T: serde::de::DeserializeOwned>(&self) -> serde_json::Result<T> {
-    crate::codec::from_slice(self.bytes())
-  }
-
-  pub fn bytes(&self) -> &[u8] {
-    &self.bytes
-  }
-}
-
-impl Drop for Reservation {
-  fn drop(&mut self) {
-    let mut budget = self.budget.lock().expect("output budget lock");
-    budget.bytes -= self.bytes;
-    budget.frames -= 1;
-    budget.normal -= usize::from(!self.control);
-    drop(budget);
-    self.capacity.send_replace(());
-  }
+fn output_closed() -> io::Error {
+  io::Error::new(io::ErrorKind::BrokenPipe, "output receiver closed")
 }
 
 impl Write for LimitedWriter {
@@ -730,14 +526,7 @@ impl Write for LimitedWriter {
 
 #[cfg(test)]
 mod tests {
-  use {
-    super::*,
-    std::{
-      cell::Cell,
-      future::{Future, poll_fn},
-      task::Poll,
-    },
-  };
+  use super::*;
 
   #[derive(Debug, thiserror::Error)]
   #[error("typed output cause")]
@@ -764,56 +553,20 @@ mod tests {
     }
   }
 
-  /// Simulate reservations at the private budget boundary without filling a
-  /// real channel.
   #[tokio::test]
-  async fn control_overtakes_bulk_while_inline_encoding_waits_for_frame_release() {
-    struct Counted(Cell<usize>);
-    impl Serialize for Counted {
-      fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.0.set(self.0.get() + 1);
-        serializer.serialize_u64(42)
-      }
-    }
+  async fn control_overtakes_bulk_while_normal_queue_is_full() {
     let (sender, mut receiver) = channel();
-    let reserved = MAX_PENDING_FRAMES - RESERVED_CONTROL_RECORDS - 1;
-    *sender.budget.lock().unwrap() = Budget {
-      frames: reserved,
-      normal: reserved,
-      bytes: 0,
-    };
-    sender.send("first").unwrap();
-    sender.send_progress("discarded").unwrap();
-    let expected = Response::success(73, "control".repeat(4096)).unwrap();
-    sender
-      .send_control_response(expected.clone())
-      .await
-      .unwrap();
-    let frame = receiver.recv().await.unwrap().unwrap();
-    let actual: Response = serde_json::from_slice(frame.bytes()).unwrap();
-    assert_eq!(
-      actual.result().map(serde_json::value::RawValue::get),
-      expected.result().map(serde_json::value::RawValue::get)
-    );
-
-    let message = Counted(Cell::new(0));
-    let mut timing = SendTiming::default();
-    {
-      let send = sender.send_inline(&message, Some(&mut timing));
-      tokio::pin!(send);
-      let first = receiver.try_recv().unwrap();
-      assert_eq!(first.bytes(), b"\"first\"\n");
-      assert!(
-        poll_fn(|cx| Poll::Ready(send.as_mut().poll(cx)))
-          .await
-          .is_pending()
-      );
-      assert_eq!(message.0.get(), 0);
-      drop(first);
-      assert!(matches!(send.await.unwrap(), InlineSend::Sent { bytes: 3 }));
+    for id in 0..MAX_PENDING_FRAMES - RESERVED_CONTROL_RECORDS {
+      sender.try_send(id).unwrap();
     }
-    assert_eq!(message.0.get(), 1);
-    assert_eq!(receiver.try_recv().unwrap().bytes(), b"42\n");
-    assert_eq!((timing.frames, timing.wire_bytes), (1, 3));
+    let error = sender.try_send("overflow").unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    sender.send_control("receipt").await.unwrap();
+
+    let frame = receiver.recv().await.unwrap().unwrap();
+    assert_eq!(frame.decode::<String>().unwrap(), "receipt");
+    let first = receiver.try_recv().unwrap();
+    sender.try_send("available").unwrap();
+    assert_eq!(first.decode::<usize>().unwrap(), 0);
   }
 }

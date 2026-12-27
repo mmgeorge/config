@@ -1,14 +1,12 @@
 use {
-  connection::{CloseMode, Connection},
+  connection::Connection,
   crate::{
     HostError,
-    error::{Context, Result},
+    error::Result,
     router::Router,
-    rpc::ShutdownResult,
-    services::{SHUTDOWN_DEADLINE, Services},
+    services::Services,
   },
   std::sync::Arc,
-  tokio::time::{Instant, timeout_at},
 };
 
 mod connection;
@@ -39,49 +37,20 @@ impl Server {
   }
 
   async fn run(mut self) -> Result<()> {
-    let result = self.process_requests().await;
-    self.shutdown(result).await
+    let input = self.process_requests().await;
+    // The client has gone. Stop output before settling accepted writes.
+    drop(self.connection);
+    let cleanup = self.services.shutdown().await;
+    match input {
+      Err(error) if error.is_broken_pipe() => cleanup,
+      _ => HostError::combine_results([input, cleanup]),
+    }
   }
 
-  /// Schedule requests in wire order while completed tasks and queued replies drain.
-  async fn process_requests(&mut self) -> Result<Option<u64>> {
+  async fn process_requests(&mut self) -> Result<()> {
     while let Some(request) = self.connection.receive().await? {
-      if request.request.method == ShutdownResult::METHOD {
-        return Ok(Some(request.request.id));
-      }
       self.connection.spawn(request, &self.router)?;
     }
-    Ok(None)
-  }
-
-  /// A live client can still read replies after closing its input pipe.
-  async fn shutdown(self, result: Result<Option<u64>>) -> Result<()> {
-    let input = match result {
-      Ok(Some(id)) => return self.drain_output(Some(id)).await,
-      Ok(None) => Ok(()),
-      Err(error) => Err(error),
-    };
-    if self.services.drain_on_eof() {
-      return HostError::combine_results([input, self.drain_output(None).await]);
-    }
-
-    let cleanup = self.services.shutdown_after_disconnect();
-    let closed = self.connection.close(CloseMode::Disconnected, cleanup).await;
-    let input = match input {
-      Err(error) if error.is_broken_pipe() => Ok(()),
-      result => result,
-    };
-    HostError::combine_results([closed, input])
-  }
-
-  async fn drain_output(self, shutdown_id: Option<u64>) -> Result<()> {
-    let deadline = Instant::now() + SHUTDOWN_DEADLINE;
-    let cleanup = async {
-      let stopped = timeout_at(deadline, self.services.shutdown()).await;
-      let services = stopped.context("Forge runtime shutdown deadline expired").and_then(|result| result);
-      let events = self.services.finish_events(deadline).await;
-      HostError::combine_results([services, events])
-    };
-    self.connection.close(CloseMode::Drain { shutdown_id, deadline }, cleanup).await
+    Ok(())
   }
 }

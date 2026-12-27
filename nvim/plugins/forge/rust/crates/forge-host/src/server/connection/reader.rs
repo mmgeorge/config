@@ -9,13 +9,13 @@ use {
 };
 
 /// Read editor requests across arbitrary input chunks and cancelled reads.
-pub(in crate::server::connection) struct Reader {
+pub(super) struct Reader {
   messages: Split<Box<dyn AsyncBufRead + Unpin + Send>>,
 }
 
 impl Reader {
   // A blocked stdin read must outlive Tokio shutdown without holding up process exit.
-  pub(in crate::server::connection) fn stdin() -> io::Result<Self> {
+  pub(super) fn stdin() -> io::Result<Self> {
     let (sender, mut receiver) = mpsc::channel(2);
     std::thread::Builder::new()
       .name("forge-input".into())
@@ -24,13 +24,13 @@ impl Reader {
     Ok(Self::new(StreamReader::new(chunks)))
   }
 
-  pub(in crate::server::connection) fn new(input: impl AsyncBufRead + Unpin + Send + 'static) -> Self {
+  pub(super) fn new(input: impl AsyncBufRead + Unpin + Send + 'static) -> Self {
     let input: Box<dyn AsyncBufRead + Unpin + Send> = Box::new(input);
     Self { messages: input.split(b'\n') }
   }
 
   /// A malformed message consumes only its own segment. An I/O error ends the connection.
-  pub(in crate::server::connection) async fn next(&mut self) -> Result<Option<IncomingRequest>> {
+  pub(super) async fn next(&mut self) -> Result<Option<IncomingRequest>> {
     let Some(bytes) = self.messages.next_segment().await? else {
       return Ok(None);
     };

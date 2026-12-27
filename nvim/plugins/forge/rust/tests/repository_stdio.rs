@@ -24,7 +24,6 @@ use {
     rpc::{HandshakeResponse, RevisionRequest},
   },
   forge_protocol::{
-    RpcRequest,
     message::{OutboundMessage, Response},
     transfer::JsonPart,
   },
@@ -37,7 +36,7 @@ use {
   forge_test::protocol::history::{ExchangeChoice, ListExchanges},
   forge_transcript::nodes::{NodeAction, NodeRequest},
   serde::Deserialize,
-  support::{SessionOpening, Shutdown, credit, handshake_request, initialize, result, routed},
+  support::{SessionOpening, credit, handshake_request, initialize, result, routed},
 };
 
 #[derive(Deserialize)]
@@ -66,7 +65,6 @@ struct Host {
   input: tokio::process::ChildStdin,
   output: BufReader<tokio::process::ChildStdout>,
   progress: Vec<OutboundMessage>,
-  terminal_request: Option<u64>,
   recovery: tempfile::TempDir,
 }
 
@@ -87,7 +85,6 @@ impl Host {
       input,
       output,
       progress: Vec::new(),
-      terminal_request: None,
       recovery: tempfile::tempdir().unwrap(),
     };
     let recovery_directory = host.recovery.path().join("forge/recovery/github/v1");
@@ -104,9 +101,6 @@ impl Host {
     session: Option<&str>,
     request: R,
   ) -> Response {
-    if request.method() == Shutdown::METHOD {
-      self.terminal_request = Some(id);
-    }
     let encoded = forge_protocol::codec::to_vec(&routed(id, session, request)).unwrap();
     self.input.write_all(&encoded).await.unwrap();
     self.input.write_all(b"\n").await.unwrap();
@@ -124,24 +118,17 @@ impl Host {
       assert!(!bytes.is_empty());
       assert!(bytes.len() <= forge_protocol::MAX_FRAME_BYTES);
       let response: OutboundMessage = forge_protocol::codec::from_slice(&bytes).unwrap();
-      let terminal = self.terminal_request == Some(id)
-        && matches!(
-          &response,
-          OutboundMessage::Response(reply) if reply.id == id && reply.error().is_none()
-        );
-      if !terminal {
-        let credit = forge_protocol::codec::to_vec(&credit(1)).unwrap();
-        self
-          .input
-          .write_all(&credit)
-          .await
-          .expect("host closed before consuming response credit");
-        self
-          .input
-          .write_all(b"\n")
-          .await
-          .expect("host closed during response credit");
-      }
+      let credit = forge_protocol::codec::to_vec(&credit(1)).unwrap();
+      self
+        .input
+        .write_all(&credit)
+        .await
+        .expect("host closed before consuming response credit");
+      self
+        .input
+        .write_all(b"\n")
+        .await
+        .expect("host closed during response credit");
       match response {
         OutboundMessage::Response(reply) => {
           assert_eq!(reply.id, id);
@@ -181,8 +168,6 @@ impl Host {
   }
 
   async fn stop(mut self) {
-    let response = self.request(1000, None, Shutdown {}).await;
-    assert!(response.error().is_none(), "{response:?}");
     drop(self.input);
     assert!(self.process.wait().await.unwrap().success());
   }

@@ -14,7 +14,7 @@ use {
   forge_protocol::{
     RequestContext,
     contract::RequestEventName,
-    message::{OutboundMessage, RequestEvent},
+    message::RequestEvent,
     outbound::MessageSender,
   },
   serde::Serialize,
@@ -97,7 +97,7 @@ async fn send_progress(
     CommandStream::Stdout => "stdout",
     CommandStream::Stderr => "stderr",
   };
-  let message = OutboundMessage::RequestEvent(RequestEvent::new(
+  let message = RequestEvent::new(
     request_id,
     RequestEventName::RepositoryWriteProgress,
     Progress {
@@ -106,8 +106,8 @@ async fn send_progress(
       sequence: progress.sequence,
       bytes: STANDARD.encode(progress.bytes),
     },
-  )?);
-  tokio::time::timeout(Duration::from_secs(2), sink.send_wait(message))
+  )?;
+  tokio::time::timeout(Duration::from_secs(2), sink.send(message))
     .await
     .map_err(|error| {
       forge_git::GitError::external("Sending Git progress exceeded its bounded wait", error)

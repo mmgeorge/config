@@ -13,9 +13,7 @@ use {
   },
   forge_protocol::message::{OutboundMessage, Response},
   forge_test::protocol::input::GetState,
-  support::{
-    HostRequest, SessionOpening, Shutdown, credit, handshake_request, initialize, result, routed,
-  },
+  support::{HostRequest, SessionOpening, credit, handshake_request, initialize, result, routed},
   tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
 };
 
@@ -119,6 +117,10 @@ impl HostProcess {
       if self.output.read_until(b'\n', &mut frame).await.unwrap() == 0 {
         break;
       }
+      // Disconnect can interrupt an in-progress write.
+      if !frame.ends_with(b"\n") {
+        break;
+      }
       assert!(frame.len() <= forge_protocol::MAX_FRAME_BYTES);
       assert!(messages.len() < forge_protocol::MAX_PENDING_FRAMES * 2);
       messages.push(forge_protocol::codec::from_slice(&frame).unwrap());
@@ -184,29 +186,12 @@ async fn diagram_render_uses_only_the_host_handshake() {
 }
 
 #[tokio::test]
-async fn shutdown_exits_while_the_editor_keeps_stdin_open() {
-  let mut host = HostProcess::start().await;
-  host.send(routed(2, None, Shutdown {})).await;
-  let OutboundMessage::Response(response) = host.read(false).await else {
-    panic!("missing shutdown response");
-  };
-  assert_eq!(response.id, 2);
-  assert!(result::<forge_host::rpc::ShutdownResult>(&response).shutdown);
-  // A blocked stdin read must not consume the runtime's two-second shutdown deadline.
-  let status = tokio::time::timeout(std::time::Duration::from_secs(1), host.process.wait())
-    .await
-    .expect("host waited for stdin after acknowledging shutdown")
-    .unwrap();
-  assert!(status.success());
-}
-
-#[tokio::test]
 async fn acknowledging_more_frames_than_sent_closes_the_connection() {
   let mut host = HostProcess::start().await;
   // Startup already acknowledged the only response.
   host.send(credit(1)).await;
-  let (messages, status) = host.finish().await;
-  assert!(messages.is_empty());
+  // Keep stdin open so exit depends on rejecting the acknowledgement.
+  let status = host.process.wait().await.unwrap();
   assert!(!status.success());
 }
 
@@ -218,13 +203,13 @@ async fn malformed_revision_request_gets_one_correlated_error_and_keeps_the_host
   let rejected = host.response(37).await;
   assert_eq!(rejected.error().unwrap().code, "request_failed");
 
-  host.send(routed(38, None, Shutdown {})).await;
-  let OutboundMessage::Response(response) = host.read(false).await else {
-    panic!("expected a shutdown response");
-  };
-  assert_eq!(response.id, 38);
-  assert!(result::<forge_host::rpc::ShutdownResult>(&response).shutdown);
-  assert!(host.process.wait().await.unwrap().success());
+  let cache = tempfile::tempdir().unwrap();
+  let request = forge_host::rpc::InitializeGit { cache_path: cache.path().join("location.json") };
+  host.send(routed(38, None, request)).await;
+  let _: forge_host::rpc::CacheStatus = result(&host.response(38).await);
+  let (messages, status) = host.finish().await;
+  assert!(messages.is_empty());
+  assert!(status.success());
 }
 
 #[tokio::test]
@@ -246,21 +231,36 @@ async fn saturated_output_delays_rejections_without_closing_the_connection() {
     };
     assert_eq!(response.id, 0);
     assert_eq!(response.error().unwrap().code, "invalid_request");
-    if received == window {
-      host.send(credit(window)).await;
-    }
-    if received == 2 * window {
-      // The last 64 rejections and the terminal reply need credit sent after shutdown.
-      host.send(routed(2, None, Shutdown {})).await;
+    if received % window == 0 {
       host.send(credit(window)).await;
     }
   }
-  let OutboundMessage::Response(response) = host.read(false).await else {
-    panic!("missing shutdown response");
-  };
-  assert_eq!(response.id, 2);
-  assert!(result::<forge_host::rpc::ShutdownResult>(&response).shutdown);
-  assert!(host.process.wait().await.unwrap().success());
+  let (messages, status) = host.finish().await;
+  assert!(messages.is_empty());
+  assert!(status.success());
+}
+
+#[tokio::test]
+async fn eof_exits_with_output_waiting_for_credit() {
+  let mut host = HostProcess::start().await;
+  let window = forge_protocol::MAX_PENDING_FRAMES;
+  host.input
+    .as_mut()
+    .unwrap()
+    .write_all(&b"not a request\n".repeat(window + 1))
+    .await
+    .unwrap();
+  for _ in 0..window {
+    let OutboundMessage::Response(response) = host.read(false).await else {
+      panic!("expected a rejection");
+    };
+    assert_eq!(response.error().unwrap().code, "invalid_request");
+  }
+
+  // The extra reply has no credit. Closing stdin must release the blocked writer.
+  let (messages, status) = host.finish().await;
+  assert!(messages.is_empty());
+  assert!(status.success(), "{status}");
 }
 
 #[tokio::test]
@@ -323,7 +323,7 @@ async fn git_cache_initialization_is_a_separate_host_request() {
 async fn handshake_parameters_cannot_initialize_a_different_method() {
   let mut host = HostProcess::launch();
   let mut request = routed(3, None, handshake_request());
-  request.request.method = "host.shutdown".into();
+  request.request.method = "git.initialize".into();
   host.send(request).await;
   let (messages, status) = host.finish().await;
   assert!(!status.success());
@@ -405,29 +405,6 @@ async fn mismatched_editors_receive_the_embedded_version_before_host_exit() {
 }
 
 #[tokio::test]
-async fn requested_shutdown_cancels_pending_requests_without_waiting_for_replies() {
-  let workspace = tempfile::tempdir().unwrap();
-  let data = tempfile::tempdir().unwrap();
-  let mut handshake = handshake_request();
-  handshake.config.status_exit_log = Some(data.path().join("status.log"));
-  let mut host = HostProcess::start_with(handshake).await;
-  host.start_blocked_request(workspace.path(), data.path()).await;
-  host.send(routed(6, None, Shutdown {})).await;
-
-  let (messages, status) = host.finish().await;
-  assert!(status.success(), "{status}");
-  let replies: Vec<_> = messages.iter().filter_map(|message| match message {
-    OutboundMessage::Response(reply) => Some(reply),
-    _ => None,
-  }).collect();
-  let [shutdown] = replies.as_slice() else {
-    panic!("expected only the shutdown response");
-  };
-  assert_eq!(shutdown.id, 6);
-  assert!(result::<forge_host::rpc::ShutdownResult>(shutdown).shutdown);
-}
-
-#[tokio::test]
 async fn disconnect_with_a_status_log_skips_pending_replies() {
   let workspace = tempfile::tempdir().unwrap();
   let data = tempfile::tempdir().unwrap();
@@ -444,7 +421,7 @@ async fn disconnect_with_a_status_log_skips_pending_replies() {
 }
 
 #[tokio::test]
-async fn eof_cancels_active_producers_before_waiting_for_output_drainage() {
+async fn eof_cancels_pending_requests_without_a_status_log() {
   let workspace = tempfile::tempdir().unwrap();
   let data = tempfile::tempdir().unwrap();
   let deadline = std::time::Duration::from_secs(3);
@@ -456,7 +433,7 @@ async fn eof_cancels_active_producers_before_waiting_for_output_drainage() {
     .expect("host did not acknowledge the request behind the blocked producer");
   let (messages, status) = tokio::time::timeout(deadline, host.finish())
     .await
-    .expect("host did not drain output after EOF");
+    .expect("host did not exit after EOF");
   assert!(status.success(), "{status}");
   assert!(!messages.iter().any(|message| {
     matches!(message, OutboundMessage::Response(response) if response.id == 3)
@@ -482,13 +459,7 @@ async fn markdown_after_handshake(request: impl HostRequest) -> RenderedMarkdown
   let mut host = HostProcess::start().await;
   host.send(routed(2, None, request)).await;
   let response = host.response(2).await;
-  host.send(routed(3, None, Shutdown {})).await;
-  let OutboundMessage::Response(shutdown) = host.read(false).await
-  else {
-    panic!("missing shutdown")
-  };
-  assert_eq!(shutdown.id, 3);
-  assert!(host.process.wait().await.unwrap().success());
+  assert!(host.finish().await.1.success());
   result(&response)
 }
 

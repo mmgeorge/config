@@ -9,12 +9,6 @@ pub(crate) struct Resync {
 }
 
 #[derive(Serialize)]
-pub(crate) struct Complete {
-  pub(crate) part_count: usize,
-  pub(crate) total_bytes: usize,
-}
-
-#[derive(Serialize)]
 pub(crate) struct StatusSendTiming {
   pub(crate) operation_id: u64,
   pub(crate) phase: &'static str,

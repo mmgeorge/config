@@ -22,9 +22,6 @@ pub enum HostError {
   /// A route rejected the request with a client-visible error code.
   #[error("{message}")]
   Rpc { code: &'static str, message: String },
-  /// A host-owned deadline expired before an operation settled.
-  #[error("{operation} deadline expired")]
-  Deadline { operation: &'static str },
   /// Syntax analysis rejected or could not complete the requested source
   /// analysis.
   #[error(transparent)]

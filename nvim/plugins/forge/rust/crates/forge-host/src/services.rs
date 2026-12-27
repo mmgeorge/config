@@ -10,10 +10,9 @@ use {
   serde::{Deserialize, Serialize},
   std::{
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::Duration,
   },
-  tokio::{task::JoinHandle, time::{Instant, timeout_at}},
 };
 
 /// Time allowed for each host and executor shutdown phase.
@@ -65,7 +64,7 @@ pub(crate) struct Services {
   text: Arc<forge_spelling::TextCorrectionService>,
   pub(crate) syntax: Arc<forge_syntax::syntax::SourceAnalysis>,
   status: Arc<forge_status::StatusService>,
-  status_events: Mutex<Option<status::StatusEvents>>,
+  status_events: Option<tokio_util::task::AbortOnDropHandle<Result<()>>>,
   exit_log: Option<std::path::PathBuf>,
   status_send_timing: bool,
   sources: Arc<forge_source_view::source_document::SourceDocumentService>,
@@ -152,7 +151,7 @@ impl Services {
       text: Arc::new(forge_spelling::TextCorrectionService::new()),
       syntax,
       status: Arc::new(status),
-      status_events: Mutex::default(),
+      status_events: None,
       exit_log: config.status_exit_log,
       status_send_timing: config.status_send_timing,
       sources: Arc::new(sources),
@@ -282,118 +281,48 @@ impl Services {
 
   /// Bind the editor before sharing services with request tasks.
   pub(crate) fn connect(mut self, sink: &MessageSender) -> Arc<Self> {
-    let events = status::StatusEvents::start(&self.status, sink, self.status_send_timing);
-    self.status_events = Mutex::new(Some(events));
+    self.status_events = Some(status::start(&self.status, sink, self.status_send_timing));
     Arc::new(self)
   }
 
-  /// Flush the final updates before the connection sends its last reply.
-  pub(crate) async fn finish_events(&self, deadline: Instant) -> Result<()> {
-    let Some(mut task) = self.stop_events() else { return Ok(()) };
-    match timeout_at(deadline, &mut task).await {
-      Ok(result) => result.context("Forge event forwarding task failed")?
-        .context("Forge event forwarding failed"),
-      Err(error) => {
-        Self::abort_events(task).await?;
-        Err(crate::HostError::from(error).context("Forge event forwarding deadline expired"))
-      }
-    }
-  }
-
-  fn stop_events(&self) -> Option<JoinHandle<Result<()>>> {
-    let events = self.status_events.lock().expect("Status events lock").take()?;
-    Some(events.finish())
-  }
-
-  /// Quiesce Harness, close shared read admission, and report owners
-  /// remaining at the deadline.
+  /// Keep repository workers available for accepted Status writes after disconnect.
   pub(crate) async fn shutdown(&self) -> Result<()> {
-    self.stop(None).await
-  }
-
-  /// Clients without a Status receipt destination keep reading after closing stdin.
-  pub(crate) fn drain_on_eof(&self) -> bool {
-    self.exit_log.is_none()
-  }
-
-  pub(crate) async fn shutdown_after_disconnect(&self) -> Result<()> {
-    let mut failures = Vec::new();
-    if let Some(task) = self.stop_events()
-      && let Err(error) = Self::abort_events(task).await
-    {
-      failures.push(error.context("Forge event forwarding failed after editor exit"));
+    if let Some(events) = &self.status_events {
+      events.abort();
     }
-    if let Err(error) = self.stop(self.exit_log.as_deref()).await {
-      failures.push(error);
-    }
-    crate::HostError::combine_all(failures).map_or(Ok(()), Err)
-  }
-
-  async fn abort_events(task: JoinHandle<Result<()>>) -> Result<()> {
-    task.abort();
-    match task.await {
-      Ok(result) => result,
-      Err(error) if error.is_cancelled() => Ok(()),
-      Err(error) => Err(error.into()),
-    }
-  }
-
-  /// Keep repository workers available for journal-owned writes after an editor disconnects.
-  async fn stop(&self, exit_log: Option<&std::path::Path>) -> Result<()> {
     self.harness.close_generation();
     self
       .stop_pruning
       .store(true, std::sync::atomic::Ordering::Release);
     self.text.close();
-    let tickets = if exit_log.is_some() {
-      let tickets = self.status.close_for_editor_exit().await;
-      let retained = tickets.iter().map(|(id, _)| *id).collect::<Vec<_>>();
-      self.repositories.writes.close_except(&retained);
-      tickets
-    }
-    else {
-      self.status.close_all();
-      Vec::new()
-    };
+    let tickets = self.status.close_for_editor_exit().await;
+    let retained = tickets.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+    self.repositories.writes.close_except(&retained);
     self.sources.close_all();
     self.issues.close();
     self.syntax.close();
-    let deadline = tokio::time::Instant::now() + SHUTDOWN_DEADLINE;
     self.review.close();
     self.github.close();
     let (harness, diagrams, receipts) =
       tokio::join!(self.harness.shutdown(SHUTDOWN_DEADLINE), self.diagrams.shutdown(), async {
-        let Some(path) = exit_log
-        else {
-          return Ok(());
-        };
         let mut failures = Vec::new();
         for (id, ticket) in tickets {
-          if let Err(error) = status::WriteReceipt::record(path, id.value(), ticket.finish().await) {
-            failures.push(error);
-          }
+          let outcome = ticket.finish().await;
+          let result = status::WriteReceipt::record(self.exit_log.as_deref(), id.value(), outcome);
+          failures.extend(result.err());
         }
-        match crate::HostError::combine_all(failures) {
-          Some(error) => Err(error),
-          None => Ok(()),
-        }
+        crate::HostError::combine_all(failures).map_or(Ok(()), Err)
       });
-    let remaining = if exit_log.is_some() {
-      SHUTDOWN_DEADLINE
-    }
-    else {
-      deadline.saturating_duration_since(tokio::time::Instant::now())
-    };
     self.diff.close();
     let (report, unfinished_analysis, storage, remote, review, issues, generation, text) = tokio::join!(
-      self.repositories.shutdown(remaining),
-      self.diff.shutdown(remaining),
-      self.github.shutdown(remaining),
-      self.github_remote.shutdown(remaining),
-      self.review.shutdown(remaining),
-      self.issues.shutdown(remaining),
-      self.harness.drain_generation(remaining),
-      self.text.shutdown(remaining),
+      self.repositories.shutdown(SHUTDOWN_DEADLINE),
+      self.diff.shutdown(SHUTDOWN_DEADLINE),
+      self.github.shutdown(SHUTDOWN_DEADLINE),
+      self.github_remote.shutdown(SHUTDOWN_DEADLINE),
+      self.review.shutdown(SHUTDOWN_DEADLINE),
+      self.issues.shutdown(SHUTDOWN_DEADLINE),
+      self.harness.drain_generation(SHUTDOWN_DEADLINE),
+      self.text.shutdown(SHUTDOWN_DEADLINE),
     );
     let unfinished_mutations = self.repositories.writes.close();
     self.repositories.evict_idle();

@@ -21,20 +21,16 @@ pub(super) fn record_read(incoming: &IncomingRequest, bytes: usize) {
   );
 }
 
-pub(in crate::server::connection) fn request_span(incoming: &IncomingRequest) -> Span {
+pub(super) fn request_span(incoming: &IncomingRequest) -> Span {
   if incoming.request.method == Consumption::METHOD {
     return Span::none();
   }
-  span(incoming.request.id, &incoming.request.method, incoming.session_id.as_deref())
-}
-
-pub(super) fn span(id: u64, method: &str, session: Option<&str>) -> Span {
   tracing::info_span!(
     target: "forge::record",
     "ipc.request",
-    request_id = id,
-    method = %method,
-    session_id = session.unwrap_or("global"),
+    request_id = incoming.request.id,
+    method = %incoming.request.method,
+    session_id = incoming.session_id.as_deref().unwrap_or("global"),
   )
 }
 

@@ -461,11 +461,6 @@
       "readiness": "host",
       "admission": "control"
     },
-    "host.shutdown": {
-      "session_context": "none",
-      "readiness": "host",
-      "admission": "control"
-    },
     "host.trace.configure": {
       "session_context": "optional",
       "readiness": "runtime",

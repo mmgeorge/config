@@ -2,12 +2,37 @@
 //! time.
 
 use {
-  crate::MAX_SNAPSHOT_PART_BYTES,
+  crate::{
+    MAX_SNAPSHOT_PART_BYTES,
+    contract::{DocumentEventName, RequestEventName, SessionEventName},
+    message::{DocumentEvent, RequestEvent, Response, SessionEvent},
+    outbound::{FrameTrace, InlineSend, MessageSender, SendTiming},
+  },
   serde::{Deserialize, Serialize},
-  std::io,
+  serde_json::value::to_raw_value,
+  std::{io, time::Instant},
 };
 
 const PAYLOAD_BYTES: usize = MAX_SNAPSHOT_PART_BYTES;
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum TransferRecord {
+  Part(JsonPart),
+  Complete(TransferComplete),
+}
+
+/// Account for encoding and admission of a document update.
+pub struct DocumentSend {
+  /// Size of the complete encoded message, including its newline.
+  pub bytes: usize,
+  /// Time spent probing an oversized inline frame.
+  pub size_probe_us: u128,
+  /// Time spent waiting for a multipart transfer slot.
+  pub transfer_wait_us: u128,
+  /// Time spent preparing the multipart encoding.
+  pub transfer_encode_us: u128,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -82,4 +107,118 @@ impl Iterator for JsonTransfer {
     self.offset = end;
     Some(part)
   }
+}
+
+#[derive(Serialize)]
+struct TransferComplete {
+  part_count: usize,
+  total_bytes: usize,
+}
+
+#[derive(Serialize)]
+struct EventPart<'a, Part> {
+  transfer_id: &'a str,
+  part: Part,
+}
+
+/// Split an oversized response into records with the original request ID.
+pub(crate) async fn response(
+  sender: &MessageSender,
+  response: Response,
+  encoded: String,
+) -> io::Result<()> {
+  let _permit = sender.begin_transfer().await?;
+  send_parts(
+    sender,
+    JsonTransfer::from_encoded(encoded),
+    |record| {
+      let name = match &record {
+        TransferRecord::Part(_) => RequestEventName::ResultPart,
+        TransferRecord::Complete(_) => RequestEventName::ResultComplete,
+      };
+      RequestEvent::new(response.id, name, record).map_err(io::Error::other)
+    },
+    FrameTrace::response(&response, false),
+    None,
+  ).await
+}
+
+/// Split an oversized session event and assign it a transfer ID.
+pub(crate) async fn event(
+  sender: &MessageSender,
+  event: &SessionEvent,
+  encoded: String,
+) -> io::Result<()> {
+  let _permit = sender.begin_transfer().await?;
+  let transfer_id = sender.event_sequence().to_string();
+  send_parts(
+    sender,
+    JsonTransfer::from_encoded(encoded),
+    |record| Ok(SessionEvent {
+      session_id: event.session_id.clone(),
+      event: match &record {
+        TransferRecord::Part(_) => SessionEventName::EventPart,
+        TransferRecord::Complete(_) => SessionEventName::EventComplete,
+      }.as_str().into(),
+      payload: to_raw_value(&EventPart { transfer_id: &transfer_id, part: record })
+        .map_err(io::Error::other)?,
+    }),
+    FrameTrace::Notification { session_id: event.session_id.clone(), event: event.event.clone() },
+    None,
+  ).await
+}
+
+/// Deliver a document update inline or in parts under the shared transfer limit.
+pub(crate) async fn document(
+  sender: &MessageSender,
+  event: DocumentEvent,
+  mut timing: Option<&mut SendTiming>,
+) -> io::Result<DocumentSend> {
+  let size_probe_us = match sender.send_inline(&event, timing.as_deref_mut()).await? {
+    InlineSend::Sent { bytes } => return Ok(DocumentSend {
+      bytes, size_probe_us: 0, transfer_wait_us: 0, transfer_encode_us: 0,
+    }),
+    InlineSend::NeedsTransfer { probe_us } => probe_us,
+  };
+  let waiting = Instant::now();
+  let _permit = sender.begin_transfer().await?;
+  let transfer_wait_us = waiting.elapsed().as_micros();
+  let encoding = Instant::now();
+  let transfer = JsonTransfer::new(&event)?;
+  let transfer_encode_us = encoding.elapsed().as_micros();
+  let bytes = transfer.total_bytes();
+  send_parts(
+    sender,
+    transfer,
+    |record| {
+      let name = match &record {
+        TransferRecord::Part(_) => DocumentEventName::DocumentPart,
+        TransferRecord::Complete(_) => DocumentEventName::DocumentComplete,
+      };
+      DocumentEvent::new(event.document.clone(), name, record).map_err(io::Error::other)
+    },
+    FrameTrace::default(),
+    timing,
+  ).await?;
+  Ok(DocumentSend { bytes, size_probe_us, transfer_wait_us, transfer_encode_us })
+}
+
+async fn send_parts<T: Serialize>(
+  sender: &MessageSender,
+  transfer: JsonTransfer,
+  frame: impl Fn(TransferRecord) -> io::Result<T>,
+  trace: FrameTrace,
+  mut timing: Option<&mut SendTiming>,
+) -> io::Result<()> {
+  let complete = TransferComplete { part_count: transfer.part_count(), total_bytes: transfer.total_bytes() };
+  let mut part_trace = trace.clone();
+  if let FrameTrace::Response { part, .. } = &mut part_trace {
+    *part = true;
+  }
+  for part in transfer {
+    let message = frame(TransferRecord::Part(part))?;
+    sender.send_traced(message, part_trace.clone(), timing.as_deref_mut()).await?;
+    tokio::task::yield_now().await;
+  }
+  sender.send_traced(frame(TransferRecord::Complete(complete))?, trace, timing).await
 }

@@ -72,10 +72,11 @@ function M.push(state, chunk)
   return true
 end
 
-function M.finish(state, result)
+---Closing stdin can interrupt the last write. Keep complete replies already queued.
+function M.finish(state, result, stopping)
   if state.closed or state.failure then return end
   state.ending = { result = result }
-  if state.partial_bytes > 0 then
+  if state.partial_bytes > 0 and not stopping then
     fail(state, "Forge stdout ended inside a frame")
   else
     schedule(state)

@@ -4545,9 +4545,13 @@ local function session_broker()
     options.stdout(nil, vim.json.encode(message) .. "\n")
   end
 
-  local function mock_launcher(_, options, _)
+  local function mock_launcher(_, options, on_exit)
     local process = {}
     function process:write(payload)
+      if payload == nil then
+        vim.schedule(function() on_exit({ code = 0 }) end)
+        return
+      end
       local request = vim.json.decode(vim.trim(payload))
       if request.method == "host.transport.consumed" then return end
       if request.method == "host.initialize" then
@@ -4580,8 +4584,6 @@ local function session_broker()
         emit(options, { id = request.id, result = { status = { document = request.params.document .. ":status", revision = 0, block = {} }, patch = {} } })
       elseif request.method == "host.trace.configure" then
         emit(options, { id = request.id, result = { level = request.params.level } })
-      elseif request.method == "host.shutdown" then
-        emit(options, { id = request.id, result = { shutdown = true } })
       else
         error("unexpected Harness request: " .. request.method)
       end

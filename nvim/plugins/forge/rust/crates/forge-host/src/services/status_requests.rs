@@ -13,7 +13,7 @@ use {
   forge_protocol::{
     RequestContext,
     contract::{DocumentEventName, RequestEventName},
-    message::{DocumentEvent, OutboundMessage, RequestEvent},
+    message::{DocumentEvent, RequestEvent},
     outbound::MessageSender,
   },
   forge_source_view::source_document::SourceDocumentService,
@@ -484,7 +484,7 @@ async fn open(
   watch_status(status, &snapshot.document, sink).await?;
   let serialization_started = std::time::Instant::now();
   let result = to_raw_value(&snapshot)?;
-  sink.send_progress(OutboundMessage::RequestEvent(RequestEvent::new(
+  sink.send_progress(RequestEvent::new(
     request_id,
     RequestEventName::RepositoryStatusDocumentProgress,
     reply::OpenProgress {
@@ -492,7 +492,7 @@ async fn open(
       native: timing,
       router_serialization_ms: serialization_started.elapsed().as_millis(),
     },
-  )?))?;
+  )?)?;
   Ok(StatusDocumentReply::Open(result))
 }
 
@@ -572,7 +572,7 @@ async fn watch_status(
         else {
           return false;
         };
-        sink.send_wait(OutboundMessage::DocumentEvent(event)).await.is_ok()
+        sink.send(event).await.is_ok()
       }
     })
     .await?;

@@ -3,7 +3,7 @@
 use {
   super::*,
   forge_protocol::CommandOutput,
-  crate::protocol::input::{CancelReceipt, InterruptReceipt},
+  crate::protocol::input::InterruptReceipt,
   crate::session::command::{
     CancelExchangeRequest, CancellationOutcome, CancelledInputPolicy, Command, CommandId,
     CommandOutcome, CommandRequest, CommandResult, ExecuteCommandError, StopTarget,

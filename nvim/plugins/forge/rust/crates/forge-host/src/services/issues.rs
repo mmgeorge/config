@@ -25,7 +25,7 @@ use {
   forge_protocol::{
     RequestContext,
     contract::RequestEventName,
-    message::{OutboundMessage, RequestEvent},
+    message::RequestEvent,
   },
   serde::{Deserialize, Serialize},
   std::{path::PathBuf, sync::Arc},
@@ -230,11 +230,11 @@ impl Issues {
             continue;
           }
           let update = progress.borrow_and_update().clone();
-          context.sender().send_progress(OutboundMessage::RequestEvent(RequestEvent::new(
+          context.sender().send_progress(RequestEvent::new(
             context.id(),
             RequestEventName::GithubIssueSyncProgress,
             update,
-          )?))?;
+          )?)?;
         }
       }
     }

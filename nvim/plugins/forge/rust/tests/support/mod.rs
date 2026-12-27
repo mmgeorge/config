@@ -7,7 +7,7 @@ use {
       provider::{ProviderId, ProviderLaunch},
     },
   },
-  forge_host::rpc::{HandshakeRequest, ShutdownResult},
+  forge_host::rpc::HandshakeRequest,
   forge_protocol::{
     RpcRequest,
     credit::Consumption,
@@ -96,14 +96,4 @@ pub(crate) fn initialize(workspace: &Path, data_root: &Path, client_id: &str) ->
 #[derive(Deserialize)]
 pub(crate) struct SessionOpening {
   pub session: Option<SessionInfo>,
-}
-
-/// Stop the host after collecting its active work.
-#[derive(Serialize)]
-pub(crate) struct Shutdown {}
-
-impl RpcRequest for Shutdown {
-  type Response = ShutdownResult;
-
-  const METHOD: &'static str = "host.shutdown";
 }

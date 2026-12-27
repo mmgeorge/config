@@ -10,7 +10,7 @@ use {
   },
   forge_protocol::{
     contract::RequestEventName,
-    message::{OutboundMessage, RequestEvent},
+    message::RequestEvent,
     outbound::MessageSender,
   },
   forge_syntax::syntax::SourceAnalysis,
@@ -157,11 +157,11 @@ pub(crate) async fn render(
       source: &rendered.source,
       code: &rendered.code,
     };
-    let event = OutboundMessage::RequestEvent(RequestEvent::new(
+    let event = RequestEvent::new(
       request_id,
       RequestEventName::MarkdownPreviewProgress,
       payload,
-    )?);
+    )?;
     // The final response also supports multipart transfer when the interim
     // frame cannot fit.
     sink.send_inline(&event, None).await?;

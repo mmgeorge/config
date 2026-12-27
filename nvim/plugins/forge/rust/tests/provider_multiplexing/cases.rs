@@ -1,8 +1,7 @@
 //! Exercise process sharing through the real host and scripted native peers.
 use {
   super::{
-    BrokerProcess, SavedTranscript, SessionOpening, Shutdown, initialize, initialize_repository,
-    result, routed,
+    BrokerProcess, SavedTranscript, SessionOpening, initialize, initialize_repository, result, routed,
   },
   forge_harness::{
     protocol::{
@@ -11,7 +10,6 @@ use {
     },
     session::provider::{ProviderId, ProviderLaunch},
   },
-  forge_host::rpc::ShutdownResult,
   forge_test::protocol::{input::GetState, session::StopSession},
   std::{
     path::{Path, PathBuf},
@@ -70,7 +68,7 @@ fn assert_isolated_close(provider: &str) {
       .any(|event| event.event == "turn" && event.session == close.session),
     "{events:?}"
   );
-  pair.shutdown();
+  pair.host.stop();
 }
 
 fn assert_shared_replacement(provider: &str) {
@@ -116,7 +114,7 @@ fn assert_shared_replacement(provider: &str) {
   pair.wait_for_replies(Side::Orchard, 2);
   let events = pair.events();
   assert_eq!(events.iter().filter(|event| event.event == "crash").count(), 1, "{events:?}");
-  pair.shutdown();
+  pair.host.stop();
 }
 
 enum Side {
@@ -251,13 +249,6 @@ impl SessionPair {
       self.host.read_response(query_id);
       std::thread::sleep(Duration::from_millis(5));
     }
-  }
-
-  fn shutdown(mut self) {
-    self.host.request(routed(7, None, Shutdown {}));
-    let stopped: ShutdownResult = result(&self.host.read_response(7));
-    assert!(stopped.shutdown);
-    assert!(self.host.child.wait().unwrap().success());
   }
 
   fn host_trace(&self) -> String {

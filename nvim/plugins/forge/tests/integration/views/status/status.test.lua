@@ -2305,15 +2305,19 @@ T["revision_commands"] = function()
   stub(builder, "acquire_executable", function(done)
     done({ path = "injected-forge", release = function() end })
   end)
-  client._host_set_launcher_for_test(function(_, options)
+  client._host_set_launcher_for_test(function(_, options, on_exit)
     host_count = host_count + 1
     local function emit(id, result)
       options.stdout(nil, vim.json.encode({ id = id, result = result }) .. "\n")
     end
     return {
       write = function(_, bytes)
+        if bytes == nil then
+          vim.schedule(function() on_exit({ code = 0 }) end)
+          return
+        end
         local request = vim.json.decode(bytes)
-        if request.method == "host.transport.consumed" or request.method == "host.shutdown" then return end
+        if request.method == "host.transport.consumed" then return end
         if request.method == "host.initialize" then
           assert(request.params.protocol_version == require("forge.protocol").VERSION)
           assert(request.params.provider == nil and request.params.data_root == nil)

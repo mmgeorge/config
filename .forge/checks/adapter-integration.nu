@@ -721,7 +721,6 @@ test = false
     $env.FORGE_ADAPTER_HOST.session = $initialized.session.id
     verify_nextest $workspace $measurements
     if $nextest_only {
-      host_request 'host.shutdown' | ignore
       touch ($env.FORGE_ADAPTER_HOST.input | path join 'eof')
       host_stopped
       rm -rf $scratch
@@ -1011,15 +1010,13 @@ test = false
     host_request 'session.active.configure' {tool_timeout: {amount: 30, unit: 's'}} | ignore
     host_tool_start 'check_discover' {check: 'discovery_hold', mode: 'exact'} | ignore
     let shutdown_owned = discovery_ready $scratch
-    host_request 'host.shutdown' | ignore
-    assert_collected $shutdown_owned
-    print 'Verified discovery shutdown collection'
     touch ($env.FORGE_ADAPTER_HOST.input | path join 'eof')
     host_stopped
+    assert_collected $shutdown_owned
+    print 'Verified discovery collection after input closed'
     rm -rf $scratch
     print 'Adapter protocol scenarios passed; checking process collection'
   } catch {|failure|
-    try { host_request 'host.shutdown' | ignore } catch { null }
     touch ($env.FORGE_ADAPTER_HOST.input | path join 'eof')
     try { host_stopped } catch { null }
     error make {msg: $"($failure.msg)\nEvidence: ($scratch)"}

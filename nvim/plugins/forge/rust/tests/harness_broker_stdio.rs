@@ -15,17 +15,15 @@ use {
       timeline::ViewRequest,
     },
   },
-  forge_host::rpc::{HandshakeResponse, ShutdownResult},
+  forge_host::rpc::HandshakeResponse,
   forge_protocol::message::{OutboundMessage, Request, Response},
   forge_test::protocol::{input::GetInput, task::TaskCommand},
   std::{
     io::{BufRead, BufReader, Write},
     path::Path,
-    process::{Child, ChildStdin, Command, Stdio},
+    process::{Child, Command, Stdio},
   },
-  support::{
-    Envelope, SessionOpening, Shutdown, credit, handshake_request, initialize, result, routed,
-  },
+  support::{Envelope, SessionOpening, credit, handshake_request, initialize, result, routed},
 };
 
 /// Transcript of a saved session, opened read-only.
@@ -70,7 +68,6 @@ impl SavedTranscript {
 
 struct BrokerProcess {
   child: Child,
-  stdin: ChildStdin,
   stdout: std::sync::mpsc::Receiver<std::io::Result<String>>,
   pending_response: std::collections::HashMap<u64, Response>,
   provider_notices: Vec<forge_protocol::message::SessionEvent>,
@@ -85,7 +82,6 @@ impl BrokerProcess {
       .stderr(Stdio::inherit())
       .spawn()
       .unwrap();
-    let stdin = child.stdin.take().unwrap();
     let reader = BufReader::new(child.stdout.take().unwrap());
     let (sender, stdout) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -97,7 +93,6 @@ impl BrokerProcess {
     });
     let mut broker = Self {
       child,
-      stdin,
       stdout,
       pending_response: Default::default(),
       provider_notices: Vec::new(),
@@ -110,9 +105,10 @@ impl BrokerProcess {
   }
 
   fn request(&mut self, request: impl serde::Serialize) {
-    forge_protocol::codec::to_writer(&mut self.stdin, &request).unwrap();
-    self.stdin.write_all(b"\n").unwrap();
-    self.stdin.flush().unwrap();
+    let stdin = self.child.stdin.as_mut().expect("broker input closed");
+    forge_protocol::codec::to_writer(&mut *stdin, &request).unwrap();
+    stdin.write_all(b"\n").unwrap();
+    stdin.flush().unwrap();
   }
 
   fn read_response(&mut self, request_id: u64) -> Response {
@@ -142,9 +138,17 @@ impl BrokerProcess {
       self.provider_notices.push(event.clone());
     }
     let encoded = forge_protocol::codec::to_string(&credit(1)).unwrap() + "\n";
-    let _ = self.stdin.write_all(encoded.as_bytes());
-    let _ = self.stdin.flush();
+    let stdin = self.child.stdin.as_mut().expect("broker input closed");
+    let _ = stdin.write_all(encoded.as_bytes());
+    let _ = stdin.flush();
     message
+  }
+
+  /// Close input and wait for the broker to finish cleanup.
+  fn stop(mut self) {
+    drop(self.child.stdin.take());
+    let status = self.child.wait().unwrap();
+    assert!(status.success(), "{status}");
   }
 
   /// Arm a mock response hold so the session's next prompt stays running until
@@ -260,9 +264,7 @@ fn verify_background_failure(provider: BackgroundFailureProvider) {
     assert!(!message.contains("request_id"), "{message}");
     assert!(!message.contains("operation_id"), "{message}");
   }
-  broker.request(routed(42, None, Shutdown {}));
-  assert!(broker.read_response(42).error().is_none());
-  assert!(broker.child.wait().unwrap().success());
+  broker.stop();
   let path = forge_harness::history::state::directory(data.path()).join("harness-trace.jsonl");
   let contents = read_optional_log(&path);
   assert!(!contents.contains("Background fixture"));
@@ -278,7 +280,7 @@ fn read_optional_log(path: &Path) -> String {
 }
 
 #[test]
-fn shutdown_cancels_all_sessions_before_its_terminal_response() {
+fn closing_input_cancels_all_sessions_before_exit() {
   let workspace = tempfile::tempdir().unwrap();
   let data = tempfile::tempdir().unwrap();
   let mut broker = BrokerProcess::start();
@@ -292,6 +294,7 @@ fn shutdown_cancels_all_sessions_before_its_terminal_response() {
     ApplyInput::submit("prompt-1", "first active turn").unwrap(),
   ));
   broker.wait_for_held_prompt(&fixture_session_id, &first_hold_id);
+  assert!(broker.read_response(2).is_success());
   let request = NewSessionRequest {
     name: Some("second active session".into()),
     ..NewSessionRequest::default()
@@ -306,13 +309,10 @@ fn shutdown_cancels_all_sessions_before_its_terminal_response() {
     ApplyInput::submit("prompt-2", "second active turn").unwrap(),
   ));
   broker.wait_for_held_prompt(child, &second_hold_id);
-  broker.request(routed(5, None, Shutdown {}));
-  let stopped: ShutdownResult = result(&broker.read_response(5));
-  assert!(stopped.shutdown);
-  assert!(broker.child.wait().unwrap().success());
-  // Both prompts were acknowledged at acceptance, so the durable exchange
-  // records carry the cancellation that shutdown committed before its terminal
-  // response.
+  assert!(broker.read_response(4).is_success());
+  broker.stop();
+  // Both prompts reached the provider. Their exchange records must reflect
+  // cancellation by the time the broker exits.
   let store = forge_harness::history::HistoryStore::open(data.path()).unwrap();
   for session_id in [fixture_session_id.as_str(), child] {
     let exchanges = store.list_exchange(session_id).unwrap();
@@ -412,8 +412,7 @@ fn leased_session_reads_committed_history_and_resumes_after_release() {
   blocked.request(routed(17, session, ViewRequest::Close { document: second }));
   assert!(blocked.read_response(17).is_success());
   owner.wait_for_held_prompt(&owner_session_id, &hold);
-  owner.request(routed(10, None, Shutdown {}));
-  owner.read_response(10);
+  owner.stop();
   verify_unowned(&mut blocked, 11);
   blocked.request(resume(14));
   let resumed: SessionSnapshot = result(&blocked.read_response(14));
@@ -430,6 +429,5 @@ fn leased_session_reads_committed_history_and_resumes_after_release() {
   let replacement = replacement.session.unwrap();
   assert_ne!(replacement.id, owner_session_id);
   assert!(replacement.name.is_empty());
-  blocked.request(routed(16, None, Shutdown {}));
-  blocked.read_response(16);
+  blocked.stop();
 }

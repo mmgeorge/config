@@ -42,7 +42,7 @@ impl IncomingRequest {
       .context("unknown Forge method")?
       .validate_session(self.session_id.as_deref())
       .map_err(|message| match self.request.method.as_str() {
-        Consumption::METHOD | ShutdownResult::METHOD => HostError::Rpc { code: "invalid_request", message },
+        Consumption::METHOD => HostError::Rpc { code: "invalid_request", message },
         _ => HostError::Rejected(message),
       })
   }
@@ -152,24 +152,6 @@ impl HandshakeResponse {
 #[serde(deny_unknown_fields)]
 pub struct VersionMismatch {
   pub expected_version: u32,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct ShutdownResult {
-  pub shutdown: bool,
-}
-
-impl ShutdownResult {
-  pub(crate) const METHOD: &'static str = "host.shutdown";
-
-  /// Report every failure collected before the terminal reply.
-  pub(crate) fn response(id: u64, failures: &[HostError]) -> Result<Response> {
-    if failures.is_empty() {
-      return Ok(Response::success(id, Self { shutdown: true })?);
-    }
-    let message = failures.iter().map(HostError::diagnostic_message).collect::<Vec<_>>().join("\n");
-    Ok(Response::failure(id, "shutdown_incomplete", message))
-  }
 }
 
 pub(crate) fn record_failure(response: &Response, event: &'static str) {

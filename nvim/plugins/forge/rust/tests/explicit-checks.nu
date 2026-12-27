@@ -128,7 +128,6 @@ def main [] {
     let timed_out = invoke_ok check_detail {run_id: $expired.id}
     assert equal $timed_out.command.outcome.type timed_out
     assert ($timed_out.text | str contains started)
-    host_request host.shutdown | ignore
     touch ($env.FORGE_ADAPTER_HOST.input | path join eof)
     host_stopped
   } catch {|failure|

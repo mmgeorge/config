@@ -36,7 +36,7 @@ end
 ---@param on_request fun(request: { id: integer, method: string, params: table })
 local function mock_host(on_request)
   local client = require("forge.client")
-  local host = { launches = 0, provider_registry = provider_catalog.registry(), acknowledgements = {} }
+  local host = { launches = 0, provider_registry = provider_catalog.registry(), acknowledgements = {}, writes_after_close = 0 }
   local protocol_version = require("forge.protocol").VERSION
   stub(require("forge.builder"), "ensure", function(callback)
     callback({ ok = true, path = "client-fixture" })
@@ -47,12 +47,14 @@ local function mock_host(on_request)
   MiniTest.finally(function() pcall(client._host_reset_for_test) end)
   client._host_set_launcher_for_test(function(_, options, on_exit)
     local exited = false
+    local input_closed = false
     local function exit(result)
       if exited then return end
       exited = true
       on_exit(result)
     end
     host.launches = host.launches + 1
+    host.input_closed = false
     host.exit = exit
     host.stdout = function(chunk) options.stdout(nil, chunk) end
     host.emit = function(message) host.stdout(vim.json.encode(message) .. "\n") end
@@ -63,7 +65,17 @@ local function mock_host(on_request)
       end,
       wait = function() return { code = 0 } end,
       write = function(_, encoded)
+        if input_closed then
+          host.writes_after_close = host.writes_after_close + 1
+          error("write after host stdin closed")
+        end
         if exited then return end
+        if encoded == nil then
+          input_closed = true
+          host.input_closed = true
+          if not host.delay_exit then vim.schedule(function() exit({ code = 0 }) end) end
+          return
+        end
         local request = vim.json.decode(encoded)
         if request.method == "host.initialize" then
           if host.rejection then
@@ -81,8 +93,6 @@ local function mock_host(on_request)
         elseif request.method == "session.initialize" then
           host.initialize_params = request.params
           host.emit({ id = request.id, result = host.initial_session or {} })
-        elseif request.method == "host.shutdown" then
-          if not host.delay_shutdown then vim.schedule(function() exit({ code = 0 }) end) end
         elseif request.method == "host.transport.consumed" then
           table.insert(host.acknowledgements, request.params)
         else
@@ -92,6 +102,29 @@ local function mock_host(on_request)
     }
   end)
   return host
+end
+
+T["stopping closes stdin and still delivers buffered replies"] = function()
+  local client = require("forge.client")
+  local request, outcome, stopped
+  local host = mock_host(function(received) request = received end)
+  host.delay_exit = true
+  client.session_events_subscribe(function(event, payload)
+    if event == "host_stopped" then stopped = payload end
+  end)
+  client.request({ method = "repository.status.document", params = {} }, function(result, failure)
+    outcome = { result = result, failure = failure }
+  end)
+  wait_until(function() return request end, "the status request was never sent")
+  client.host_stop("Orchard closed")
+  eq(host.input_closed, true)
+  host.emit({ id = request.id, result = { revision = 1 } })
+  host.stdout('{"id":')
+  host.exit({ code = 0 })
+  wait_until(function() return stopped end, "the host stop was never reported")
+  eq(outcome, { result = { revision = 1 } })
+  eq(stopped, { message = "Orchard closed", expected = true })
+  eq(host.writes_after_close, 0)
 end
 
 T["acknowledges only the frames consumed in each batch"] = function()
@@ -259,23 +292,23 @@ local function force_mock_host_shutdown(windows)
     if feature == "win32" then return windows and 1 or 0 end
     return has(feature)
   end)
-  local drain
+  local expire
   stub(vim.uv, "new_timer", function()
     return {
-      start = function(_, _, _, callback) drain = callback end,
+      start = function(_, _, _, callback) expire = callback end,
       is_closing = function() return false end,
       stop = function() end,
       close = function() end,
     }
   end)
   client.host_stop()
-  drain()
+  expire()
 end
 
 T["forced_shutdown_reports_unix_kill_failure"] = function()
   local diagnostics = notify.capture({ min_level = vim.log.levels.ERROR, notifications = true })
   local host = mock_host(function() end)
-  host.delay_shutdown = true
+  host.delay_exit = true
   host.kill = function(signal)
     if signal == 9 then error("permission denied", 0) end
   end
@@ -288,7 +321,7 @@ end
 T["forced_shutdown_reports_taskkill_exit_without_stderr"] = function()
   local diagnostics = notify.capture({ min_level = vim.log.levels.ERROR, notifications = true })
   local host = mock_host(function() end)
-  host.delay_shutdown = true
+  host.delay_exit = true
   stub(vim, "system", function(_, _, callback)
     callback({ code = 5, stderr = "  ", signal = 0 })
     return {}
