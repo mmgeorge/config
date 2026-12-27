@@ -220,10 +220,7 @@ pub(super) fn parse(command: &str, shell: CommandShell) -> CommandNormalization 
         }
         if node.kind() == "command" {
             match invocation(node, command, shell) {
-                Ok(Some(invocation)) => result.invocation_list.push(invocation),
-                Ok(None) => {
-                    validated_structure = true;
-                }
+                Ok(invocation) => result.invocation_list.push(invocation),
                 Err(failure) => {
                     result.failure = Some(failure);
                     break;
@@ -235,7 +232,8 @@ pub(super) fn parse(command: &str, shell: CommandShell) -> CommandNormalization 
             || match shell {
                 CommandShell::PowerShell => matches!(
                     node.kind(),
-                    "if_statement"
+                    ".."
+                        | "if_statement"
                         | "foreach_statement"
                         | "for_statement"
                         | "while_statement"
@@ -426,7 +424,7 @@ fn invocation(
     node: Node<'_>,
     source: &str,
     shell: CommandShell,
-) -> Result<Option<CommandInvocation>, CommandAnalysisFailure> {
+) -> Result<CommandInvocation, CommandAnalysisFailure> {
     let field = match shell {
         CommandShell::PowerShell => "command_name",
         CommandShell::Nushell => "head",
@@ -453,14 +451,6 @@ fn invocation(
         ));
     }
     let name_text = text(name, source).trim();
-    if shell == CommandShell::PowerShell
-        && text(node, source).trim() == name_text
-        && name_text.split_once("..").is_some_and(|(first, last)| {
-            first.parse::<i64>().is_ok() && last.parse::<i64>().is_ok()
-        })
-    {
-        return Ok(None);
-    }
     let name_token =
         shell_token_list(name_text, shell).map_err(CommandAnalysisFailure::Tokenization)?;
     let executable = name_token.join(" ").trim_start_matches('^').to_owned();
@@ -584,14 +574,14 @@ fn invocation(
     if name_token.len() == 1 {
         token_list[0] = command_name.clone();
     }
-    Ok(Some(CommandInvocation {
+    Ok(CommandInvocation {
         source: command,
         source_range,
         token_list,
         shell,
         command_name,
         structural,
-    }))
+    })
 }
 
 fn trim_invocation(source: &str, shell: CommandShell) -> &str {

@@ -7,6 +7,10 @@ const PREC = {
   PARAM: 6,
 };
 
+// Leave '..' between operands to the range operator. A leading run of dots
+// can still start a relative path, and immediate suffixes stay in the name.
+const commandNamePart = /[^.\{\}\(\);,\|\&`"'\s\r\n\[\]\+\-\*\/\$@<\!]+/;
+
 export default grammar({
   name: 'powershell',
 
@@ -719,7 +723,10 @@ export default grammar({
     command_name: ($) =>
       seq(
         choice(
-          /[^\{\}\(\);,\|\&`"'\s\r\n\[\]\+\-\*\/\$@<\!]+/,
+          token(choice(
+            /\.+/,
+            seq(optional(/\.+/), commandNamePart, repeat(seq('.', commandNamePart))),
+          )),
           // tree-sitter does not allow to control lexer
           // each start keyword into _statement rule must be present here
           // https://github.com/airbus-cert/tree-sitter-powershell/issues/24

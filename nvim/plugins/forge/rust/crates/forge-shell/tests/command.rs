@@ -2,6 +2,52 @@ use forge_shell::command::{CommandInvocation, display_command, normalize_command
 use forge_shell::shell::CommandShell;
 
 #[test]
+fn powershell_index_ranges_are_arguments_to_the_selector() {
+    let result = normalize_command_in(
+        "Get-Content garden.txt | Select-Object -Index (2..4+7..9+12..14+18..20)",
+        CommandShell::PowerShell,
+    );
+    assert_eq!(result.failure, None);
+    assert_eq!(result.invocation_list.len(), 2, "{result:?}");
+    assert_eq!(
+        result.invocation_list[1].token_list,
+        ["Select-Object", "-Index", "(2..4+7..9+12..14+18..20)"]
+    );
+}
+
+#[test]
+fn powershell_ranges_compose_with_other_expressions() {
+    for expression in ["3..$limit", "2..6+9", "8..4+1..2", "1..(2+3)"] {
+        let source = format!("Write-Output ({expression})");
+        let result = normalize_command_in(&source, CommandShell::PowerShell);
+        assert_eq!(result.failure, None, "{source}");
+        assert_eq!(result.invocation_list.len(), 1, "{result:?}");
+    }
+}
+
+#[test]
+fn powershell_ranges_depend_on_pipeline_position() {
+    let range = normalize_command_in("4..9", CommandShell::PowerShell);
+    assert_eq!(range.failure, None);
+    assert!(range.invocation_list.is_empty());
+
+    let pipeline = normalize_command_in("Write-Output item | 4..9", CommandShell::PowerShell);
+    assert_eq!(pipeline.failure, None);
+    assert_eq!(pipeline.invocation_list[1].command_name, "4..9");
+}
+
+#[test]
+fn powershell_digit_prefixed_commands_remain_visible() {
+    for (name, command) in [("7z", "7z"), ("42.exe", "42"), ("tool..backup", "tool..backup")] {
+        let source = format!("{name} archive");
+        let result = normalize_command_in(&source, CommandShell::PowerShell);
+        assert_eq!(result.failure, None, "{source}");
+        assert_eq!(result.invocation_list[0].source, source);
+        assert_eq!(result.invocation_list[0].command_name, command);
+    }
+}
+
+#[test]
 fn command_summaries_preserve_unrecognized_or_compound_sources() {
     for (shell, source) in [
         (CommandShell::PowerShell, "rg -n TODO src"),

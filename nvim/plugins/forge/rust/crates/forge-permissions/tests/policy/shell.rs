@@ -84,6 +84,18 @@ fn reject_matrix(shell: CommandShell, fixture_list: &[&str]) {
 }
 
 #[test]
+fn powershell_commands_inside_ranges_obey_policy() {
+    check_matrix(
+        CommandShell::PowerShell,
+        &[
+            "Write-Output (2..(CHECK end))",
+            "Select-Object -Index (1..3+5..7+(CHECK offset))",
+            "2..6 | CHECK values",
+        ],
+    );
+}
+
+#[test]
 fn powershell_unresolved_execution_never_inherits_an_allow_rule() {
     reject_matrix(
         CommandShell::PowerShell,

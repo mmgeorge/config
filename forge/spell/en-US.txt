@@ -261,3 +261,5 @@ kanata
 subcrates
 
 tokio
+
+pwsh

@@ -25,15 +25,15 @@
         },
         {
           "path": "FORGE-PATCH.md",
-          "sha256": "b080964f714cc769277c76ade080a280570a95b22097ba2c2f64357a49bd0bce"
+          "sha256": "092944ec622925cb714018f05561f581263740e5929203fecc30639353149547"
         },
         {
           "path": "grammar.js",
-          "sha256": "3a6221df5f5c322b8257bc84b0a9f2ddb8a2a119a3c4ded92aa8ddc5be50b5dc"
+          "sha256": "8a05eaad51d25592d9f857dee9c4fb9ed227d4a31a6c3f79930bfd4bf8c77da7"
         },
         {
           "path": "grammar.patch",
-          "sha256": "ae3f46e676a5871794313f0f19642fd83224e678436e0df9d3a1736818e4167d"
+          "sha256": "5f570576ad7c2607723ccfea01e7831357493c3d0e31941661418b37ced270d5"
         },
         {
           "path": "LICENSE",
@@ -45,7 +45,7 @@
         },
         {
           "path": "src/grammar.json",
-          "sha256": "742821d7ab4b5ac44c1af0cdedf25e1590a4e2b2c48e16a3ac0beb74bb37bc14"
+          "sha256": "dbe58d3bfe40ed3b87a630388d056e63b0221c747b4753bfbd9bb40e4da7a7c2"
         },
         {
           "path": "src/node-types.json",
@@ -53,7 +53,7 @@
         },
         {
           "path": "src/parser.c",
-          "sha256": "c7d0ce98cc103aff4ccb34c236ab308f460e106b1b552679640c1105d0864678"
+          "sha256": "8f95f1e8d88ff1c2bca78d105bdefb7e1c0cfd151512605b3f45bd4bd2685e08"
         },
         {
           "path": "src/scanner.c",

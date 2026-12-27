@@ -11,6 +11,9 @@ and build remain included.
 
 ## Grammar changes
 
+- Keep the range operator visible between operands. In `2..6 | Sort-Object`,
+  the lexer stops at `2` so the parser can recognize a range. After a pipe,
+  PowerShell expects a command and the grammar keeps the full name together.
 - Parse bare, quoted, and expression operands in command argument arrays. Commas
   accept horizontal whitespace before them and ordinary grammar whitespace or comments
   after them. Keep nested expressions as syntax nodes.
