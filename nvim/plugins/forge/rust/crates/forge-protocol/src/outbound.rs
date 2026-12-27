@@ -67,7 +67,7 @@ pub enum InlineSend {
 #[derive(Clone)]
 pub struct MessageSender {
   sender: mpsc::Sender<EncodedFrame>,
-  control_sender: mpsc::Sender<EncodedFrame>,
+  control_sender: mpsc::UnboundedSender<Control>,
   budget: Arc<Mutex<Budget>>,
   failure: watch::Sender<Option<Arc<io::Error>>>,
   capacity: watch::Sender<()>,
@@ -77,15 +77,24 @@ pub struct MessageSender {
 
 pub struct MessageReceiver {
   receiver: mpsc::Receiver<EncodedFrame>,
-  control_receiver: mpsc::Receiver<EncodedFrame>,
+  control_receiver: mpsc::UnboundedReceiver<Control>,
   failure: watch::Receiver<Option<Arc<io::Error>>>,
 }
 
 pub struct EncodedFrame {
   bytes: Vec<u8>,
-  reservation: usize,
-  control: bool,
   trace: FrameTrace,
+  _reservation: Option<Reservation>,
+}
+
+enum Control {
+  Frame(EncodedFrame),
+  Rejection(Response, FrameTrace),
+}
+
+struct Reservation {
+  bytes: usize,
+  control: bool,
   budget: Arc<Mutex<Budget>>,
   capacity: watch::Sender<()>,
 }
@@ -144,7 +153,9 @@ fn shared_failure(failure: Arc<io::Error>) -> io::Error {
 
 pub fn channel() -> (MessageSender, MessageReceiver) {
   let (sender, receiver) = mpsc::channel(MAX_PENDING_FRAMES);
-  let (control_sender, control_receiver) = mpsc::channel(RESERVED_CONTROL_RECORDS);
+  // Encoded controls still require a budget reservation. The reader must be
+  // able to queue a rejection while waiting for the next acknowledgement.
+  let (control_sender, control_receiver) = mpsc::unbounded_channel();
   let (failure, failed) = watch::channel(None);
   let (capacity, _) = watch::channel(());
   (
@@ -206,20 +217,18 @@ impl MessageSender {
     self.send_response_encoded(response, encoded).await
   }
 
-  /// Try to admit one control response while retaining its request ID for
-  /// transport tracing.
-  pub fn try_send_control_response(&self, response: Response) -> io::Result<()> {
+  /// Queue an immediate reply. Defer encoding rejections so the reader can
+  /// continue to receive acknowledgements even when every slot is reserved.
+  pub fn queue_control_response(&self, response: Response) -> io::Result<()> {
     let trace = FrameTrace::response(&response, false);
-    self.admit_traced(OutboundMessage::Response(response), true, trace)
-  }
-
-  /// Wait for control capacity while retaining the response request ID for
-  /// transport tracing.
-  pub async fn send_control_response_wait(&self, response: Response) -> io::Result<()> {
-    let trace = FrameTrace::response(&response, false);
-    self
-      .send_control_wait_traced(OutboundMessage::Response(response), trace)
-      .await
+    if response.error().is_none() {
+      return self.admit_traced(OutboundMessage::Response(response), true, trace);
+    }
+    if let Some(failure) = self.failure.borrow().clone() {
+      return Err(shared_failure(failure));
+    }
+    self.control_sender.send(Control::Rejection(response, trace))
+      .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "control output closed"))
   }
 
   /// Deliver a session receipt on reserved output capacity while preserving
@@ -438,26 +447,6 @@ impl MessageSender {
     self.admit_traced(message, true, FrameTrace::default())
   }
 
-  async fn send_control_wait_traced(
-    &self,
-    message: impl Serialize,
-    trace: FrameTrace,
-  ) -> io::Result<()> {
-    let mut capacity = self.capacity.subscribe();
-    loop {
-      match self.try_admit(&message, true, trace.clone()) {
-        Ok(()) => return Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {},
-        Err(error) => return Err(error),
-      }
-      tokio::select! {
-          _ = capacity.changed() => {},
-          error = self.failed() => return Err(error),
-          _ = self.control_sender.closed() => return Err(io::Error::new(io::ErrorKind::BrokenPipe, "control output closed")),
-      }
-    }
-  }
-
   pub async fn failed(&self) -> io::Error {
     let mut failure = self.failure.subscribe();
     loop {
@@ -503,10 +492,8 @@ impl MessageSender {
     control: bool,
     trace: FrameTrace,
   ) -> io::Result<()> {
-    let mut frame = self.reserve_frame_wait(control, None).await?;
-    frame.trace = trace;
-    self.set_frame_bytes(&mut frame, bytes);
-    self.publish_frame(frame)
+    let reservation = self.reserve_frame_wait(control, None).await?;
+    self.publish_frame(reservation, bytes, trace)
   }
 
   async fn send_wait_traced(&self, message: impl Serialize, trace: FrameTrace) -> io::Result<()> {
@@ -523,7 +510,7 @@ impl MessageSender {
     &self,
     control: bool,
     mut timing: Option<&mut SendTiming>,
-  ) -> io::Result<EncodedFrame> {
+  ) -> io::Result<Reservation> {
     let mut capacity = self.capacity.subscribe();
     loop {
       match self.reserve_frame(control) {
@@ -544,7 +531,7 @@ impl MessageSender {
   }
 
   /// Reserve one queue entry before allocating its encoded contents.
-  fn reserve_frame(&self, control: bool) -> io::Result<EncodedFrame> {
+  fn reserve_frame(&self, control: bool) -> io::Result<Reservation> {
     if let Some(failure) = self.failure.borrow().clone() {
       return Err(shared_failure(failure));
     }
@@ -567,40 +554,31 @@ impl MessageSender {
       budget.frames += 1;
       budget.normal += usize::from(!control);
     }
-    Ok(EncodedFrame {
-      bytes: Vec::new(),
-      reservation: limit,
+    Ok(Reservation {
+      bytes: limit,
       control,
-      trace: FrameTrace::default(),
       budget: Arc::clone(&self.budget),
       capacity: self.capacity.clone(),
     })
   }
 
-  /// Replace the provisional maximum reservation with the actual encoded
-  /// length.
-  fn set_frame_bytes(&self, frame: &mut EncodedFrame, bytes: Vec<u8>) {
-    let mut budget = self.budget.lock().expect("output budget lock");
-    budget.bytes -= frame.reservation - bytes.len();
-    frame.reservation = bytes.len();
-    frame.bytes = bytes;
-  }
-
-  /// Publish an already reserved frame to its FIFO lane.
-  fn publish_frame(&self, frame: EncodedFrame) -> io::Result<()> {
-    let sender = if frame.control {
-      &self.control_sender
+  fn publish_frame(
+    &self,
+    mut reservation: Reservation,
+    bytes: Vec<u8>,
+    trace: FrameTrace,
+  ) -> io::Result<()> {
+    let control = reservation.control;
+    self.budget.lock().expect("output budget lock").bytes -= reservation.bytes - bytes.len();
+    reservation.bytes = bytes.len();
+    let frame = EncodedFrame { bytes, trace, _reservation: Some(reservation) };
+    if control {
+      return self.control_sender.send(Control::Frame(frame))
+        .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "control output closed"));
     }
-    else {
-      &self.sender
-    };
-    sender
-      .try_send(frame)
-      .map_err(|error| io::Error::new(io::ErrorKind::BrokenPipe, error))
+    self.sender.try_send(frame).map_err(|error| io::Error::new(io::ErrorKind::BrokenPipe, error))
   }
 
-  /// Encode only after queue admission succeeds, and release failed
-  /// reservations by drop.
   fn try_admit(
     &self,
     message: impl Serialize,
@@ -615,7 +593,7 @@ impl MessageSender {
 
   fn encode_and_publish(
     &self,
-    mut frame: EncodedFrame,
+    reservation: Reservation,
     message: impl Serialize,
     timing: Option<&mut SendTiming>,
     trace: FrameTrace,
@@ -628,10 +606,21 @@ impl MessageSender {
       timing.frames += 1;
     }
     let len = bytes.len();
-    frame.trace = trace;
-    self.set_frame_bytes(&mut frame, bytes);
-    self.publish_frame(frame)?;
+    self.publish_frame(reservation, bytes, trace)?;
     Ok(len)
+  }
+}
+
+impl Control {
+  fn into_frame(self) -> io::Result<EncodedFrame> {
+    match self {
+      Self::Frame(frame) => Ok(frame),
+      Self::Rejection(response, trace) => Ok(EncodedFrame {
+        bytes: encode(&OutboundMessage::Response(response), MAX_FRAME_BYTES)?,
+        trace,
+        _reservation: None,
+      }),
+    }
   }
 }
 
@@ -652,7 +641,7 @@ impl MessageReceiver {
   pub fn try_recv(&mut self) -> io::Result<EncodedFrame> {
     self.check()?;
     if let Ok(frame) = self.control_receiver.try_recv() {
-      return Ok(frame);
+      return frame.into_frame();
     }
     self.receiver.try_recv().map_err(|error| {
       if let Err(failure) = self.check() {
@@ -671,7 +660,7 @@ impl MessageReceiver {
       return Err(shared_failure(failure));
     }
     if let Ok(frame) = self.control_receiver.try_recv() {
-      return Ok(Some(frame));
+      return frame.into_frame().map(Some);
     }
     let frame = tokio::select! {
         biased;
@@ -682,7 +671,7 @@ impl MessageReceiver {
             self.receiver.recv().await
         }
         frame = self.control_receiver.recv() => match frame {
-            Some(frame) => Some(frame),
+            Some(frame) => Some(frame.into_frame()?),
             None => self.receiver.recv().await,
         },
         frame = self.receiver.recv() => frame,
@@ -707,10 +696,10 @@ impl EncodedFrame {
   }
 }
 
-impl Drop for EncodedFrame {
+impl Drop for Reservation {
   fn drop(&mut self) {
     let mut budget = self.budget.lock().expect("output budget lock");
-    budget.bytes -= self.reservation;
+    budget.bytes -= self.bytes;
     budget.frames -= 1;
     budget.normal -= usize::from(!self.control);
     drop(budget);

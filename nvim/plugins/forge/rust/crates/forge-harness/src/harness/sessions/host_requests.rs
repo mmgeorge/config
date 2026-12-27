@@ -76,6 +76,46 @@ enum PickerPreference {
 
 pub(super) async fn handle_host_request(
   runtime: &HarnessHost,
+  session_id: Option<String>,
+  mut request: Request,
+  message_sink: &MessageSender,
+  method: RuntimeMethod,
+  turn: crate::session::RequestTurn,
+) -> Result<()> {
+  let (activity, registry) = runtime.admit_initialized(message_sink).await?;
+  ensure!(request.take_command::<CommandIdentity>()?.is_none(), "command requires a local session");
+  // Opening a session must queue its snapshot before releasing live events.
+  match method {
+    RuntimeMethod::SessionNew => {
+      validate_session(&registry, session_id.as_deref())?;
+      return create_session(registry, session_id, request, message_sink).await;
+    }
+    RuntimeMethod::SessionResume | RuntimeMethod::SessionFork => {
+      registry.retain_client_sink(message_sink);
+      let session_id = session_id.context("an explicit session_id is required")?;
+      if method == RuntimeMethod::SessionResume {
+        return resume_session(registry, request, message_sink).await;
+      }
+      return start_session_fork(
+        registry,
+        session_id,
+        request.decode_params::<Option<ForkSession>>()?.unwrap_or_default(),
+        Some(request.id),
+        attachment::requested(&request)?,
+        crate::session::ForkTarget::Session,
+        message_sink,
+      ).await;
+    }
+    _ => {}
+  }
+  let id = request.id;
+  let output = shared_request(runtime, registry, session_id, request, message_sink, method, turn).await?;
+  drop(activity);
+  Ok(output.send(id, message_sink).await?)
+}
+
+async fn shared_request(
+  runtime: &HarnessHost,
   registry: Arc<SessionRegistry>,
   session_id: Option<String>,
   request: Request,
@@ -83,38 +123,14 @@ pub(super) async fn handle_host_request(
   method: RuntimeMethod,
   turn: crate::session::RequestTurn,
 ) -> Result<CommandOutput> {
-  if matches!(
-    method,
-    RuntimeMethod::SessionResume
-      | RuntimeMethod::SessionStop
-      | RuntimeMethod::SessionDelete
-      | RuntimeMethod::SessionFork
-  ) {
+  if matches!(method, RuntimeMethod::SessionStop | RuntimeMethod::SessionDelete) {
     registry.retain_client_sink(message_sink);
     let session_id = session_id.context("an explicit session_id is required")?;
-    if method == RuntimeMethod::SessionResume {
-      return Box::pin(resume_session(registry, request, message_sink)).await;
-    }
     if method == RuntimeMethod::SessionStop {
       return Box::pin(stop_session::stop_session(&registry, session_id)).await;
     }
-    if method == RuntimeMethod::SessionDelete {
-      let params = request.decode_params().context("session.delete requires session_id")?;
-      return delete_session(registry, &session_id, params).await;
-    }
-    start_session_fork(
-      registry,
-      session_id,
-      request
-        .decode_params::<Option<crate::protocol::session::ForkSession>>()?
-        .unwrap_or_default(),
-      Some(request.id),
-      attachment::requested(&request)?,
-      crate::session::ForkTarget::Session,
-      message_sink,
-    )
-    .await?;
-    return Ok(CommandOutput::Replied);
+    let params = request.decode_params().context("session.delete requires session_id")?;
+    return delete_session(registry, &session_id, params).await;
   }
   match method {
     RuntimeMethod::ReviewThreadList => {
@@ -182,14 +198,7 @@ pub(super) async fn handle_host_request(
     let usage = usage_breakdown::saved(root, session_id, params).await?;
     return Ok(CommandOutput::encode(usage)?);
   }
-  if let Some(id) = &session_id {
-    ensure!(
-      crate::history::ReadStore::current(PathBuf::from(&registry.initialize.data_root).as_path())?
-        .load_session(id)?
-        .is_some(),
-      "session context does not exist"
-    );
-  }
+  validate_session(&registry, session_id.as_deref())?;
   match method {
     RuntimeMethod::SettingsProviderSet => {
       let root = PathBuf::from(&registry.initialize.data_root);
@@ -245,9 +254,20 @@ pub(super) async fn handle_host_request(
       set_session_preference(&registry, session_id, PickerPreference::Archive, archived).await?;
       Ok(CommandOutput::encode(SessionArchive { archived })?)
     },
-    RuntimeMethod::SessionNew => create_session(registry, session_id, request, message_sink).await,
     _ => crate::error::bail!("request is not owned by shared services"),
   }
+}
+
+fn validate_session(registry: &SessionRegistry, session_id: Option<&str>) -> Result<()> {
+  if let Some(id) = session_id {
+    ensure!(
+      crate::history::ReadStore::current(PathBuf::from(&registry.initialize.data_root).as_path())?
+        .load_session(id)?
+        .is_some(),
+      "session context does not exist"
+    );
+  }
+  Ok(())
 }
 
 async fn set_session_preference(
@@ -1007,12 +1027,12 @@ async fn require_idle_source(
 /// An explicit model and optional reasoning effort must match the destination
 /// catalog before creation. The selection belongs to the new conversation, not
 /// its workspace defaults.
-pub(super) async fn create_session(
+async fn create_session(
   registry: Arc<SessionRegistry>,
   session_id: Option<String>,
   request: Request,
   message_sink: &MessageSender,
-) -> Result<CommandOutput> {
+) -> Result<()> {
   let params = request
     .decode_params::<Option<crate::protocol::session::NewSessionRequest>>()?
     .unwrap_or_default();
@@ -1107,5 +1127,5 @@ pub(super) async fn create_session(
   if !interactive {
     handle.start_provider(message_sink).await;
   }
-  Ok(CommandOutput::Replied)
+  Ok(())
 }

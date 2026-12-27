@@ -1,6 +1,6 @@
 use {
   forge_protocol::{
-    CommandOutput, MAX_FRAME_BYTES,
+    CommandOutput, MAX_FRAME_BYTES, RESERVED_CONTROL_RECORDS,
     message::{OutboundMessage, Response, SessionEvent},
     outbound::{FrameTrace, InlineSend, SendTiming, channel, encode},
   },
@@ -28,6 +28,30 @@ async fn typed_replies_preserve_text_and_structured_failure_details() {
 }
 
 #[tokio::test]
+async fn rejected_requests_follow_reserved_frames_and_precede_shutdown() {
+  let (sender, mut receiver) = channel();
+  for id in 0..RESERVED_CONTROL_RECORDS {
+    sender.send_control(id).unwrap();
+  }
+  assert_eq!(sender.send_control(0).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+  for id in [41, 42] {
+    sender.queue_control_response(Response::failure(id, "invalid_request", "missing title")).unwrap();
+  }
+  sender.try_send_response(Response::success(43, true).unwrap()).unwrap();
+  receiver.close();
+
+  for id in 0..RESERVED_CONTROL_RECORDS {
+    assert_eq!(receiver.try_recv().unwrap().decode::<usize>().unwrap(), id);
+  }
+  for id in [41, 42, 43] {
+    let reply: Response = receiver.recv().await.unwrap().unwrap().decode().unwrap();
+    assert_eq!(reply.id, id);
+    assert_eq!(reply.error().is_some(), id != 43);
+  }
+  assert!(receiver.recv().await.unwrap().is_none());
+}
+
+#[tokio::test]
 async fn responses_keep_their_spans_across_reordered_output() {
   check_reordered_response_spans()
     .with_subscriber(tracing_subscriber::registry())
@@ -46,7 +70,7 @@ async fn check_reordered_response_spans() {
     .await
     .unwrap();
   update
-    .in_scope(|| sender.try_send_control_response(rejected.clone()))
+    .in_scope(|| sender.queue_control_response(rejected.clone()))
     .unwrap();
 
   for (response, expected_span, code) in [

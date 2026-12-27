@@ -3,12 +3,13 @@ use {
     HostError,
     error::Result,
     router::Router,
-    rpc::{HandshakeRequest, HandshakeResponse, IncomingRequest, ServiceConfig},
+    rpc::{HandshakeRequest, HandshakeResponse, IncomingRequest, ServiceConfig, record_failure},
   },
   forge_protocol::{message::Response, outbound::MessageSender},
   message_channel::MessageChannel,
   tokio::time::{Instant, timeout_at},
   tokio_util::task::JoinMap,
+  tracing::Instrument,
 };
 
 mod message_channel;
@@ -18,6 +19,7 @@ mod tests;
 pub(super) enum CloseMode {
   Drain { shutdown_id: Option<u64>, deadline: Instant },
   Disconnected,
+  Rejected,
 }
 
 /// Own the editor's channel and outstanding requests.
@@ -29,29 +31,32 @@ pub(super) struct Connection {
 impl Connection {
   pub(super) fn open() -> Result<Self> {
     Ok(Self {
-      channel: MessageChannel::stdio()?,
+      channel: MessageChannel::open()?,
       tasks: JoinMap::new(),
     })
   }
 
   /// Return None only when the client closes input before sending a request.
   pub(super) async fn handshake(&mut self) -> Result<Option<ServiceConfig>> {
-    let Some(incoming) = self.channel.read().await? else { return Ok(None) };
+    let Some(incoming) = self.channel.receive().await? else { return Ok(None) };
     let request = HandshakeRequest::try_from(&incoming);
     let id = incoming.request.id;
     let response = match &request {
       Ok(_) => Response::success(id, HandshakeResponse::new())?,
       Err(error) => HandshakeResponse::rejection(id, error)?,
     };
-    self.channel.send(&incoming, response)?;
+    message_channel::request_span(&incoming).in_scope(|| {
+      record_failure(&response, "ipc.request.failed");
+      self.channel.send(response)
+    })?;
     if request.is_err() {
-      self.channel.close().await?;
+      self.channel.close(CloseMode::Rejected, std::future::ready(Ok(()))).await?;
     }
     Ok(Some(request?.config))
   }
 
   pub(super) fn sender(&self) -> &MessageSender {
-    self.channel.sink()
+    &self.channel.sender
   }
 
   pub(super) async fn receive(&mut self) -> Result<Option<IncomingRequest>> {
@@ -59,7 +64,10 @@ impl Connection {
       tokio::select! {
         Some((id, outcome)) = self.tasks.join_next() => {
           if let Err(error) = outcome {
-            self.channel.unanswered(id, error)?;
+            let error = HostError::from(error).context(format!("Forge request {id} task failed"));
+            let response = error.failure_response(id);
+            record_failure(&response, "ipc.request.unanswered");
+            self.channel.send(response)?;
           }
         }
         message = self.channel.receive() => return message,
@@ -71,11 +79,11 @@ impl Connection {
     let id = request.request.id;
     let span = message_channel::request_span(&request);
     match router.dispatch(request, self.sender()) {
-      Ok(handler) => {
-        self.tasks.spawn(id, self.channel.execute(id, span, handler));
+      Ok(task) => {
+        self.tasks.spawn(id, task.instrument(span));
         Ok(())
       }
-      Err(error) => self.channel.reject_request(id, span, error),
+      Err(error) => span.in_scope(|| self.channel.send(error.failure_response(id))),
     }
   }
 
@@ -84,16 +92,14 @@ impl Connection {
     mode: CloseMode,
     cleanup: impl Future<Output = Result<()>>,
   ) -> Result<()> {
-    let CloseMode::Drain { shutdown_id, deadline } = mode else {
-      let output = self.channel.abort().await;
-      // Keep requests alive until accepted writes settle, then drop the task map.
-      let settled = cleanup.await;
-      return HostError::combine_results([output, settled]);
+    // On disconnect, keep requests alive until accepted writes settle.
+    let cancelled = if let CloseMode::Drain { deadline, .. } = mode {
+      timeout_at(deadline, self.tasks.shutdown()).await
+        .map_err(|_| HostError::Deadline { operation: "Forge connection cancellation" })
+    } else {
+      Ok(())
     };
-
-    let cancelled = timeout_at(deadline, self.tasks.shutdown()).await
-      .map_err(|_| HostError::Deadline { operation: "Forge connection cancellation" });
-    let closed = self.channel.shutdown(shutdown_id, deadline, cleanup).await;
+    let closed = self.channel.close(mode, cleanup).await;
     HostError::combine_results([cancelled, closed])
   }
 }

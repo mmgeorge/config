@@ -2,7 +2,7 @@
 
 use {
   crate::rpc::IncomingRequest,
-  forge_protocol::{RpcRequest, credit::Consumption, message::Response, outbound::FrameTrace},
+  forge_protocol::{RpcRequest, credit::Consumption, outbound::FrameTrace},
   tracing::Span,
 };
 
@@ -96,15 +96,4 @@ fn log_response(
         request_id, bytes, part, error_code,
     );
   }
-}
-
-pub(super) fn record_failure(response: &Response, event: &'static str) {
-  let Some(error) = response.error() else { return };
-  tracing::error!(
-      target: "forge::record",
-      event_name = event,
-      request_id = response.id,
-      direction = "outgoing",
-      error_code = %error.code,
-  );
 }

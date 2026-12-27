@@ -6,7 +6,7 @@ use {
   forge_github::{remote::GithubClient, service::GithubService},
   forge_github_view::service::ReviewService,
   forge_harness::{harness::sessions::HarnessHost, markdown_math::MarkdownMath, protocol::RuntimeMethod},
-  forge_protocol::{CommandOutput, contract, outbound::MessageSender},
+  forge_protocol::{contract, outbound::MessageSender},
   serde::{Deserialize, Serialize},
   std::{
     path::PathBuf,
@@ -217,22 +217,20 @@ impl Services {
       sources: self.sources.clone(),
     }));
     let harness = self.harness.clone();
-    router.register("session.initialize", Box::new(move |_, mut request, sender| {
+    router.register("session.initialize", Box::new(move |context, mut request| {
       let params = request.take_params()?;
-      let sender = sender.clone();
       let harness = harness.clone();
       Ok(Box::pin(async move {
-        harness.initialize_session(request.id, params, &sender).await?;
-        Ok(CommandOutput::Replied)
+        Ok(harness.initialize_session(context.id(), params, context.sender()).await?)
       }))
     }));
     let harness = self.harness.clone();
-    router.register("repository.generation", Box::new(move |_, mut request, _| {
+    router.register("repository.generation", Box::new(move |context, mut request| {
       let work = harness.admit_generation(request.id, request.take_params()?)?;
       let harness = harness.clone();
       Ok(Box::pin(async move {
         let result = harness.generate_commit_message(work).await?;
-        Ok(CommandOutput::encode(result)?)
+        Ok(context.reply(result).await?)
       }))
     }));
     self.install_runtime(router);
@@ -242,8 +240,8 @@ impl Services {
     for &(name, _) in contract::METHODS {
       let Ok(method) = RuntimeMethod::decode(name) else { continue };
       let harness = self.harness.clone();
-      router.register(name, Box::new(move |session, request, sender| {
-        let message = harness.enqueue_message(session, method, request, sender.clone())?;
+      router.register(name, Box::new(move |context, request| {
+        let message = harness.enqueue_message(context, method, request)?;
         let harness = harness.clone();
         Ok(Box::pin(async move { Ok(harness.handle_message(message).await?) }))
       }));
@@ -259,11 +257,11 @@ impl Services {
     }));
     router.install(self.diagrams.clone());
     let diagrams = self.diagrams.clone();
-    router.register("plan.diagram.render", Box::new(move |_, mut request, _| {
+    router.register("plan.diagram.render", Box::new(move |context, mut request| {
       let render = diagrams.prepare(request.take_params()?)?;
       Ok(Box::pin(async move {
         let result = render.render().await?;
-        Ok(CommandOutput::encode(result)?)
+        Ok(context.reply(result).await?)
       }))
     }));
   }

@@ -7,12 +7,12 @@ pub(super) async fn respond(
   handle: &SessionHandle,
   request: Request,
   sink: &MessageSender,
-) -> Result<CommandOutput> {
-
+) -> Result<()> {
   let snapshot = match handle.sender.reconnect_snapshot().await {
     Ok(snapshot) => snapshot,
     Err(error) => {
-      return Ok(CommandOutput::failure(error.code(), error.to_string()));
+      CommandOutput::failure(error.code(), error.to_string()).send(request.id, sink).await?;
+      return Ok(());
     },
   };
   CommandOutput::encode(snapshot.response)?.send(request.id, sink).await?;
@@ -23,5 +23,5 @@ pub(super) async fn respond(
   {
     tracing::warn!(session_id = handle.services.view.session_id(), %error, "could not confirm editor reconnect");
   }
-  Ok(CommandOutput::Replied)
+  Ok(())
 }

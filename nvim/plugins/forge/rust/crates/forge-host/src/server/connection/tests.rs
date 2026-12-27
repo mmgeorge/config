@@ -1,5 +1,5 @@
 use {
-  super::{Connection, MessageChannel, message_channel::Reader},
+  super::{Connection, message_channel::{Reader, test_channel}},
   crate::{
     error::{Context, Result},
     services::SHUTDOWN_DEADLINE,
@@ -10,8 +10,7 @@ use {
 #[tokio::test]
 async fn malformed_handshake_reports_decode_failure() {
   let reader = Reader::new(&b"malformed\n"[..]);
-  let channel = MessageChannel::new(reader, tokio::io::sink());
-  let mut connection = test_connection(channel);
+  let mut connection = test_connection(reader, tokio::io::sink());
   assert!(matches!(
     connection.handshake().await,
     Err(crate::HostError::Json(_))
@@ -29,8 +28,7 @@ async fn shutdown_reports_a_stalled_writer_at_the_output_deadline() -> Result<()
   input.extend_from_slice(b"\n{\"id\":2,\"method\":\"host.shutdown\"}\n");
   let reader = Reader::new(std::io::Cursor::new(input));
   let (output, _editor_frames) = tokio::io::duplex(1);
-  let channel = MessageChannel::new(reader, output);
-  let mut connection = test_connection(channel);
+  let mut connection = test_connection(reader, output);
   let run = async {
     let Some(config) = connection.handshake().await? else {
       panic!("input ended before the handshake");
@@ -54,19 +52,18 @@ async fn shutdown_reports_a_stalled_writer_at_the_output_deadline() -> Result<()
 async fn messages_reply_in_completion_order_with_their_own_ids() -> Result<()> {
   let input = b"{\"id\":3,\"method\":\"git.initialize\"}\n{\"id\":7,\"method\":\"history.prune\"}\n";
   let (output, stream) = tokio::io::duplex(1024);
-  let channel = MessageChannel::new(Reader::new(&input[..]), output);
-  let mut connection = test_connection(channel);
+  let mut connection = test_connection(Reader::new(&input[..]), output);
   let mut router = crate::router::Router::default();
   let release = std::sync::Arc::new(tokio::sync::Notify::new());
   let gate = release.clone();
-  router.register("git.initialize", Box::new(move |_, request, _| {
+  router.register("git.initialize", Box::new(move |context, request| {
     let gate = gate.clone();
     Ok(Box::pin(async move {
       gate.notified().await;
-      Ok(forge_protocol::CommandOutput::encode(request.method)?)
+      Ok(context.reply(request.method).await?)
     }))
   }));
-  router.register("history.prune", Box::new(|_, _, _| {
+  router.register("history.prune", Box::new(|_, _| {
     Ok(Box::pin(async { Err(crate::HostError::Rejected("unavailable".into())) }))
   }));
   for _ in 0..2 {
@@ -89,10 +86,9 @@ async fn messages_reply_in_completion_order_with_their_own_ids() -> Result<()> {
 async fn panicked_command_reports_its_id_and_allows_reuse() -> Result<()> {
   let (mut client, input) = tokio::io::duplex(256);
   let (output, stream) = tokio::io::duplex(1024);
-  let channel = MessageChannel::new(Reader::new(BufReader::new(input)), output);
-  let mut connection = test_connection(channel);
+  let mut connection = test_connection(Reader::new(BufReader::new(input)), output);
   let mut router = crate::router::Router::default();
-  router.register("history.prune", Box::new(|_, _, _| Ok(Box::pin(async { panic!("test panic") }))));
+  router.register("history.prune", Box::new(|_, _| Ok(Box::pin(async { panic!("test panic") }))));
   client.write_all(b"{\"id\":19,\"method\":\"history.prune\"}\n").await?;
   let request = connection.receive().await?.context("expected request")?;
   connection.spawn(request, &router)?;
@@ -144,6 +140,7 @@ async fn cancelled_read_retains_partial_request() -> Result<()> {
   Ok(())
 }
 
-fn test_connection(channel: MessageChannel) -> Connection {
+fn test_connection(reader: Reader, output: impl tokio::io::AsyncWrite + Unpin + Send + 'static) -> Connection {
+  let channel = test_channel(reader, output);
   Connection { channel, tasks: tokio_util::task::JoinMap::new() }
 }

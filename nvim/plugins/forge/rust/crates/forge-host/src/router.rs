@@ -4,9 +4,9 @@ use {
   crate::{
     HostError,
     error::{Context, Result},
-    rpc::IncomingRequest,
+    rpc::{IncomingRequest, record_failure},
   },
-  forge_protocol::{CommandTask, Commands, Handler, outbound::MessageSender},
+  forge_protocol::{Commands, Handler, RequestContext, outbound::MessageSender},
   std::{collections::HashMap, sync::Arc},
 };
 
@@ -32,7 +32,7 @@ impl Router {
     &self,
     incoming: IncomingRequest,
     sender: &MessageSender,
-  ) -> Result<CommandTask<HostError>> {
+  ) -> Result<impl Future<Output = ()> + Send + use<>> {
     let IncomingRequest {
       session_id,
       request,
@@ -44,6 +44,31 @@ impl Router {
       .handlers
       .get(request.method.as_str())
       .context("unknown Forge method")?;
-    handler(session_id, request, sender)
+    let id = request.id;
+    let context = RequestContext::new(id, session_id, sender.clone());
+    let task = handler(context, request)?;
+    let sender = sender.clone();
+    Ok(async move {
+      let Err(error) = task.await else { return };
+      // A failed send must never produce a second response.
+      if error.delivery_failed() {
+        return Self::log_delivery_failure(id, error);
+      }
+      let response = error.failure_response(id);
+      record_failure(&response, "ipc.request.failed");
+      if let Err(error) = sender.send_response(response).await {
+        Self::log_delivery_failure(id, error);
+      }
+    })
+  }
+
+  fn log_delivery_failure(id: u64, error: impl std::fmt::Display) {
+    tracing::warn!(
+      target: "forge::record",
+      event_name = "ipc.response.delivery_failed",
+      request_id = id,
+      direction = "outgoing",
+      %error,
+    );
   }
 }

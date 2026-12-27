@@ -36,19 +36,16 @@ fn expand(mut service: ItemImpl) -> syn::Result<TokenStream> {
     service_result.get_or_insert_with(|| result.clone());
     let wait = signature.asyncness.map(|_| quote!(.await));
     let with_context = signature.inputs.len() == 3;
-    let context = with_context.then(|| quote! {
-      let context = forge_protocol::RequestContext::new(request.id, session, sender.clone());
-    });
     let argument = with_context.then(|| quote!(, &context));
     handlers.push(quote! {
       let service = ::std::sync::Arc::clone(&self);
-      add(#method, Box::new(move |session, mut request, sender| {
+      add(#method, Box::new(move |context, mut request| {
         let params: #input = request.take_params()?;
-        #context
         let service = ::std::sync::Arc::clone(&service);
         Ok(Box::pin(async move {
           let result = service.#handler(params #argument)#wait?;
-          Ok(forge_protocol::CommandOutput::encode(result)?)
+          context.reply(result).await?;
+          Ok(())
         }))
       }));
     });

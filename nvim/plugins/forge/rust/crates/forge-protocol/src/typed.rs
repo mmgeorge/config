@@ -1,4 +1,4 @@
-//! Register commands and distinguish returned results from replies sent by session handlers.
+//! Register commands and deliver typed replies to their originating requests.
 
 use {
   crate::{message::{ProtocolError, Response}, outbound::MessageSender},
@@ -22,8 +22,6 @@ type Payload = Result<Box<serde_json::value::RawValue>, ProtocolError>;
 pub enum CommandOutput {
   Standard(Payload),
   Control(Payload),
-  /// A session queued its snapshot before releasing live events.
-  Replied,
 }
 
 impl CommandOutput {
@@ -56,18 +54,17 @@ impl CommandOutput {
     match self {
       Self::Standard(payload) => sender.send_response(Response::from_outcome(id, payload)).await?,
       Self::Control(payload) => sender.send_control_response(Response::from_outcome(id, payload)).await?,
-      Self::Replied => {}
     }
     Ok(())
   }
 }
 
 /// Work that the connection can spawn after decoding and any ordered setup.
-pub type CommandTask<E> = Pin<Box<dyn Future<Output = Result<CommandOutput, E>> + Send>>;
+pub type CommandTask<E> = Pin<Box<dyn Future<Output = Result<(), E>> + Send>>;
 
 /// Decode and reserve work synchronously in the order the editor sent requests.
 pub type Handler<E> = Box<
-  dyn Fn(Option<String>, crate::message::Request, &MessageSender) -> Result<CommandTask<E>, E>
+  dyn Fn(RequestContext, crate::message::Request) -> Result<CommandTask<E>, E>
     + Send
     + Sync,
 >;
@@ -77,7 +74,7 @@ pub trait Commands<E> {
   fn register(self: Arc<Self>, add: impl FnMut(&'static str, Handler<E>));
 }
 
-/// Access progress delivery and request metadata without consuming the final reply.
+/// Borrow request metadata and progress delivery until the command replies.
 pub struct RequestContext {
   id: u64,
   session_id: Option<String>,
@@ -95,6 +92,15 @@ pub enum DeliveryError {
 impl RequestContext {
   pub fn new(id: u64, session_id: Option<String>, sender: MessageSender) -> Self {
     Self { id, session_id, sender }
+  }
+
+  /// Consume the context to send the command's typed result once.
+  pub async fn reply(self, value: impl Serialize) -> Result<(), DeliveryError> {
+    CommandOutput::encode(value)?.send(self.id, &self.sender).await
+  }
+
+  pub fn into_parts(self) -> (u64, Option<String>, MessageSender) {
+    (self.id, self.session_id, self.sender)
   }
 
   pub fn id(&self) -> u64 {

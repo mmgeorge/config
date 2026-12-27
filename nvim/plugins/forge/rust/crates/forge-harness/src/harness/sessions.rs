@@ -18,7 +18,7 @@ use {
   forge_diff::engine::DiffEngine,
   forge_git::store::RepositoryStore,
   forge_protocol::{
-    CommandOutput,
+    CommandOutput, RequestContext,
     message::{Request, Response, SessionEvent},
     outbound::MessageSender,
   },
@@ -526,15 +526,14 @@ impl HarnessHost {
   /// Reserve a request's place before it can race other requests on the executor.
   pub fn enqueue_message(
     &self,
-    session_id: Option<String>,
+    context: RequestContext,
     method: RuntimeMethod,
     request: Request,
-    sender: MessageSender,
   ) -> Result<RuntimeMessage> {
     forge_protocol::contract::method_policy(&request.method).context("unknown Forge method")?;
-    let turn = self.requests.enqueue(session_id.as_deref(), &request.method);
+    let turn = self.requests.enqueue(context.session_id(), &request.method);
     let request = RuntimeRequest::decode(method, request);
-    Ok(RuntimeMessage { session_id, request, turn, sender })
+    Ok(RuntimeMessage { context, request, turn })
   }
 
   /// Queue and run an in-process request when the caller owns the response wait.
@@ -545,46 +544,40 @@ impl HarnessHost {
     request: Request,
     sink: &'a MessageSender,
   ) -> impl Future<Output = Result<()>> + 'a {
-    let id = request.id;
-    let message = self.enqueue_message(session_id, method, request, sink.clone());
-    async move {
-      self.handle_message(message?).await?.send(id, sink).await?;
-      Ok(())
-    }
+    let context = RequestContext::new(request.id, session_id, sink.clone());
+    let message = self.enqueue_message(context, method, request);
+    async move { self.handle_message(message?).await }
   }
 
-  /// Run an ordered session operation and return its response to the caller.
-  pub async fn handle_message(&self, message: RuntimeMessage) -> Result<CommandOutput> {
-    let RuntimeMessage { session_id, request, turn, sender } = message;
+  /// Run an ordered session operation and deliver its reply.
+  pub async fn handle_message(&self, message: RuntimeMessage) -> Result<()> {
+    let RuntimeMessage { context, request, turn } = message;
+    let (id, session_id, sender) = context.into_parts();
     let turn = match turn {
       Some(wait) => Some(wait.await),
       None => None,
     };
-    match request {
-      RuntimeRequest::Input(input) => self.handle_input(session_id, input, &sender, turn).await,
+    let output = match request {
+      RuntimeRequest::Input(input) => self.handle_input(session_id, input, &sender, turn).await?,
       RuntimeRequest::Question(QuestionRequest { method, request, payload }) => {
-        self.handle_active_request(session_id, method, request, payload?, &sender, turn).await
+        return self.handle_active_request(session_id, method, request, payload?, &sender, turn).await;
       },
-      RuntimeRequest::Preview(params) => self.history(&sender).await?.preview(params?).await,
+      RuntimeRequest::Preview(params) => self.history(&sender).await?.preview(params?).await?,
       RuntimeRequest::Transcript(params) => {
         let history = self.history(&sender).await?;
         let session = session_id.context("an explicit session_id is required")?;
-        Ok(CommandOutput::encode(history.transcript(session, params?).await?)?)
+        CommandOutput::encode(history.transcript(session, params?).await?)?
       },
-      RuntimeRequest::Host { method, mut request } => {
-        let (_activity, registry) = self.admit_initialized(&sender).await?;
-        ensure!(
-          request.take_command::<CommandIdentity>()?.is_none(),
-          "command requires a local session"
-        );
-        Box::pin(host_requests::handle_host_request(
-          self, registry, session_id, request, &sender, method, turn,
-        )).await
+      RuntimeRequest::Host { method, request } => {
+        return Box::pin(host_requests::handle_host_request(
+          self, session_id, request, &sender, method, turn,
+        )).await;
       },
       RuntimeRequest::Active { method, request } => {
-        self.handle_active_request(session_id, method, request, None, &sender, turn).await
+        return self.handle_active_request(session_id, method, request, None, &sender, turn).await;
       },
-    }
+    };
+    Ok(output.send(id, &sender).await?)
   }
 
   async fn handle_input(
@@ -613,8 +606,8 @@ impl HarnessHost {
     question: Option<QuestionPayload>,
     sink: &MessageSender,
     turn: crate::session::RequestTurn,
-  ) -> Result<CommandOutput> {
-    let (_activity, registry) = self.admit_initialized(sink).await?;
+  ) -> Result<()> {
+    let (activity, registry) = self.admit_initialized(sink).await?;
     let session_id = session_id.context("an explicit session_id is required")?;
     let handle = registry.open_session(&session_id).await?;
     ensure!(!handle.input_stopping.load(Ordering::Acquire), SessionUnavailableError::Closing);
@@ -624,7 +617,15 @@ impl HarnessHost {
         request.supply_operation_id(&identity.id)?;
       }
     }
-    Box::pin(self.handle_session(registry, handle, method, request, question, sink, turn)).await
+    if method == RuntimeMethod::SessionStateGet {
+      registry.retain_client_sink(sink);
+      drop(turn);
+      return reconnect::respond(&handle, request, sink).await;
+    }
+    let id = request.id;
+    let output = Box::pin(self.handle_session(registry, handle, method, request, question, sink, turn)).await?;
+    drop(activity);
+    Ok(output.send(id, sink).await?)
   }
 
   async fn admit_initialized(
@@ -1123,9 +1124,6 @@ impl HarnessHost {
       drop(turn.take());
     }
     ensure!(!handle.input_stopping.load(Ordering::Acquire), SessionUnavailableError::Closing);
-    if method == RuntimeMethod::SessionStateGet {
-      return reconnect::respond(&handle, request, message_sink).await;
-    }
     if method == RuntimeMethod::SessionProviderUsageGet {
       let provider = handle.provider_handle();
       let catalog = handle.services.provider.catalog.read().await.clone();
@@ -1213,7 +1211,7 @@ async fn resume_session(
   registry: Arc<SessionRegistry>,
   request: Request,
   message_sink: &MessageSender,
-) -> Result<CommandOutput> {
+) -> Result<()> {
   let params: crate::protocol::session::ResumeSession = request
     .decode_params()
     .context("session.resume requires session_id")?;
@@ -1223,8 +1221,7 @@ async fn resume_session(
     .await?;
   let event_cursor = handle.services.editor.event_cursor();
   let snapshot = handle.attachment_snapshot()?;
-  attachment::send_attached(&handle, request.id, message_sink, event_cursor, snapshot, attachment).await?;
-  Ok(CommandOutput::Replied)
+  attachment::send_attached(&handle, request.id, message_sink, event_cursor, snapshot, attachment).await
 }
 
 /// Encode session recovery details or the application error code.

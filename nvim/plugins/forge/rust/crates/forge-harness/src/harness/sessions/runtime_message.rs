@@ -3,15 +3,14 @@
 use {
   super::{CommandIdentity, request_queue::RequestTurn},
   crate::{error::Result, protocol::{RuntimeMethod, input::ApplyInput}},
-  forge_protocol::{message::Request, outbound::MessageSender},
+  forge_protocol::{RequestContext, message::Request},
 };
 
 /// An incoming Harness request with its output channel and place in arrival order.
 pub struct RuntimeMessage {
-  pub(super) session_id: Option<String>,
+  pub(super) context: RequestContext,
   pub(super) request: RuntimeRequest,
   pub(super) turn: Option<RequestTurn>,
-  pub(super) sender: MessageSender,
 }
 
 pub(super) enum RuntimeRequest {

@@ -171,3 +171,14 @@ impl ShutdownResult {
     Ok(Response::failure(id, "shutdown_incomplete", message))
   }
 }
+
+pub(crate) fn record_failure(response: &Response, event: &'static str) {
+  let Some(error) = response.error() else { return };
+  tracing::error!(
+      target: "forge::record",
+      event_name = event,
+      request_id = response.id,
+      direction = "outgoing",
+      error_code = %error.code,
+  );
+}
