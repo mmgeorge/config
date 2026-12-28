@@ -1,11 +1,6 @@
 use {
   connection::Connection,
-  crate::{
-    HostError,
-    error::Result,
-    router::Router,
-    services::Services,
-  },
+  crate::{error::Result, router::Router, services::Services},
   std::sync::Arc,
 };
 
@@ -36,21 +31,9 @@ impl Server {
     Self { connection, services, router }.run().await
   }
 
-  async fn run(mut self) -> Result<()> {
-    let input = self.process_requests().await;
-    // The client has gone. Stop output before settling accepted writes.
-    drop(self.connection);
-    let cleanup = self.services.shutdown().await;
-    match input {
-      Err(error) if error.is_broken_pipe() => cleanup,
-      _ => HostError::combine_results([input, cleanup]),
-    }
-  }
-
-  async fn process_requests(&mut self) -> Result<()> {
-    while let Some(request) = self.connection.receive().await? {
-      self.connection.spawn(request, &self.router)?;
-    }
-    Ok(())
+  async fn run(self) -> Result<()> {
+    let result = self.connection.run(&self.router).await;
+    self.services.shutdown().await?;
+    result
   }
 }

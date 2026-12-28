@@ -185,11 +185,6 @@ impl HostError {
     }
   }
 
-  /// Report all failures after every cleanup step has run.
-  pub(crate) fn combine_results(results: impl IntoIterator<Item = Result<()>>) -> Result<()> {
-    Self::combine_all(results.into_iter().filter_map(Result::err)).map_or(Ok(()), Err)
-  }
-
   /// Combine every collected failure in occurrence order.
   pub(crate) fn combine_all(failures: impl IntoIterator<Item = Self>) -> Option<Self> {
     failures.into_iter().reduce(Self::combine)

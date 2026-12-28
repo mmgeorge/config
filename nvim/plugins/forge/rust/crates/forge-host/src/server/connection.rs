@@ -61,7 +61,22 @@ impl Connection {
     &self.writer.sender
   }
 
-  pub(super) async fn receive(&mut self) -> Result<Option<IncomingRequest>> {
+  /// Drop the writer and request tasks before services settle accepted writes.
+  pub(super) async fn run(mut self, router: &Router) -> Result<()> {
+    match self.process_requests(router).await {
+      Err(error) if error.is_broken_pipe() => Ok(()),
+      result => result,
+    }
+  }
+
+  async fn process_requests(&mut self, router: &Router) -> Result<()> {
+    while let Some(request) = self.receive().await? {
+      self.spawn(request, router)?;
+    }
+    Ok(())
+  }
+
+  async fn receive(&mut self) -> Result<Option<IncomingRequest>> {
     loop {
       let incoming = tokio::select! {
         Some((id, result)) = self.tasks.join_next() => {
@@ -73,7 +88,7 @@ impl Connection {
           continue;
         }
         error = self.writer.sender.failed() => return Err(error.into()),
-        _ = self.writer.sender.closed() => return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe).into()),
+        _ = self.writer.sender.closed() => return Ok(None),
         line = self.reader.next() => line,
       };
       let request = match incoming {
@@ -105,7 +120,7 @@ impl Connection {
     }
   }
 
-  pub(super) fn spawn(&mut self, request: IncomingRequest, router: &Router) -> Result<()> {
+  fn spawn(&mut self, request: IncomingRequest, router: &Router) -> Result<()> {
     let id = request.request.id;
     let span = logging::request_span(&request);
     match router.dispatch(request, self.sender()) {

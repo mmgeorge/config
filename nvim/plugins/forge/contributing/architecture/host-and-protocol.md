@@ -76,10 +76,10 @@ A reconnect waits for a send already in progress. The session then pauses event 
 
 ## Error handling
 
-The owning service classifies each failure. The protocol maps that classification to a stable error code and safe details, so recovery does not depend on message wording. If an operation and its cleanup both fail, the operation remains the primary cause and the cleanup failure identifies which resource may still be held. A child that fails to shut down retains its slot until collection completes.
+The owning service classifies each failure. The protocol maps that classification to a stable error code and safe details, so recovery does not depend on message wording. A child that fails to shut down retains its slot until collection completes.
 
 ## Closing the connection
 
-After initialization, Neovim stops Forge by closing the host's stdin. A client that needs a reply must read it before closing stdin. The server drops the connection on EOF or an input failure. Tokio cancels the request tasks and writer. Queued replies and partial frames may be lost.
+After initialization, Neovim stops Forge by closing the host's stdin. A client that needs a reply must read it before closing stdin. The connection treats EOF and broken pipes as normal disconnects. It drops its tasks and writer before the server shuts down services. If both request processing and service shutdown fail, the server reports the shutdown error. Queued replies and partial frames may be lost.
 
 Services stop forwarding events and wait for accepted [Status](status.md) writes to settle before releasing repository workers. If Neovim supplied a receipt path, Forge records each outstanding write's outcome there. The executable limits how long Tokio waits for remaining work after the server returns.
