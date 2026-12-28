@@ -9,6 +9,7 @@
 )
 
 (defsrc
+  f3
   1    2    3    4    5    6    7    8    9    0
   q    w    e    r    t    y    u    i    o    p
   a    s    d    f    g    h    j    k    l    ;
@@ -29,23 +30,26 @@
 )
 
 (deflayer base
-  _      _    _    _    _    _    _    _    _    _
+  (layer-switch qwerty)
+  _      _    _    _    _    _    _    _    _    (layer-switch qwerty)
   w      g    d    f    b    q    l    u    o    y
   r      s    t    h    k    j    n    e    a    i
   c      m    p    v    x    z    ;    ,    .    /
-  @escctl @alt spc _    tab  (layer-switch qwerty)
+  @escctl @alt spc _    tab  \
 )
 
 (deflayer qwerty
-  1    2    3    4    5    6    7    8    9    0
+  (layer-switch base)
+  1    2    3    4    5    6    7    8    9    (layer-switch base)
   q    w    e    r    t    y    u    i    o    p
   a    s    d    f    g    h    j    k    l    ;
   z    x    c    v    b    n    m    ,    .    /
-  caps lalt spc ret tab (layer-switch base)
+  caps lalt spc ret tab \
 )
 
 ;; Use the same leftward rotation for Meta's bottom-left symbols as for the letters.
 (deflayer alt
+  _
   f1      f2     f3     f4     f5     _     _     _     S-,   S-.
   home    pgup   pgdn   end    _      S-5   S-7   -     S-8   S-=
   left    (fork up A-S-s (lsft rsft)) (fork down A-S-t (lsft rsft)) rght _ S-1 tab bspc S-9 S-0
@@ -59,6 +63,7 @@
 )
 
 (deflayer numpad
+  _
   _    _    _    _    _    _    _    _    _    _
   _    _    _    _    _    (t! numpad-key =) (t! numpad-key 7) (t! numpad-key 8) (t! numpad-key 9) (t! numpad-key =)
   _    _    _    _    _    (t! numpad-key ,) (t! numpad-key 4) (t! numpad-key 5) (t! numpad-key 6) (t! numpad-key ,)

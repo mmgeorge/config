@@ -6,6 +6,7 @@
   { "Name": "Steam", "Id": "Valve.Steam" },
   { "Name": "Discord", "Id": "Discord.Discord" },
   { "Name": "Obsidian", "Id": "Obsidian.Obsidian" },
+  { "Name": "Proton Pass", "Id": "Proton.ProtonPass" },
   { "Name": "WezTerm Nightly", "Id": "wez.wezterm.nightly" },
   { "Name": "Zotero", "Id": "DigitalScholar.Zotero" },
   { "Name": "fd", "Id": "sharkdp.fd", "Command": "fd" },

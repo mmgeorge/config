@@ -3,7 +3,8 @@
 `setup.nu kanata` installs Kanata when missing, validates both profiles,
 and registers automatic startup with `layer.kbd` first and `default.kbd` second.
 Use `--config` to load a single profile. The default `layer.kbd` starts in APTv3.
-Press backslash to toggle between APTv3 and QWERTY without reloading.
+Press `F3` or the number-row `0` to toggle between APTv3 and QWERTY without reloading.
+Use Left Alt + `3` in APTv3 to send a regular `F3`.
 Windows error and reload notifications are disabled. The standalone
 `default.kbd` keeps standard QWERTY, including a literal backslash.
 
