@@ -1,35 +1,34 @@
-//! Record outbound service frames while the fixture drives requests.
+//! Record outbound service messages while the fixture drives requests.
 
 use {
   crate::error::{Context, Result},
   forge_protocol::{
     message::{OutboundMessage, Response, SessionEvent},
-    outbound::MessageReceiver,
+    outbound,
   },
   serde::Deserialize,
   std::sync::{Arc, Mutex},
   tokio::task::JoinHandle,
 };
 
-/// Keep every JSON frame in receive order and let each fixture control reader
+/// Keep every message in receive order and let each fixture control reader
 /// shutdown.
 pub(super) struct Output {
-  /// Inspect the frames recorded so far.
+  /// Inspect the messages recorded so far.
   pub(super) frames: Arc<Mutex<Vec<OutboundMessage>>>,
-  /// Join the reader to surface transport and decoding failures.
-  pub(super) reader: JoinHandle<Result<()>>,
+  /// Join the reader after the fixture closes its output.
+  pub(super) reader: JoinHandle<()>,
 }
 
 impl Output {
   /// Drain the channel concurrently so events never wait on a full output.
-  pub(super) fn start(mut output: MessageReceiver) -> Self {
+  pub(super) fn start(mut output: outbound::Receiver) -> Self {
     let frames = Arc::new(Mutex::new(Vec::new()));
     let received = frames.clone();
     let reader = tokio::spawn(async move {
-      while let Some(frame) = output.recv().await? {
-        received.lock().unwrap().push(frame.decode()?);
+      while let Some((message, _)) = output.recv().await {
+        received.lock().unwrap().push(message);
       }
-      Ok(())
     });
     Self { frames, reader }
   }
@@ -67,10 +66,10 @@ pub(in crate::harness::sessions) fn diagnostic(event: &SessionEvent) -> Option<D
 }
 
 /// Read the matching response, skipping interleaved session events.
-pub(super) async fn response_for(output: &mut MessageReceiver, id: u64) -> Result<Response> {
+pub(super) async fn response_for(output: &mut outbound::Receiver, id: u64) -> Result<Response> {
   loop {
-    let frame = output.recv().await?.context("response stream closed")?;
-    if let OutboundMessage::Response(response) = frame.decode()?
+    let (message, _) = output.recv().await.context("response stream closed")?;
+    if let OutboundMessage::Response(response) = message
       && response.id == id
     {
       return Ok(response);

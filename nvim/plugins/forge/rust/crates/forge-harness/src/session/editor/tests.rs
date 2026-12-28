@@ -12,8 +12,8 @@ use {
   forge_protocol::{
     MAX_PENDING_FRAMES,
     contract::SessionEventName,
-    message::SessionEvent,
-    outbound::{MessageReceiver, MessageSender, channel},
+    message::{OutboundMessage, SessionEvent},
+    outbound,
   },
   futures_util::FutureExt,
   std::sync::Arc,
@@ -23,7 +23,7 @@ use {
 #[tokio::test]
 async fn reconnect_preserves_unsent_answer_after_its_cursor() -> Result<()> {
   let editor = Arc::new(SessionEditor::new("garden")?);
-  let (sender, mut old) = channel();
+  let (sender, mut old) = outbound::channel();
   editor.attach(sender.clone())?;
   editor.send(update("soil tested")?)?;
   assert_eq!(read(&mut old)?, ordered(&editor, 1, update("soil tested")?)?);
@@ -36,7 +36,7 @@ async fn reconnect_preserves_unsent_answer_after_its_cursor() -> Result<()> {
   assert_eq!(cursor.sequence, 1);
   assert!(!editor.retention_failed());
 
-  let (sender, mut connected) = channel();
+  let (sender, mut connected) = outbound::channel();
   editor.confirm_reconnect(&lease, Some(sender))?;
   editor.drive(true)?;
   assert!(connected.try_recv().is_err());
@@ -50,21 +50,32 @@ async fn reconnect_preserves_unsent_answer_after_its_cursor() -> Result<()> {
   Ok(())
 }
 
-/// Resume the same blocked send after cancelling a wait for it.
+/// Resume a single large event after cancelling a wait for queue capacity.
 #[tokio::test]
 async fn blocked_send_preserves_order_and_survives_cancelled_waits() -> Result<()> {
   let editor = SessionEditor::new("garden")?;
-  let (sender, mut receiver) = channel();
+  let (sender, mut receiver) = outbound::channel();
   editor.attach(sender.clone())?;
   fill(&sender)?;
-  editor.send_batch(vec![update("first")?, update("second")?])?;
+  let text = "iris".repeat(4 * 1024 * 1024 + 1);
+  editor.send_batch(vec![update(&text)?, update("second")?])?;
   editor.drive(true)?;
   assert!(editor.next_send().now_or_never().is_none());
 
   drain_filler(&mut receiver)?;
   editor.next_send().await;
   editor.drive(true)?;
-  assert_eq!(read(&mut receiver)?, ordered(&editor, 1, update("first")?)?);
+  let first = read(&mut receiver)?;
+  assert_eq!(first.event, SessionEventName::StateChanged.as_str());
+  #[derive(serde::Deserialize)]
+  struct Update<'a> {
+    text: &'a str,
+    #[serde(rename = "_live_publication")]
+    cursor: EventCursor<uuid::Uuid>,
+  }
+  let payload = first.decode_payload::<Update<'_>>()?;
+  assert!(payload.text == text.as_str(), "the complete update should survive the blocked send");
+  assert_eq!(payload.cursor.sequence, 1);
   assert_eq!(read(&mut receiver)?, ordered(&editor, 2, update("second")?)?);
   Ok(())
 }
@@ -74,7 +85,7 @@ async fn blocked_send_preserves_order_and_survives_cancelled_waits() -> Result<(
 #[tokio::test]
 async fn shutdown_releases_a_blocked_editor_connection() -> Result<()> {
   let editor = SessionEditor::new("garden")?;
-  let (sender, mut receiver) = channel();
+  let (sender, mut receiver) = outbound::channel();
   fill(&sender)?;
   editor.attach(sender)?;
   editor.send(update("irrigation scheduled")?)?;
@@ -83,8 +94,8 @@ async fn shutdown_releases_a_blocked_editor_connection() -> Result<()> {
 
   editor.close();
   drain_filler(&mut receiver)?;
-  assert!(matches!(receiver.recv().now_or_never(), Some(Ok(None))));
-  let (replacement, _reader) = channel();
+  assert!(matches!(receiver.recv().now_or_never(), Some(None)));
+  let (replacement, _reader) = outbound::channel();
   assert!(matches!(editor.attach(replacement), Err(EditorError::Unavailable)));
   Ok(())
 }
@@ -93,7 +104,7 @@ async fn shutdown_releases_a_blocked_editor_connection() -> Result<()> {
 #[test]
 fn blocked_usage_cannot_overtake_rollback() -> Result<()> {
   let editor = SessionEditor::new("garden")?;
-  let (sender, mut receiver) = channel();
+  let (sender, mut receiver) = outbound::channel();
   editor.attach(sender.clone())?;
   fill(&sender)?;
 
@@ -131,7 +142,7 @@ fn blocked_usage_cannot_overtake_rollback() -> Result<()> {
 #[tokio::test]
 async fn interrupted_send_reconnects_without_replaying_the_started_event() -> Result<()> {
   let editor = Arc::new(SessionEditor::new("garden")?);
-  let (sender, receiver) = channel();
+  let (sender, receiver) = outbound::channel();
   editor.attach(sender.clone())?;
   fill(&sender)?;
   send_answer(&editor)?;
@@ -145,7 +156,7 @@ async fn interrupted_send_reconnects_without_replaying_the_started_event() -> Re
   assert_eq!(editor.event_cursor().sequence, 1);
   send_answer(&editor)?;
   editor.send(update("next")?)?;
-  let (sender, mut receiver) = channel();
+  let (sender, mut receiver) = outbound::channel();
   editor.confirm_reconnect(&lease, Some(sender))?;
   drop(lease);
   editor.drive(true)?;
@@ -168,7 +179,7 @@ async fn detached_questions_keep_the_newest_revision() -> Result<()> {
   for revision in [4, 6, 5, 6] {
     editor.send_question(QuestionEventKey::Questions(revision), questions(revision)?)?;
   }
-  let (sender, mut receiver) = channel();
+  let (sender, mut receiver) = outbound::channel();
   editor.attach(sender)?;
   editor.drive(true)?;
   assert_eq!(read(&mut receiver)?, ordered(&editor, 1, questions(6)?)?);
@@ -182,7 +193,7 @@ async fn detached_questions_keep_the_newest_revision() -> Result<()> {
 #[tokio::test]
 async fn handoff_waits_for_transcript_before_later_results() -> Result<()> {
   let editor = SessionEditor::new("garden")?;
-  let (sender, mut receiver) = channel();
+  let (sender, mut receiver) = outbound::channel();
   editor.attach(sender)?;
   let mut timeline = SessionTimeline::new("garden".into());
   let mut status = StatusState::idle("garden", false);
@@ -240,7 +251,7 @@ async fn reconnect_lease_expiration_rejects_late_confirmation() -> Result<()> {
 #[test]
 fn invalid_batch_preserves_sequence_and_order_of_later_events() -> Result<()> {
   let editor = SessionEditor::new("garden")?;
-  let (sender, mut receiver) = channel();
+  let (sender, mut receiver) = outbound::channel();
   editor.attach(sender)?;
   let mut foreign = update("other")?;
   foreign.session_id = "orchard".into();
@@ -254,9 +265,11 @@ fn invalid_batch_preserves_sequence_and_order_of_later_events() -> Result<()> {
   Ok(())
 }
 
-pub(super) fn read(receiver: &mut MessageReceiver) -> Result<SessionEvent> {
-  let frame = receiver.try_recv()?;
-  Ok(serde_json::from_slice(frame.bytes())?)
+pub(super) fn read(receiver: &mut outbound::Receiver) -> Result<SessionEvent> {
+  let (OutboundMessage::Event(event), _) = receiver.try_recv()? else {
+    panic!("expected a session event");
+  };
+  Ok(event)
 }
 
 pub(super) fn ordered(
@@ -280,15 +293,15 @@ fn answer() -> serde_json::Result<SessionEvent> {
   event(SessionEventName::QuestionUpdated, serde_json::json!({"text": "basil"}))
 }
 
-fn fill(sender: &MessageSender) -> Result<()> {
+fn fill(sender: &outbound::Sender) -> Result<()> {
   let filler = update("filler")?;
   for _ in 0..MAX_PENDING_FRAMES {
-    sender.try_send_event(&filler)?;
+    sender.try_send(filler.clone()).expect("queue capacity should hold every filler event");
   }
   Ok(())
 }
 
-fn drain_filler(receiver: &mut MessageReceiver) -> Result<()> {
+fn drain_filler(receiver: &mut outbound::Receiver) -> Result<()> {
   let filler = update("filler")?;
   for _ in 0..MAX_PENDING_FRAMES {
     assert_eq!(read(receiver)?, filler);

@@ -53,7 +53,7 @@ pub(super) fn decode_command(request: &Request) -> Result<CommandRequest> {
 pub(super) async fn apply(
   handle: &SessionHandle,
   command: CommandRequest,
-  sender: &MessageSender,
+  sender: &outbound::Sender,
   turn: crate::session::RequestTurn,
 ) -> Result<CommandOutput> {
   let id = command.id.clone();

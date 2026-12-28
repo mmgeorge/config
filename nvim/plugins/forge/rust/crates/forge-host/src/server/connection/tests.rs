@@ -1,10 +1,21 @@
 use {
-  super::{Connection, Reader},
+  super::{Connection, Reader, Writer},
   crate::{
     error::{Context, Result},
     services::SHUTDOWN_DEADLINE,
   },
-  tokio::{io::{AsyncBufReadExt, AsyncWriteExt, BufReader}, time::timeout},
+  forge_protocol::{
+    codec,
+    contract::{DocumentEventName, SessionEventName},
+    message::{DocumentEvent, OutboundMessage, Response, SessionEvent},
+    outbound::channel,
+  },
+  std::sync::Arc,
+  tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    sync::Semaphore,
+    time::timeout,
+  },
 };
 
 #[tokio::test]
@@ -41,29 +52,56 @@ async fn eof_abandons_a_stalled_writer() -> Result<()> {
     .context("shutdown waited on undrained output forever")?
 }
 
+#[derive(serde::Serialize)]
+struct Payload {
+  text: String,
+}
+
+fn large_payload() -> Payload {
+  // Exceed the former 16 MiB limit without involving feature-specific paging.
+  Payload { text: "a".repeat(16 * 1024 * 1024) + "\n最後" }
+}
+
 #[tokio::test]
-async fn rejections_follow_queued_frames_when_output_is_full() -> Result<()> {
-  use forge_protocol::{MAX_PENDING_FRAMES, message::{ProtocolError, Response}};
-  let (output, stream) = tokio::io::duplex(4096);
-  let connection = Connection::new(Reader::new(tokio::io::empty()), output);
-  for id in 0..MAX_PENDING_FRAMES {
-    connection.sender().try_send(id)?;
-  }
-  assert_eq!(connection.sender().try_send(0).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
-  for id in [41, 42] {
-    let error = ProtocolError::new("invalid_request", "missing title");
-    connection.reject(Response::failure(id, error))?;
-  }
-  let mut lines = BufReader::new(stream).lines();
-  for id in 0..MAX_PENDING_FRAMES {
-    assert_eq!(lines.next_line().await?.unwrap(), id.to_string());
-  }
-  connection.capacity.add_permits(MAX_PENDING_FRAMES);
-  for id in [41, 42] {
-    let reply: Response = serde_json::from_str(&lines.next_line().await?.unwrap())?;
-    assert_eq!(reply.id, id);
-    assert_eq!(reply.error().unwrap().code, "invalid_request");
-  }
+async fn writer_sends_a_large_response_as_one_line() -> Result<()> {
+  let payload = large_payload();
+  let reply = write_message(Response::success(29, &payload)?).await?;
+  assert_eq!(reply["id"], 29);
+  assert!(reply["result"]["text"].as_str() == Some(payload.text.as_str()));
+  Ok(())
+}
+
+#[tokio::test]
+async fn writer_sends_a_large_session_event_as_one_line() -> Result<()> {
+  let payload = large_payload();
+  let event = SessionEvent::new("garden".into(), SessionEventName::StateChanged, &payload)?;
+  let session = write_message(event).await?;
+  assert_eq!(session["session_id"], "garden");
+  assert!(session["payload"]["text"].as_str() == Some(payload.text.as_str()));
+  Ok(())
+}
+
+#[tokio::test]
+async fn writer_sends_a_large_document_update_as_one_line() -> Result<()> {
+  let payload = large_payload();
+  let event = DocumentEvent::new("orchard".into(), DocumentEventName::StatusChanged, &payload)?;
+  let document = write_message(event).await?;
+  assert_eq!(document["document"], "orchard");
+  assert!(document["payload"]["text"].as_str() == Some(payload.text.as_str()));
+  Ok(())
+}
+
+#[tokio::test]
+async fn writer_compacts_pre_encoded_results_and_preserves_escaped_newlines() -> Result<()> {
+  // A RawValue can carry formatting newlines that would split a JSON line.
+  let payload = serde_json::value::RawValue::from_string(
+    r#"{
+      "text": "Order\nPlant"
+    }"#.into(),
+  )?;
+  let reply = write_message(Response::from_encoded(31, payload)).await?;
+  assert_eq!(reply["id"], 31);
+  assert_eq!(reply["result"]["text"], "Order\nPlant");
   Ok(())
 }
 
@@ -98,6 +136,26 @@ async fn messages_reply_in_completion_order_with_their_own_ids() -> Result<()> {
   assert_eq!(failure["error"]["code"], "request_failed");
   assert_eq!(success["id"], 3);
   assert_eq!(success["result"], "git.initialize");
+  client.shutdown().await?;
+  server.await?
+}
+
+#[tokio::test]
+async fn result_encoding_failure_keeps_the_request_id() -> Result<()> {
+  let (mut client, input) = tokio::io::duplex(256);
+  let (output, stream) = tokio::io::duplex(1024);
+  let connection = Connection::new(Reader::new(BufReader::new(input)), output);
+  let mut router = crate::router::Router::default();
+  router.register("history.prune", Box::new(|context, _| Ok(Box::pin(async move {
+    let invalid = std::collections::BTreeMap::from([((1, 2), "seed")]);
+    Ok(context.reply(invalid).await?)
+  }))));
+  let server = tokio::spawn(async move { connection.run(&router).await });
+  client.write_all(b"{\"id\":31,\"method\":\"history.prune\"}\n").await?;
+  let mut lines = BufReader::new(stream).lines();
+  let response: Response = codec::from_str(&lines.next_line().await?.context("missing reply")?)?;
+  assert_eq!(response.id, 31);
+  assert_eq!(response.error().unwrap().code, "result_encoding_failed");
   client.shutdown().await?;
   server.await?
 }
@@ -148,4 +206,17 @@ async fn cancelled_read_retains_partial_request() -> Result<()> {
   let request = reader.next().await?.expect("completed request");
   assert_eq!(request.request.method, "garden");
   Ok(())
+}
+
+async fn write_message(message: impl Into<OutboundMessage>) -> Result<serde_json::Value> {
+  let (sender, receiver) = channel();
+  sender.send(message).await?;
+  drop(sender);
+
+  let capacity = Arc::new(Semaphore::new(forge_protocol::MAX_PENDING_FRAMES));
+  let mut bytes = Vec::new();
+  Writer::new(&mut bytes, receiver, capacity).run().await?;
+  assert_eq!(bytes.pop(), Some(b'\n'));
+  assert!(!bytes.contains(&b'\n'));
+  Ok(codec::from_slice(&bytes)?)
 }

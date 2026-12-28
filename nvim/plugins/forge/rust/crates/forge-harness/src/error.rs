@@ -418,6 +418,7 @@ impl HarnessError {
   /// retry behavior.
   pub fn request_failure_code(&self) -> &'static str {
     match self.kind() {
+      Self::Delivery(forge_protocol::DeliveryError::Encode(_)) => "result_encoding_failed",
       Self::TranscriptError(error)
         if matches!(error.kind(), forge_transcript::TranscriptError::RequiresReopen(_)) =>
       {

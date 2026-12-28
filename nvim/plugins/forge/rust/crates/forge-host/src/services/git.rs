@@ -15,7 +15,7 @@ use {
     RequestContext,
     contract::RequestEventName,
     message::RequestEvent,
-    outbound::MessageSender,
+    outbound,
   },
   serde::Serialize,
   std::{path::PathBuf, sync::Arc, time::Duration},
@@ -88,7 +88,7 @@ struct Progress {
 }
 
 async fn send_progress(
-  sink: &MessageSender,
+  sink: &outbound::Sender,
   request_id: u64,
   operation_id: u64,
   progress: CommandProgress,

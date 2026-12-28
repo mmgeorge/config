@@ -14,7 +14,7 @@ use {
     RequestContext,
     contract::{DocumentEventName, RequestEventName},
     message::{DocumentEvent, RequestEvent},
-    outbound::MessageSender,
+    outbound,
   },
   forge_source_view::source_document::SourceDocumentService,
   forge_status::StatusService,
@@ -476,7 +476,7 @@ async fn open(
   workspace: PathBuf,
   diff_view: forge_diff_view::view::DiffViewOptions,
   request_id: u64,
-  sink: &MessageSender,
+  sink: &outbound::Sender,
 ) -> Result<StatusDocumentReply> {
   let (snapshot, timing) = status
     .open_with_view(document, workspace, diff_view)
@@ -556,7 +556,7 @@ async fn apply_input(
 async fn watch_status(
   status: &StatusService,
   document: &forge_buffer::identity::DocumentId,
-  sink: &MessageSender,
+  sink: &outbound::Sender,
 ) -> Result<()> {
   let target = document.clone();
   let reply_sink = sink.clone();

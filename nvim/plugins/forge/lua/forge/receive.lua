@@ -1,6 +1,4 @@
 local M = {}
-local MAX_FRAME_BYTES = 16 * 1024 * 1024
-local MAX_PENDING_FRAMES = 4096
 local MAX_BATCH_BYTES = 256 * 1024
 local MAX_BATCH_FRAMES = 16
 
@@ -26,16 +24,16 @@ end
 
 local function fail(state, message)
   state.failure = message
-  state.queue, state.parts = {}, {}
-  state.head, state.tail, state.partial_bytes = 1, 0, 0
+  state.queue, state.fragments = {}, {}
+  state.head, state.tail = 1, 0
   schedule(state)
 end
 
 function M.new(options)
   assert(type(options.handle_message) == "function" and type(options.decode) == "function", "receive handlers are required")
   return {
-    options = options, queue = {}, parts = {}, head = 1, tail = 0,
-    partial_bytes = 0, scheduled = false, closed = false,
+    options = options, queue = {}, fragments = {}, head = 1, tail = 0,
+    scheduled = false, closed = false,
   }
 end
 
@@ -48,23 +46,15 @@ function M.push(state, chunk)
     state.frame_started = state.frame_started or vim.uv.hrtime()
     local newline = chunk:find("\n", offset, true)
     local finish = newline and newline - 1 or #chunk
-    local length = finish - offset + 1
-    if state.partial_bytes + length + (newline and 1 or 0) > MAX_FRAME_BYTES
-      or state.tail - state.head + 1 >= MAX_PENDING_FRAMES
-    then
-      fail(state, "Forge receive admission limit exceeded")
-      return false
-    end
-    if length > 0 then
-      state.parts[#state.parts + 1] = chunk:sub(offset, finish)
-      state.partial_bytes = state.partial_bytes + length
-      if #state.parts >= 128 then state.parts = { table.concat(state.parts) } end
+    if finish >= offset then
+      state.fragments[#state.fragments + 1] = chunk:sub(offset, finish)
     end
     if not newline then break end
+    local line = table.concat(state.fragments)
     state.tail = state.tail + 1
-    state.queue[state.tail] = { line = table.concat(state.parts), bytes = state.partial_bytes + 1, first_byte_at = state.frame_started,
+    state.queue[state.tail] = { line = line, bytes = #line + 1, first_byte_at = state.frame_started,
       received_at = vim.uv.hrtime() }
-    state.parts, state.partial_bytes = {}, 0
+    state.fragments = {}
     state.frame_started = nil
     offset = newline + 1
     schedule(state)
@@ -76,7 +66,7 @@ end
 function M.finish(state, result, stopping)
   if state.closed or state.failure then return end
   state.ending = { result = result }
-  if state.partial_bytes > 0 and not stopping then
+  if #state.fragments > 0 and not stopping then
     fail(state, "Forge stdout ended inside a frame")
   else
     schedule(state)
@@ -85,8 +75,8 @@ end
 
 function M.close(state)
   state.closed = true
-  state.queue, state.parts = {}, {}
-  state.head, state.tail, state.partial_bytes = 1, 0, 0
+  state.queue, state.fragments = {}, {}
+  state.head, state.tail = 1, 0
   state.ending = nil
 end
 

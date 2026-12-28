@@ -125,7 +125,7 @@ impl CommandMessage {
     handle: &SessionHandle,
     review: Option<task_state::CapturedReview>,
     syntax: &Arc<SourceAnalysis>,
-    sender: &MessageSender,
+    sender: &outbound::Sender,
     turn: crate::session::RequestTurn,
   ) -> Result<CommandOutput> {
     match self {

@@ -33,7 +33,7 @@ pub(super) async fn apply_task(
   handle: &SessionHandle,
   mut command: SessionCommand,
   review: Option<CapturedReview>,
-  sink: &MessageSender,
+  sink: &outbound::Sender,
   turn: crate::session::RequestTurn,
 ) -> Result<CommandOutput> {
   if let Some(review) = review {
@@ -188,7 +188,7 @@ fn task_failure(error: ExecuteCommandError) -> Result<CommandOutput> {
 pub(super) async fn continue_questions(
   handle: &SessionHandle,
   ContinueQuestion { operation_id, target }: ContinueQuestion,
-  sink: &MessageSender,
+  sink: &outbound::Sender,
   turn: crate::session::RequestTurn,
 ) -> Result<CommandOutput> {
   use crate::session::command::{Command, CommandRequest, TaskCommand};
@@ -243,7 +243,7 @@ pub(super) async fn apply_plan_edit(
   message: PlanEditMessage,
   review: Option<CapturedReview>,
   syntax: &Arc<SourceAnalysis>,
-  sink: &MessageSender,
+  sink: &outbound::Sender,
   turn: crate::session::RequestTurn,
 ) -> Result<CommandOutput> {
   use crate::session::command::{Command, CommandRequest, PlanEdit, TaskCommand};

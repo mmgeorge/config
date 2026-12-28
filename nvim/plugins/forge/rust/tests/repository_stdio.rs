@@ -23,10 +23,7 @@ use {
     WriteAction, WriteRequest,
     rpc::{HandshakeResponse, RevisionRequest},
   },
-  forge_protocol::{
-    message::{OutboundMessage, Response},
-    transfer::JsonPart,
-  },
+  forge_protocol::message::{OutboundMessage, Response},
   forge_provider_api::{
     InspectableArguments, ItemId, ReasoningKind, ToolDescriptor, ToolOutcome,
     testing::{
@@ -38,12 +35,6 @@ use {
   serde::Deserialize,
   support::{SessionOpening, credit, handshake_request, initialize, result, routed},
 };
-
-#[derive(Deserialize)]
-struct CompletedTransfer {
-  part_count: usize,
-  total_bytes: usize,
-}
 
 #[derive(Deserialize)]
 struct OpenDocument {
@@ -108,15 +99,10 @@ impl Host {
   }
 
   async fn response(&mut self, id: u64) -> Response {
-    let mut assembled = String::new();
-    let mut sequence = 0;
-    let mut part_count = 0;
-    let mut total_bytes = 0;
     loop {
       let mut bytes = Vec::new();
       self.output.read_until(b'\n', &mut bytes).await.unwrap();
-      assert!(!bytes.is_empty());
-      assert!(bytes.len() <= forge_protocol::MAX_FRAME_BYTES);
+      assert!(bytes.ends_with(b"\n"), "host closed before a complete message");
       let response: OutboundMessage = forge_protocol::codec::from_slice(&bytes).unwrap();
       let credit = forge_protocol::codec::to_vec(&credit(1)).unwrap();
       self
@@ -136,31 +122,7 @@ impl Host {
         },
         OutboundMessage::RequestEvent(event) => {
           assert_eq!(event.request_id, id);
-          match event.event.as_str() {
-            "result.part" => {
-              let part: JsonPart = event.decode_payload().unwrap();
-              if sequence == 0 {
-                part_count = part.part_count;
-                total_bytes = part.total_bytes;
-              }
-              assert_eq!(part.sequence, sequence);
-              assert_eq!(part.part_count, part_count);
-              assert_eq!(part.total_bytes, total_bytes);
-              assembled.push_str(&part.payload);
-              sequence += 1;
-            },
-            "result.complete" => {
-              let complete: CompletedTransfer = event.decode_payload().unwrap();
-              assert_eq!(sequence, part_count);
-              assert_eq!(assembled.len(), total_bytes);
-              assert_eq!(complete.part_count, part_count);
-              assert_eq!(complete.total_bytes, total_bytes);
-              let reply: Response = forge_protocol::codec::from_str(&assembled).unwrap();
-              assert_eq!(reply.id, id);
-              return reply;
-            },
-            _ => self.progress.push(OutboundMessage::RequestEvent(event)),
-          }
+          self.progress.push(OutboundMessage::RequestEvent(event));
         },
         event => self.progress.push(event),
       }
@@ -457,11 +419,12 @@ async fn load_prompt(session: &mut SavedSession, snapshot: &BufferSnapshot) -> S
 }
 
 #[tokio::test]
-async fn reopening_large_harness_history_transfers_document_without_poisoning_host() {
-  // Cross the snapshot part boundary while avoiding extra full-document reads
-  // on every page.
+async fn reopening_large_harness_history_loads_prompt_by_page() {
+  const HISTORY_OPEN_BUDGET: usize = 256 * 1024;
+
+  // Make the saved prompt larger than the initial document response budget.
   let phrase = "Saved history ";
-  let mut prompt = phrase.repeat(forge_protocol::MAX_SNAPSHOT_PART_BYTES / phrase.len() + 1);
+  let mut prompt = phrase.repeat(HISTORY_OPEN_BUDGET / phrase.len() + 1);
   prompt.push_str("final word");
   let conversation = [
     (prompt.as_str(), "The fixture turn completed."),
@@ -477,7 +440,7 @@ async fn reopening_large_harness_history_transfers_document_without_poisoning_ho
   let mut session = session.reopen().await;
   let (snapshot, open_bytes) = session.open().await;
   assert_replies(&snapshot, &conversation);
-  assert!(open_bytes < forge_protocol::MAX_SNAPSHOT_PART_BYTES);
+  assert!(open_bytes < HISTORY_OPEN_BUDGET);
   let displayed = load_prompt(&mut session, &snapshot).await;
   // An indexed native start can add an access label before the authored text.
   let displayed = {

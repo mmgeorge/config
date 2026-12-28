@@ -22,7 +22,7 @@ use {
   forge_protocol::{
     HostRequest, RpcRequest,
     message::{OutboundMessage, Request, Response},
-    outbound::{self, MessageReceiver, MessageSender},
+    outbound,
   },
   forge_transcript::nodes::{NodeAction, NodeRequest},
   std::sync::Arc,
@@ -32,8 +32,8 @@ use {
 /// router.
 pub struct Client {
   pub service: Arc<HarnessHost>,
-  pub sink: MessageSender,
-  output: MessageReceiver,
+  pub sink: outbound::Sender,
+  output: outbound::Receiver,
   pending: std::collections::VecDeque<OutboundMessage>,
   next_id: u64,
 }
@@ -199,8 +199,8 @@ impl Client {
   }
 
   async fn receive(&mut self) -> Result<OutboundMessage> {
-    let frame = self.output.recv().await?.context("service output closed")?;
-    Ok(frame.decode()?)
+    let (message, _) = self.output.recv().await.context("service output closed")?;
+    Ok(message)
   }
 
   /// Decode a matching session notification without consuming unrelated replies

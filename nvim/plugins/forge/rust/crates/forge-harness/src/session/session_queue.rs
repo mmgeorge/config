@@ -13,7 +13,7 @@ use {
     question_event::{QuestionEventError, QuestionEvents, QuestionRequest},
   },
   crate::error::Result,
-  forge_protocol::outbound::MessageSender,
+  forge_protocol::outbound,
   std::sync::Arc,
   tokio::sync::{mpsc, oneshot},
 };
@@ -256,7 +256,7 @@ impl SessionSender {
   pub(crate) async fn execute_identified(
     &self,
     request: impl Into<Arc<CommandRequest>>,
-    messages: MessageSender,
+    messages: outbound::Sender,
   ) -> Result<CommandResult, ExecuteCommandError> {
     self.submit_command(request.into(), Some(messages), None).await
   }
@@ -264,7 +264,7 @@ impl SessionSender {
   pub(crate) async fn execute_ordered(
     &self,
     request: impl Into<Arc<CommandRequest>>,
-    messages: MessageSender,
+    messages: outbound::Sender,
     turn: crate::session::RequestTurn,
   ) -> Result<CommandResult, ExecuteCommandError> {
     self.submit_command(request.into(), Some(messages), turn).await
@@ -291,7 +291,7 @@ impl SessionSender {
   async fn submit_command(
     &self,
     request: Arc<CommandRequest>,
-    messages: Option<MessageSender>,
+    messages: Option<outbound::Sender>,
     turn: crate::session::RequestTurn,
   ) -> Result<CommandResult, ExecuteCommandError> {
     let (reply, response) = oneshot::channel();

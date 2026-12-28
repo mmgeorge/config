@@ -10,7 +10,7 @@ use {
     updates::{EditorUpdate, RefreshKey, SessionUpdate},
   },
   crate::protocol::input::EventCursor,
-  forge_protocol::{contract::SessionEventName, message::SessionEvent, outbound::MessageSender},
+  forge_protocol::{contract::SessionEventName, message::SessionEvent, outbound},
   futures_util::future::BoxFuture,
   std::{
     collections::{BTreeMap, HashMap, VecDeque},
@@ -22,7 +22,10 @@ use {
     task::Poll,
     time::Duration,
   },
-  tokio::{sync::Notify, time::Instant},
+  tokio::{
+    sync::{Notify, mpsc::error::TrySendError},
+    time::Instant,
+  },
   uuid::Uuid,
 };
 
@@ -88,12 +91,12 @@ impl SessionEditor {
   }
 
   /// Attach the connection's event writer independently of an RPC request.
-  pub(crate) fn attach(&self, transport: MessageSender) -> Result<(), EditorError> {
+  pub(crate) fn attach(&self, transport: outbound::Sender) -> Result<(), EditorError> {
     let mut output = self.output()?;
     if output
       .transport
       .as_ref()
-      .is_none_or(MessageSender::is_closed)
+      .is_none_or(outbound::Sender::is_closed)
       && !transport.is_closed()
     {
       output.transport = Some(transport);
@@ -334,7 +337,7 @@ impl SessionEditor {
   pub(crate) fn confirm_reconnect(
     &self,
     lease: &ReconnectLease,
-    transport: Option<MessageSender>,
+    transport: Option<outbound::Sender>,
   ) -> Result<(), EditorError> {
     if !std::ptr::eq(lease.editor.as_ptr(), self) {
       return Err(EditorError::SessionMismatch);
@@ -378,46 +381,29 @@ impl SessionEditor {
       if event.event == DOCUMENT_WAKE && self.document.handoff_needs_flush()? {
         return Ok(());
       }
-      let (sequence, sent) = self.try_inline(&transport, event, true)?;
-      if !sent {
-        if transport.is_closed() {
-          return Ok(());
-        }
-        let event = output
-          .required
-          .pop_front()
-          .expect("required event was checked");
-        self.start_send(&mut output, transport, event, sequence);
-        return Ok(());
+      let sequence = self.stamp_event(event)?;
+      let event = output.required.pop_front().expect("required event was checked");
+      if let Some(event) = self.send_pending(&mut output, transport, event, sequence) {
+        output.required.push_front(event);
       }
-      output.required.pop_front();
-      self.changed.notify_one();
       return Ok(());
     }
     if let Some(mut first) = output.refreshes.first_entry() {
-      let (sequence, sent) = self.try_inline(&transport, &mut first.get_mut().event, true)?;
-      if !sent && transport.is_closed() {
-        return Ok(());
+      let sequence = self.stamp_event(&mut first.get_mut().event)?;
+      let (key, Refresh { event, revision }) = first.remove_entry();
+      if let Some(event) = self.send_pending(&mut output, transport, event, sequence) {
+        output.refreshes.insert(key, Refresh { event, revision });
       }
-      let event = first.remove().event;
-      if !sent {
-        self.start_send(&mut output, transport, event, sequence);
-      }
-      else {
-        self.changed.notify_one();
-      }
+      return Ok(());
     }
-    else if let Some(mut event) = self.document.take_ready(&self.session)? {
-      let (sequence, sent) = self.try_inline(&transport, &mut event, false)?;
-      if !sent && !transport.is_closed() {
-        self.start_send(&mut output, transport, event, sequence);
-      }
+    if let Some(event) = self.document.take_ready(&self.session)? {
+      let sequence = self.sequence.load(Ordering::Relaxed);
+      let _ = self.send_pending(&mut output, transport, event, sequence);
     }
     Ok(())
   }
 
-  /// Poll the same multipart or blocked send across cancelled session-loop
-  /// waits.
+  /// Poll the same blocked send across cancelled session-loop waits.
   pub(super) async fn next_send(&self) {
     poll_fn(|context| {
       let Ok(mut output) = self.output()
@@ -432,8 +418,7 @@ impl SessionEditor {
       else {
         return Poll::Pending;
       };
-      // The writer may have accepted a prefix. An uncertain event is never
-      // offered again.
+      // The reconnect baseline covers events whose send has started.
       output.sending = None;
       if let Err(error) = result {
         tracing::warn!(session_id = %self.session, %error, "editor event send failed");
@@ -484,9 +469,8 @@ impl SessionEditor {
     output.keep_status_before_event();
     if output.required.is_empty() && output.can_send() {
       let transport = output.transport.as_ref().expect("output can send");
-      if self.try_inline(transport, &mut event, true)?.1 {
-        return Ok(());
-      }
+      let Some(pending) = self.try_send(transport, event)? else { return Ok(()) };
+      event = pending;
     }
     output.required.push_back(event);
     self.changed.notify_one();
@@ -509,52 +493,61 @@ impl SessionEditor {
     }
     if output.required.is_empty() && output.can_send() {
       let transport = output.transport.as_ref().expect("output can send");
-      if self.try_inline(transport, &mut event, true)?.1 {
+      let Some(pending) = self.try_send(transport, event)? else {
         output.refreshes.remove(&key);
         return Ok(());
-      }
+      };
+      event = pending;
     }
     output.refreshes.insert(key, Refresh { event, revision });
     self.changed.notify_one();
     Ok(())
   }
 
-  fn try_inline(
+  fn try_send(
     &self,
-    transport: &MessageSender,
-    event: &mut SessionEvent,
-    ordered: bool,
-  ) -> Result<(u64, bool), EditorError> {
-    let mut sequence = self.sequence.load(Ordering::Relaxed);
-    if ordered {
-      sequence = sequence
-        .checked_add(1)
-        .filter(|value| i64::try_from(*value).is_ok())
-        .ok_or_else(|| {
-          self.retention_failed.store(true, Ordering::Release);
-          EditorError::SequenceExhausted
-        })?;
-      event.stamp_event_cursor(EventCursor {
-        epoch: self.epoch,
-        sequence,
-      })?;
+    transport: &outbound::Sender,
+    mut event: SessionEvent,
+  ) -> Result<Option<SessionEvent>, EditorError> {
+    let sequence = self.stamp_event(&mut event)?;
+    match transport.try_send(event) {
+      Ok(()) => {
+        self.sequence.store(sequence, Ordering::Release);
+        Ok(None)
+      }
+      Err(TrySendError::Full(event) | TrySendError::Closed(event)) => Ok(Some(event)),
     }
-    let sent = transport.try_send_event(event).is_ok();
-    if sent && ordered {
-      self.sequence.store(sequence, Ordering::Release);
-    }
-    Ok((sequence, sent))
   }
 
-  fn start_send(
+  fn stamp_event(&self, event: &mut SessionEvent) -> Result<u64, EditorError> {
+    let sequence = self.sequence
+      .load(Ordering::Relaxed)
+      .checked_add(1)
+      .filter(|value| i64::try_from(*value).is_ok())
+      .ok_or_else(|| {
+        self.retention_failed.store(true, Ordering::Release);
+        EditorError::SequenceExhausted
+      })?;
+    event.stamp_event_cursor(EventCursor { epoch: self.epoch, sequence })?;
+    Ok(sequence)
+  }
+
+  fn send_pending(
     &self,
     output: &mut Output,
-    transport: MessageSender,
+    transport: outbound::Sender,
     event: SessionEvent,
     sequence: u64,
-  ) {
+  ) -> Option<SessionEvent> {
+    match transport.try_send(event) {
+      Ok(()) => self.changed.notify_one(),
+      Err(TrySendError::Full(event)) => {
+        output.sending = Some(Box::pin(async move { transport.send(event).await }));
+      }
+      Err(TrySendError::Closed(event)) => return Some(event),
+    }
     self.sequence.store(sequence, Ordering::Release);
-    output.sending = Some(Box::pin(async move { transport.send(event).await }));
+    None
   }
 
   fn release_reconnect(&self, id: Uuid) {
@@ -595,7 +588,7 @@ impl Drop for ReconnectLease {
 #[derive(Default)]
 struct Output {
   closed: bool,
-  transport: Option<MessageSender>,
+  transport: Option<outbound::Sender>,
   reconnect: Option<ReconnectReservation>,
   sending: Option<BoxFuture<'static, std::io::Result<()>>>,
   /// Only required events rejected by immediate admission or produced while

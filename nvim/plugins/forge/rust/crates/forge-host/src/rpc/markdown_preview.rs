@@ -11,7 +11,7 @@ use {
   forge_protocol::{
     contract::RequestEventName,
     message::RequestEvent,
-    outbound::MessageSender,
+    outbound,
   },
   forge_syntax::syntax::SourceAnalysis,
   serde::{Deserialize, Serialize},
@@ -125,7 +125,7 @@ pub(crate) async fn render(
   previews: &forge_diff_view::view::suggestion::SuggestionStore,
   syntax: &Arc<SourceAnalysis>,
   diff: &Arc<forge_diff::engine::DiffEngine>,
-  sink: &MessageSender,
+  sink: &outbound::Sender,
   request_id: u64,
   request: PreviewRequest,
 ) -> Result<PreviewResult> {
@@ -162,9 +162,7 @@ pub(crate) async fn render(
       RequestEventName::MarkdownPreviewProgress,
       payload,
     )?;
-    // The final response also supports multipart transfer when the interim
-    // frame cannot fit.
-    sink.send_inline(&event, None).await?;
+    sink.send(event).await?;
   }
   let output = markdown_math.resolve(&rendered.math).await;
   if !output.is_empty() {

@@ -5,7 +5,7 @@ use {
   forge_git::store::RepositoryStore,
   forge_protocol::{
     message::{Request, Response},
-    outbound::MessageSender,
+    outbound,
   },
   forge_syntax::syntax::SourceAnalysis,
   std::sync::Arc,
@@ -52,7 +52,7 @@ impl SessionFixture {
     &self,
     session: Option<String>,
     request: crate::session::timeline::ViewRequest,
-    _sink: &MessageSender,
+    _sink: &outbound::Sender,
   ) -> Result<super::super::SessionViewReply> {
     self.0.view(session, request).await
   }
@@ -61,21 +61,19 @@ impl SessionFixture {
     &self,
     session: Option<String>,
     request: Request,
-    sink: &MessageSender,
+    sink: &outbound::Sender,
   ) -> Result<()> {
     let method = crate::protocol::RuntimeMethod::decode(&request.method)?;
     Box::pin(self.0.handle_request(session, method, request, sink)).await
   }
 }
 
-/// Discard unused frames until the channel closes and report receive errors
-/// through the handle.
+/// Discard unused messages until the channel closes.
 pub(super) fn drain_output(
-  mut output: forge_protocol::outbound::MessageReceiver,
-) -> tokio::task::JoinHandle<Result<()>> {
+  mut output: forge_protocol::outbound::Receiver,
+) -> tokio::task::JoinHandle<()> {
   tokio::spawn(async move {
-    while output.recv().await?.is_some() {}
-    Ok(())
+    while output.recv().await.is_some() {}
   })
 }
 
@@ -116,7 +114,7 @@ pub(super) async fn submit_input(
   request_id: u64,
   input_id: &str,
   text: &str,
-  sink: &forge_protocol::outbound::MessageSender,
+  sink: &forge_protocol::outbound::Sender,
 ) -> Result<()> {
   let pause_revision = handle.services.view.input.snapshot()?.pause_revision;
   service

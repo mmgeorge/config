@@ -104,7 +104,7 @@ fn stop_target(request: &Request) -> Result<CancelExchangeRequest> {
 pub(super) async fn stop(
   handle: &SessionHandle,
   StopCommand { id, stop }: StopCommand,
-  sender: &MessageSender,
+  sender: &outbound::Sender,
   turn: crate::session::RequestTurn,
 ) -> Result<CommandOutput> {
   handle.attach_editor(sender)?;
@@ -190,7 +190,7 @@ async fn execute_stop(
   handle: &SessionHandle,
   id: CommandId,
   request: CancelExchangeRequest,
-  messages: &MessageSender,
+  messages: &outbound::Sender,
   turn: crate::session::RequestTurn,
 ) -> std::result::Result<CommandResult, ExecuteCommandError> {
   handle
@@ -211,7 +211,7 @@ async fn execute_stop(
 pub(super) async fn interrupt(
   handle: &SessionHandle,
   id: CommandId,
-  sender: &MessageSender,
+  sender: &outbound::Sender,
   turn: crate::session::RequestTurn,
 ) -> Result<CommandOutput> {
   handle.attach_editor(sender)?;

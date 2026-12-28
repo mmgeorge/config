@@ -436,8 +436,8 @@ async fn queued_steers_reach_the_active_turn_in_order() -> Result<()> {
       .sender
       .command_status(crate::session::command::CommandId::new("settled-receipt-barrier")?)
       .await?;
-    while let Ok(frame) = output.try_recv() {
-      if let forge_protocol::message::OutboundMessage::Event(event) = frame.decode()? {
+    while let Ok((message, _)) = output.try_recv() {
+      if let forge_protocol::message::OutboundMessage::Event(event) = message {
         assert!(
           super::output::diagnostic(&event).is_none(),
           "processing a successful receipt published failure: {:?}",
@@ -616,8 +616,7 @@ async fn session_loss_after_steering_acceptance_keeps_one_interrupted_turn() -> 
     .await?;
   let (sink, mut output) = forge_protocol::outbound::channel();
   let reader = tokio::spawn(async move {
-    while output.recv().await?.is_some() {}
-    Ok::<(), crate::error::HarnessError>(())
+    while output.recv().await.is_some() {}
   });
   handle.attach_input(&sink)?;
   queue_prompt(&handle, "recover", "Keep the accepted prompt")?;

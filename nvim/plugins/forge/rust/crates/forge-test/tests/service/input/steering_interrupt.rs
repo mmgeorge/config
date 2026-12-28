@@ -436,12 +436,10 @@ async fn steering_interrupt_during_collection(replacement_start: ReplacementStar
   let mut controls = Client::new(&service);
   let interrupt = async {
     loop {
-      let frame = frames.recv().await?.context("intake closed")?;
-      #[derive(serde::Deserialize)]
-      struct Notification {
-        event: Option<String>,
-      }
-      if frame.decode::<Notification>()?.event.as_deref() == Some("input_received") {
+      let (message, _) = frames.recv().await.context("intake closed")?;
+      if let forge_protocol::message::OutboundMessage::Event(event) = message
+        && event.event == "input_received"
+      {
         break;
       }
     }

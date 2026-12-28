@@ -488,7 +488,7 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
   }
   service.shutdown(Duration::from_secs(2)).await?;
   drop(sink);
-  reader.await??;
+  reader.await?;
   Ok(())
 }
 

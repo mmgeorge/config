@@ -6,7 +6,7 @@ use super::*;
 pub(super) async fn respond(
   handle: &SessionHandle,
   request: Request,
-  sink: &MessageSender,
+  sink: &outbound::Sender,
 ) -> Result<()> {
   let snapshot = match handle.sender.reconnect_snapshot().await {
     Ok(snapshot) => snapshot,

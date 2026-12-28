@@ -129,6 +129,9 @@ pub type Result<T, E = HostError> = std::result::Result<T, E>;
 impl From<HostError> for forge_protocol::message::ProtocolError {
   fn from(error: HostError) -> Self {
     match error.kind() {
+      HostError::Delivery(forge_protocol::DeliveryError::Encode(source)) => {
+        Self::new("result_encoding_failed", source.to_string())
+      }
       HostError::Harness(source) => source.as_ref().into(),
       HostError::Rpc { code, message } => Self::new(*code, message),
       _ => Self::new("request_failed", error.diagnostic_message()),

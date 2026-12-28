@@ -2,7 +2,7 @@
 
 use {
   crate::rpc::IncomingRequest,
-  forge_protocol::{RpcRequest, credit::Consumption, outbound::FrameTrace},
+  forge_protocol::{RpcRequest, credit::Consumption, message::OutboundMessage},
   tracing::Span,
 };
 
@@ -42,38 +42,34 @@ pub(super) fn record_established() {
   );
 }
 
-pub(super) fn record_write(trace: &FrameTrace, bytes: usize, written: bool) {
-  match trace {
-    FrameTrace::Response { request_id, span, error_code, part } => span.in_scope(|| {
-      log_response(*request_id, error_code.as_deref(), *part, bytes, written);
-    }),
-    FrameTrace::Notification { session_id, event } if written => {
-      tracing::trace!(
-          target: "forge::record",
-          event_name = "ipc.notification",
-          direction = "outgoing",
-          session_id,
-          event,
-          bytes,
-      );
-    },
-    FrameTrace::Other if written => {
-      tracing::trace!(
-          target: "forge::record",
-          event_name = "ipc.message",
-          direction = "outgoing",
-          bytes,
-      );
-    },
-    FrameTrace::Notification { .. } | FrameTrace::Other => {},
+pub(super) fn record_write(message: &OutboundMessage, bytes: usize, encode_us: u128, written: bool) {
+  match message {
+    OutboundMessage::Response(response) => {
+      let code = response.error().map(|error| error.code.as_str());
+      log_response(response.id, code, bytes, encode_us, written);
+    }
+    OutboundMessage::Event(event) => tracing::trace!(
+      target: "forge::record",
+      event_name = "ipc.notification",
+      direction = "outgoing",
+      session_id = %event.session_id,
+      event = %event.event,
+      bytes, encode_us, written,
+    ),
+    OutboundMessage::RequestEvent(_) | OutboundMessage::DocumentEvent(_) => tracing::trace!(
+      target: "forge::record",
+      event_name = "ipc.message",
+      direction = "outgoing",
+      bytes, encode_us, written,
+    ),
   }
 }
 
 fn log_response(
   request_id: u64,
   error_code: Option<&str>,
-  part: bool,
   bytes: usize,
+  encode_us: u128,
   written: bool,
 ) {
   if !written {
@@ -81,7 +77,7 @@ fn log_response(
       target: "forge::record",
       event_name = "ipc.response.write_failed",
       direction = "outgoing",
-      request_id, bytes, part, error_code,
+      request_id, bytes, encode_us, error_code,
     );
     return;
   }
@@ -90,16 +86,16 @@ fn log_response(
       target: "forge::record",
       event_name = "ipc.request.failed",
       direction = "outgoing",
-      request_id, bytes, error_code,
+      request_id, bytes, encode_us, error_code,
       succeeded = false,
     );
     return;
   }
   tracing::trace!(
     target: "forge::record",
-    event_name = if part { "ipc.response.part" } else { "ipc.response" },
+    event_name = "ipc.response",
     direction = "outgoing",
-    request_id, bytes,
+    request_id, bytes, encode_us,
     succeeded = true,
   );
 }

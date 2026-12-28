@@ -6,7 +6,7 @@ use {
     error::{Context, Result},
     rpc::IncomingRequest,
   },
-  forge_protocol::{Commands, Handler, RequestContext, message::Response, outbound::MessageSender},
+  forge_protocol::{Commands, Handler, RequestContext, message::Response, outbound},
   std::{collections::HashMap, sync::Arc},
 };
 
@@ -31,7 +31,7 @@ impl Router {
   pub(crate) fn dispatch(
     &self,
     incoming: IncomingRequest,
-    sender: &MessageSender,
+    sender: &outbound::Sender,
   ) -> Result<impl Future<Output = ()> + Send + use<>> {
     let IncomingRequest {
       session_id,

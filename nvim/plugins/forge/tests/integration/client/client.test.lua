@@ -401,7 +401,7 @@ T["first_attachment_reconciles_a_live_delta_that_arrived_before_its_baseline"] =
   eq(#delivered, 3)
 end
 
-T["multipart_reply_waits_for_its_end_marker_without_blocking_other_requests"] = function()
+T["a large reply waits for its newline and gets one acknowledgement"] = function()
   local client = require("forge.client")
   local requests, replies = {}, {}
   local host = mock_host(function(request) requests[#requests + 1] = request.id end)
@@ -411,26 +411,54 @@ T["multipart_reply_waits_for_its_end_marker_without_blocking_other_requests"] = 
     end)
   end
   wait_until(function() return #requests == 2 end, "mock host did not receive both status requests")
-
-  local body = { text = '日本語 "quote"\\\nnext line' }
-  local message = vim.json.encode({ id = requests[1], result = body })
-  local split = assert(message:find("日本語", 1, true)) - 1
-  for sequence, chunk in ipairs({ message:sub(1, split), message:sub(split + 1) }) do
-    host.emit({ request_id = requests[1], event = "result.part", payload = {
-      sequence = sequence - 1, part_count = 2, total_bytes = #message, payload = chunk,
-    } })
-  end
-  host.emit({ id = requests[2], result = { revision = 2 } })
-  wait_until(function() return #replies > 0 end, "an incomplete transfer blocked an independent reply")
-  eq(replies, { { index = 2, result = { revision = 2 } } })
-
-  local end_marker = { request_id = requests[1], event = "result.complete",
-    payload = { part_count = 2, total_bytes = #message } }
-  host.emit(end_marker)
-  host.emit(end_marker)
-  wait_until(function() return #replies >= 2 end, "completed transfer did not reach the callback")
   isolation.drain_scheduled_work()
-  eq(replies, { { index = 2, result = { revision = 2 } }, { index = 1, result = body } })
+  local acknowledgements = #host.acknowledgements
+
+  -- Exceed the former 16 MiB limit and split a UTF-8 character across reads.
+  local body = '苺 "quote"\\\n' .. string.rep("garden", 3 * 1024 * 1024)
+  local line = vim.json.encode({ id = requests[1], result = { text = body } })
+  local split = assert(line:find("苺", 1, true))
+  local second = vim.json.encode({ id = requests[2], result = { revision = 2 } })
+  host.stdout(second .. "\n" .. line:sub(1, split))
+  host.stdout(line:sub(split + 1))
+  wait_until(function() return #host.acknowledgements > acknowledgements end, "complete reply was not acknowledged")
+  eq(replies, { { index = 2, result = { revision = 2 } } })
+  eq(#host.acknowledgements, acknowledgements + 1)
+  eq(host.acknowledgements[acknowledgements + 1], { frames = 1 })
+
+  host.stdout("\n")
+  wait_until(function() return #host.acknowledgements > acknowledgements + 1 end, "large reply was not acknowledged")
+  eq(#replies, 2)
+  eq(replies[2].index, 1)
+  eq(replies[2].failure, nil)
+  eq(replies[2].result.text == body, true)
+  eq(#host.acknowledgements, acknowledgements + 2)
+  eq(host.acknowledgements[acknowledgements + 2], { frames = 1 })
+end
+
+T["progress messages sharing a stdout chunk arrive before the final reply"] = function()
+  local client = require("forge.client")
+  local request
+  local updates = {}
+  local host = mock_host(function(received) request = received end)
+  client.request({ method = "repository.status.document", params = {} }, function(result, failure)
+    updates[#updates + 1] = failure or result.revision
+  end, function(progress)
+    updates[#updates + 1] = progress.phase
+  end)
+  wait_until(function() return request end, "mock host did not receive the request")
+  local lines = {}
+  for _, phase in ipairs({ "scan", "open" }) do
+    lines[#lines + 1] = vim.json.encode({
+      request_id = request.id, event = "repository.status.document.progress", payload = { phase = phase },
+    })
+  end
+  host.stdout(table.concat(lines, "\n") .. "\n")
+  wait_until(function() return #updates >= 2 end, "progress waited for the final reply")
+  eq(updates, { "scan", "open" })
+  host.emit({ id = request.id, result = { revision = 3 } })
+  wait_until(function() return #updates >= 3 end, "final reply did not arrive")
+  eq(updates, { "scan", "open", 3 })
 end
 
 T["an unconfirmed command reports an unknown outcome under its original identity"] = function()

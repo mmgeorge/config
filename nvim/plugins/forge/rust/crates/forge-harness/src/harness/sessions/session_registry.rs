@@ -12,7 +12,7 @@ pub(super) struct SessionRegistry {
   /// The editor connection, retained from requests so work no request started,
   /// such as a message one session sends another, can publish the events it
   /// causes.
-  client_sink: std::sync::Mutex<Option<MessageSender>>,
+  client_sink: std::sync::Mutex<Option<outbound::Sender>>,
   pub(super) runtime: Arc<WorkspaceRuntime>,
   pub(super) initialize: InitializeRequest,
   /// Set once by the first full initialization, which may follow services-only
@@ -172,12 +172,12 @@ impl SessionRegistry {
 
   /// Keep an open editor connection for work that no request carries a sink
   /// for.
-  pub(super) fn retain_client_sink(&self, message_sink: &MessageSender) {
+  pub(super) fn retain_client_sink(&self, message_sink: &outbound::Sender) {
     let mut client_sink = self
       .client_sink
       .lock()
       .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if client_sink.as_ref().is_none_or(MessageSender::is_closed) {
+    if client_sink.as_ref().is_none_or(outbound::Sender::is_closed) {
       *client_sink = Some(message_sink.clone());
     }
   }

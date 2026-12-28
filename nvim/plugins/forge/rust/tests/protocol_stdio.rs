@@ -70,8 +70,7 @@ impl HostProcess {
   async fn read(&mut self, return_credit: bool) -> OutboundMessage {
     let mut frame = Vec::new();
     self.output.read_until(b'\n', &mut frame).await.unwrap();
-    assert!(!frame.is_empty());
-    assert!(frame.len() <= forge_protocol::MAX_FRAME_BYTES);
+    assert!(frame.ends_with(b"\n"), "host closed before a complete message");
     let message: OutboundMessage = forge_protocol::codec::from_slice(&frame).unwrap();
     if return_credit && self.input.is_some() {
       self.send(credit(1)).await;
@@ -127,7 +126,6 @@ impl HostProcess {
       if !frame.ends_with(b"\n") {
         break;
       }
-      assert!(frame.len() <= forge_protocol::MAX_FRAME_BYTES);
       assert!(messages.len() < forge_protocol::MAX_PENDING_FRAMES * 2);
       messages.push(forge_protocol::codec::from_slice(&frame).unwrap());
     }
@@ -226,6 +224,16 @@ async fn malformed_json_ends_the_connection_without_a_reply() {
   let (messages, status) = host.finish().await;
   assert!(messages.is_empty());
   assert!(!status.success());
+}
+
+#[tokio::test]
+async fn broken_stdout_ends_the_connection_while_stdin_is_open() {
+  let mut host = HostProcess::start().await;
+  drop(host.output);
+  host.input.as_mut().unwrap().write_all(b"{\"id\":2,\"method\":\"unknown.method\"}\n").await.unwrap();
+
+  let status = host.process.wait().await.unwrap();
+  assert!(!status.success(), "{status}");
 }
 
 #[tokio::test]

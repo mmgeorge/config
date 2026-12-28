@@ -122,6 +122,8 @@ pub(super) fn diagnostic_field(key: &str) -> bool {
       | "observed"
       | "entry_accepted"
       | "error_code"
+      | "encode_us"
+      | "written"
       | "pause_cause"
       | "task_id"
       | "current_task_id"

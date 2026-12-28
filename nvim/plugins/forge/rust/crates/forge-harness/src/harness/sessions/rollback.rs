@@ -67,7 +67,7 @@ impl RollbackRequest {
 pub(super) async fn apply(
   handle: &SessionHandle,
   RollbackRequest { id, target }: RollbackRequest,
-  sender: &MessageSender,
+  sender: &outbound::Sender,
   turn: crate::session::RequestTurn,
 ) -> Result<CommandOutput> {
   let selected = capture_rollback(handle, target).await?;

@@ -6,6 +6,7 @@ use {
       Compaction, CompactionResult, CompactionState, EventScope, ThreadIdentity, ThreadScope,
     },
   },
+  forge_protocol::message::OutboundMessage,
   tokio::sync::Notify,
 };
 
@@ -49,7 +50,7 @@ async fn open_root_binding(
   handle: &Arc<SessionHandle>,
   provider: &crate::session::provider::test_support::EventFixtureProvider,
   thread: &ThreadIdentity,
-  message_sink: &forge_protocol::outbound::MessageSender,
+  message_sink: &forge_protocol::outbound::Sender,
 ) -> Result<()> {
   use crate::session::phase::SessionPhase;
   handle.start_provider(message_sink).await;
@@ -193,16 +194,17 @@ async fn provider_events_do_not_wait_for_session_state() -> Result<()> {
   });
   producer.await??;
   assert!(handle.services.provider_events.current().has_pending()?);
-  // The connection can still send the first prompt's frames, which do not
-  // need the session state; only the fixture's own observations must wait for
+  // The connection can still send the first prompt's messages. Only the
+  // fixture's own observations need the session state and must wait for
   // its release.
-  while let Ok(frame) = output.try_recv() {
-    let message: forge_protocol::message::OutboundMessage = frame.decode()?;
-    let fixture_diagnostic = matches!(&message, forge_protocol::message::OutboundMessage::Event(event)
-            if super::tests::output::diagnostic(event).is_some_and(|error| error.text.starts_with("provider-event-")));
+  while let Ok((message, _)) = output.try_recv() {
+    let OutboundMessage::Event(event) = message else { continue };
+    let fixture_diagnostic = super::tests::output::diagnostic(&event)
+      .is_some_and(|error| error.text.starts_with("provider-event-"));
+    let payload: &serde_json::value::RawValue = event.decode_payload()?;
     assert!(
-      !fixture_diagnostic && !std::str::from_utf8(frame.bytes())?.contains("\"saved-compaction\""),
-      "observations published before the session lock was released: {message:?}"
+      !fixture_diagnostic && !payload.get().contains("\"saved-compaction\""),
+      "observations published before the session lock was released: {event:?}"
     );
   }
   drop(state_guard);
@@ -210,11 +212,11 @@ async fn provider_events_do_not_wait_for_session_state() -> Result<()> {
   async {
     let mut expected_sequence = 0;
     while expected_sequence < diagnostic_count {
-      let frame = output
+      let (message, _) = output
         .recv()
-        .await?
+        .await
         .context("provider event output closed")?;
-      let forge_protocol::message::OutboundMessage::Event(event) = frame.decode()?
+      let OutboundMessage::Event(event) = message
       else {
         continue;
       };
@@ -398,8 +400,7 @@ async fn shutdown_drains_background_terminal_evidence_before_releasing_lease() -
   let handle = SessionHandle::start(live)?;
   let (message_sink, mut output) = forge_protocol::outbound::channel();
   let reader = tokio::spawn(async move {
-    while output.recv().await?.is_some() {}
-    Ok::<_, crate::error::HarnessError>(())
+    while output.recv().await.is_some() {}
   });
   handle.attach_editor(&message_sink)?;
   handle.attach_input(&message_sink)?;
@@ -492,7 +493,7 @@ struct BackgroundTerminalFixture {
   native: Arc<crate::session::provider::test_support::EventFixtureProvider>,
   finish_first_turn: Arc<Notify>,
   calls: tokio::sync::mpsc::UnboundedReceiver<crate::session::provider::InvocationScope>,
-  reader: tokio::task::JoinHandle<Result<()>>,
+  reader: tokio::task::JoinHandle<()>,
   errors: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
@@ -566,9 +567,8 @@ impl BackgroundTerminalFixture {
     let errors = Arc::new(std::sync::Mutex::new(Vec::new()));
     let reported_errors = errors.clone();
     let reader = tokio::spawn(async move {
-      while let Some(frame) = output.recv().await? {
-        use forge_protocol::message::OutboundMessage;
-        let error = match frame.decode()? {
+      while let Some((message, _)) = output.recv().await {
+        let error = match message {
           OutboundMessage::Response(response) => response.error().map(|error| format!("{error:?}")),
           OutboundMessage::Event(event) => {
             super::tests::output::diagnostic(&event).map(|error| format!("{error:?}"))
@@ -582,7 +582,6 @@ impl BackgroundTerminalFixture {
             .push(error);
         }
       }
-      Ok(())
     });
     handle.attach_editor(&sink)?;
     handle.attach_input(&sink)?;

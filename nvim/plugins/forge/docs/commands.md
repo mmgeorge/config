@@ -205,7 +205,8 @@ response bodies. Restore your previous log level after reproducing the issue.
 
 For editor requests, match `ipc.request` and `ipc.response` by request ID in
 the session log. The response time includes the wait for Rust to flush the
-reply to Lua. A multipart reply also has `ipc.response.part` records.
+reply to Lua. Look for `ipc.request.failed` when a command returns an error
+and `ipc.response.write_failed` when the host cannot write the reply.
 
 For an interrupted turn, compare `adapter.turn.native_result` with
 `adapter.turn.collection`. The first records how the native turn ended.

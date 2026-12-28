@@ -36,7 +36,7 @@ struct Baseline {
 pub(super) async fn send_attached<S: serde::Serialize>(
   handle: &Arc<SessionHandle>,
   id: u64,
-  sink: &MessageSender,
+  sink: &outbound::Sender,
   event_cursor: crate::protocol::input::EventCursor<uuid::Uuid>,
   snapshot: S,
   attachment: Option<Attachment>,

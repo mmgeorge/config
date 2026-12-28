@@ -82,7 +82,7 @@ mod tests {
   use {
     super::*,
     crate::error::{Context, Result},
-    forge_protocol::{contract::SessionEventName, message::SessionEvent},
+    forge_protocol::{contract::SessionEventName, message::OutboundMessage},
   };
 
   /// Deliver an error ahead of the single progress change that replaces earlier
@@ -105,8 +105,11 @@ mod tests {
       SessionEventName::ProviderEvent,
       SessionEventName::ChecksChanged,
     ] {
-      let frame = receiver.recv().await?.context("the editor disconnected")?;
-      let event: SessionEvent = serde_json::from_slice(frame.bytes())?;
+      let (OutboundMessage::Event(event), _) =
+        receiver.recv().await.context("the editor disconnected")?
+      else {
+        panic!("expected a session event");
+      };
       assert_eq!(event.event, expected.as_str());
     }
     assert!(receiver.try_recv().is_err());

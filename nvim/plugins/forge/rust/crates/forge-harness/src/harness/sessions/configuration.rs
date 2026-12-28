@@ -53,7 +53,7 @@ impl NativeConfiguration {
 pub(super) async fn apply_native(
   handle: &SessionHandle,
   NativeConfiguration { command, request_id, action, direct, settings }: NativeConfiguration,
-  sender: &MessageSender,
+  sender: &outbound::Sender,
   turn: crate::session::RequestTurn,
 ) -> Result<CommandOutput> {
   for setting in settings {
@@ -73,7 +73,7 @@ pub(super) async fn apply_saved_settings(
   handle: &SessionHandle,
   operation_id: String,
   revision: u64,
-  sender: &MessageSender,
+  sender: &outbound::Sender,
   turn: crate::session::RequestTurn,
 ) -> Result<CommandOutput> {
   let command = CommandRequest {
@@ -90,7 +90,7 @@ async fn execute(
   command: CommandRequest,
   action: ConfigurationAction,
   direct: bool,
-  sender: &MessageSender,
+  sender: &outbound::Sender,
   turn: crate::session::RequestTurn,
 ) -> Result<CommandOutput> {
   let id = command.id.clone();
@@ -148,7 +148,7 @@ pub(super) fn decode_local(request: &Request, method: RuntimeMethod) -> Result<C
 pub(super) async fn apply_local(
   handle: &SessionHandle,
   command: CommandRequest,
-  sender: &MessageSender,
+  sender: &outbound::Sender,
   turn: crate::session::RequestTurn,
 ) -> Result<CommandOutput> {
   match handle.execute_command(command, sender, turn).await {

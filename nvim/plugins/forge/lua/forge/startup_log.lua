@@ -8,7 +8,7 @@ local input_buffer, input_at
 -- One of these events is written for every host request, which during a stream means several per
 -- rendered frame. Each costs a date format, a JSON encode and a file append on the main loop, so
 -- they are recorded only at the Trace level. Lifecycle events are rare and are always recorded.
-local per_request = { ["host.request.send"] = true, ["host.response.received"] = true, ["host.result.decoded"] = true }
+local per_request = { ["host.request.send"] = true, ["host.response.received"] = true }
 
 ---@return nil
 function M.observe_input()

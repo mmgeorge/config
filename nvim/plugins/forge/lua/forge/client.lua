@@ -10,7 +10,6 @@ local protocol = require("forge.protocol")
 local contract = require("forge.event_contract")
 local session = require("forge.session")
 local receive = require("forge.receive")
-local json_transfer = require("forge.json_transfer")
 local perf = require("forge.infra.perf")
 
 local launcher_for_test = nil
@@ -56,7 +55,6 @@ local max_startup_waiters = 64
 ---@field next_id integer
 ---@field pending table<integer, ForgePendingRequest>
 ---@field admission_queue integer[]
----@field transfer table<integer, ForgeJsonTransfer>
 ---@field subscriber table<integer, ForgeSubscriber>
 ---@field document_subscriber table<integer, {document: string, callback: fun(event: string, update: table, generation: integer)}>
 ---@field completed_status_operation table<string, boolean>
@@ -95,7 +93,6 @@ local function host_state()
     next_id = 0,
     pending = {},
     admission_queue = {},
-    transfer = {},
     subscriber = {},
     document_subscriber = {},
     completed_status_operation = {},
@@ -358,7 +355,7 @@ end
 ---@param failure string
 local function host_finish_stop(client, failure)
   local pending_list = client.pending
-  client.pending, client.admission_queue, client.transfer = {}, {}, {}
+  client.pending, client.admission_queue = {}, {}
   for id, pending in pairs(pending_list) do
     pending.callback(nil, (client.stop_reason or "Forge host stopped") .. ": unresolved request " .. id .. " (" .. pending.method .. ")", {
       code = pending.sent and "outcome_unknown" or "not_admitted", request_id = id, method = pending.method,
@@ -403,105 +400,6 @@ local function host_ensure_shutdown_autocmd()
     group = group,
     callback = host_stop_for_exit,
   })
-end
-
-local function account_frame(receive_timing, timing)
-  receive_timing.wire_bytes = receive_timing.wire_bytes + timing.bytes
-  receive_timing.frames = receive_timing.frames + 1
-  receive_timing.frame_decode_us = receive_timing.frame_decode_us + timing.decode_us
-  receive_timing.json_us = receive_timing.json_us + (timing.json_us or 0)
-  receive_timing.normalize_us = receive_timing.normalize_us + (timing.normalize_us or 0)
-  receive_timing.max_queue_us = math.max(receive_timing.max_queue_us, timing.queue_wait_us)
-end
-
----@param client ForgeClient
----@param message table
----@param timing? table
----@return table? response
----@return string? failure
----@return table? receive_timing
-local function host_receive_transfer(client, message, timing)
-  local document = message.document
-  local session_id = message.session_id
-  local envelope = message.payload
-  if session_id and (type(envelope) ~= "table" or type(envelope.transfer_id) ~= "string") then
-    return nil, "invalid event transfer identity"
-  end
-  local request_id = session_id and ("event:" .. session_id .. ":" .. envelope.transfer_id)
-    or document and ("document:" .. document) or message.request_id
-  local part = session_id and envelope.part or envelope
-  local transfer = client.transfer[request_id]
-  if message.event == "result.part" or message.event == "document.part" or message.event == "event.part" then
-    if not json_transfer.valid(part) then return nil, "invalid result part" end
-    for key in pairs(part) do
-      if key ~= "sequence" and key ~= "part_count" and key ~= "total_bytes" and key ~= "payload" then
-        return nil, "unexpected result part field"
-      end
-    end
-    if not transfer then
-      local active = 0
-      for _ in pairs(client.transfer) do active = active + 1 end
-      if part.sequence ~= 0 or active >= 2 then
-        return nil, "result transfer admission or starting sequence is invalid"
-      end
-      transfer = json_transfer.new()
-      transfer.started_at = vim.uv.hrtime()
-      transfer.accept_us = 0
-      if document and timing and perf.enabled("diff") then
-        transfer.receive_timing = { first_byte_at = timing.first_byte_at, wire_bytes = 0, frames = 0,
-          frame_decode_us = 0, json_us = 0, normalize_us = 0, max_queue_us = 0 }
-      end
-      client.transfer[request_id] = transfer
-    end
-    local started_at = vim.uv.hrtime()
-    if transfer.receive_timing and timing then account_frame(transfer.receive_timing, timing) end
-    local failure = json_transfer.accept(transfer, part)
-    transfer.accept_us = transfer.accept_us + math.floor((vim.uv.hrtime() - started_at) / 1000)
-    return nil, failure
-  end
-  if not transfer or type(part) ~= "table" or part.part_count ~= transfer.part_count or part.total_bytes ~= transfer.total_bytes then
-    return nil, "result end marker has no matching transfer"
-  end
-  for key in pairs(part) do
-    if key ~= "part_count" and key ~= "total_bytes" then return nil, "unexpected result end marker field" end
-  end
-  local assembly_started = vim.uv.hrtime()
-  local encoded, failure = json_transfer.finish(transfer)
-  local assembly_us = math.floor((vim.uv.hrtime() - assembly_started) / 1000)
-  if not encoded then return nil, failure end
-  client.transfer[request_id] = nil
-  local decode_started = vim.uv.hrtime()
-  local details = transfer.receive_timing and {} or nil
-  local response, decode_failure = protocol.decode_message(encoded, details)
-  local decode_us = math.floor((vim.uv.hrtime() - decode_started) / 1000)
-  require("forge.startup_log").write("host.result.decoded", { id = request_id, bytes = #encoded,
-    parts = transfer.part_count, accept_us = transfer.accept_us, assembly_us = assembly_us,
-    decode_us = decode_us,
-    transfer_elapsed_us = math.floor((vim.uv.hrtime() - transfer.started_at) / 1000) })
-  if not response then return nil, decode_failure end
-  if document then
-    if not response or response.document ~= document or response.event ~= "status.update" then
-      return nil, decode_failure or "invalid assembled document update"
-    end
-    if transfer.receive_timing and timing and details then
-      local d = transfer.receive_timing
-      account_frame(d, timing)
-      d.json_us = d.json_us + details.json_us
-      d.normalize_us = d.normalize_us + details.normalize_us
-      d.accept_us, d.assembly_us, d.inner_decode_us = transfer.accept_us, assembly_us, decode_us
-      d.message_bytes = #encoded
-      return response, nil, d
-    end
-    return response, nil
-  end
-  if session_id then
-    if not response or response.session_id ~= session_id
-      or type(response.event) ~= "string" or response.event == "event.part" or response.event == "event.complete"
-      or response.payload == nil then return nil, "invalid assembled session event" end
-    return response, nil
-  end
-  if not response or response.id ~= request_id then return nil, decode_failure or "invalid assembled result identity" end
-  return response, nil
 end
 
 ---@param client ForgeClient
@@ -584,49 +482,31 @@ end
 ---@param message table
 local function handle_message(message, timing)
   local client = host_state()
-  if message.event == "event.part" or message.event == "event.complete" then
-    local assembled, failure = host_receive_transfer(client, message)
-    if failure then error("Forge event transfer failed: " .. failure) end
-    if not assembled then return end
-    message = assembled
-  end
   if message.document ~= nil then
     if message.event == "status.delivery_timing" then
       local t = message.payload
       if perf.enabled("diff") then
         require("forge.startup_log").write("status.delivery.host", {
           document = message.document, operation = t.operation_id, phase = t.phase, revision = t.revision,
-          message_bytes = t.message_bytes, wire_bytes = t.framing.wire_bytes, frames = t.framing.frames,
           file_count = t.file_count, moved_count = t.moved_count, removed_count = t.removed_count, splice_count = t.splice_count,
-          subscription_wait_us = t.subscription_wait_us, value_us = t.value_us, size_probe_us = t.size_probe_us,
-          transfer_wait_us = t.transfer_wait_us, transfer_encode_us = t.transfer_encode_us,
-          frame_encode_us = t.framing.frame_encode_us, capacity_wait_us = t.framing.capacity_wait_us,
+          subscription_wait_us = t.subscription_wait_us, value_us = t.value_us,
+          capacity_wait_us = t.capacity_wait_us,
           enqueue_total_us = t.enqueue_total_us,
         })
       end
       return
     end
-    local receive_timing
-    if message.event == "document.part" or message.event == "document.complete" then
-      local assembled, failure
-      assembled, failure, receive_timing = host_receive_transfer(client, message, timing)
-      if failure then
-        client.transfer["document:" .. message.document] = nil
-        message = { document = message.document, event = "status.resync", payload = { diagnostic = { failure } } }
-      elseif assembled then message = assembled
-      else return end
-    end
     local update = message.payload
     if message.event == "status.update" and timing and perf.enabled("diff") and
       (update.phase == "accepted" or update.phase == "settled") then
-      local d = receive_timing or { first_byte_at = timing.first_byte_at, wire_bytes = timing.bytes, frames = 1,
-        message_bytes = timing.bytes, frame_decode_us = timing.decode_us, json_us = timing.json_us,
-        normalize_us = timing.normalize_us, max_queue_us = timing.queue_wait_us }
-      d.first_byte_us = math.floor(d.first_byte_at / 1000)
-      d.receive_span_us = math.floor((timing.received_at - d.first_byte_at) / 1000)
-      d.first_byte_at = nil
-      d.operation, d.phase, d.document, d.revision = update.operation_id, update.phase, message.document, update.delta and update.delta.next
-      require("forge.startup_log").write("status.delivery.received", d)
+      require("forge.startup_log").write("status.delivery.received", {
+        document = message.document, operation = update.operation_id, phase = update.phase,
+        revision = update.delta and update.delta.next, wire_bytes = timing.bytes,
+        first_byte_us = math.floor(timing.first_byte_at / 1000),
+        receive_span_us = math.floor((timing.received_at - timing.first_byte_at) / 1000),
+        frame_decode_us = timing.decode_us, json_us = timing.json_us,
+        normalize_us = timing.normalize_us, max_queue_us = timing.queue_wait_us,
+      })
     end
     if message.event == "status.update" and (update.phase == "settled" or update.phase == "failed") then
       local key = tostring(client.generation) .. ":" .. tostring(update.operation_id)
@@ -661,21 +541,14 @@ local function handle_message(message, timing)
   end
   if message.request_id then
     local pending = client.pending[message.request_id]
-    if pending and (message.event == "result.part" or message.event == "result.complete") then
-      local result, failure = host_receive_transfer(client, message)
-      if failure then error("Forge result transfer failed: " .. failure) end
-      if not result then return end
-      message = result
-    else
-      if pending and pending.progress and message.event == pending.method .. ".progress" then
-        local ok, failure = pcall(pending.progress, message.payload)
-        if not ok then
-          local diagnostic = "Forge request progress callback failed: " .. tostring(failure)
-          if not pcall(notifications.error, diagnostic, "Forge") then pcall(vim.api.nvim_echo, { { diagnostic, "ErrorMsg" } }, true, { err = true }) end
-        end
+    if pending and pending.progress and message.event == pending.method .. ".progress" then
+      local ok, failure = pcall(pending.progress, message.payload)
+      if not ok then
+        local diagnostic = "Forge request progress callback failed: " .. tostring(failure)
+        if not pcall(notifications.error, diagnostic, "Forge") then pcall(vim.api.nvim_echo, { { diagnostic, "ErrorMsg" } }, true, { err = true }) end
       end
-      return
     end
+    return
   end
   local payload = message.event and type(message.payload) == "table" and message.payload
   local live = payload and payload._live_publication
@@ -733,11 +606,6 @@ local function handle_message(message, timing)
   if pending.timing then
     require("forge.startup_log").write("host.response.received", { id = message.id, method = pending.method,
       transport = pending.timing })
-  end
-  local transfer = client.transfer[message.id]
-  if transfer then
-    if not message.error then error("Forge result transfer was replaced before the end marker arrived") end
-    client.transfer[message.id] = nil
   end
   release_request(client, message.id)
   if message.error then

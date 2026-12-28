@@ -29,9 +29,9 @@ struct ReviewFixture {
   service: SessionFixture,
   handle: Arc<SessionHandle>,
   session_id: String,
-  sink: forge_protocol::outbound::MessageSender,
+  sink: forge_protocol::outbound::Sender,
   frame_list: Arc<Mutex<Vec<OutboundMessage>>>,
-  reader: tokio::task::JoinHandle<Result<()>>,
+  reader: tokio::task::JoinHandle<()>,
 }
 
 impl ReviewFixture {

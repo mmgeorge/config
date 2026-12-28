@@ -1,7 +1,7 @@
 //! Register commands and deliver typed replies to their originating requests.
 
 use {
-  crate::{message::{ProtocolError, Response}, outbound::MessageSender},
+  crate::{message::{ProtocolError, Response}, outbound},
   serde::Serialize,
   std::{pin::Pin, sync::Arc},
 };
@@ -37,7 +37,7 @@ impl CommandOutput {
   }
 
   /// Bind the result to the originating request once, at delivery.
-  pub async fn send(self, id: u64, sender: &MessageSender) -> Result<(), DeliveryError> {
+  pub async fn send(self, id: u64, sender: &outbound::Sender) -> Result<(), DeliveryError> {
     sender.send(Response::from_outcome(id, self.0)).await?;
     Ok(())
   }
@@ -62,7 +62,7 @@ pub trait Commands<E> {
 pub struct RequestContext {
   id: u64,
   session_id: Option<String>,
-  sender: MessageSender,
+  sender: outbound::Sender,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -74,7 +74,7 @@ pub enum DeliveryError {
 }
 
 impl RequestContext {
-  pub fn new(id: u64, session_id: Option<String>, sender: MessageSender) -> Self {
+  pub fn new(id: u64, session_id: Option<String>, sender: outbound::Sender) -> Self {
     Self { id, session_id, sender }
   }
 
@@ -83,7 +83,7 @@ impl RequestContext {
     CommandOutput::encode(value)?.send(self.id, &self.sender).await
   }
 
-  pub fn into_parts(self) -> (u64, Option<String>, MessageSender) {
+  pub fn into_parts(self) -> (u64, Option<String>, outbound::Sender) {
     (self.id, self.session_id, self.sender)
   }
 
@@ -95,7 +95,7 @@ impl RequestContext {
     self.session_id.as_deref()
   }
 
-  pub fn sender(&self) -> &MessageSender {
+  pub fn sender(&self) -> &outbound::Sender {
     &self.sender
   }
 }

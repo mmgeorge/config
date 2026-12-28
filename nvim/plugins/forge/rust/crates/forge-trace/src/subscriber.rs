@@ -194,7 +194,6 @@ where
       && matches!(
         event_name.as_str(),
         "ipc.response"
-          | "ipc.response.part"
           | "ipc.response.write_failed"
           | "ipc.request.failed"
           | "ipc.response.delivery_failed"

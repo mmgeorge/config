@@ -1,8 +1,8 @@
 use {
   forge_protocol::{
-    CommandOutput, MAX_FRAME_BYTES,
-    message::{ProtocolError, Response, SessionEvent},
-    outbound::{FrameTrace, InlineSend, SendTiming, channel, encode},
+    CommandOutput, MAX_PENDING_FRAMES,
+    message::{OutboundMessage, ProtocolError, Response, SessionEvent},
+    outbound::channel,
   },
   serde::{Deserialize, Serialize},
   std::io,
@@ -15,14 +15,18 @@ async fn typed_replies_preserve_text_and_structured_failure_details() {
   let first = CommandOutput::encode("001").unwrap();
   let second = CommandOutput::failure_with_details("missing", "Unknown volume", 2).unwrap();
   second.send(42, &sender).await.unwrap();
-  let rejected: Response = receiver.recv().await.unwrap().unwrap().decode().unwrap();
+  let (OutboundMessage::Response(rejected), _) = receiver.recv().await.unwrap() else {
+    panic!("expected a reply");
+  };
   assert_eq!(rejected.id, 42);
   let error = rejected.error().unwrap();
   assert_eq!(error.code, "missing");
   assert_eq!(error.details::<u32>().unwrap(), Some(2));
 
   first.send(41, &sender).await.unwrap();
-  let found: Response = receiver.recv().await.unwrap().unwrap().decode().unwrap();
+  let (OutboundMessage::Response(found), _) = receiver.recv().await.unwrap() else {
+    panic!("expected a reply");
+  };
   assert_eq!(found.id, 41);
   assert_eq!(found.decode_result::<String>().unwrap().as_deref(), Some("001"));
 }
@@ -51,26 +55,13 @@ async fn check_response_spans() {
     (found, search, None),
     (rejected, update, Some("unknown_volume")),
   ] {
-    let frame = receiver.recv().await.unwrap().unwrap();
-    let FrameTrace::Response {
-      request_id,
-      span,
-      error_code,
-      part: false,
-    } = frame.trace()
-    else {
-      panic!("missing response trace");
-    };
-    assert_eq!(*request_id, response.id);
+    let (message, span) = receiver.recv().await.unwrap();
     assert!(expected_span.id().is_some());
     assert_eq!(span.id(), expected_span.id());
-    assert_eq!(error_code.as_deref(), code);
-    assert_eq!(
-      frame.bytes(),
-      encode(&response, MAX_FRAME_BYTES)
-        .unwrap()
-        .as_slice()
-    );
+    assert_eq!(serde_json::to_vec(&message).unwrap(), serde_json::to_vec(&response).unwrap());
+    let OutboundMessage::Response(reply) = message else { panic!("expected a reply") };
+    assert_eq!(reply.id, response.id);
+    assert_eq!(reply.error().map(|error| error.code.as_str()), code);
   }
 }
 
@@ -109,36 +100,35 @@ fn event_cursor_replaces_a_previous_stamp_and_preserves_the_payload() {
       sequence: 42,
     };
     event.stamp_event_cursor(&cursor).unwrap();
-    sender.try_send_event(&event).unwrap();
-    let frame = receiver.try_recv().unwrap();
-    let event: SessionEvent = frame.decode().unwrap();
+    sender.try_send(event).unwrap();
+    let (OutboundMessage::Event(event), _) = receiver.try_recv().unwrap() else {
+      panic!("expected a session event");
+    };
     let payload: Payload = event.decode_payload().unwrap();
     assert_eq!(payload.cursor, Some(cursor));
     assert_eq!(payload.body, "reference");
   }
 }
 
-/// Include the newline in the size limit and leave the queue usable for
-/// multipart output.
 #[tokio::test]
-async fn inline_overflow_publishes_no_partial_frame() {
+async fn advisory_progress_can_be_skipped_only_while_the_queue_is_full() {
   let (sender, mut receiver) = channel();
-  let mut timing = SendTiming::default();
-  let mut text = "a".repeat(MAX_FRAME_BYTES - 3);
-  assert!(matches!(sender.send_inline(&text, None).await.unwrap(), InlineSend::Sent {
-    bytes: MAX_FRAME_BYTES
-  }));
-  drop(receiver.try_recv().unwrap());
-  {
-    text.push('a');
-    assert!(matches!(
-      sender.send_inline(&text, Some(&mut timing)).await.unwrap(),
-      InlineSend::NeedsTransfer { .. }
-    ));
-    assert!(matches!(receiver.try_recv(), Err(error) if error.kind() == io::ErrorKind::WouldBlock));
+  let event = SessionEvent::new(
+    "session".into(),
+    forge_protocol::contract::SessionEventName::StateChanged,
+    serde_json::json!({ "body": "pending" }),
+  ).unwrap();
+  for _ in 0..MAX_PENDING_FRAMES {
+    sender.try_send(event.clone()).unwrap();
   }
-  let timing = serde_json::to_value(&timing).unwrap();
-  assert_eq!((&timing["frames"], &timing["wire_bytes"]), (&0.into(), &0.into()));
-  sender.try_send(42).unwrap();
-  assert_eq!(receiver.try_recv().unwrap().bytes(), b"42\n");
+
+  let error = sender.try_send(event.clone()).unwrap_err();
+  assert!(matches!(error, tokio::sync::mpsc::error::TrySendError::Full(pending) if pending == event));
+  sender.send_progress(event.clone()).unwrap();
+  receiver.recv().await.unwrap();
+  sender.try_send(event.clone()).unwrap();
+
+  drop(receiver);
+  assert_eq!(sender.send_progress(event.clone()).unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+  assert_eq!(sender.send(event).await.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
 }

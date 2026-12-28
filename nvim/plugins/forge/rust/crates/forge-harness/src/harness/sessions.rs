@@ -20,7 +20,7 @@ use {
   forge_protocol::{
     CommandOutput, RequestContext,
     message::{Request, Response, SessionEvent},
-    outbound::MessageSender,
+    outbound,
   },
   forge_syntax::syntax::SourceAnalysis,
   serde::Deserialize,
@@ -451,7 +451,7 @@ impl HarnessHost {
     &self,
     request_id: u64,
     request: InitializeSession,
-    sink: &MessageSender,
+    sink: &outbound::Sender,
   ) -> Result<()> {
     let _activity = self.admit().await?;
     let InitializeSession {
@@ -540,7 +540,7 @@ impl HarnessHost {
     session_id: Option<String>,
     method: RuntimeMethod,
     request: Request,
-    sink: &'a MessageSender,
+    sink: &'a outbound::Sender,
   ) -> impl Future<Output = Result<()>> + 'a {
     let context = RequestContext::new(request.id, session_id, sink.clone());
     let message = self.enqueue_message(context, method, request);
@@ -582,7 +582,7 @@ impl HarnessHost {
     &self,
     session_id: Option<String>,
     input: InputRequest,
-    sink: &MessageSender,
+    sink: &outbound::Sender,
     turn: crate::session::RequestTurn,
   ) -> Result<CommandOutput> {
     let (_activity, registry) = self.admit_initialized(sink).await?;
@@ -602,7 +602,7 @@ impl HarnessHost {
     method: RuntimeMethod,
     mut request: Request,
     question: Option<QuestionPayload>,
-    sink: &MessageSender,
+    sink: &outbound::Sender,
     turn: crate::session::RequestTurn,
   ) -> Result<()> {
     let (activity, registry) = self.admit_initialized(sink).await?;
@@ -628,7 +628,7 @@ impl HarnessHost {
 
   async fn admit_initialized(
     &self,
-    sink: &MessageSender,
+    sink: &outbound::Sender,
   ) -> Result<(RwLockReadGuard<'_, ()>, Arc<SessionRegistry>)> {
     let activity = self.admit().await?;
     let registry = self.registry().await?;
@@ -935,7 +935,7 @@ impl HarnessHost {
   }
 
   /// Read saved transcript data without opening a live session.
-  pub async fn history(&self, sink: &MessageSender) -> Result<SessionHistory<'_>> {
+  pub async fn history(&self, sink: &outbound::Sender) -> Result<SessionHistory<'_>> {
     let (activity, registry) = self.admit_initialized(sink).await?;
     Ok(SessionHistory {
       runtime: self,
@@ -1059,7 +1059,7 @@ impl HarnessHost {
     method: RuntimeMethod,
     mut request: Request,
     question: Option<QuestionPayload>,
-    message_sink: &MessageSender,
+    message_sink: &outbound::Sender,
     mut turn: crate::session::RequestTurn,
   ) -> Result<CommandOutput> {
     let view = &handle.services.view;
@@ -1201,7 +1201,7 @@ async fn respond_plan_answer(
 async fn resume_session(
   registry: Arc<SessionRegistry>,
   request: Request,
-  message_sink: &MessageSender,
+  message_sink: &outbound::Sender,
 ) -> Result<()> {
   let params: crate::protocol::session::ResumeSession = request
     .decode_params()

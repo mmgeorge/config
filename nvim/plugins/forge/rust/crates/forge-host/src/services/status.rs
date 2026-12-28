@@ -4,8 +4,7 @@ use {
   forge_protocol::{
     contract::DocumentEventName,
     message::DocumentEvent,
-    outbound::MessageSender,
-    transfer::DocumentSend,
+    outbound,
   },
   std::{io::Write, path::Path, sync::Arc, time::Instant},
   tokio_util::task::AbortOnDropHandle,
@@ -14,7 +13,7 @@ use {
 /// Forward Git Status document updates for one editor.
 pub(super) fn start(
   status: &forge_status::StatusService,
-  sink: &MessageSender,
+  sink: &outbound::Sender,
   send_timing: bool,
 ) -> AbortOnDropHandle<Result<()>> {
   let updates = status.subscribe_updates();
@@ -43,7 +42,7 @@ pub(super) async fn shutdown(status: &forge_status::StatusService, log: Option<&
 
 #[tracing::instrument(target = "forge::record", skip_all, err)]
 async fn forward_status_updates(
-  sink: MessageSender,
+  sink: outbound::Sender,
   mut updates: tokio::sync::broadcast::Receiver<Arc<forge_status::StatusUpdate>>,
   send_timing: bool,
 ) -> Result<()> {
@@ -84,12 +83,10 @@ async fn forward_status_updates(
 }
 
 async fn send_status_update(
-  sink: &MessageSender,
+  sink: &outbound::Sender,
   update: &forge_status::StatusUpdate,
   send_timing: bool,
 ) -> Result<()> {
-  let mut framing = (send_timing && matches!(update.phase, "accepted" | "settled"))
-    .then(forge_protocol::outbound::SendTiming::default);
   let started = Instant::now();
   let subscription_wait_us = started.duration_since(update.published_at).as_micros();
   let message = DocumentEvent::new(
@@ -98,9 +95,10 @@ async fn send_status_update(
     update,
   )?;
   let value_us = started.elapsed().as_micros();
-  let DocumentSend { bytes: message_bytes, size_probe_us, transfer_wait_us, transfer_encode_us } =
-    sink.send_document(message, framing.as_mut()).await?;
-  if let Some(framing) = framing {
+  let queued = Instant::now();
+  sink.send(message).await?;
+  if send_timing && matches!(update.phase, "accepted" | "settled") {
+    let capacity_wait_us = queued.elapsed().as_micros();
     sink.send_progress(DocumentEvent::new(
       update.document.0.clone(),
       DocumentEventName::StatusSendTiming,
@@ -108,17 +106,13 @@ async fn send_status_update(
         operation_id: update.operation_id,
         phase: update.phase,
         revision: update.delta.next,
-        message_bytes,
         file_count: update.delta.file.len(),
         removed_count: update.delta.removed.len(),
         moved_count: update.delta.moved.len(),
         splice_count: update.delta.section_edit.len(),
         subscription_wait_us,
         value_us,
-        size_probe_us,
-        transfer_wait_us,
-        transfer_encode_us,
-        framing,
+        capacity_wait_us,
         enqueue_total_us: started.elapsed().as_micros(),
       },
     )?)?;

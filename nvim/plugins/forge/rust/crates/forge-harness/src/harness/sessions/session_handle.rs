@@ -116,7 +116,7 @@ impl SessionHandle {
   }
 
   /// Connect session output before a direct operation can send editor events.
-  pub(super) fn attach_editor(&self, messages: &MessageSender) -> Result<()> {
+  pub(super) fn attach_editor(&self, messages: &outbound::Sender) -> Result<()> {
     self.services.editor.attach(messages.clone())?;
     Ok(())
   }
@@ -337,7 +337,7 @@ impl SessionHandle {
   /// recovery fails, the session retains the input and reports the cause.
   pub(super) async fn recover_session_events_for_queued_input(
     self: &Arc<Self>,
-    message_sink: &MessageSender,
+    message_sink: &outbound::Sender,
   ) -> Result<()> {
     let session_view = &self.services.view;
     let selected = self.services.provider_events.current();
@@ -361,7 +361,7 @@ impl SessionHandle {
   pub(super) async fn execute_command(
     &self,
     request: CommandRequest,
-    sink: &MessageSender,
+    sink: &outbound::Sender,
     turn: crate::session::RequestTurn,
   ) -> std::result::Result<CommandResult, ExecuteCommandError> {
     if self.input_stopping.load(Ordering::Acquire) {
@@ -420,7 +420,7 @@ impl SessionHandle {
   pub(super) async fn input_request(
     self: &Arc<Self>,
     input: crate::protocol::input::ApplyInput,
-    sink: &MessageSender,
+    sink: &outbound::Sender,
     turn: crate::session::RequestTurn,
   ) -> Result<CommandOutput> {
     use crate::session::input::InputAction;
@@ -452,7 +452,7 @@ impl SessionHandle {
   async fn execute_input(
     &self,
     command: CommandRequest,
-    sink: &MessageSender,
+    sink: &outbound::Sender,
     turn: crate::session::RequestTurn,
   ) -> Result<CommandOutput> {
     use crate::session::command::CommandError;
@@ -541,7 +541,7 @@ impl SessionHandle {
 
   /// Send session output to this editor and let the session deliver its queued
   /// input.
-  pub(super) fn attach_input(&self, sink: &MessageSender) -> Result<()> {
+  pub(super) fn attach_input(&self, sink: &outbound::Sender) -> Result<()> {
     self.attach_editor(sink)?;
     self.services.view.input.start_delivery();
     Ok(())
@@ -613,7 +613,7 @@ impl SessionHandle {
   }
 
   /// Start the provider and let the session record its native thread ID.
-  pub(super) async fn start_provider(self: &Arc<Self>, sink: &MessageSender) {
+  pub(super) async fn start_provider(self: &Arc<Self>, sink: &outbound::Sender) {
     if let Err(error) = self.attach_editor(sink) {
       tracing::warn!(%error, session_id = self.services.view.session_id(), "could not attach editor output");
       return;
@@ -623,7 +623,7 @@ impl SessionHandle {
 
   /// A caller without an editor attachment needs the committed fork in its
   /// reply.
-  pub(super) async fn wait_for_provider(self: &Arc<Self>, sink: &MessageSender) -> Result<()> {
+  pub(super) async fn wait_for_provider(self: &Arc<Self>, sink: &outbound::Sender) -> Result<()> {
     self.attach_editor(sink)?;
     let mut outcome = provider_lifecycle::startup(self)
       .await

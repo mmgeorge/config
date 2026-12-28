@@ -12,7 +12,7 @@ use {
       matcher::{CompiledPermissionDocument, PermissionRequest, PermissionTarget},
     },
   },
-  forge_protocol::{contract::SessionEventName, message::SessionEvent, outbound::MessageSender},
+  forge_protocol::{contract::SessionEventName, message::SessionEvent, outbound},
   serde::Serialize,
   serde_json::Value,
   std::{
@@ -21,7 +21,7 @@ use {
     sync::{Arc, Mutex},
     time::Duration,
   },
-  tokio::sync::{Semaphore, oneshot, watch},
+  tokio::sync::{Semaphore, mpsc::error::TrySendError, oneshot, watch},
 };
 
 #[derive(Clone, Copy, Default)]
@@ -81,7 +81,7 @@ struct Flight {
   service: Arc<LspService>,
   session: String,
   id: String,
-  sender: MessageSender,
+  sender: outbound::Sender,
 }
 
 impl Drop for Flight {
@@ -104,10 +104,8 @@ impl Drop for Flight {
 }
 
 /// Send cleanup from Drop without blocking the runtime on a full output queue.
-fn send_cleanup(sender: &MessageSender, event: SessionEvent) {
-  if let Err(error) = sender.try_send_event(&event)
-    && error.kind() == std::io::ErrorKind::WouldBlock
-  {
+fn send_cleanup(sender: &outbound::Sender, event: SessionEvent) {
+  if let Err(TrySendError::Full(event)) = sender.try_send(event) {
     let sender = sender.clone();
     tokio::spawn(async move {
       let _ = sender.send(event).await;
@@ -118,7 +116,7 @@ fn send_cleanup(sender: &MessageSender, event: SessionEvent) {
 /// Owns bounded editor requests independently of provider and session state
 /// locks.
 pub(crate) struct LspService {
-  sender: Mutex<Option<MessageSender>>,
+  sender: Mutex<Option<outbound::Sender>>,
   pending: Mutex<HashMap<String, Pending>>,
   selection: Mutex<HashMap<String, Arc<Selection>>>,
   slots: Semaphore,
@@ -140,7 +138,7 @@ impl Default for LspService {
 impl LspService {
   /// Bind the current host connection without acquiring session execution
   /// ownership.
-  pub(crate) fn attach(&self, sender: MessageSender) {
+  pub(crate) fn attach(&self, sender: outbound::Sender) {
     *self.sender.lock().unwrap() = Some(sender);
   }
 
@@ -680,23 +678,33 @@ mod tests {
 
   #[tokio::test]
   async fn cancellation_survives_a_full_output_queue() {
-    use forge_protocol::{MAX_PENDING_FRAMES, contract::SessionEventName, message::SessionEvent, outbound};
+    use forge_protocol::{
+      MAX_PENDING_FRAMES,
+      contract::SessionEventName,
+      message::{OutboundMessage, SessionEvent},
+      outbound,
+    };
 
     let (sender, mut receiver) = outbound::channel();
-    for id in 0..MAX_PENDING_FRAMES {
-      sender.try_send(id).unwrap();
+    let event = |name, id| SessionEvent::new("catalog".into(), name, super::Cancel { id }).unwrap();
+    let queued = event(SessionEventName::LspCancel, "old-lookup");
+    for _ in 0..MAX_PENDING_FRAMES {
+      sender.try_send(queued.clone()).unwrap();
     }
-    let cancel = SessionEvent::new("catalog".into(), SessionEventName::LspCancel, super::Cancel {
-      id: "lookup",
-    }).unwrap();
+    let cancel = event(SessionEventName::LspCancel, "lookup");
     super::send_cleanup(&sender, cancel.clone());
     drop(sender);
 
-    for id in 0..MAX_PENDING_FRAMES {
-      assert_eq!(receiver.try_recv().unwrap().decode::<usize>().unwrap(), id);
+    for _ in 0..MAX_PENDING_FRAMES {
+      let (OutboundMessage::Event(event), _) = receiver.try_recv().unwrap() else {
+        panic!("expected the queued cancellation");
+      };
+      assert_eq!(event, queued);
     }
-    let frame = receiver.recv().await.unwrap().unwrap();
-    assert_eq!(frame.decode::<SessionEvent>().unwrap(), cancel);
+    let (OutboundMessage::Event(event), _) = receiver.recv().await.unwrap() else {
+      panic!("expected cleanup for the pending lookup");
+    };
+    assert_eq!(event, cancel);
   }
 
   /// Keep diagnostic refresh paths aligned with the editor's protocol replay.

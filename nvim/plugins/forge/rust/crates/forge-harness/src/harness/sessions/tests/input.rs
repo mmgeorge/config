@@ -8,7 +8,7 @@ use {
     history::HistoryStore,
     protocol::input::{ApplyInput, InputOperation},
   },
-  forge_protocol::outbound::MessageSender,
+  forge_protocol::outbound,
   std::{path::Path, sync::Arc, time::Duration},
 };
 
@@ -16,8 +16,8 @@ use {
 pub(super) struct InputSession {
   pub(super) handle: Arc<SessionHandle>,
   pub(super) session: String,
-  pub(super) sink: MessageSender,
-  reader: tokio::task::JoinHandle<Result<()>>,
+  pub(super) sink: outbound::Sender,
+  reader: tokio::task::JoinHandle<()>,
   // Declared last: fields drop in order, and Windows cannot delete files still
   // open.
   _root: tempfile::TempDir,
@@ -344,8 +344,10 @@ async fn document_shows_admitted_inputs_while_the_session_is_busy() -> Result<()
     std::pin::pin!(submit(5, ApplyInput::queue("pending follow-up", "pending follow-up")?));
   for wait in [first.as_mut(), steer.as_mut(), follow_up.as_mut()] {
     assert!(futures_util::poll!(wait).is_pending());
-    let frame = frames.recv().await?.context("admission transport closed")?;
-    let event: forge_protocol::message::SessionEvent = frame.decode()?;
+    let (message, _) = frames.recv().await.context("admission transport closed")?;
+    let forge_protocol::message::OutboundMessage::Event(event) = message else {
+      panic!("expected a session event, got {message:?}");
+    };
     assert_eq!(event.event, "input_received");
   }
   assert!(
@@ -463,8 +465,8 @@ struct HeldProviderTurn {
   session: String,
   /// Retain the provider thread during the held turn.
   _thread: Arc<crate::session::provider::threads::ThreadHandle>,
-  sink: MessageSender,
-  reader: tokio::task::JoinHandle<Result<()>>,
+  sink: outbound::Sender,
+  reader: tokio::task::JoinHandle<()>,
   // Declared last: fields drop in order, and Windows cannot delete files still
   // open.
   _root: tempfile::TempDir,

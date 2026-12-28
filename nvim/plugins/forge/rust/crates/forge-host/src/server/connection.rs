@@ -6,7 +6,7 @@ use {
   },
   forge_protocol::{
     MAX_PENDING_FRAMES, RpcRequest, credit::Consumption, message::Response,
-    outbound::{self, MessageSender},
+    outbound,
   },
   reader::Reader,
   std::sync::Arc,
@@ -28,7 +28,7 @@ mod writer;
 /// Own the client connection, output capacity and background tasks.
 pub(super) struct Connection {
   reader: Reader,
-  sender: MessageSender,
+  sender: outbound::Sender,
   capacity: Arc<Semaphore>,
   rejections: mpsc::UnboundedSender<(Response, Span)>,
   tasks: JoinSet<Result<()>>,
@@ -61,7 +61,7 @@ impl Connection {
     }
   }
 
-  pub(super) fn sender(&self) -> &MessageSender {
+  pub(super) fn sender(&self) -> &outbound::Sender {
     &self.sender
   }
 
@@ -69,7 +69,6 @@ impl Connection {
   pub(super) async fn run(mut self, router: &Router) -> Result<()> {
     loop {
       tokio::select! {
-        error = self.sender.failed() => return Err(error.into()),
         Some(result) = self.tasks.join_next() => result??,
         incoming = self.reader.next() => {
           let Some(request) = incoming? else { return Ok(()) };

@@ -23,7 +23,7 @@ use {
     patch::BufferSnapshot,
     width::WidthProfile,
   },
-  forge_protocol::outbound::{self, MessageSender},
+  forge_protocol::outbound,
   forge_provider_api::{
     InspectableArguments, ItemId, ToolDescriptor, ToolOutcome, TurnUsageReport, UsageReportId,
     testing::{
@@ -744,9 +744,9 @@ struct LiveHistoryFixture {
   control: MockResponseControl,
   writer: HistoryWriter,
   document: DocumentId,
-  sink: MessageSender,
+  sink: outbound::Sender,
   errors: Arc<RequestFailures>,
-  reader: JoinHandle<Result<()>>,
+  reader: JoinHandle<()>,
 }
 
 impl LiveHistoryFixture {
@@ -1037,10 +1037,10 @@ struct RequestFailures {
 
 impl RequestFailures {
   /// Drain the output and keep the first failed response.
-  async fn collect(self: Arc<Self>, mut output: outbound::MessageReceiver) -> Result<()> {
+  async fn collect(self: Arc<Self>, mut output: outbound::Receiver) {
     use forge_protocol::message::OutboundMessage;
-    while let Some(frame) = output.recv().await? {
-      let OutboundMessage::Response(response) = frame.decode()?
+    while let Some((message, _)) = output.recv().await {
+      let OutboundMessage::Response(response) = message
       else {
         continue;
       };
@@ -1054,7 +1054,6 @@ impl RequestFailures {
         self.changed.notify_one();
       }
     }
-    Ok(())
   }
 }
 

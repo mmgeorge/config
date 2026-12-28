@@ -4,7 +4,7 @@ use {
     plan::PlanQuestionResponse,
     plan_answer::{AnswerPlanQuestion, PlanQuestionTarget},
   },
-  forge_protocol::outbound::MessageReceiver,
+  forge_protocol::{message::OutboundMessage, outbound},
 };
 
 const ANSWER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3600);
@@ -67,7 +67,7 @@ fn approval(option: &str) -> PlanQuestionResponse {
   }
 }
 
-fn question_output(handle: &SessionHandle) -> Result<(MessageSender, MessageReceiver)> {
+fn question_output(handle: &SessionHandle) -> Result<(outbound::Sender, outbound::Receiver)> {
   let (sink, output) = forge_protocol::outbound::channel();
   handle.attach_editor(&sink)?;
   Ok((sink, output))
@@ -77,7 +77,7 @@ use crate::session::ActiveElicitation;
 
 async fn read_answers(
   handle: &SessionHandle,
-  mut output: MessageReceiver,
+  mut output: outbound::Receiver,
 ) -> Result<Vec<ActiveElicitation>> {
   let boundary = "plan-answer event marker";
   handle
@@ -86,11 +86,13 @@ async fn read_answers(
     .send(provider_error(handle.services.view.session_id(), boundary, None))?;
   let mut updates = Vec::new();
   loop {
-    let frame = tokio::time::timeout(ANSWER_TIMEOUT, output.recv())
+    let (message, _) = tokio::time::timeout(ANSWER_TIMEOUT, output.recv())
       .await
-      .context("the plan answer event marker did not reach the wire")??
+      .context("the plan answer event marker did not reach output")?
       .context("the session closed its plan answer output")?;
-    let event: forge_protocol::message::SessionEvent = frame.decode()?;
+    let OutboundMessage::Event(event) = message else {
+      panic!("expected a session event, got {message:?}");
+    };
     if super::tests::output::diagnostic(&event).is_some_and(|error| error.text == boundary) {
       return Ok(updates);
     }

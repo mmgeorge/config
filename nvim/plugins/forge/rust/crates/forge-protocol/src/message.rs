@@ -115,7 +115,8 @@ pub struct DocumentEvent {
 }
 
 /// Represent one reply or event on the connection.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
+#[serde(untagged)]
 pub enum OutboundMessage {
   Response(Response),
   Event(SessionEvent),

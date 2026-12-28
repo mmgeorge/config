@@ -1,5 +1,6 @@
 use {
   forge_harness::{HarnessError, error::ProviderLifecycleError},
+  forge_protocol::{DeliveryError, message::ProtocolError},
   forge_provider_api::error::{ProviderError, ProviderErrorKind, ProviderOperation},
 };
 
@@ -20,6 +21,15 @@ fn startup_context_keeps_the_unavailable_session_code() {
   let error = HarnessError::from(cause).context("reopen workspace");
 
   assert_eq!(error.request_failure_code(), "session_unavailable");
+}
+
+#[test]
+fn reply_encoding_failure_keeps_the_uncertain_outcome_code() {
+  let cause = <serde_json::Error as serde::ser::Error>::custom("invalid report payload");
+  let error = HarnessError::from(DeliveryError::from(cause)).context("publish report");
+  let reply = ProtocolError::from(&error);
+
+  assert_eq!(reply.code, "result_encoding_failed");
 }
 
 #[test]

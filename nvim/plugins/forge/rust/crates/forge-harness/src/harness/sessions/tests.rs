@@ -17,6 +17,7 @@ use {
   super::*,
   crate::session::timeline::TimelineChange,
   bootstrap::{initialize, service},
+  forge_protocol::message::OutboundMessage,
   output::response_for,
 };
 
@@ -60,15 +61,19 @@ async fn direct_document_changes_share_the_idle_session_batch() -> Result<()> {
     }
   }
   tokio::time::advance(Duration::from_millis(23)).await;
-  while let Ok(frame) = output.try_recv() {
-    let event: SessionEvent = frame.decode()?;
+  while let Ok((message, _)) = output.try_recv() {
+    let OutboundMessage::Event(event) = message else {
+      panic!("expected a session event, got {message:?}");
+    };
     assert_ne!(event.event, "document_changed", "early wake: {event:?}");
   }
 
   let event = tokio::time::timeout(Duration::from_millis(3), async {
     loop {
-      let frame = output.recv().await?.context("visual publisher closed")?;
-      let event: SessionEvent = frame.decode()?;
+      let (message, _) = output.recv().await.context("visual publisher closed")?;
+      let OutboundMessage::Event(event) = message else {
+        panic!("expected a session event, got {message:?}");
+      };
       if event.event == "document_changed" {
         return Ok::<_, crate::error::HarnessError>(event);
       }
@@ -81,8 +86,10 @@ async fn direct_document_changes_share_the_idle_session_batch() -> Result<()> {
     revision: u64,
   }
   assert_eq!(event.decode_payload::<Change>()?.revision, 5);
-  while let Ok(frame) = output.try_recv() {
-    let event: SessionEvent = frame.decode()?;
+  while let Ok((message, _)) = output.try_recv() {
+    let OutboundMessage::Event(event) = message else {
+      panic!("expected a session event, got {message:?}");
+    };
     assert_ne!(event.event, "document_changed", "duplicate wake: {event:?}");
   }
 

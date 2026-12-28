@@ -1,7 +1,4 @@
 //! Shared wire records and bounded transport primitives for the Forge host.
-//!
-//! Outbound frame limits govern individual deliveries, not complete request
-//! content. Bounded reads retain each complete JSONL request before decoding.
 
 pub mod checks;
 pub mod codec;
@@ -11,7 +8,6 @@ pub mod message;
 pub use forge_rpc_policy as method_policy;
 pub mod outbound;
 pub mod timeout;
-pub mod transfer;
 mod typed;
 pub use serde_json::Error as DecodeError;
 pub use typed::{
@@ -56,6 +52,4 @@ pub enum ResolutionSource {
   Timeout,
 }
 
-pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_PENDING_FRAMES: usize = 4096;
-pub const MAX_SNAPSHOT_PART_BYTES: usize = 256 * 1024;

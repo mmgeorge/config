@@ -15,7 +15,7 @@ pub(super) async fn start_session_fork(
   response_id: Option<u64>,
   attachment: Option<crate::protocol::session::Attachment>,
   target: crate::session::ForkTarget,
-  message_sink: &MessageSender,
+  message_sink: &outbound::Sender,
 ) -> Result<()> {
   let source_session_id = params.session_id.as_deref().unwrap_or(&session_id);
   let attached = attachment.is_some();

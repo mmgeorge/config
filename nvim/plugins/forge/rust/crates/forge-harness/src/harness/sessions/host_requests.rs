@@ -78,7 +78,7 @@ pub(super) async fn handle_host_request(
   runtime: &HarnessHost,
   session_id: Option<String>,
   mut request: Request,
-  message_sink: &MessageSender,
+  message_sink: &outbound::Sender,
   method: RuntimeMethod,
   turn: crate::session::RequestTurn,
 ) -> Result<()> {
@@ -119,7 +119,7 @@ async fn shared_request(
   registry: Arc<SessionRegistry>,
   session_id: Option<String>,
   request: Request,
-  message_sink: &MessageSender,
+  message_sink: &outbound::Sender,
   method: RuntimeMethod,
   turn: crate::session::RequestTurn,
 ) -> Result<CommandOutput> {
@@ -330,7 +330,7 @@ async fn open_thread(
   registry: Arc<SessionRegistry>,
   origin_session_id: Option<String>,
   request: Request,
-  message_sink: &MessageSender,
+  message_sink: &outbound::Sender,
 ) -> Result<CommandOutput> {
   let opening: OpenThread = request.decode_params()?;
   ensure!(
@@ -435,7 +435,7 @@ async fn settings(
   registry: Arc<SessionRegistry>,
   session_id: Option<String>,
   request: Request,
-  message_sink: &MessageSender,
+  message_sink: &outbound::Sender,
   method: RuntimeMethod,
   turn: crate::session::RequestTurn,
 ) -> Result<CommandOutput> {
@@ -1031,7 +1031,7 @@ async fn create_session(
   registry: Arc<SessionRegistry>,
   session_id: Option<String>,
   request: Request,
-  message_sink: &MessageSender,
+  message_sink: &outbound::Sender,
 ) -> Result<()> {
   let params = request
     .decode_params::<Option<crate::protocol::session::NewSessionRequest>>()?

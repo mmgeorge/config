@@ -83,20 +83,6 @@
       "route": "refresh",
       "required": {}
     },
-    "event.part": {
-      "route": "transport",
-      "required": {
-        "transfer_id": "string",
-        "part": "object"
-      }
-    },
-    "event.complete": {
-      "route": "transport",
-      "required": {
-        "transfer_id": "string",
-        "part": "object"
-      }
-    },
     "lsp.request": {
       "route": "transport",
       "required": {
@@ -196,14 +182,6 @@
     }
   },
   "request": {
-    "result.part": {
-      "route": "transport",
-      "required": {}
-    },
-    "result.complete": {
-      "route": "transport",
-      "required": {}
-    },
     "markdown.preview.progress": {
       "route": "progress",
       "required": {
@@ -225,14 +203,6 @@
     }
   },
   "document": {
-    "document.part": {
-      "route": "transport",
-      "required": {}
-    },
-    "document.complete": {
-      "route": "transport",
-      "required": {}
-    },
     "status.changed": {
       "route": "handle",
       "required": {}
@@ -243,7 +213,7 @@
     },
     "status.delivery_timing": {
       "route": "transport",
-      "required": { "operation_id": "integer", "phase": "string", "revision": "integer", "framing": "object" }
+      "required": { "operation_id": "integer", "phase": "string", "revision": "integer", "capacity_wait_us": "integer" }
     },
     "status.resync": {
       "route": "handle",

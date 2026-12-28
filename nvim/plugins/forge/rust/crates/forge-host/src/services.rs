@@ -6,7 +6,7 @@ use {
   forge_github::{remote::GithubClient, service::GithubService},
   forge_github_view::service::ReviewService,
   forge_harness::{harness::sessions::HarnessHost, markdown_math::MarkdownMath, protocol::RuntimeMethod},
-  forge_protocol::{contract, outbound::MessageSender},
+  forge_protocol::{contract, outbound},
   serde::{Deserialize, Serialize},
   std::{
     path::PathBuf,
@@ -190,7 +190,7 @@ impl Services {
   }
 
   /// Bind the editor before sharing services with request tasks.
-  pub(crate) fn connect(mut self, sink: &MessageSender) -> Arc<Self> {
+  pub(crate) fn connect(mut self, sink: &outbound::Sender) -> Arc<Self> {
     self.status_events = Some(status::start(&self.status, sink, self.status_send_timing));
     Arc::new(self)
   }
