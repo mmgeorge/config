@@ -1,5 +1,7 @@
 //! Failures at the Harness orchestration boundary.
 
+use forge_protocol::message::ProtocolError;
+
 mod command;
 mod input;
 mod provider;
@@ -405,6 +407,12 @@ impl From<&str> for HarnessError {
   }
 }
 
+impl From<&HarnessError> for ProtocolError {
+  fn from(error: &HarnessError) -> Self {
+    error.protocol_error(error.request_failure_code())
+  }
+}
+
 impl HarnessError {
   /// Classify a request failure into the stable wire code clients use to choose
   /// retry behavior.
@@ -454,6 +462,16 @@ impl HarnessError {
       Some(rusqlite::Error::SqliteFailure(..)) => format!("SQLite storage failure: {reason}"),
       _ => reason,
     }
+  }
+
+  /// Preserve the session identity for lease recovery, even during initialization.
+  pub(crate) fn protocol_error(&self, code: &'static str) -> ProtocolError {
+    if let Self::SessionLeaseConflictError(conflict) = self.kind() {
+      return ProtocolError::new("session_lease_conflict", conflict.to_string())
+        .with_details(conflict)
+        .expect("session lease conflicts contain a single identity");
+    }
+    ProtocolError::new(code, self.display_message())
   }
 
   /// Report all completed operations in order, keeping the first failure

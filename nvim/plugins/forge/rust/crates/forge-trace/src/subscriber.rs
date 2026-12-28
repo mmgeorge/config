@@ -197,7 +197,6 @@ where
           | "ipc.response.part"
           | "ipc.response.write_failed"
           | "ipc.request.failed"
-          | "ipc.request.unanswered"
           | "ipc.response.delivery_failed"
       )
       && let Some(started) = started

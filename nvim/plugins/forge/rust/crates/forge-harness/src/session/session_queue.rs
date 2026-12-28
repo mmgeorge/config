@@ -299,7 +299,7 @@ impl SessionSender {
     drop(turn);
     if let (Some(output), Some(receipt)) = (messages, receipt) {
       // Losing a transport view never withdraws a durable command.
-      let _ = output.send_reserved_event(receipt).await;
+      let _ = output.send(receipt).await;
     }
     response.await.map_err(|_| ExecuteCommandError::ReplyLost)?
   }

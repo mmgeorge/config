@@ -477,10 +477,8 @@ impl HarnessHost {
       },
       Err(error) => {
         eprintln!("Forge initialization failed: {error:#}");
-        let failure = lease_conflict_response(request_id, &error).unwrap_or_else(|| {
-          Response::failure(request_id, "initialize_failed", error.display_message())
-        });
-        sink.send_response(failure).await.map_err(forge_protocol::DeliveryError::from)?;
+        let failure = Response::failure(request_id, error.protocol_error("initialize_failed"));
+        sink.send(failure).await.map_err(forge_protocol::DeliveryError::from)?;
         return Ok(());
       },
     };
@@ -1179,8 +1177,8 @@ async fn respond_question(
     },
   };
   match answer {
-    Ok(snapshot) => Ok(CommandOutput::control(snapshot)?),
-    Err((code, message)) => Ok(CommandOutput::control_failure(code, message)),
+    Ok(snapshot) => Ok(CommandOutput::encode(snapshot)?),
+    Err((code, message)) => Ok(CommandOutput::failure(code, message)),
   }
 }
 
@@ -1195,8 +1193,8 @@ async fn respond_plan_answer(
     Err(error) => Err(crate::session::QuestionEventError::PlanAnswer(error)),
   };
   match result {
-    Ok(receipt) => Ok(CommandOutput::control(receipt)?),
-    Err(error) => Ok(CommandOutput::control_failure(error.code(), error.to_string())),
+    Ok(receipt) => Ok(CommandOutput::encode(receipt)?),
+    Err(error) => Ok(CommandOutput::failure(error.code(), error.to_string())),
   }
 }
 
@@ -1215,30 +1213,6 @@ async fn resume_session(
   let event_cursor = handle.services.editor.event_cursor();
   let snapshot = handle.attachment_snapshot()?;
   attachment::send_attached(&handle, request.id, message_sink, event_cursor, snapshot, attachment).await
-}
-
-/// Encode session recovery details or the application error code.
-pub fn request_failure_response(request_id: u64, error: &crate::HarnessError) -> Response {
-  lease_conflict_response(request_id, error).unwrap_or_else(|| {
-    Response::failure(request_id, error.request_failure_code(), error.display_message())
-  })
-}
-
-/// Encode a lease failure with the session that another host owns.
-fn lease_conflict_response(request_id: u64, error: &crate::HarnessError) -> Option<Response> {
-  let crate::HarnessError::SessionLeaseConflictError(conflict) = error.kind()
-  else {
-    return None;
-  };
-  Some(
-    Response::failure_with_details(
-      request_id,
-      "session_lease_conflict",
-      conflict.to_string(),
-      conflict,
-    )
-    .expect("session lease conflicts contain a single identity"),
-  )
 }
 
 async fn lock_session(handle: &SessionHandle) -> Result<MutexGuard<'_, Session>> {

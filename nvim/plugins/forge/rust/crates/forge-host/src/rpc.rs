@@ -17,7 +17,7 @@ pub use {
 };
 use {
   crate::{HostError, error::{Context, Result, ensure}},
-  forge_protocol::{RpcRequest, credit::Consumption, message::{Request, Response}},
+  forge_protocol::{RpcRequest, credit::Consumption, message::{ProtocolError, Request, Response}},
   serde::{Deserialize, Serialize},
 };
 
@@ -31,12 +31,6 @@ pub(crate) struct IncomingRequest {
 }
 
 impl IncomingRequest {
-  /// Decode the acknowledgement count while draining output.
-  pub(crate) fn consumed_frames(&self) -> Result<usize> {
-    ensure!(self.request.method == Consumption::METHOD, "request arrived after shutdown");
-    Ok(self.request.decode_params::<Consumption>()?.frames)
-  }
-
   pub(crate) fn validate_context(&self) -> Result<()> {
     forge_protocol::contract::method_policy(&self.request.method)
       .context("unknown Forge method")?
@@ -129,11 +123,13 @@ pub struct HandshakeResponse {
 
 impl HandshakeResponse {
   pub(crate) fn rejection(id: u64, error: &HostError) -> Result<Response> {
-    if matches!(error, HostError::ProtocolMismatch) {
+    let failure = if matches!(error, HostError::ProtocolMismatch) {
       let details = VersionMismatch { expected_version: crate::WIRE_VERSION };
-      return Ok(Response::failure_with_details(id, "protocol_mismatch", error.to_string(), details)?);
-    }
-    Ok(Response::failure(id, "invalid_request", error.diagnostic_message()))
+      ProtocolError::new("protocol_mismatch", error.to_string()).with_details(details)?
+    } else {
+      ProtocolError::new("invalid_request", error.diagnostic_message())
+    };
+    Ok(Response::failure(id, failure))
   }
 
   pub(crate) fn new() -> Self {
@@ -152,15 +148,4 @@ impl HandshakeResponse {
 #[serde(deny_unknown_fields)]
 pub struct VersionMismatch {
   pub expected_version: u32,
-}
-
-pub(crate) fn record_failure(response: &Response, event: &'static str) {
-  let Some(error) = response.error() else { return };
-  tracing::error!(
-      target: "forge::record",
-      event_name = event,
-      request_id = response.id,
-      direction = "outgoing",
-      error_code = %error.code,
-  );
 }

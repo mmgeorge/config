@@ -114,13 +114,37 @@ pub struct DocumentEvent {
   pub(crate) payload: Box<RawValue>,
 }
 
-/// Decode a mixed stream of replies and events in Rust clients.
+/// Represent one reply or event on the connection.
 #[derive(Clone, Debug)]
 pub enum OutboundMessage {
   Response(Response),
   Event(SessionEvent),
   RequestEvent(RequestEvent),
   DocumentEvent(DocumentEvent),
+}
+
+impl From<Response> for OutboundMessage {
+  fn from(message: Response) -> Self {
+    Self::Response(message)
+  }
+}
+
+impl From<SessionEvent> for OutboundMessage {
+  fn from(message: SessionEvent) -> Self {
+    Self::Event(message)
+  }
+}
+
+impl From<RequestEvent> for OutboundMessage {
+  fn from(message: RequestEvent) -> Self {
+    Self::RequestEvent(message)
+  }
+}
+
+impl From<DocumentEvent> for OutboundMessage {
+  fn from(message: DocumentEvent) -> Self {
+    Self::DocumentEvent(message)
+  }
 }
 
 impl<'de> Deserialize<'de> for OutboundMessage {
@@ -317,7 +341,7 @@ impl ProtocolError {
   }
 
   /// Attach typed recovery details to this error.
-  pub(crate) fn with_details(mut self, details: impl Serialize) -> serde_json::Result<Self> {
+  pub fn with_details(mut self, details: impl Serialize) -> serde_json::Result<Self> {
     self.data = Some(serde_json::to_value(details)?);
     Ok(self)
   }
@@ -343,25 +367,9 @@ impl Response {
     Self { id, outcome: Arc::new(outcome) }
   }
 
-  /// Create a terminal failure without recovery metadata.
-  pub fn failure(id: u64, code: impl Into<String>, message: impl Into<String>) -> Self {
-    Self {
-      id,
-      outcome: Arc::new(Err(ProtocolError::new(code, message))),
-    }
-  }
-
-  /// Encode typed recovery details at the RPC boundary.
-  pub fn failure_with_details(
-    id: u64,
-    code: impl Into<String>,
-    message: impl Into<String>,
-    details: impl Serialize,
-  ) -> serde_json::Result<Self> {
-    Ok(Self {
-      id,
-      outcome: Arc::new(Err(ProtocolError::new(code, message).with_details(details)?)),
-    })
+  /// Attach the request ID to a failure and its recovery details.
+  pub fn failure(id: u64, error: impl Into<ProtocolError>) -> Self {
+    Self::from_outcome(id, Err(error.into()))
   }
 
   pub fn is_success(&self) -> bool {

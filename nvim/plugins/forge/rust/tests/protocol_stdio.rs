@@ -61,6 +61,12 @@ impl HostProcess {
       .unwrap();
   }
 
+  async fn send_unknown_methods(&mut self, count: usize) {
+    for id in 2..=count as u64 + 1 {
+      self.send(forge_protocol::message::Request::new(id, "unknown.method", ()).unwrap()).await;
+    }
+  }
+
   async fn read(&mut self, return_credit: bool) -> OutboundMessage {
     let mut frame = Vec::new();
     self.output.read_until(b'\n', &mut frame).await.unwrap();
@@ -186,13 +192,14 @@ async fn diagram_render_uses_only_the_host_handshake() {
 }
 
 #[tokio::test]
-async fn acknowledging_more_frames_than_sent_closes_the_connection() {
+async fn extra_acknowledgements_leave_the_connection_open() {
   let mut host = HostProcess::start().await;
   // Startup already acknowledged the only response.
+  host.send(credit(0)).await;
   host.send(credit(1)).await;
-  // Keep stdin open so exit depends on rejecting the acknowledgement.
-  let status = host.process.wait().await.unwrap();
-  assert!(!status.success());
+  host.send_unknown_methods(1).await;
+  assert_eq!(host.response(2).await.error().unwrap().code, "request_failed");
+  assert!(host.finish().await.1.success());
 }
 
 #[tokio::test]
@@ -213,24 +220,28 @@ async fn malformed_revision_request_gets_one_correlated_error_and_keeps_the_host
 }
 
 #[tokio::test]
+async fn malformed_json_ends_the_connection_without_a_reply() {
+  let mut host = HostProcess::start().await;
+  host.input.as_mut().unwrap().write_all(b"not a request\n").await.unwrap();
+  let (messages, status) = host.finish().await;
+  assert!(messages.is_empty());
+  assert!(!status.success());
+}
+
+#[tokio::test]
 async fn saturated_output_delays_rejections_without_closing_the_connection() {
   let mut host = HostProcess::start().await;
   // Withhold acknowledgements past both the receive window and the outbound queue.
   let window = forge_protocol::MAX_PENDING_FRAMES;
   let rejected = 2 * window + 64;
-  host.input
-    .as_mut()
-    .unwrap()
-    .write_all(&b"not a request\n".repeat(rejected))
-    .await
-    .unwrap();
+  host.send_unknown_methods(rejected).await;
 
   for received in 1..=rejected {
     let OutboundMessage::Response(response) = host.read(false).await else {
       panic!("expected a rejection");
     };
-    assert_eq!(response.id, 0);
-    assert_eq!(response.error().unwrap().code, "invalid_request");
+    assert_eq!(response.id, received as u64 + 1);
+    assert_eq!(response.error().unwrap().code, "request_failed");
     if received % window == 0 {
       host.send(credit(window)).await;
     }
@@ -244,17 +255,12 @@ async fn saturated_output_delays_rejections_without_closing_the_connection() {
 async fn eof_exits_with_output_waiting_for_credit() {
   let mut host = HostProcess::start().await;
   let window = forge_protocol::MAX_PENDING_FRAMES;
-  host.input
-    .as_mut()
-    .unwrap()
-    .write_all(&b"not a request\n".repeat(window + 1))
-    .await
-    .unwrap();
+  host.send_unknown_methods(window + 1).await;
   for _ in 0..window {
     let OutboundMessage::Response(response) = host.read(false).await else {
       panic!("expected a rejection");
     };
-    assert_eq!(response.error().unwrap().code, "invalid_request");
+    assert_eq!(response.error().unwrap().code, "request_failed");
   }
 
   // The extra reply has no credit. Closing stdin must release the blocked writer.

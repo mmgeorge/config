@@ -4,9 +4,9 @@ use {
   crate::{
     HostError,
     error::{Context, Result},
-    rpc::{IncomingRequest, record_failure},
+    rpc::IncomingRequest,
   },
-  forge_protocol::{Commands, Handler, RequestContext, outbound::MessageSender},
+  forge_protocol::{Commands, Handler, RequestContext, message::Response, outbound::MessageSender},
   std::{collections::HashMap, sync::Arc},
 };
 
@@ -54,9 +54,8 @@ impl Router {
       if error.delivery_failed() {
         return Self::log_delivery_failure(id, error);
       }
-      let response = error.failure_response(id);
-      record_failure(&response, "ipc.request.failed");
-      if let Err(error) = sender.send_response(response).await {
+      let response = Response::failure(id, error);
+      if let Err(error) = sender.send(response).await {
         Self::log_delivery_failure(id, error);
       }
     })

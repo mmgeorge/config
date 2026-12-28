@@ -12,7 +12,7 @@ pub(super) async fn stop_session(
   stopped: String,
 ) -> Result<CommandOutput> {
   let runtime_epoch = stop(registry, &stopped).await?;
-  Ok(CommandOutput::control(StoppedSession { stopped, runtime_epoch })?)
+  Ok(CommandOutput::encode(StoppedSession { stopped, runtime_epoch })?)
 }
 
 /// Fence new work, retain the handle through collection, then release its lease

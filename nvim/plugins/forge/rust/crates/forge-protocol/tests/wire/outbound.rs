@@ -1,7 +1,7 @@
 use {
   forge_protocol::{
     CommandOutput, MAX_FRAME_BYTES,
-    message::{Response, SessionEvent},
+    message::{ProtocolError, Response, SessionEvent},
     outbound::{FrameTrace, InlineSend, SendTiming, channel, encode},
   },
   serde::{Deserialize, Serialize},
@@ -13,7 +13,7 @@ use {
 async fn typed_replies_preserve_text_and_structured_failure_details() {
   let (sender, mut receiver) = channel();
   let first = CommandOutput::encode("001").unwrap();
-  let second = CommandOutput::control_failure_with_details("missing", "Unknown volume", 2).unwrap();
+  let second = CommandOutput::failure_with_details("missing", "Unknown volume", 2).unwrap();
   second.send(42, &sender).await.unwrap();
   let rejected: Response = receiver.recv().await.unwrap().unwrap().decode().unwrap();
   assert_eq!(rejected.id, 42);
@@ -28,28 +28,28 @@ async fn typed_replies_preserve_text_and_structured_failure_details() {
 }
 
 #[tokio::test]
-async fn responses_keep_their_spans_across_reordered_output() {
-  check_reordered_response_spans()
+async fn responses_keep_their_spans_in_send_order() {
+  check_response_spans()
     .with_subscriber(tracing_subscriber::registry())
     .await;
 }
 
-async fn check_reordered_response_spans() {
+async fn check_response_spans() {
   let (sender, mut receiver) = channel();
   let search = tracing::info_span!("catalog.search", request_id = 12);
   let update = tracing::info_span!("catalog.update", request_id = 13);
   let found = Response::success(12, vec!["atlas"]).unwrap();
-  let rejected = Response::failure(13, "unknown_volume", "No matching volume");
+  let rejected = Response::failure(13, ProtocolError::new("unknown_volume", "No matching volume"));
   sender
-    .send_response(found.clone())
+    .send(found.clone())
     .instrument(search.clone())
     .await
     .unwrap();
-  sender.send_control_response(rejected.clone()).instrument(update.clone()).await.unwrap();
+  sender.send(rejected.clone()).instrument(update.clone()).await.unwrap();
 
   for (response, expected_span, code) in [
-    (rejected, update, Some("unknown_volume")),
     (found, search, None),
+    (rejected, update, Some("unknown_volume")),
   ] {
     let frame = receiver.recv().await.unwrap().unwrap();
     let FrameTrace::Response {
@@ -118,7 +118,7 @@ fn event_cursor_replaces_a_previous_stamp_and_preserves_the_payload() {
   }
 }
 
-/// Include the newline in the size limit and leave the lane usable for
+/// Include the newline in the size limit and leave the queue usable for
 /// multipart output.
 #[tokio::test]
 async fn inline_overflow_publishes_no_partial_frame() {
@@ -139,6 +139,6 @@ async fn inline_overflow_publishes_no_partial_frame() {
   }
   let timing = serde_json::to_value(&timing).unwrap();
   assert_eq!((&timing["frames"], &timing["wire_bytes"]), (&0.into(), &0.into()));
-  sender.send(42).await.unwrap();
+  sender.try_send(42).unwrap();
   assert_eq!(receiver.try_recv().unwrap().bytes(), b"42\n");
 }

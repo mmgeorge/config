@@ -554,7 +554,7 @@ impl SessionEditor {
     sequence: u64,
   ) {
     self.sequence.store(sequence, Ordering::Release);
-    output.sending = Some(Box::pin(async move { transport.send_event(event).await }));
+    output.sending = Some(Box::pin(async move { transport.send(event).await }));
   }
 
   fn release_reconnect(&self, id: Uuid) {

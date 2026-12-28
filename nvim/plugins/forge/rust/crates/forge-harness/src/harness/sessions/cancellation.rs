@@ -137,7 +137,7 @@ pub(super) async fn stop(
         },
       )?)?;
     }
-    return Ok(CommandOutput::control(cancel_receipt(id.as_str(), outcome, 0, 0, input))?);
+    return Ok(CommandOutput::encode(cancel_receipt(id.as_str(), outcome, 0, 0, input))?);
   }
   let result = execute_stop(handle, id, stop, sender, turn).await;
   let response = match result {
@@ -145,9 +145,9 @@ pub(super) async fn stop(
       let input = handle.services.view.input.snapshot()?;
       cancel_receipt(result.id.as_str(), result.outcome, result.sequence, result.revision, input)
     },
-    Err(error) => return Ok(CommandOutput::control_failure(error.code(), error.to_string())),
+    Err(error) => return Ok(CommandOutput::failure(error.code(), error.to_string())),
   };
-  Ok(CommandOutput::control(response)?)
+  Ok(CommandOutput::encode(response)?)
 }
 
 fn cancel_receipt(
@@ -226,13 +226,13 @@ pub(super) async fn interrupt(
       .await
     {
       Ok(result) => InterruptReceipt { outcome: result.outcome },
-      Err(error) => return Ok(CommandOutput::control_failure(error.code(), error.to_string())),
+      Err(error) => return Ok(CommandOutput::failure(error.code(), error.to_string())),
     }
   }
   else {
     InterruptReceipt { outcome: CommandOutcome::Cancelled(CancellationOutcome::NoWork) }
   };
-  Ok(CommandOutput::control(response)?)
+  Ok(CommandOutput::encode(response)?)
 }
 
 /// Select admitted or queued user steers and steers awaiting an echo for the

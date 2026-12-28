@@ -1,5 +1,5 @@
 use {
-  super::{Connection, Reader, Writer},
+  super::{Connection, Reader},
   crate::{
     error::{Context, Result},
     services::SHUTDOWN_DEADLINE,
@@ -10,7 +10,7 @@ use {
 #[tokio::test]
 async fn malformed_handshake_reports_decode_failure() {
   let reader = Reader::new(&b"malformed\n"[..]);
-  let mut connection = test_connection(reader, tokio::io::sink());
+  let connection = Connection::new(reader, tokio::io::sink());
   assert!(matches!(
     connection.handshake().await,
     Err(crate::HostError::Json(_))
@@ -27,9 +27,9 @@ async fn eof_abandons_a_stalled_writer() -> Result<()> {
   )?)?;
   let reader = Reader::new(std::io::Cursor::new(input));
   let (output, _editor_frames) = tokio::io::duplex(1);
-  let mut connection = test_connection(reader, output);
+  let connection = Connection::new(reader, output);
   let run = async {
-    let config = connection.handshake().await?;
+    let (connection, config) = connection.handshake().await?;
     let services = crate::services::Services::new(config)?.connect(connection.sender());
     let router = services.router();
     crate::Server { connection, services, router }.run().await
@@ -42,21 +42,23 @@ async fn eof_abandons_a_stalled_writer() -> Result<()> {
 }
 
 #[tokio::test]
-async fn rejected_requests_follow_reserved_frames() -> Result<()> {
-  use forge_protocol::{RESERVED_CONTROL_RECORDS, message::Response};
+async fn rejections_follow_queued_frames_when_output_is_full() -> Result<()> {
+  use forge_protocol::{MAX_PENDING_FRAMES, message::{ProtocolError, Response}};
   let (output, stream) = tokio::io::duplex(4096);
-  let connection = test_connection(Reader::new(tokio::io::empty()), output);
-  for id in 0..RESERVED_CONTROL_RECORDS {
-    connection.sender().try_send_control(id)?;
+  let connection = Connection::new(Reader::new(tokio::io::empty()), output);
+  for id in 0..MAX_PENDING_FRAMES {
+    connection.sender().try_send(id)?;
   }
-  assert_eq!(connection.sender().try_send_control(0).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+  assert_eq!(connection.sender().try_send(0).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
   for id in [41, 42] {
-    connection.writer.reject(Response::failure(id, "invalid_request", "missing title"))?;
+    let error = ProtocolError::new("invalid_request", "missing title");
+    connection.reject(Response::failure(id, error))?;
   }
   let mut lines = BufReader::new(stream).lines();
-  for id in 0..RESERVED_CONTROL_RECORDS {
+  for id in 0..MAX_PENDING_FRAMES {
     assert_eq!(lines.next_line().await?.unwrap(), id.to_string());
   }
+  connection.capacity.add_permits(MAX_PENDING_FRAMES);
   for id in [41, 42] {
     let reply: Response = serde_json::from_str(&lines.next_line().await?.unwrap())?;
     assert_eq!(reply.id, id);
@@ -70,7 +72,8 @@ async fn rejected_requests_follow_reserved_frames() -> Result<()> {
 async fn messages_reply_in_completion_order_with_their_own_ids() -> Result<()> {
   let input = b"{\"id\":3,\"method\":\"git.initialize\"}\n{\"id\":7,\"method\":\"history.prune\"}\n";
   let (output, stream) = tokio::io::duplex(1024);
-  let mut connection = test_connection(Reader::new(&input[..]), output);
+  let (mut client, requests) = tokio::io::duplex(256);
+  let connection = Connection::new(Reader::new(BufReader::new(requests)), output);
   let mut router = crate::router::Router::default();
   let release = std::sync::Arc::new(tokio::sync::Notify::new());
   let gate = release.clone();
@@ -84,10 +87,8 @@ async fn messages_reply_in_completion_order_with_their_own_ids() -> Result<()> {
   router.register("history.prune", Box::new(|_, _| {
     Ok(Box::pin(async { Err(crate::HostError::Rejected("unavailable".into())) }))
   }));
-  for _ in 0..2 {
-    let request = connection.receive().await?.context("expected request")?;
-    connection.spawn(request, &router)?;
-  }
+  let server = tokio::spawn(async move { connection.run(&router).await });
+  client.write_all(input).await?;
 
   let mut lines = BufReader::new(stream).lines();
   let failure: serde_json::Value = serde_json::from_str(&lines.next_line().await?.context("error reply")?)?;
@@ -97,29 +98,20 @@ async fn messages_reply_in_completion_order_with_their_own_ids() -> Result<()> {
   assert_eq!(failure["error"]["code"], "request_failed");
   assert_eq!(success["id"], 3);
   assert_eq!(success["result"], "git.initialize");
-  Ok(())
+  client.shutdown().await?;
+  server.await?
 }
 
 #[tokio::test]
-async fn panicked_command_reports_its_id_and_allows_reuse() -> Result<()> {
+async fn panicked_command_ends_the_connection() -> Result<()> {
   let (mut client, input) = tokio::io::duplex(256);
-  let (output, stream) = tokio::io::duplex(1024);
-  let mut connection = test_connection(Reader::new(BufReader::new(input)), output);
+  let connection = Connection::new(Reader::new(BufReader::new(input)), tokio::io::sink());
   let mut router = crate::router::Router::default();
   router.register("history.prune", Box::new(|_, _| Ok(Box::pin(async { panic!("test panic") }))));
   client.write_all(b"{\"id\":19,\"method\":\"history.prune\"}\n").await?;
-  let request = connection.receive().await?.context("expected request")?;
-  connection.spawn(request, &router)?;
-  let mut lines = BufReader::new(stream).lines();
-  let line = tokio::select! {
-    line = lines.next_line() => line?.context("missing panic response")?,
-    _ = connection.receive() => panic!("connection stopped while waiting for the next request"),
-  };
-  let failure: forge_protocol::message::Response = serde_json::from_str(&line)?;
-  assert_eq!(failure.id, 19);
-  assert_eq!(failure.error().context("missing error")?.code, "request_failed");
-  client.write_all(b"{\"id\":19,\"method\":\"git.initialize\"}\n").await?;
-  assert_eq!(connection.receive().await?.context("expected reused ID")?.request.id, 19);
+
+  let error = connection.run(&router).await.unwrap_err();
+  assert!(matches!(error, crate::HostError::Join(error) if error.is_panic()));
   Ok(())
 }
 
@@ -156,8 +148,4 @@ async fn cancelled_read_retains_partial_request() -> Result<()> {
   let request = reader.next().await?.expect("completed request");
   assert_eq!(request.request.method, "garden");
   Ok(())
-}
-
-fn test_connection(reader: Reader, output: impl tokio::io::AsyncWrite + Unpin + Send + 'static) -> Connection {
-  Connection { reader, writer: Writer::new(output), tasks: tokio_util::task::JoinMap::new() }
 }

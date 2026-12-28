@@ -25,7 +25,7 @@ forge-markdown = { workspace = true }
 forge-status = { workspace = true }
 forge-spelling = { workspace = true }
 tokio-stream = { workspace = true }
-tokio-util = { workspace = true, features = ["io", "join-map"] }
+tokio-util = { workspace = true, features = ["io", "rt"] }
 merman = { version = "=0.11.0", default-features = false, features = ["diagram-flowchart", "diagram-sequence", "diagram-state", "png", "system-fonts"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }

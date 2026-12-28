@@ -93,7 +93,7 @@ pub(super) async fn send_attached<S: serde::Serialize>(
       forge_protocol::contract::SessionEventName::SessionReadiness,
       payload,
     ) {
-      let _ = sink.send_event(event).await;
+      let _ = sink.send(event).await;
     }
   });
   Ok(())

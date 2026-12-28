@@ -81,9 +81,9 @@ pub(super) async fn apply(
       else {
         crate::error::bail!("session returned an outcome for a different command")
       };
-      Ok(CommandOutput::control(rollback_response(outcome))?)
+      Ok(CommandOutput::encode(rollback_response(outcome))?)
     },
-    Err(error) => Ok(CommandOutput::control_failure(error.code(), error.to_string())),
+    Err(error) => Ok(CommandOutput::failure(error.code(), error.to_string())),
   }
 }
 

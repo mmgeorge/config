@@ -96,8 +96,8 @@ async fn execute(
   let id = command.id.clone();
   let result = handle.execute_command(command, sender, turn).await;
   match configuration_response(direct, id, action, result) {
-    Ok(receipt) => Ok(CommandOutput::control(receipt)?),
-    Err(error) => Ok(CommandOutput::control_failure(error.code(), error.to_string())),
+    Ok(receipt) => Ok(CommandOutput::encode(receipt)?),
+    Err(error) => Ok(CommandOutput::failure(error.code(), error.to_string())),
   }
 }
 

@@ -34,17 +34,18 @@ pub(super) fn request_span(incoming: &IncomingRequest) -> Span {
   )
 }
 
-pub(super) fn record_write(trace: &FrameTrace, bytes: usize, first: bool, written: bool) {
+pub(super) fn record_established() {
+  tracing::info!(
+    target: "forge::record",
+    event_name = "ipc.connection.established",
+    direction = "outgoing",
+  );
+}
+
+pub(super) fn record_write(trace: &FrameTrace, bytes: usize, written: bool) {
   match trace {
     FrameTrace::Response { request_id, span, error_code, part } => span.in_scope(|| {
       log_response(*request_id, error_code.as_deref(), *part, bytes, written);
-      if first && error_code.is_none() && written {
-        tracing::info!(
-          target: "forge::record",
-          event_name = "ipc.connection.established",
-          direction = "outgoing",
-        );
-      }
     }),
     FrameTrace::Notification { session_id, event } if written => {
       tracing::trace!(
@@ -75,21 +76,30 @@ fn log_response(
   bytes: usize,
   written: bool,
 ) {
-  if written {
-    tracing::trace!(
-        target: "forge::record",
-        event_name = if part { "ipc.response.part" } else { "ipc.response" },
-        direction = "outgoing",
-        request_id, bytes, error_code,
-        succeeded = error_code.is_none(),
-    );
-  }
-  else {
+  if !written {
     tracing::warn!(
-        target: "forge::record",
-        event_name = "ipc.response.write_failed",
-        direction = "outgoing",
-        request_id, bytes, part, error_code,
+      target: "forge::record",
+      event_name = "ipc.response.write_failed",
+      direction = "outgoing",
+      request_id, bytes, part, error_code,
     );
+    return;
   }
+  if let Some(error_code) = error_code {
+    tracing::error!(
+      target: "forge::record",
+      event_name = "ipc.request.failed",
+      direction = "outgoing",
+      request_id, bytes, error_code,
+      succeeded = false,
+    );
+    return;
+  }
+  tracing::trace!(
+    target: "forge::record",
+    event_name = if part { "ipc.response.part" } else { "ipc.response" },
+    direction = "outgoing",
+    request_id, bytes,
+    succeeded = true,
+  );
 }

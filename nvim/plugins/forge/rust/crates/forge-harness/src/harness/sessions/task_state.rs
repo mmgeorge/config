@@ -159,7 +159,7 @@ pub(super) async fn apply_task(
     Ok(result) => result,
     Err(error) => return task_failure(error),
   };
-  Ok(CommandOutput::control(super::command::command_response(result)?)?)
+  Ok(CommandOutput::encode(super::command::command_response(result)?)?)
 }
 
 fn task_failure(error: ExecuteCommandError) -> Result<CommandOutput> {
@@ -168,19 +168,19 @@ fn task_failure(error: ExecuteCommandError) -> Result<CommandOutput> {
   match &error {
     ExecuteCommandError::Failed(CommandError::Task(
       TaskCommandError::CommandRejected { stale_paths, .. },
-    )) if !stale_paths.is_empty() => Ok(CommandOutput::control_failure_with_details(
+    )) if !stale_paths.is_empty() => Ok(CommandOutput::failure_with_details(
       code,
       message,
       StalePaths { paths: stale_paths.clone() },
     )?),
     ExecuteCommandError::Failed(CommandError::Task(TaskCommandError::AwaitingAnswer {
       question_set,
-    })) => Ok(CommandOutput::control_failure_with_details(
+    })) => Ok(CommandOutput::failure_with_details(
       code,
       message,
       AwaitingAnswer { question_set },
     )?),
-    _ => Ok(CommandOutput::control_failure(code, message)),
+    _ => Ok(CommandOutput::failure(code, message)),
   }
 }
 
@@ -205,8 +205,8 @@ pub(super) async fn continue_questions(
     )
     .await;
   match result {
-    Ok(result) => Ok(CommandOutput::control(super::command::command_response(result)?)?),
-    Err(error) => Ok(CommandOutput::control_failure(error.code(), error.to_string())),
+    Ok(result) => Ok(CommandOutput::encode(super::command::command_response(result)?)?),
+    Err(error) => Ok(CommandOutput::failure(error.code(), error.to_string())),
   }
 }
 
@@ -285,9 +285,9 @@ pub(super) async fn apply_plan_edit(
         },
         None => ReviewRefresh::None {},
       };
-      Ok(CommandOutput::control(super::command::command_response_with_review(result, refresh)?)?)
+      Ok(CommandOutput::encode(super::command::command_response_with_review(result, refresh)?)?)
     },
-    Err(error) => Ok(CommandOutput::control_failure(error.code(), error.to_string())),
+    Err(error) => Ok(CommandOutput::failure(error.code(), error.to_string())),
   }
 }
 

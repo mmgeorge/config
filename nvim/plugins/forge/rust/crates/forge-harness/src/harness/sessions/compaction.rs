@@ -65,7 +65,7 @@ pub(super) async fn apply(
       | ExecuteCommandError::OutcomeUncommittedWithCause(_)
       | ExecuteCommandError::ReplyLost),
     ) => CompactionReply::OutcomeUnknown { id, error: error.to_string(), error_code: error.code() },
-    Err(error) => return Ok(CommandOutput::control_failure(error.code(), error.to_string())),
+    Err(error) => return Ok(CommandOutput::failure(error.code(), error.to_string())),
   };
-  Ok(CommandOutput::control(Receipt::Compact { result: response })?)
+  Ok(CommandOutput::encode(Receipt::Compact { result: response })?)
 }

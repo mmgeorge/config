@@ -15,46 +15,30 @@ impl<T, E> CommandResult for Result<T, E> {
   type Error = E;
 }
 
-type Payload = Result<Box<serde_json::value::RawValue>, ProtocolError>;
-
-/// Control responses reserve capacity to unblock a waiting session.
+/// Hold a command result until the caller supplies its request ID.
 #[derive(Debug)]
-pub enum CommandOutput {
-  Standard(Payload),
-  Control(Payload),
-}
+pub struct CommandOutput(Result<Box<serde_json::value::RawValue>, ProtocolError>);
 
 impl CommandOutput {
   pub fn encode(value: impl Serialize) -> Result<Self, DeliveryError> {
-    Ok(Self::Standard(Ok(serde_json::value::to_raw_value(&value)?)))
-  }
-
-  pub fn control(value: impl Serialize) -> Result<Self, DeliveryError> {
-    Ok(Self::Control(Ok(serde_json::value::to_raw_value(&value)?)))
+    Ok(Self(Ok(serde_json::value::to_raw_value(&value)?)))
   }
 
   pub fn failure(code: impl Into<String>, message: impl Into<String>) -> Self {
-    Self::Standard(Err(ProtocolError::new(code, message)))
+    Self(Err(ProtocolError::new(code, message)))
   }
 
-  pub fn control_failure(code: impl Into<String>, message: impl Into<String>) -> Self {
-    Self::Control(Err(ProtocolError::new(code, message)))
-  }
-
-  pub fn control_failure_with_details(
+  pub fn failure_with_details(
     code: impl Into<String>,
     message: impl Into<String>,
     details: impl Serialize,
   ) -> Result<Self, DeliveryError> {
-    Ok(Self::Control(Err(ProtocolError::new(code, message).with_details(details)?)))
+    Ok(Self(Err(ProtocolError::new(code, message).with_details(details)?)))
   }
 
   /// Bind the result to the originating request once, at delivery.
   pub async fn send(self, id: u64, sender: &MessageSender) -> Result<(), DeliveryError> {
-    match self {
-      Self::Standard(payload) => sender.send_response(Response::from_outcome(id, payload)).await?,
-      Self::Control(payload) => sender.send_control_response(Response::from_outcome(id, payload)).await?,
-    }
+    sender.send(Response::from_outcome(id, self.0)).await?;
     Ok(())
   }
 }

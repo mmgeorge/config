@@ -94,15 +94,24 @@ impl Drop for Flight {
       .remove(&self.id)
       .is_some()
     {
-      let _ = self
-        .sender
-        .try_send_control(
-          SessionEvent::new(self.session.clone(), SessionEventName::LspCancel, Cancel {
-            id: &self.id,
-          })
-          .expect("LSP cancellation contains only an ID"),
-        );
+      let event = SessionEvent::new(self.session.clone(), SessionEventName::LspCancel, Cancel {
+        id: &self.id,
+      })
+      .expect("LSP cancellation contains only an ID");
+      send_cleanup(&self.sender, event);
     }
+  }
+}
+
+/// Send cleanup from Drop without blocking the runtime on a full output queue.
+fn send_cleanup(sender: &MessageSender, event: SessionEvent) {
+  if let Err(error) = sender.try_send_event(&event)
+    && error.kind() == std::io::ErrorKind::WouldBlock
+  {
+    let sender = sender.clone();
+    tokio::spawn(async move {
+      let _ = sender.send(event).await;
+    });
   }
 }
 
@@ -519,7 +528,7 @@ impl LspScope {
         mutation,
       })?;
     let received = tokio::time::timeout(Duration::from_secs(335), async {
-            flight.sender.send_event(event).await.map_err(|error| MutationError::Service(error.into()))?;
+            flight.sender.send(event).await.map_err(|error| MutationError::Service(error.into()))?;
             tokio::select! {
                 result = result => result.context("disconnected: Editor closed during rename.").map_err(MutationError::Service)?,
                 failure = self.access.invalidated() => Err(MutationError::Service(failure)),
@@ -535,14 +544,13 @@ impl LspScope {
   /// cancelled.
   pub(super) fn release_mutation(&self, id: &str, committed: bool) {
     if let Some(sender) = self.service.sender.lock().unwrap().clone() {
-      let _ = sender.try_send_control(
-        SessionEvent::new(self.access.session.clone(), SessionEventName::LspMutation, Mutation {
-          id,
-          workspace: &self.access.workspace,
-          mutation: MutationControl::Release { committed },
-        })
-        .expect("LSP workspace came from an editor string"),
-      );
+      let event = SessionEvent::new(self.access.session.clone(), SessionEventName::LspMutation, Mutation {
+        id,
+        workspace: &self.access.workspace,
+        mutation: MutationControl::Release { committed },
+      })
+      .expect("LSP workspace came from an editor string");
+      send_cleanup(&sender, event);
     }
   }
 
@@ -620,7 +628,7 @@ impl LspScope {
       335
     };
     let received = tokio::time::timeout(Duration::from_secs(timeout), async {
-            flight.sender.send_event(event).await?;
+            flight.sender.send(event).await?;
             tokio::select! {
                 result = result => result.context("disconnected: Editor connection closed during LSP request.")?,
                 failure = access.invalidated() => Err(failure),
@@ -669,6 +677,27 @@ fn diagnostic_arguments(arguments: &Arguments, paths: Vec<PathBuf>) -> Diagnosti
 #[cfg(test)]
 mod tests {
   use {super::diagnostic_arguments, serde::Serialize, std::path::PathBuf};
+
+  #[tokio::test]
+  async fn cancellation_survives_a_full_output_queue() {
+    use forge_protocol::{MAX_PENDING_FRAMES, contract::SessionEventName, message::SessionEvent, outbound};
+
+    let (sender, mut receiver) = outbound::channel();
+    for id in 0..MAX_PENDING_FRAMES {
+      sender.try_send(id).unwrap();
+    }
+    let cancel = SessionEvent::new("catalog".into(), SessionEventName::LspCancel, super::Cancel {
+      id: "lookup",
+    }).unwrap();
+    super::send_cleanup(&sender, cancel.clone());
+    drop(sender);
+
+    for id in 0..MAX_PENDING_FRAMES {
+      assert_eq!(receiver.try_recv().unwrap().decode::<usize>().unwrap(), id);
+    }
+    let frame = receiver.recv().await.unwrap().unwrap();
+    assert_eq!(frame.decode::<SessionEvent>().unwrap(), cancel);
+  }
 
   /// Keep diagnostic refresh paths aligned with the editor's protocol replay.
   #[test]

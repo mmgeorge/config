@@ -24,8 +24,7 @@ impl Server {
     err(level = "error")
   )]
   pub async fn serve() -> Result<()> {
-    let mut connection = Connection::open()?;
-    let config = connection.handshake().await?;
+    let (connection, config) = Connection::open()?.handshake().await?;
     let services = Services::new(config)?.connect(connection.sender());
     let router = services.router();
     Self { connection, services, router }.run().await

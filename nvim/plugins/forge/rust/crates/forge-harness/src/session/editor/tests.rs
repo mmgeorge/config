@@ -10,7 +10,7 @@ use {
     },
   },
   forge_protocol::{
-    MAX_PENDING_FRAMES, RESERVED_CONTROL_RECORDS,
+    MAX_PENDING_FRAMES,
     contract::SessionEventName,
     message::SessionEvent,
     outbound::{MessageReceiver, MessageSender, channel},
@@ -282,7 +282,7 @@ fn answer() -> serde_json::Result<SessionEvent> {
 
 fn fill(sender: &MessageSender) -> Result<()> {
   let filler = update("filler")?;
-  for _ in 0..ordinary_frames() {
+  for _ in 0..MAX_PENDING_FRAMES {
     sender.try_send_event(&filler)?;
   }
   Ok(())
@@ -290,14 +290,10 @@ fn fill(sender: &MessageSender) -> Result<()> {
 
 fn drain_filler(receiver: &mut MessageReceiver) -> Result<()> {
   let filler = update("filler")?;
-  for _ in 0..ordinary_frames() {
+  for _ in 0..MAX_PENDING_FRAMES {
     assert_eq!(read(receiver)?, filler);
   }
   Ok(())
-}
-
-fn ordinary_frames() -> usize {
-  MAX_PENDING_FRAMES - RESERVED_CONTROL_RECORDS
 }
 
 pub(super) fn update(text: &str) -> serde_json::Result<SessionEvent> {

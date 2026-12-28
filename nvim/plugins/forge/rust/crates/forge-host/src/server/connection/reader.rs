@@ -29,7 +29,7 @@ impl Reader {
     Self { messages: input.split(b'\n') }
   }
 
-  /// A malformed message consumes only its own segment. An I/O error ends the connection.
+  /// Decode the next request or report EOF when the client closes stdin.
   pub(super) async fn next(&mut self) -> Result<Option<IncomingRequest>> {
     let Some(bytes) = self.messages.next_segment().await? else {
       return Ok(None);

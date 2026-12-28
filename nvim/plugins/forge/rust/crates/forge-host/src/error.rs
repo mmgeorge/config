@@ -126,27 +126,23 @@ impl From<forge_github_view::error::GithubViewError> for HostError {
 /// Use the boundary error unless the operation has a narrower failure contract.
 pub type Result<T, E = HostError> = std::result::Result<T, E>;
 
-impl HostError {
-  pub(crate) fn is_broken_pipe(&self) -> bool {
-    matches!(self.kind(), Self::Io(error) if error.kind() == std::io::ErrorKind::BrokenPipe)
+impl From<HostError> for forge_protocol::message::ProtocolError {
+  fn from(error: HostError) -> Self {
+    match error.kind() {
+      HostError::Harness(source) => source.as_ref().into(),
+      HostError::Rpc { code, message } => Self::new(*code, message),
+      _ => Self::new("request_failed", error.diagnostic_message()),
+    }
   }
+}
 
+impl HostError {
   pub(crate) fn delivery_failed(&self) -> bool {
     use forge_protocol::DeliveryError::Send;
     match self.kind() {
       Self::Delivery(Send(_)) => true,
       Self::Harness(error) => matches!(error.kind(), forge_harness::HarnessError::Delivery(Send(_))),
       _ => false,
-    }
-  }
-
-  /// Preserve client-visible error codes and Harness recovery metadata.
-  pub(crate) fn failure_response(&self, request_id: u64) -> forge_protocol::message::Response {
-    use forge_protocol::message::Response;
-    match self.kind() {
-      Self::Harness(error) => forge_harness::harness::sessions::request_failure_response(request_id, error),
-      Self::Rpc { code, message } => Response::failure(request_id, *code, message),
-      _ => Response::failure(request_id, "request_failed", self.diagnostic_message()),
     }
   }
 
