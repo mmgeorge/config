@@ -149,13 +149,7 @@ pub(super) async fn wait(
             }
         }, if !runner.queue.drained => Wake::ProviderEvents(result.map_err(Into::into)),
         _ = runner.questions.waits.next() => Wake::Recheck,
-        changed = history_failures.changed(), if !runner.queue.commands.storage_unavailable() => {
-            // A closed writer reports nothing further; stop polling its channel.
-            if changed.is_err() {
-                std::future::pending::<()>().await;
-            }
-            Wake::Recheck
-        },
+        Ok(()) = history_failures.changed(), if !runner.queue.commands.storage_unavailable() => Wake::Recheck,
         _ = async { drop(live.lock().await); }, if waiting_for_state => Wake::Recheck,
         _ = runner.questions.inputs.next(&mut runner.questions.changes), if !runner.queue.drained && !runner.queue.commands.storage_unavailable() => Wake::Recheck,
         _ = async {

@@ -34,7 +34,7 @@ use {
   serde::{Deserialize, Serialize},
   std::{
     collections::HashMap,
-    future::{Future, poll_fn},
+    future::Future,
     panic::{AssertUnwindSafe, catch_unwind},
     path::PathBuf,
     sync::{Arc, Mutex, atomic::Ordering},
@@ -154,18 +154,25 @@ pub struct GithubService {
 #[derive(Default)]
 struct StorageTaskStore {
   state: Mutex<StorageTaskState>,
-  drainage: tokio::sync::Mutex<()>,
+  // Keep the sets here across timed-out or cancelled shutdown attempts.
+  draining: tokio::sync::Mutex<Option<StorageJobs>>,
   closed: tokio::sync::Notify,
 }
 
 #[derive(Default)]
 struct StorageTaskState {
   closed: bool,
+  repository: HashMap<PathBuf, RepositoryActivity>,
+  jobs: StorageJobs,
+}
+
+#[derive(Default)]
+struct StorageJobs {
   task: JoinSet<()>,
   remote_task: JoinSet<()>,
   mutation_task: JoinSet<()>,
   failed_jobs: usize,
-  repository: HashMap<PathBuf, RepositoryActivity>,
+  first_failure: Option<Arc<tokio::task::JoinError>>,
 }
 
 enum RepositoryActivity {
@@ -194,13 +201,29 @@ impl Drop for RepositoryAdmission {
   }
 }
 
-/// Native storage ownership remaining after a shutdown attempt.
-#[derive(Debug, PartialEq, Eq)]
-pub struct StorageShutdown {
-  /// Admitted jobs whose results have yet to be collected.
-  pub unfinished_jobs: usize,
-  /// Task join failures since service construction.
-  pub failed_jobs: usize,
+impl StorageJobs {
+  async fn join(&mut self) {
+    loop {
+      let outcome = tokio::select! {
+        Some(result) = self.task.join_next() => result,
+        Some(result) = self.remote_task.join_next() => result,
+        Some(result) = self.mutation_task.join_next() => result,
+        else => break,
+      };
+      self.record(outcome);
+    }
+  }
+
+  fn unfinished(&self) -> usize {
+    self.task.len() + self.remote_task.len() + self.mutation_task.len()
+  }
+
+  fn record(&mut self, outcome: Result<(), tokio::task::JoinError>) {
+    if let Err(error) = outcome {
+      self.failed_jobs = self.failed_jobs.saturating_add(1);
+      self.first_failure.get_or_insert_with(|| Arc::new(error));
+    }
+  }
 }
 
 #[commands]
@@ -411,17 +434,15 @@ impl GithubService {
           .lock()
           .expect("GitHub storage state poisoned");
         ensure!(!state.closed, "GitHub mutation admission is closed");
-        while let Some(outcome) = state.mutation_task.try_join_next() {
-          if outcome.is_err() {
-            state.failed_jobs = state.failed_jobs.saturating_add(1);
-          }
+        while let Some(outcome) = state.jobs.mutation_task.try_join_next() {
+          state.jobs.record(outcome);
         }
         ensure!(
-          state.mutation_task.len() < MAX_REMOTE_OPERATIONS,
+          state.jobs.mutation_task.len() < MAX_REMOTE_OPERATIONS,
           "GitHub mutation task admission is full"
         );
         let service = self.clone();
-        state.mutation_task.spawn(async move {
+        state.jobs.mutation_task.spawn(async move {
           let outcome = async {
             let operation = tokio::select! {
                 biased;
@@ -583,17 +604,15 @@ impl GithubService {
         .lock()
         .expect("GitHub storage state poisoned");
       ensure!(!state.closed, "GitHub {operation} admission is closed");
-      while let Some(outcome) = state.remote_task.try_join_next() {
-        if outcome.is_err() {
-          state.failed_jobs = state.failed_jobs.saturating_add(1);
-        }
+      while let Some(outcome) = state.jobs.remote_task.try_join_next() {
+        state.jobs.record(outcome);
       }
       ensure!(
-        state.remote_task.len() < MAX_REMOTE_JOBS,
+        state.jobs.remote_task.len() < MAX_REMOTE_JOBS,
         "GitHub {operation} admission is full"
       );
       let service = self.clone();
-      state.remote_task.spawn(async move {
+      state.jobs.remote_task.spawn(async move {
         let outcome = work(service).await;
         drop(admission);
         let _ = sender.send(outcome);
@@ -710,63 +729,30 @@ impl GithubService {
     notification.await;
   }
 
-  /// Closes admission and collects job results through the supplied deadline.
+  /// Close admission and report unfinished jobs and join failures at the deadline.
   ///
   /// A timeout retains queued and running jobs for a later attempt. Concurrent
   /// shutdown calls serialize collection within their own deadlines. Native
   /// calls are not forcibly interrupted.
-  pub async fn shutdown(&self, deadline: Duration) -> StorageShutdown {
+  pub async fn shutdown(&self, deadline: Duration) -> Result<()> {
     self.close();
-    let _ = tokio::time::timeout(deadline, async {
-      let _drainage = self.storage.drainage.lock().await;
-      loop {
-        let outcome = poll_fn(|context| {
-          let mut state = self
-            .storage
-            .state
-            .lock()
-            .expect("GitHub storage state poisoned");
-          let remote = state.remote_task.poll_join_next(context);
-          let mutation = state.mutation_task.poll_join_next(context);
-          let storage = state.task.poll_join_next(context);
-          let mut completed = false;
-          for outcome in [remote, storage, mutation] {
-            if let std::task::Poll::Ready(Some(outcome)) = outcome {
-              completed = true;
-              if outcome.is_err() {
-                state.failed_jobs = state.failed_jobs.saturating_add(1);
-              }
-            }
-          }
-          if completed {
-            std::task::Poll::Ready(Some(()))
-          }
-          else if state.task.is_empty()
-            && state.remote_task.is_empty()
-            && state.mutation_task.is_empty()
-          {
-            std::task::Poll::Ready(None)
-          }
-          else {
-            std::task::Poll::Pending
-          }
-        })
-        .await;
-        if outcome.is_none() {
-          break;
-        }
-      }
-    })
-    .await;
-    let state = self
-      .storage
-      .state
-      .lock()
-      .expect("GitHub storage state poisoned");
-    StorageShutdown {
-      unfinished_jobs: state.task.len() + state.remote_task.len() + state.mutation_task.len(),
-      failed_jobs: state.failed_jobs,
+    let end = tokio::time::Instant::now() + deadline;
+    let mut draining = tokio::time::timeout_at(end, self.storage.draining.lock()).await?;
+    let jobs = draining.get_or_insert_with(|| {
+      let mut state = self.storage.state.lock().expect("GitHub storage state poisoned");
+      std::mem::take(&mut state.jobs)
+    });
+    let _ = tokio::time::timeout_at(end, jobs.join()).await;
+    let unfinished = jobs.unfinished();
+    if let Some(source) = &jobs.first_failure {
+      return Err(GithubError::Shutdown {
+        unfinished,
+        failed: jobs.failed_jobs,
+        source: source.clone(),
+      });
     }
+    ensure!(unfinished == 0, "GitHub has {unfinished} unfinished jobs");
+    Ok(())
   }
 
   pub(crate) fn submit<Output: Send + 'static>(
@@ -780,15 +766,13 @@ impl GithubService {
       .lock()
       .expect("GitHub storage state poisoned");
     ensure!(!state.closed, "GitHub storage admission is closed");
-    while let Some(outcome) = state.task.try_join_next() {
-      if outcome.is_err() {
-        state.failed_jobs = state.failed_jobs.saturating_add(1);
-      }
+    while let Some(outcome) = state.jobs.task.try_join_next() {
+      state.jobs.record(outcome);
     }
-    ensure!(state.task.len() < MAX_STORAGE_JOBS, "GitHub storage admission is full");
+    ensure!(state.jobs.task.len() < MAX_STORAGE_JOBS, "GitHub storage admission is full");
     let (sender, receiver) = oneshot::channel();
     let ownership = Arc::clone(&self.storage);
-    state.task.spawn_blocking(move || {
+    state.jobs.task.spawn_blocking(move || {
       let _ownership = ownership;
       let result = catch_unwind(AssertUnwindSafe(operation)).unwrap_or_else(|payload| {
         let message = payload
@@ -1193,4 +1177,29 @@ async fn refresh_project_scope(
   }
   operation.reconcile()?;
   Ok(projects)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[tokio::test(start_paused = true)]
+  async fn timed_out_shutdown_keeps_remote_work_for_retry() {
+    let service = GithubService::default();
+    let (started, ready) = oneshot::channel();
+    let (release, released) = oneshot::channel();
+    let worker = service.clone();
+    let request = tokio::spawn(async move {
+      worker.run_remote(PathBuf::from("orchard"), "harvest", |_| async move {
+        started.send(()).unwrap();
+        released.await.unwrap();
+        Ok(42)
+      }).await
+    });
+    ready.await.unwrap();
+    assert!(service.shutdown(Duration::from_secs(1)).await.is_err());
+    release.send(()).unwrap();
+    service.shutdown(Duration::from_secs(1)).await.unwrap();
+    assert_eq!(request.await.unwrap().unwrap(), 42);
+  }
 }

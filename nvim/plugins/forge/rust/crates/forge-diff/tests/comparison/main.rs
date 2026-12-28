@@ -822,11 +822,11 @@ async fn cancelling_the_last_waiter_neither_publishes_nor_caches() {
   };
   drop(pending);
   paused.resume.send(()).unwrap();
-  let shutdown = paused
+  paused
     .engine
     .shutdown(std::time::Duration::from_secs(10))
-    .await;
-  assert_eq!(shutdown, Default::default());
+    .await
+    .unwrap();
   let usage = paused.cache.usage();
   assert_eq!((usage.cached_entries, usage.admitted_entries), (0, 0));
 }

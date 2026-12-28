@@ -379,11 +379,7 @@ impl LspAccess {
     let mut active = self.active.subscribe();
     let mut selection = self.selection.0.subscribe();
     tokio::select! {
-        _ = async {
-            if cancelled.wait_for(|cancelled| *cancelled).await.is_err() {
-                std::future::pending::<()>().await;
-            }
-        } => {},
+        Ok(_) = cancelled.wait_for(|cancelled| *cancelled) => {},
         _ = active.wait_for(|active| !*active) => {},
         _ = selection.wait_for(|selection| selection.generation != self.generation || !selection.enabled) => {},
     }

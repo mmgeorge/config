@@ -150,16 +150,6 @@ fn page(number: u64, updated: &str, cursor: Option<&str>) -> IssuePage {
   }
 }
 
-async fn assert_drained(service: &GithubService) {
-  assert_eq!(
-    service
-      .shutdown(Duration::from_secs(2))
-      .await
-      .unfinished_jobs,
-    0
-  );
-}
-
 #[tokio::test]
 async fn history_commits_each_page_and_incremental_refresh_stops_at_high_water() -> Result<()> {
   let root = tempfile::tempdir()?;
@@ -215,7 +205,7 @@ async fn history_commits_each_page_and_incremental_refresh_stops_at_high_water()
   let closed: String =
     database.query_row("SELECT title FROM issues WHERE state='CLOSED'", [], |row| row.get(0))?;
   assert_eq!(closed, "Issue 2");
-  assert_drained(&service).await;
+  service.shutdown(Duration::from_secs(2)).await?;
   Ok(())
 }
 
@@ -271,7 +261,7 @@ async fn interrupted_refresh_retries_past_equal_timestamps_to_find_closures() ->
     assert_eq!(history[4].closed_cursor.as_deref(), Some("older"));
   }
   assert!(store.open_issues()?.iter().all(|row| row.number != 1));
-  assert_drained(&service).await;
+  service.shutdown(Duration::from_secs(2)).await?;
   Ok(())
 }
 
@@ -296,7 +286,7 @@ async fn automatic_refresh_skips_recently_checked_issues_without_network_access(
   assert!(!outcome.refreshed);
   assert_eq!(remote.request.lock().unwrap().len(), 1);
   assert_eq!(store.open_issues()?.len(), 1);
-  assert_drained(&service).await;
+  service.shutdown(Duration::from_secs(2)).await?;
   Ok(())
 }
 
@@ -349,7 +339,7 @@ async fn failed_history_resumes_committed_cursor_and_repeated_cursor_does_not_co
     .sync(remote.clone(), store.clone(), request, Some(progress))
     .await?;
   assert_eq!(updates.borrow().fetched, 2);
-  assert_drained(&restarted).await;
+  restarted.shutdown(Duration::from_secs(2)).await?;
   assert_eq!(
     remote
       .request
@@ -362,7 +352,7 @@ async fn failed_history_resumes_committed_cursor_and_repeated_cursor_does_not_co
     Some("resume")
   );
   assert!(store.read_state()?.open_historical_complete);
-  assert_drained(&service).await;
+  service.shutdown(Duration::from_secs(2)).await?;
   Ok(())
 }
 
@@ -410,9 +400,9 @@ async fn remote_wait_and_abandoned_caller_retain_deletion_and_sync_exclusion() -
       .is_err()
   );
   service.close();
-  assert_drained(&service).await;
+  service.shutdown(Duration::from_secs(2)).await?;
   assert!(RepositoryLease::deletion(&directory).is_ok());
-  assert_drained(&independent).await;
+  independent.shutdown(Duration::from_secs(2)).await?;
   Ok(())
 }
 

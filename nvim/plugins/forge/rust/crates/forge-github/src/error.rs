@@ -49,6 +49,14 @@ pub enum GithubError {
   /// Reports a worker that could not be joined.
   #[error(transparent)]
   WorkerJoin(#[from] tokio::task::JoinError),
+  /// Retain the first join failure and counts across shutdown attempts.
+  #[error("GitHub shutdown left {unfinished} unfinished jobs and {failed} failed jobs: {source}")]
+  Shutdown {
+    unfinished: usize,
+    failed: usize,
+    #[source]
+    source: std::sync::Arc<tokio::task::JoinError>,
+  },
   /// Reports an elapsed deadline.
   #[error(transparent)]
   Deadline(#[from] tokio::time::error::Elapsed),
@@ -181,6 +189,7 @@ impl GithubError {
       | Self::Runtime(_)
       | Self::WorkerReply(_)
       | Self::WorkerJoin(_)
+      | Self::Shutdown { .. }
       | Self::Deadline(_)
       | Self::Clock(_)
       | Self::IntegerRange(_)

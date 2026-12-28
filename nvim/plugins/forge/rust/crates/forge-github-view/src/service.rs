@@ -1,7 +1,6 @@
 use {
   forge_rpc_macros::commands,
   crate::{
-    ViewShutdown,
     error::{Context, Result, ensure},
     jobs::JobOwner,
   },
@@ -118,7 +117,7 @@ pub struct ReviewService {
   github: GithubService,
   budget: EditBudget,
   document_admission: Arc<Semaphore>,
-  jobs: JobOwner,
+  jobs: Arc<JobOwner>,
 }
 
 #[derive(Default)]
@@ -376,7 +375,7 @@ impl ReviewService {
       github,
       budget: EditBudget::default(),
       document_admission: Arc::new(Semaphore::new(MAX_DOCUMENTS)),
-      jobs: JobOwner::new("review"),
+      jobs: Arc::new(JobOwner::new("review")),
     }
   }
 
@@ -992,7 +991,7 @@ impl ReviewService {
 
   /// Retains unfinished work at the deadline instead of aborting remote writes
   /// or their settlement.
-  pub async fn shutdown(&self, timeout: Duration) -> ViewShutdown {
+  pub async fn shutdown(&self, timeout: Duration) -> Result<()> {
     self.close();
     self.jobs.shutdown(timeout).await
   }

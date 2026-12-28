@@ -1328,7 +1328,6 @@ dependencies = [
  "forge-syntax",
  "forge-test-support",
  "forge-trace",
- "futures-util",
  "merman",
  "serde",
  "serde_json",
@@ -1336,6 +1335,7 @@ dependencies = [
  "thiserror",
  "tiny-skia",
  "tokio",
+ "tokio-stream",
  "tokio-util",
  "tracing",
 ]
@@ -1734,6 +1734,7 @@ dependencies = [
  "symspell_rs",
  "thiserror",
  "tokio",
+ "tokio-util",
  "unicode-segmentation",
 ]
 

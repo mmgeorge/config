@@ -638,30 +638,33 @@ impl HarnessHost {
     Ok((activity, registry))
   }
 
-  /// Close all sessions and utility providers under one deadline. If shutdown
+  /// Close sessions, generation jobs and providers under one deadline. If shutdown
   /// times out, keep the registry and unfinished joins for another shutdown
   /// attempt.
-  pub async fn shutdown(&self, deadline: Duration) -> Result<()> {
+  pub async fn shutdown(&self, timeout: Duration) -> Result<()> {
     self.accepting.store(false, Ordering::Release);
-    let collect_by = tokio::time::Instant::now() + deadline;
+    self.utility.close();
+    let deadline = tokio::time::Instant::now() + timeout;
     let (sessions, utilities) = tokio::join!(self.shutdown_sessions(deadline), async {
-      tokio::time::timeout(deadline, self.utility_providers.shutdown())
+      tokio::time::timeout_at(deadline, self.utility_providers.shutdown())
         .await
         .context("Utility provider shutdown timed out")?
-    },);
-    match (sessions, utilities) {
-      (Ok(()), utilities) => utilities,
-      (Err(error), Ok(())) => Err(error),
-      (Err(error), Err(utilities)) => {
-        Err(error.context(format!("Utility provider shutdown also failed: {utilities:#}")))
-      },
-    }?;
+    });
+    let (instances, generation) = tokio::join!(self.shutdown_instances(deadline), self.utility.drain(deadline));
+    [sessions, utilities, instances, generation]
+      .into_iter()
+      .filter_map(Result::err)
+      .reduce(|primary, error| primary.with_secondary(error))
+      .map_or(Ok(()), Err)
+  }
+
+  async fn shutdown_instances(&self, deadline: tokio::time::Instant) -> Result<()> {
     let context = crate::session::provider::operation::OperationControl::fresh(
       forge_provider_api::ProviderOperation::Shutdown,
     )?
     .context()
-    .bounded_by(collect_by);
-    tokio::time::timeout_at(collect_by, self.provider_instances.shutdown(context))
+    .bounded_by(deadline);
+    tokio::time::timeout_at(deadline, self.provider_instances.shutdown(context))
       .await
       .context("Provider instance shutdown timed out")??;
     Ok(())
@@ -669,8 +672,8 @@ impl HarnessHost {
 
   /// Stop session work before releasing provider runtimes, timelines and
   /// leases.
-  async fn shutdown_sessions(&self, deadline: Duration) -> Result<()> {
-    tokio::time::timeout(deadline, async {
+  async fn shutdown_sessions(&self, deadline: tokio::time::Instant) -> Result<()> {
+    tokio::time::timeout_at(deadline, async {
       let registry = self.registry.lock().await.clone();
       if let Some(registry) = &registry {
         registry.fork_wait_shutdown.send_replace(true);
@@ -1049,16 +1052,6 @@ impl HarnessHost {
     admitted: AdmittedGeneration,
   ) -> Result<GenerationResponse> {
     admitted.run(self).await
-  }
-
-  /// Close utility admission before draining outstanding requests.
-  pub fn close_generation(&self) {
-    self.utility.close()
-  }
-
-  /// Wait for utility jobs to release their permits.
-  pub async fn drain_generation(&self, timeout: Duration) -> Result<()> {
-    self.utility.drain(timeout).await
   }
 
   async fn handle_session(

@@ -1,6 +1,5 @@
 use {
   crate::{
-    ViewShutdown,
     error::{Context, GithubViewError, Result, ensure},
     issues::document::{IssueBrowserRequest, IssueDocument, IssueFieldState, refresh, view},
     jobs::JobOwner,
@@ -42,7 +41,7 @@ pub struct IssueDocumentService {
   budget: EditBudget,
   admission: Arc<DocumentAdmissionStore>,
   state: Arc<Mutex<IssueServiceState>>,
-  jobs: JobOwner,
+  jobs: Arc<JobOwner>,
 }
 #[derive(Default)]
 struct IssueServiceState {
@@ -161,7 +160,7 @@ impl IssueDocumentService {
       budget,
       admission: Arc::default(),
       state: Arc::default(),
-      jobs: JobOwner::new("issue"),
+      jobs: Arc::new(JobOwner::new("issue")),
     }
   }
 
@@ -806,7 +805,7 @@ impl IssueDocumentService {
     drop(document);
   }
 
-  pub async fn shutdown(&self, timeout: std::time::Duration) -> ViewShutdown {
+  pub async fn shutdown(&self, timeout: std::time::Duration) -> Result<()> {
     self.close();
     self.jobs.shutdown(timeout).await
   }

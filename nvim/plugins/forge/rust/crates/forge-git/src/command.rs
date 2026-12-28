@@ -71,23 +71,9 @@ pub fn read_command_pair(
   collect_blocking(|| async {
     let mut first_check = || (check.borrow_mut())();
     let mut second_check = || (check.borrow_mut())();
-    let mut first_deadline_expired = timeout_elapsed(limits);
-    let mut second_deadline_expired = timeout_elapsed(limits);
     let (first, second) = tokio::join!(
-      collect_async(
-        first,
-        limits,
-        CommandStreams::default(),
-        &mut first_deadline_expired,
-        &mut first_check,
-      ),
-      collect_async(
-        second,
-        limits,
-        CommandStreams::default(),
-        &mut second_deadline_expired,
-        &mut second_check,
-      ),
+      collect_async(first, limits, CommandStreams::default(), &mut first_check),
+      collect_async(second, limits, CommandStreams::default(), &mut second_check),
     );
     Ok((first?, second?))
   })
@@ -120,7 +106,6 @@ pub(crate) fn progress_command(
       diagnostic: false,
       destination: None,
     },
-    timeout_elapsed(limits),
     check,
   )
 }
@@ -142,7 +127,6 @@ pub(crate) fn diagnostic_command(
       diagnostic: true,
       destination: None,
     },
-    timeout_elapsed(limits),
     check,
   )
 }
@@ -162,15 +146,8 @@ pub(crate) fn file_command(
       destination: Some(destination),
       ..CommandStreams::default()
     },
-    timeout_elapsed(limits),
     check,
   )
-}
-
-/// Expires the command deadline once the elapsed collection time reaches
-/// `limits.timeout`.
-fn timeout_elapsed(limits: CommandLimits) -> impl FnMut(Duration) -> bool {
-  move |elapsed| elapsed >= limits.timeout
 }
 
 /// Per-invocation stream wiring for a bounded command: optional stdin bytes, a
@@ -188,14 +165,13 @@ fn collect_command(
   command: &mut Command,
   limits: CommandLimits,
   streams: CommandStreams,
-  mut deadline_expired: impl FnMut(Duration) -> bool,
   mut check: impl FnMut() -> Result<()>,
 ) -> Result<Output> {
   ensure!(!limits.timeout.is_zero(), "command timeout must be positive");
   check()?;
   collect_blocking(|| {
     let command = std::mem::replace(command, Command::new(""));
-    async move { collect_async(command, limits, streams, &mut deadline_expired, &mut check).await }
+    async move { collect_async(command, limits, streams, &mut check).await }
   })
 }
 
@@ -249,7 +225,6 @@ async fn collect_async(
   command: Command,
   limits: CommandLimits,
   streams: CommandStreams,
-  deadline_expired: &mut impl FnMut(Duration) -> bool,
   check: &mut impl FnMut() -> Result<()>,
 ) -> Result<Output> {
   let CommandStreams {
@@ -322,7 +297,7 @@ async fn collect_async(
     if let Err(error) = check() {
       break Some(error);
     }
-    if deadline_expired(started.elapsed()) {
+    if started.elapsed() >= limits.timeout {
       break Some(crate::error::rejected!("command exceeded {:?} deadline", limits.timeout));
     }
     if failed.load(Ordering::Acquire) {

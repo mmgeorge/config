@@ -72,6 +72,7 @@ pub enum EngineError {
   Cancelled,
   Deadline,
   WorkerFailed,
+  Unfinished { jobs: usize, workers: usize },
   Pool(PoolError),
   /// A declaration cut lies outside its source or preceding boundary.
   Partition(SourceError),
@@ -96,12 +97,6 @@ impl std::error::Error for EngineError {
 pub struct EngineUsage {
   pub active_jobs: usize,
   pub pool: PoolUsage,
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct EngineShutdown {
-  pub unfinished_jobs: usize,
-  pub unfinished_workers: usize,
 }
 
 impl From<JobError> for EngineError {
@@ -372,17 +367,19 @@ impl DiffEngine {
 
   /// Closes admission and reports native jobs and unjoined threads remaining at
   /// the deadline.
-  pub async fn shutdown(&self, deadline: Duration) -> EngineShutdown {
+  pub async fn shutdown(&self, deadline: Duration) -> Result<(), EngineError> {
     self.close();
     let expires = tokio::time::Instant::now() + deadline;
     // Jobs that outlive the deadline are reported below.
     let _ = tokio::time::timeout_at(expires, self.jobs.finished()).await;
     let remaining = expires.saturating_duration_since(tokio::time::Instant::now());
     let pool = self.pool.shutdown(remaining).await;
-    EngineShutdown {
-      unfinished_jobs: self.usage().active_jobs.max(pool.usage.admitted_jobs),
-      unfinished_workers: pool.unfinished_workers,
+    let jobs = self.usage().active_jobs.max(pool.usage.admitted_jobs);
+    let workers = pool.unfinished_workers;
+    if jobs != 0 || workers != 0 {
+      return Err(EngineError::Unfinished { jobs, workers });
     }
+    Ok(())
   }
 
   pub fn usage(&self) -> EngineUsage {

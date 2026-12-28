@@ -2,7 +2,7 @@ use {
   super::{ToolContext, ToolInvocation, ToolOutput, ToolRuntime},
   crate::{plan::PlanDocument, session::tools::ToolResult as Result},
   std::sync::atomic::{AtomicBool, Ordering},
-  tokio::sync::watch,
+  tokio_util::sync::CancellationToken,
 };
 
 /// Execute tools and cancel outstanding calls for one provider turn.
@@ -13,7 +13,7 @@ pub(crate) struct ToolExecutor {
   mode: crate::session::provider::PromptMode,
   runtime: tokio::sync::Mutex<ToolRuntime>,
   closed: AtomicBool,
-  cancelled: watch::Sender<bool>,
+  cancellation: CancellationToken,
 }
 
 impl ToolExecutor {
@@ -33,7 +33,7 @@ impl ToolExecutor {
       mode: runtime.context.mode,
       runtime: tokio::sync::Mutex::new(runtime),
       closed: AtomicBool::new(false),
-      cancelled: watch::channel(false).0,
+      cancellation: CancellationToken::new(),
     }
   }
 
@@ -56,13 +56,12 @@ impl ToolExecutor {
       permit.as_ref(),
       self.mode,
     )?;
-    let mut cancelled = self.cancelled.subscribe();
     let mut runtime = tokio::select! {
         biased;
-        _ = cancelled.wait_for(|closed| *closed) => return Err(crate::session::TurnCancelledError.into()),
+        _ = self.cancellation.cancelled() => return Err(crate::session::TurnCancelledError.into()),
         runtime = self.runtime.lock() => runtime,
     };
-    if *cancelled.borrow() {
+    if self.cancellation.is_cancelled() {
       return Err(crate::session::TurnCancelledError.into());
     }
     if let Some(callback_permit) = &self.callback_permit {
@@ -72,9 +71,7 @@ impl ToolExecutor {
       runtime.context.task_permit = callback_permit.current_permit()?;
     }
     if invocation.request.name() == forge_tools::questions::ASK {
-      let result = self
-        .ask_question(runtime, invocation, &mut cancelled)
-        .await?;
+      let result = self.ask_question(runtime, invocation).await?;
       return Ok(ToolExecution {
         result,
         rejected_plan: None,
@@ -84,7 +81,7 @@ impl ToolExecutor {
     let result = tokio::select! {
         biased;
         result = runtime.invoke(invocation) => result,
-        _ = cancelled.wait_for(|closed| *closed) => return Err(crate::session::TurnCancelledError.into()),
+        _ = self.cancellation.cancelled() => return Err(crate::session::TurnCancelledError.into()),
     };
     Ok(ToolExecution {
       rejected_plan: if submitting_plan && result.is_err() {
@@ -103,7 +100,6 @@ impl ToolExecutor {
     &self,
     runtime: tokio::sync::MutexGuard<'_, ToolRuntime>,
     invocation: ToolInvocation,
-    cancelled: &mut watch::Receiver<bool>,
   ) -> crate::error::Result<Result<ToolOutput>> {
     use {
       super::questions::{self, Answers},
@@ -125,7 +121,7 @@ impl ToolExecutor {
               }
               capture()?.ask().await
           } => result,
-          _ = cancelled.wait_for(|closed| *closed) => return Err(TurnCancelledError.into()),
+          _ = self.cancellation.cancelled() => return Err(TurnCancelledError.into()),
       };
       return Ok(result);
     }
@@ -144,7 +140,7 @@ impl ToolExecutor {
     // Settle a cancelled wait so callback collection can release it.
     let answers = tokio::select! {
         biased;
-        _ = cancelled.wait_for(|closed| *closed) => Err(TurnCancelledError.into()),
+        _ = self.cancellation.cancelled() => Err(TurnCancelledError.into()),
         answers = request.wait_for_answers() => answers,
     };
     let answers = match answers {
@@ -179,7 +175,7 @@ impl ToolExecutor {
   /// Cancel outstanding calls and reject further tool requests.
   pub(crate) fn cancel(&self) {
     self.close();
-    self.cancelled.send_replace(true);
+    self.cancellation.cancel();
   }
 
   /// Reject new calls, including those still waiting for approval, and let

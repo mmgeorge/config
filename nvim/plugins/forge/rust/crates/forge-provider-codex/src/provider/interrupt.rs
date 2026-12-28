@@ -71,12 +71,9 @@ pub(super) async fn cancel_invocation(
     .cloned();
   if let Some(admitting) = admitting {
     admitting.cancel.store(true, Ordering::Release);
-    let mut done = admitting.done.subscribe();
-    while !*done.borrow() {
-      done.changed().await.map_err(|source| {
-        failure(ProviderOperation::TurnInterrupt, ProviderErrorKind::Transport).with_source(source)
-      })?;
-    }
+    admitting.done.subscribe().wait_for(|done| *done).await.map_err(|source| {
+      failure(ProviderOperation::TurnInterrupt, ProviderErrorKind::Transport).with_source(source)
+    })?;
   }
   let settlement = session
     .settlements

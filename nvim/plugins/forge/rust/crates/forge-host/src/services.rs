@@ -189,6 +189,55 @@ impl Services {
     router
   }
 
+  /// Bind the editor before sharing services with request tasks.
+  pub(crate) fn connect(mut self, sink: &MessageSender) -> Arc<Self> {
+    self.status_events = Some(status::start(&self.status, sink, self.status_send_timing));
+    Arc::new(self)
+  }
+
+  /// Finish work that depends on repository and analysis workers before stopping them.
+  pub(crate) async fn shutdown(&self) -> Result<()> {
+    if let Some(events) = &self.status_events {
+      events.abort();
+    }
+    self.stop_pruning.store(true, std::sync::atomic::Ordering::Release);
+    self.sources.close_all();
+    self.syntax.close();
+
+    let (status, harness, diagrams, text, review, issues, storage, remote) = tokio::join!(
+      status::shutdown(&self.status, self.exit_log.as_deref()),
+      self.harness.shutdown(SHUTDOWN_DEADLINE),
+      self.diagrams.shutdown(),
+      self.text.shutdown(SHUTDOWN_DEADLINE),
+      self.review.shutdown(SHUTDOWN_DEADLINE),
+      self.issues.shutdown(SHUTDOWN_DEADLINE),
+      self.github.shutdown(SHUTDOWN_DEADLINE),
+      self.github_remote.shutdown(SHUTDOWN_DEADLINE),
+    );
+    let (repositories, analysis) = tokio::join!(
+      self.repositories.shutdown(SHUTDOWN_DEADLINE),
+      self.diff.shutdown(SHUTDOWN_DEADLINE),
+    );
+
+    let results = [
+      status,
+      harness.context("shut down Harness sessions"),
+      diagrams,
+      text.context("shut down text correction"),
+      review.context("shut down GitHub reviews"),
+      issues.context("shut down GitHub issues"),
+      storage.context("shut down GitHub storage"),
+      remote.context("shut down native GitHub reads"),
+      repositories.context("shut down repositories"),
+      analysis.context("shut down analysis"),
+    ];
+    // Report every failure, keeping the first as the process error.
+    for error in results.iter().filter_map(|result| result.as_ref().err()) {
+      tracing::error!(target: "forge::record", event_name = "service.shutdown.failed", error = %error.diagnostic_message());
+    }
+    results.into_iter().collect()
+  }
+
   fn install_github(&self, router: &mut Router) {
     router.install(self.github.clone());
     router.install(self.github_remote.clone());
@@ -277,104 +326,6 @@ impl Services {
   #[command("cache.usage")]
   async fn cache(&self, _: serde::de::IgnoredAny) -> Result<crate::services::cache::CacheUsage> {
     Ok(crate::services::cache::usage(self).await)
-  }
-
-  /// Bind the editor before sharing services with request tasks.
-  pub(crate) fn connect(mut self, sink: &MessageSender) -> Arc<Self> {
-    self.status_events = Some(status::start(&self.status, sink, self.status_send_timing));
-    Arc::new(self)
-  }
-
-  /// Keep repository workers available for accepted Status writes after disconnect.
-  pub(crate) async fn shutdown(&self) -> Result<()> {
-    if let Some(events) = &self.status_events {
-      events.abort();
-    }
-    self.harness.close_generation();
-    self
-      .stop_pruning
-      .store(true, std::sync::atomic::Ordering::Release);
-    self.text.close();
-    let tickets = self.status.close_for_editor_exit().await;
-    let retained = tickets.iter().map(|(id, _)| *id).collect::<Vec<_>>();
-    self.repositories.writes.close_except(&retained);
-    self.sources.close_all();
-    self.issues.close();
-    self.syntax.close();
-    self.review.close();
-    self.github.close();
-    let (harness, diagrams, receipts) =
-      tokio::join!(self.harness.shutdown(SHUTDOWN_DEADLINE), self.diagrams.shutdown(), async {
-        let mut failures = Vec::new();
-        for (id, ticket) in tickets {
-          let outcome = ticket.finish().await;
-          let result = status::WriteReceipt::record(self.exit_log.as_deref(), id.value(), outcome);
-          failures.extend(result.err());
-        }
-        crate::HostError::combine_all(failures).map_or(Ok(()), Err)
-      });
-    self.diff.close();
-    let (report, unfinished_analysis, storage, remote, review, issues, generation, text) = tokio::join!(
-      self.repositories.shutdown(SHUTDOWN_DEADLINE),
-      self.diff.shutdown(SHUTDOWN_DEADLINE),
-      self.github.shutdown(SHUTDOWN_DEADLINE),
-      self.github_remote.shutdown(SHUTDOWN_DEADLINE),
-      self.review.shutdown(SHUTDOWN_DEADLINE),
-      self.issues.shutdown(SHUTDOWN_DEADLINE),
-      self.harness.drain_generation(SHUTDOWN_DEADLINE),
-      self.text.shutdown(SHUTDOWN_DEADLINE),
-    );
-    let unfinished_mutations = self.repositories.writes.close();
-    self.repositories.evict_idle();
-    let mut failures = Vec::new();
-    if let Err(error) = harness {
-      failures.push(crate::HostError::from(error).context("shut down Harness sessions"));
-    }
-    if let Err(error) = diagrams {
-      failures.push(error);
-    }
-    if let Err(error) = receipts {
-      failures.push(error);
-    }
-    if !report.unfinished.is_empty()
-      || !unfinished_mutations.is_empty()
-      || unfinished_analysis.unfinished_jobs != 0
-      || unfinished_analysis.unfinished_workers != 0
-      || storage.unfinished_jobs != 0
-      || storage.failed_jobs != 0
-      || review.unfinished_jobs != 0
-      || issues.unfinished_jobs != 0
-    {
-      failures.push(crate::HostError::Rejected(format!(
-                "Forge shutdown left Harness work unfinished: repository reads {:?}, mutations {:?}, analyses {:?}, issue storage {:?}, review jobs {:?}, issue jobs {:?}",
-                report.unfinished,
-                unfinished_mutations,
-                unfinished_analysis,
-                storage,
-                (review.unfinished_jobs, review.failures.len()),
-                (issues.unfinished_jobs, issues.failures.len())
-            )));
-    }
-    for (service, errors) in [("review", review.failures), ("issue", issues.failures)] {
-      failures.extend(
-        errors
-          .into_iter()
-          .map(|source| crate::HostError::GithubWorker { service, source }),
-      );
-    }
-    if let Err(error) = remote {
-      failures.push(crate::HostError::from(error).context("shut down native GitHub reads"));
-    }
-    if let Err(error) = generation {
-      failures.push(crate::HostError::from(error).context("shut down commit message generation"));
-    }
-    if let Err(error) = text {
-      failures.push(crate::HostError::from(error).context("shut down text correction"));
-    }
-    if let Some(error) = crate::HostError::combine_all(failures) {
-      return Err(error);
-    }
-    Ok(())
   }
 }
 

@@ -11,11 +11,12 @@ use {
     io::BufReader,
     sync::{
       Arc, Mutex, OnceLock,
-      atomic::{AtomicBool, AtomicUsize, Ordering},
+      atomic::{AtomicBool, Ordering},
     },
     time::Duration,
   },
-  tokio::sync::{Notify, Semaphore},
+  tokio::sync::Semaphore,
+  tokio_util::task::TaskTracker,
 };
 
 /// Own bounded local workers and immutable terminology profiles independently
@@ -29,8 +30,7 @@ struct ServiceState {
   profile: Mutex<ProfileStore>,
   worker: Arc<Semaphore>,
   closed: AtomicBool,
-  active: AtomicUsize,
-  idle: Notify,
+  tasks: TaskTracker,
 }
 struct ProfileStore {
   published: HashMap<ProfileId, Arc<Profile>>,
@@ -42,15 +42,6 @@ struct Profile {
   dictionary: symspell_rs::SymSpell,
   terminology: HashSet<String>,
   revision: String,
-}
-struct WorkerGuard {
-  state: Arc<ServiceState>,
-}
-impl Drop for WorkerGuard {
-  fn drop(&mut self) {
-    self.state.active.fetch_sub(1, Ordering::AcqRel);
-    self.state.idle.notify_waiters();
-  }
 }
 impl Default for TextCorrectionService {
   fn default() -> Self {
@@ -71,8 +62,7 @@ impl TextCorrectionService {
         }),
         worker: Arc::new(Semaphore::new(2)),
         closed: AtomicBool::new(false),
-        active: AtomicUsize::new(0),
-        idle: Notify::new(),
+        tasks: TaskTracker::new(),
       }),
     }
   }
@@ -192,25 +182,16 @@ impl TextCorrectionService {
   /// Stop admission and invalidate work without detaching its owning worker.
   pub fn close(&self) {
     self.inner.closed.store(true, Ordering::Release);
+    self.inner.tasks.close();
     self.inner.worker.close();
   }
 
   /// Wait for owned worker completion after stopping new work.
   pub async fn shutdown(&self, duration: Duration) -> Result<(), TextError> {
     self.close();
-    tokio::time::timeout(duration, async {
-      loop {
-        let changed = self.inner.idle.notified();
-        tokio::pin!(changed);
-        changed.as_mut().enable();
-        if self.inner.active.load(Ordering::Acquire) == 0 {
-          return;
-        }
-        changed.await;
-      }
-    })
-    .await
-    .map_err(|_| TextError::Worker("local text workers did not stop".into()))
+    tokio::time::timeout(duration, self.inner.tasks.wait())
+      .await
+      .map_err(|_| TextError::Worker("local text workers did not stop".into()))
   }
 
   /// Run CPU and filesystem work off the host input loop while retaining its
@@ -226,16 +207,14 @@ impl TextCorrectionService {
       .acquire_owned()
       .await
       .map_err(|_| TextError::Closed)?;
-    if self.inner.closed.load(Ordering::Acquire) {
+    // Register first so shutdown cannot miss work that observes open admission.
+    let task = self.inner.tasks.token();
+    if self.inner.tasks.is_closed() {
       return Err(TextError::Closed);
     }
-    self.inner.active.fetch_add(1, Ordering::AcqRel);
-    let guard = WorkerGuard {
-      state: self.inner.clone(),
-    };
     tokio::task::spawn_blocking(move || {
+      let _task = task;
       let _permit = permit;
-      let _guard = guard;
       work()
     })
     .await
@@ -246,28 +225,38 @@ impl TextCorrectionService {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use tokio::sync::oneshot;
 
   #[tokio::test]
   async fn shutdown_owns_abandoned_workers() {
     let service = TextCorrectionService::new();
-    let entered = Arc::new(Notify::new());
-    let worker_entered = entered.clone();
-    let owner = service.inner.clone();
+    let (enter, entered) = oneshot::channel();
+    let (release, released) = oneshot::channel();
+    let (complete, mut completed) = oneshot::channel();
     let worker_service = service.clone();
     let request = tokio::spawn(async move {
       worker_service
         .execute(move || {
-          worker_entered.notify_one();
-          while !owner.closed.load(Ordering::Acquire) {
-            std::thread::yield_now();
-          }
+          enter.send(()).unwrap();
+          released.blocking_recv().unwrap();
+          complete.send(()).unwrap();
           Ok(())
         })
         .await
     });
-    entered.notified().await;
+    entered.await.unwrap();
     request.abort();
-    service.shutdown(Duration::from_secs(2)).await.unwrap();
-    assert_eq!(service.inner.active.load(Ordering::Acquire), 0);
+    assert!(request.await.unwrap_err().is_cancelled());
+
+    let shutdown = service.shutdown(Duration::from_secs(2));
+    tokio::pin!(shutdown);
+    tokio::select! {
+      biased;
+      result = &mut shutdown => panic!("shutdown finished before the worker was released: {result:?}"),
+      () = std::future::ready(()) => {},
+    }
+    release.send(()).unwrap();
+    shutdown.await.unwrap();
+    completed.try_recv().unwrap();
   }
 }

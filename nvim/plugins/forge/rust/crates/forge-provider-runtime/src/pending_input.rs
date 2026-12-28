@@ -148,16 +148,10 @@ impl PendingInput {
   /// Wake preparation awaits without discarding any already-installed native
   /// collector.
   pub async fn cancelled(&self) {
-    let mut changed = self.state.prevention.subscribe();
-    loop {
-      if *changed.borrow_and_update() != Prevention::Open {
-        return;
-      }
-      changed
-        .changed()
-        .await
-        .expect("pending preparation retains its cancellation sender");
-    }
+    self.state.prevention.subscribe()
+      .wait_for(|state| *state != Prevention::Open)
+      .await
+      .expect("pending preparation retains its cancellation sender");
   }
 
   /// Reject prevented native work before it can change anything.
@@ -249,15 +243,9 @@ struct Registry {
 /// existing exact cancellation path.
 async fn wait_for_handoff(candidates: Vec<Arc<Candidate>>) {
   for candidate in candidates {
-    let mut phase = candidate.phase.subscribe();
-    loop {
-      if *phase.borrow_and_update() != Phase::Queued {
-        break;
-      }
-      phase
-        .changed()
-        .await
-        .expect("pending registry retains its phase sender");
-    }
+    candidate.phase.subscribe()
+      .wait_for(|phase| *phase != Phase::Queued)
+      .await
+      .expect("pending registry retains its phase sender");
   }
 }

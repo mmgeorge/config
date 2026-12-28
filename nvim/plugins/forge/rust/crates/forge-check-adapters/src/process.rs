@@ -381,14 +381,9 @@ impl Drop for AdapterProcess {
 
 /// Wait for check cancellation or an abandoned process handle.
 async fn cancellation(cancelled: &mut watch::Receiver<bool>, stopped: &mut watch::Receiver<bool>) {
-  loop {
-    if *cancelled.borrow_and_update() || *stopped.borrow_and_update() {
-      return;
-    }
-    tokio::select! {
-        result = cancelled.changed() => if result.is_err() { return; },
-        result = stopped.changed() => if result.is_err() { return; },
-    }
+  tokio::select! {
+    _ = cancelled.wait_for(|requested| *requested) => {},
+    _ = stopped.wait_for(|requested| *requested) => {},
   }
 }
 

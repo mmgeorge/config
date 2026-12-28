@@ -160,6 +160,7 @@ syn = { version = "=2.0.119", default-features = false, features = ["derive", "p
 tempfile = "3.23"
 thiserror = "2.0"
 tokio = "1.48"
+tokio-stream = "0.1"
 tokio-tungstenite = "0.28"
 tokio-util = "0.7"
 tracing = "0.1.44"

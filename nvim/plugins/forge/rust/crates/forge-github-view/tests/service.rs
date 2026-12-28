@@ -1521,7 +1521,7 @@ async fn rejected_local_text_survives_document_and_service_replacement() {
   );
   remote.reject.store(false, Ordering::Release);
   first.close_document(&original.document).unwrap();
-  assert_eq!(first.shutdown(Duration::from_secs(1)).await.unfinished_jobs, 0);
+  first.shutdown(Duration::from_secs(1)).await.unwrap();
   let replacement = ReviewService::new(github(&remote));
   remote.state.lock().unwrap().title = Some("Fresh remote title".into());
   remote.state.lock().unwrap().body = Some("External body".into());

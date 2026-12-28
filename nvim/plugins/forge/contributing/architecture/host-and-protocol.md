@@ -82,4 +82,6 @@ The owning service classifies each failure. The protocol maps that classificatio
 
 After initialization, Neovim stops Forge by closing the host's stdin. A client that needs a reply must read it before closing stdin. The connection treats EOF and broken pipes as normal disconnects. It drops its tasks and writer before the server shuts down services. If both request processing and service shutdown fail, the server reports the shutdown error. Queued replies and partial frames may be lost.
 
-Services stop forwarding events and wait for accepted [Status](status.md) writes to settle before releasing repository workers. If Neovim supplied a receipt path, Forge records each outstanding write's outcome there. The executable limits how long Tokio waits for remaining work after the server returns.
+[Services](../../rust/crates/forge-host/src/services.rs) cancels event forwarding and asks each service to stop. Harness closes sessions, generation jobs and providers under one deadline. [Status](status.md) keeps Git reservations for accepted writes. It has two seconds to collect their outcomes and records completed results when Neovim supplies a receipt path. A timeout leaves the write unconfirmed. Diagram workers also have two seconds to respond to cancellation.
+
+The host keeps repository and analysis workers available through this first phase, then stops both pools. It traces service failures and reports the first error in service order after both phases finish. The executable separately limits how long Tokio waits for remaining work after the server returns.

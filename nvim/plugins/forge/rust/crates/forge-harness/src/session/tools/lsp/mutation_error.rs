@@ -39,8 +39,6 @@ pub(crate) enum MutationError {
   },
   #[error("rename committed but could not report file changes: {0}")]
   ReportChange(#[source] crate::session::provider::ProviderError),
-  #[error("rename permission lock poisoned")]
-  Poisoned,
 }
 
 pub(super) type Result<T> = std::result::Result<T, MutationError>;

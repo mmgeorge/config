@@ -78,15 +78,11 @@ impl StatusOperationTicket {
   /// Wait for settlement and report any recorded write failures.
   pub async fn finish(self) -> Result<Arc<WriteOutcome>> {
     let Self(mut receiver) = self;
-    loop {
-      if let Some(outcome) = receiver.borrow_and_update().clone() {
-        return checked_write_outcome(outcome);
-      }
-      receiver
-        .changed()
-        .await
-        .context("status write stopped before settlement")?;
-    }
+    let outcome = receiver.wait_for(Option::is_some).await
+      .context("status write stopped before settlement")?
+      .clone()
+      .expect("waited for a settled write");
+    checked_write_outcome(outcome)
   }
 }
 

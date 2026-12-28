@@ -522,25 +522,16 @@ impl ShellSession {
     }
     if pending_launch && !shell.client.generation.is_collected() {
       for call in calls.iter_mut().filter(|call| call.tool.is_command()) {
-        loop {
-          let disposition = *call.launch.borrow_and_update();
-          match disposition {
-            LaunchDisposition::NotStarted | LaunchDisposition::Acknowledged => break,
-            LaunchDisposition::Uncertain => {
-              failures.push(ProviderError::Execution(
-                forge_provider_api::ExecutionError::EventStreamClosed,
-              ));
-              break;
-            },
-            LaunchDisposition::InFlight => {
-              if call.launch.changed().await.is_err() {
-                failures.push(ProviderError::Execution(
-                  forge_provider_api::ExecutionError::EventStreamClosed,
-                ));
-                break;
-              }
-            },
-          }
+        let settled = call.launch
+          .wait_for(|launch| !matches!(launch, LaunchDisposition::InFlight))
+          .await
+          .is_ok_and(|launch| {
+            matches!(*launch, LaunchDisposition::NotStarted | LaunchDisposition::Acknowledged)
+          });
+        if !settled {
+          failures.push(ProviderError::Execution(
+            forge_provider_api::ExecutionError::EventStreamClosed,
+          ));
         }
       }
       if shell.client.generation.is_collected() {
@@ -759,23 +750,8 @@ impl ShellSession {
         .shell_id()
         .expect("shell launch installs its opaque handle");
       let mut inventory = shell.inventory.subscribe();
-      let complete = async {
-        loop {
-          if !inventory
-            .borrow()
-            .terminal
-            .iter()
-            .any(|task| task.id.as_str() == id)
-          {
-            break;
-          }
-          if inventory.changed().await.is_err() {
-            break;
-          }
-        }
-      };
       tokio::select! {
-          _ = complete => {},
+        _ = inventory.wait_for(|snapshot| !snapshot.terminal.iter().any(|task| task.id.as_str() == id)) => {},
           _ = tokio::time::sleep(wait) => {},
           _ = interrupted.changed() => {},
       }

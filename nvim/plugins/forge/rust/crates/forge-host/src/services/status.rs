@@ -21,6 +21,26 @@ pub(super) fn start(
   AbortOnDropHandle::new(tokio::spawn(forward_status_updates(sink.clone(), updates, send_timing)))
 }
 
+/// Wait for accepted writes while repository workers are still available.
+pub(super) async fn shutdown(status: &forge_status::StatusService, log: Option<&Path>) -> Result<()> {
+  let deadline = tokio::time::Instant::now() + super::SHUTDOWN_DEADLINE;
+  let tickets = tokio::time::timeout_at(deadline, status.close_for_exit())
+    .await
+    .context("collect outstanding Status writes")?;
+  let mut result = Ok(());
+  for (id, ticket) in tickets {
+    let outcome = tokio::time::timeout_at(deadline, ticket.finish()).await;
+    let write = match outcome {
+      Ok(settled) => WriteReceipt::record(log, id.value(), settled),
+      Err(error) => Err(HostError::from(error).context(format!("wait for Status write {}", id.value()))),
+    };
+    result = result.and(write.inspect_err(|error| {
+      tracing::error!(target: "forge::record", operation = id.value(), error = %error.diagnostic_message());
+    }));
+  }
+  result
+}
+
 #[tracing::instrument(target = "forge::record", skip_all, err)]
 async fn forward_status_updates(
   sink: MessageSender,
@@ -108,7 +128,7 @@ async fn send_status_update(
 
 /// Persist the outcome of a Status write after the client has disconnected.
 #[derive(serde::Serialize)]
-pub(super) struct WriteReceipt {
+struct WriteReceipt {
   event: &'static str,
   host_pid: u32,
   operation: u64,
@@ -117,7 +137,7 @@ pub(super) struct WriteReceipt {
 }
 
 impl WriteReceipt {
-  pub(super) fn record(
+  fn record(
     path: Option<&Path>,
     operation: u64,
     settled: Result<Arc<WriteOutcome>, forge_status::StatusError>,
@@ -162,5 +182,48 @@ impl WriteReceipt {
     bytes.push(b'\n');
     std::fs::OpenOptions::new().append(true).open(path)?.write_all(&bytes)?;
     Ok(())
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use {
+    crate::services::{ServiceConfig, Services},
+    forge_buffer::identity::{DocumentId, InputSequence, ViewId},
+    forge_git::test_support::init_repository,
+    forge_status::{StatusAction, StatusInput, StatusLocation},
+  };
+
+  #[tokio::test]
+  async fn shutdown_records_a_stage_accepted_before_disconnect() {
+    let root = tempfile::tempdir().unwrap();
+    init_repository(root.path());
+    std::fs::write(root.path().join("orchard.txt"), "pear\n").unwrap();
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let services = Services::new(ServiceConfig {
+      status_exit_log: Some(log.path().to_owned()),
+      ..Default::default()
+    }).unwrap();
+    let document = DocumentId("harvest".into());
+    let (view, _) = services.status
+      .open_with_view(document.clone(), root.path().to_owned(), Default::default())
+      .await
+      .unwrap();
+    let input = StatusInput {
+      document,
+      revision: view.revision,
+      view: ViewId("window".into()),
+      sequence: InputSequence(1),
+      action: "stage".into(),
+      location: StatusLocation::File { id: view.file[0].id },
+    };
+    let StatusAction::Accepted(accepted, _) = services.status.act(input, None).await.unwrap() else {
+      panic!("stage was not accepted");
+    };
+
+    services.shutdown().await.unwrap();
+    let receipt: serde_json::Value = serde_json::from_slice(&std::fs::read(log.path()).unwrap()).unwrap();
+    assert_eq!(receipt["operation"], accepted.operation_id);
+    assert_eq!(receipt["success"], true);
   }
 }

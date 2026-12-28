@@ -60,6 +60,17 @@ pub enum GithubViewError {
   /// Reports a failed background operation.
   #[error(transparent)]
   Join(#[from] tokio::task::JoinError),
+  /// Retain all worker failures when a document service shuts down.
+  #[error(
+    "{unfinished} unfinished document jobs, worker failed: {source}{details}",
+    details = additional.iter().map(|error| format!(", {error}")).collect::<String>()
+  )]
+  Shutdown {
+    unfinished: usize,
+    #[source]
+    source: std::sync::Arc<tokio::task::JoinError>,
+    additional: Vec<std::sync::Arc<tokio::task::JoinError>>,
+  },
   /// Reports that analysis work stopped at cancellation or its deadline.
   #[error("GitHub document analysis stopped: {0:?}")]
   AnalysisStopped(forge_syntax::workers::WorkStop),

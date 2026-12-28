@@ -15,10 +15,12 @@ use {
   std::{
     collections::HashMap,
     sync::{Arc, Mutex},
-    time::Duration,
   },
-  tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore},
-  tokio_util::sync::CancellationToken,
+  tokio::sync::{Semaphore, SemaphorePermit},
+  tokio_util::{
+    sync::CancellationToken,
+    task::{TaskTracker, task_tracker::TaskTrackerToken},
+  },
 };
 
 pub(crate) struct GenerationLease {
@@ -55,18 +57,6 @@ enum GenerationWork {
   Generate(GenerationInput, GenerationLease),
   Preview(GenerationInput),
   Cancelled,
-}
-
-pub(super) struct GenerationPermit {
-  permit: Option<OwnedSemaphorePermit>,
-  completed: Arc<Notify>,
-}
-
-impl Drop for GenerationPermit {
-  fn drop(&mut self) {
-    drop(self.permit.take());
-    self.completed.notify_waiters();
-  }
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq)]
@@ -120,16 +110,16 @@ pub struct GenerationResponse {
 const UTILITY_CONCURRENCY: usize = 4;
 
 pub(super) struct UtilityAdmission {
-  admission: Arc<Semaphore>,
-  completed: Arc<Notify>,
+  admission: Semaphore,
+  jobs: TaskTracker,
   cancellation: Arc<Mutex<HashMap<u64, CancellationToken>>>,
 }
 
 impl Default for UtilityAdmission {
   fn default() -> Self {
     Self {
-      admission: Arc::new(Semaphore::new(UTILITY_CONCURRENCY)),
-      completed: Arc::default(),
+      admission: Semaphore::new(UTILITY_CONCURRENCY),
+      jobs: TaskTracker::new(),
       cancellation: Arc::default(),
     }
   }
@@ -176,37 +166,27 @@ impl UtilityAdmission {
 
   /// Bound concurrent Utility work independently of the session that requested
   /// it.
-  fn permit(&self) -> Result<GenerationPermit> {
-    Ok(GenerationPermit {
-      permit: Some(
-        Arc::clone(&self.admission)
-          .try_acquire_owned()
-          .context("detached generation admission is full or closed")?,
-      ),
-      completed: Arc::clone(&self.completed),
-    })
+  fn permit(&self) -> Result<(SemaphorePermit<'_>, TaskTrackerToken)> {
+    // Track the job before admission so close cannot miss an acquired permit.
+    let job = self.jobs.token();
+    let permit = self
+      .admission
+      .try_acquire()
+      .context("detached generation admission is full or closed")?;
+    Ok((permit, job))
   }
 
   /// Close utility admission before draining outstanding requests.
   pub(super) fn close(&self) {
     self.admission.close();
+    self.jobs.close();
   }
 
   /// Wait for utility jobs to release their permits.
-  pub(super) async fn drain(&self, timeout: Duration) -> Result<()> {
-    self.close();
-    let deadline = tokio::time::Instant::now() + timeout;
-    loop {
-      let completed = self.completed.notified();
-      tokio::pin!(completed);
-      completed.as_mut().enable();
-      if self.admission.available_permits() == UTILITY_CONCURRENCY {
-        return Ok(());
-      }
-      tokio::time::timeout_at(deadline, completed)
-        .await
-        .context("detached generation drain deadline exceeded")?;
-    }
+  pub(super) async fn drain(&self, deadline: tokio::time::Instant) -> Result<()> {
+    tokio::time::timeout_at(deadline, self.jobs.wait())
+      .await
+      .context("detached generation drain deadline exceeded")
   }
 }
 

@@ -325,11 +325,13 @@ impl StatusService {
     Ok(Some(crate::mutation::replace_paths(&mut document, &ids, &paths)?))
   }
 
-  /// Close document admission and collect the outstanding write tickets for
-  /// editor shutdown.
-  pub async fn close_for_editor_exit(&self) -> Vec<(OperationId, StatusOperationTicket)> {
+  /// Stop new writes and retain Git reservations for accepted Status operations.
+  pub async fn close_for_exit(&self) -> Vec<(OperationId, StatusOperationTicket)> {
     self.close_all();
-    self.mutation.outstanding().await
+    let tickets = self.mutation.outstanding().await;
+    let retained = tickets.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+    self.store.writes.close_except(&retained);
+    tickets
   }
 
   /// Queue the submitted message against the index left by earlier writers.

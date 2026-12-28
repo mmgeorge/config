@@ -66,27 +66,18 @@ impl Diagrams {
   /// Close render admission, cancel outstanding jobs, and wait for their
   /// workers to finish.
   pub(crate) async fn shutdown(&self) -> Result<()> {
+    let drained = self.jobs.drained.notified();
     {
       let mut state = self.jobs.state.lock().expect("diagram jobs lock poisoned");
       state.closed = true;
+      if state.active.is_empty() {
+        return Ok(());
+      }
       for control in state.active.values() {
         control.cancel();
       }
     }
-    loop {
-      let drained = self.jobs.drained.notified();
-      if self
-        .jobs
-        .state
-        .lock()
-        .expect("diagram jobs lock poisoned")
-        .active
-        .is_empty()
-      {
-        return Ok(());
-      }
-      drained.await;
-    }
+    tokio::time::timeout(crate::SHUTDOWN_DEADLINE, drained).await.context("wait for cancelled diagram renders")
   }
 }
 
@@ -363,6 +354,16 @@ mod tests {
       panic!("Expected cooperative cancellation, got {failure}");
     };
     assert!(source.is::<merman::OperationCancelled>());
+    diagrams.shutdown().await
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn shutdown_reports_a_render_that_never_releases_its_job() -> Result<()> {
+    let diagrams = Diagrams::default();
+    let render = diagrams.prepare(RenderRequest { id: 9, source: String::new(), grid: None })?;
+    let error = diagrams.shutdown().await.unwrap_err();
+    assert!(matches!(error.kind(), crate::HostError::Elapsed(_)));
+    drop(render);
     diagrams.shutdown().await
   }
 

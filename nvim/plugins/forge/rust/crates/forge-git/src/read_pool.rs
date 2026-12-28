@@ -52,12 +52,6 @@ impl ReadCancellation {
   }
 }
 
-#[derive(Debug, Eq, PartialEq)]
-pub struct ReadShutdown {
-  /// Jobs still retaining admission, including uncollected completed results.
-  pub unfinished: Vec<ReadId>,
-}
-
 /// Bounds admitted blocking reads, including queued work and completed,
 /// uncollected results.
 pub struct BlockingReadPool {
@@ -187,34 +181,18 @@ impl BlockingReadPool {
     })
   }
 
-  /// Stops admission, signals cancellation, and reports retained jobs at the
-  /// deadline.
-  ///
-  /// A timeout does not terminate native work or discard uncollected results.
-  /// Their reservations remain charged, and a later shutdown call can observe
-  /// worker exit and result disposal.
-  pub(crate) async fn shutdown(&self, deadline: Duration) -> ReadShutdown {
+  /// Stop admission, signal cancellation and list reads still holding a reservation.
+  /// Native work and uncollected results keep their reservations after timeout.
+  pub(crate) async fn shutdown(&self, deadline: Duration) -> Vec<ReadId> {
     let mut changed = self.shared.changed.subscribe();
     self.shared.close();
-    let _ = tokio::time::timeout(deadline, async {
-      loop {
-        if *changed.borrow_and_update() == 0 {
-          break;
-        }
-        if changed.changed().await.is_err() {
-          break;
-        }
-      }
-    })
-    .await;
+    let _ = tokio::time::timeout(deadline, changed.wait_for(|count| *count == 0)).await;
     let state = self
       .shared
       .state
       .lock()
       .expect("repository read state lock");
-    ReadShutdown {
-      unfinished: state.active.keys().copied().collect(),
-    }
+    state.active.keys().copied().collect()
   }
 }
 

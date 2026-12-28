@@ -4,6 +4,10 @@ The host shares repository storage, network access and a mutation queue across i
 
 `forge-github` handles remote requests, repository storage and the mutation queue. `forge-github-view` keeps editable issue and review documents open, renders their views and tracks their save results. Both views use draft revision checks for the underlying issue or pull request. [GitHub service](../../rust/crates/forge-github/src/service.rs) · [GitHub views](../../rust/crates/forge-github-view/src/lib.rs)
 
+## Background jobs
+
+Storage, remote requests and mutations have independent concurrency limits. When the service closes, it stops accepting work and waits for completions from all three Tokio task sets. [Issue and review jobs](../../rust/crates/forge-github-view/src/jobs.rs) follow the same rule. Each owner keeps its task sets if the wait times out or the caller cancels it. A later shutdown can resume waiting without losing a write or its failure.
+
 ## GitHub HTTP client
 
 The host pools REST and GraphQL requests across checkouts and limits concurrent work. It obtains credentials from `gh` for the selected host. An authentication rejection invalidates the cached token and allows one retry with fresh credentials. Rate limits, missing resources and transport failures remain distinct so callers can choose how to recover.

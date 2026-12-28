@@ -2,13 +2,10 @@
 //! away.
 
 use {
-  crate::{
-    ViewShutdown,
-    error::{Context, Result, ensure},
-  },
+  crate::error::{Context, GithubViewError, Result, ensure},
   std::{
     future::Future,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
   },
   tokio::{sync::oneshot, task::JoinSet},
@@ -16,16 +13,15 @@ use {
 
 const MAX_JOBS: usize = 32;
 
-/// Owns every running job of one document service. Clones share the same jobs.
-#[derive(Clone)]
+/// Own running document jobs across cancelled shutdown attempts.
 pub(crate) struct JobOwner {
   service: &'static str,
-  state: Arc<Mutex<JobState>>,
+  active: Mutex<Option<JobState>>,
+  draining: OnceLock<tokio::sync::Mutex<JobState>>,
 }
 
 #[derive(Default)]
 struct JobState {
-  closed: bool,
   task: JoinSet<()>,
   failed: Vec<Arc<tokio::task::JoinError>>,
 }
@@ -35,7 +31,8 @@ impl JobOwner {
   pub(crate) fn new(service: &'static str) -> Self {
     Self {
       service,
-      state: Arc::default(),
+      active: Mutex::new(Some(JobState::default())),
+      draining: OnceLock::new(),
     }
   }
 
@@ -68,8 +65,8 @@ impl JobOwner {
     let service = self.service;
     tokio::runtime::Handle::try_current()
       .with_context(|| format!("{service} job requires a Tokio executor"))?;
-    let mut state = self.state.lock().expect("job state poisoned");
-    ensure!(!state.closed, "{service} service is closed");
+    let mut active = self.active.lock().expect("job state poisoned");
+    let state = active.as_mut().with_context(|| format!("{service} service is closed"))?;
     state.reap();
     ensure!(state.task.len() < MAX_JOBS, "{service} job admission is full");
     state.task.spawn(work);
@@ -78,36 +75,62 @@ impl JobOwner {
 
   /// Reject new jobs without stopping running ones.
   pub(crate) fn close(&self) {
-    self.state.lock().expect("job state poisoned").closed = true;
+    self.draining.get_or_init(|| {
+      let mut active = self.active.lock().expect("job state poisoned");
+      tokio::sync::Mutex::new(active.take().expect("only the first close takes the jobs"))
+    });
   }
 
   /// Wait for running jobs. Leave unfinished work running at the deadline.
-  pub(crate) async fn shutdown(&self, timeout: Duration) -> ViewShutdown {
-    self.close();
+  pub(crate) async fn shutdown(&self, timeout: Duration) -> Result<()> {
     let deadline = tokio::time::Instant::now() + timeout;
-    loop {
-      {
-        let mut state = self.state.lock().expect("job state poisoned");
-        state.reap();
-        let unfinished_jobs = state.task.len();
-        if unfinished_jobs == 0 || tokio::time::Instant::now() >= deadline {
-          return ViewShutdown {
-            unfinished_jobs,
-            failures: state.failed.clone(),
-          };
-        }
-      }
-      tokio::time::sleep(Duration::from_millis(5)).await;
+    let draining = self.draining.get().expect("document admission closed before shutdown");
+    let mut state = tokio::time::timeout_at(deadline, draining.lock()).await
+      .map_err(|_| GithubViewError::Invalid(format!("{} shutdown still in progress", self.service)))?;
+    while let Ok(Some(outcome)) = tokio::time::timeout_at(deadline, state.task.join_next()).await {
+      state.record(outcome);
     }
+    let unfinished = state.task.len();
+    if let Some((first, additional)) = state.failed.split_first() {
+      return Err(GithubViewError::Shutdown {
+        unfinished,
+        source: first.clone(),
+        additional: additional.to_vec(),
+      });
+    }
+    ensure!(unfinished == 0, "{} has {unfinished} unfinished jobs", self.service);
+    Ok(())
   }
 }
 
 impl JobState {
   fn reap(&mut self) {
     while let Some(result) = self.task.try_join_next() {
-      if let Err(failure) = result {
-        self.failed.push(Arc::new(failure));
-      }
+      self.record(result);
     }
+  }
+
+  fn record(&mut self, outcome: Result<(), tokio::task::JoinError>) {
+    if let Err(error) = outcome {
+      self.failed.push(Arc::new(error));
+    }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[tokio::test(start_paused = true)]
+  async fn timed_out_shutdown_retains_document_jobs_and_rejects_new_work() {
+    let jobs = JobOwner::new("catalog");
+    let (release, released) = oneshot::channel();
+    let result = jobs.start(async move { released.await.unwrap() }).unwrap();
+    jobs.close();
+    assert!(jobs.shutdown(Duration::from_secs(1)).await.is_err());
+    assert!(jobs.spawn(async {}).is_err());
+    release.send(42).unwrap();
+    jobs.shutdown(Duration::from_secs(1)).await.unwrap();
+    assert_eq!(result.await.unwrap(), 42);
   }
 }

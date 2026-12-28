@@ -28,7 +28,7 @@ pub enum HostError {
   Syntax(#[from] forge_syntax::syntax::SyntaxError),
   /// Diff analysis rejected or could not complete the requested comparison.
   #[error("diff analysis failed: {0:?}")]
-  Diff(forge_diff::engine::EngineError),
+  Diff(#[from] forge_diff::engine::EngineError),
   /// Markdown code styling failed while preserving the rendered source.
   #[error(transparent)]
   CodeDecoration(#[from] forge_diff_view::code::CodeDecorationError),
@@ -56,12 +56,6 @@ pub enum HostError {
   Json(#[from] serde_json::Error),
   #[error("{0}")]
   Join(#[from] tokio::task::JoinError),
-  #[error("GitHub {service} worker failed during shutdown")]
-  GithubWorker {
-    service: &'static str,
-    #[source]
-    source: std::sync::Arc<tokio::task::JoinError>,
-  },
   #[error("{0}")]
   Elapsed(#[from] tokio::time::error::Elapsed),
   #[error("{0}")]
@@ -183,11 +177,6 @@ impl HostError {
         secondary: vec![secondary],
       },
     }
-  }
-
-  /// Combine every collected failure in occurrence order.
-  pub(crate) fn combine_all(failures: impl IntoIterator<Item = Self>) -> Option<Self> {
-    failures.into_iter().reduce(Self::combine)
   }
 
   /// Render every branch of an aggregate for a final diagnostic boundary.

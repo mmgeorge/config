@@ -272,14 +272,13 @@ impl WriteQueue {
 
   /// Closes admission and requests cancellation without releasing running or
   /// abandoned scopes.
-  pub fn close(&self) -> Vec<OperationId> {
+  pub fn close(&self) {
     self.close_except(&[])
   }
 
   /// Reject new writes and cancel all but the reservations owned by the
-  /// draining Status journals. Get the writes whose processes may still be
-  /// running.
-  pub fn close_except(&self, retained: &[OperationId]) -> Vec<OperationId> {
+  /// draining Status journals.
+  pub fn close_except(&self, retained: &[OperationId]) {
     let mut state = self.state.lock().expect("Git write queue lock");
     state.closed = true;
     let admitted: Vec<_> = state.operations.keys().copied().collect();
@@ -289,7 +288,11 @@ impl WriteQueue {
       }
     }
     self.changed.send_replace(());
-    state
+  }
+
+  /// List writes whose processes may still own repository resources.
+  pub fn unfinished(&self) -> Vec<OperationId> {
+    self.state.lock().expect("Git write queue lock")
       .operations
       .iter()
       .filter(|(_, operation)| operation.state != OperationState::Quarantined)

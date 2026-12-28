@@ -18,6 +18,8 @@ pub enum SourceViewError {
   /// A source preparation worker ended without a result.
   #[error("{0}")]
   Receive(#[from] tokio::sync::oneshot::error::RecvError),
+  #[error("source preparation task failed")]
+  Join(#[from] tokio::task::JoinError),
   /// The requested text could not be represented as source.
   #[error("{0}")]
   InvalidSource(#[from] forge_syntax::source::SourceError),

@@ -4,16 +4,16 @@ use {
     OnceLock,
     atomic::{AtomicBool, Ordering},
   },
+  tokio_util::sync::CancellationToken,
 };
 
 /// Coordinate cancellation, retirement and duplicate replacement through
 /// collection.
 #[derive(Default)]
 pub(super) struct CheckCancellation {
-  requested: AtomicBool,
+  requested: CancellationToken,
   retired: AtomicBool,
   replacement: OnceLock<Option<String>>,
-  changed: tokio::sync::Notify,
 }
 
 impl CheckCancellation {
@@ -68,34 +68,19 @@ impl CheckCancellation {
 
   /// Request an interrupt without releasing the run's collection slot.
   pub(super) fn cancel(&self) {
-    self.requested.store(true, Ordering::Release);
-    self.changed.notify_waiters();
+    self.requested.cancel();
   }
 
   /// Report whether cancellation has already been requested.
   pub(super) fn is_requested(&self) -> bool {
-    self.requested.load(Ordering::Acquire)
+    self.requested.is_cancelled()
   }
 
   /// Wait for cancellation of the check or its requesting invocation.
   pub(super) async fn wait_for_request(&self, mut external: tokio::sync::watch::Receiver<bool>) {
-    let local = async {
-      loop {
-        let changed = self.changed.notified();
-        tokio::pin!(changed);
-        changed.as_mut().enable();
-        if self.is_requested() {
-          return;
-        }
-        changed.await;
-      }
-    };
-    let external = async {
-      if external.wait_for(|cancelled| *cancelled).await.is_ok() {
-        return;
-      }
-      std::future::pending::<()>().await;
-    };
-    tokio::select! { _ = local => {}, _ = external => {} }
+    tokio::select! {
+      _ = self.requested.cancelled() => {},
+      Ok(_) = external.wait_for(|cancelled| *cancelled) => {},
+    }
   }
 }

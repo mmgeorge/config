@@ -3,31 +3,24 @@
 use {
   super::mutation_error::{MutationError, Result},
   std::sync::{Arc, Mutex},
-  tokio::sync::{Notify, oneshot},
+  tokio::sync::oneshot,
+  tokio_util::task::TaskTracker,
 };
 
 /// Own mutation admission, worker collection, and any unsafe retained failure.
 #[derive(Default)]
 pub(crate) struct MutationWork {
-  state: Mutex<State>,
-  changed: Notify,
-}
-
-#[derive(Default)]
-struct State {
-  closed: bool,
-  active: usize,
-  failure: Option<Arc<MutationError>>,
+  workers: TaskTracker,
+  failure: Mutex<Option<Arc<MutationError>>>,
 }
 
 impl MutationWork {
   /// Get whether collection retained an unsafe or undelivered mutation failure.
   pub(crate) fn failed(&self) -> bool {
     self
-      .state
+      .failure
       .lock()
       .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .failure
       .is_some()
   }
 
@@ -37,17 +30,16 @@ impl MutationWork {
     self: &Arc<Self>,
     work: impl FnOnce() -> Result<T> + Send + 'static,
   ) -> Result<T> {
-    {
-      let mut state = self.state.lock().map_err(|_| MutationError::Poisoned)?;
-      if state.closed {
-        return Err(MutationError::Access("Mutation admission is closed."));
-      }
-      state.active += 1;
+    // Register before checking closure so finish cannot miss an admitted mutation.
+    let worker_token = self.workers.token();
+    if self.workers.is_closed() {
+      return Err(MutationError::Access("Mutation admission is closed."));
     }
     let (sender, receiver) = oneshot::channel();
     let mutations = self.clone();
     let worker = tokio::task::spawn_blocking(work);
     tokio::spawn(async move {
+      let _worker_token = worker_token;
       let result = worker
         .await
         .unwrap_or_else(|error| Err(MutationError::Worker(error)));
@@ -61,20 +53,15 @@ impl MutationWork {
             MutationError::Worker(_)
               | MutationError::Rollback { .. }
               | MutationError::ReportChange(_)
-              | MutationError::Poisoned
           )
         })
         .cloned();
       let lost = sender.send(result).err().and_then(|result| result.err());
-      {
-        let mut state = mutations
-          .state
-          .lock()
-          .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.failure = state.failure.take().or(uncertain).or(lost);
-        state.active -= 1;
-      }
-      mutations.changed.notify_waiters();
+      let mut failure = mutations
+        .failure
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      *failure = failure.take().or(uncertain).or(lost);
     });
     receiver
       .await
@@ -85,22 +72,13 @@ impl MutationWork {
   /// Close admission and wait for all original workers before exposing their
   /// retained failure.
   pub(crate) async fn finish(&self) -> Option<Arc<MutationError>> {
-    loop {
-      let changed = self.changed.notified();
-      tokio::pin!(changed);
-      changed.as_mut().enable();
-      {
-        let mut state = self
-          .state
-          .lock()
-          .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.closed = true;
-        if state.active == 0 {
-          return state.failure.clone();
-        }
-      }
-      changed.await;
-    }
+    self.workers.close();
+    self.workers.wait().await;
+    self
+      .failure
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .clone()
   }
 }
 

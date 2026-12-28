@@ -63,7 +63,8 @@ fn dropped_write_guard_quarantines_scopes_through_shutdown() {
   drop(queue.start(first).unwrap().unwrap());
   assert_eq!(queue.state(first), Some(OperationState::Abandoned));
   assert!(queue.start(second).unwrap().is_none());
-  assert_eq!(queue.close(), vec![first]);
+  queue.close();
+  assert_eq!(queue.unfinished(), vec![first]);
   assert_eq!(queue.state(second), None);
   assert!(queue.admit(vec![scope]).is_err());
 }

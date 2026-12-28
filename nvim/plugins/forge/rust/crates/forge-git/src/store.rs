@@ -4,7 +4,7 @@ use {
   crate::{
     error::{Context, Result, ensure},
     identity::{GitStorageId, RepositoryIdentity, WorktreeId, discover_repository},
-    read_pool::{BlockingReadPool, ReadCancellation, ReadShutdown},
+    read_pool::{BlockingReadPool, ReadCancellation},
     repository::{RepositoryRead, RepositoryState},
     rpc::{CacheStatus, InitializeGit, RevisionPage, RevisionRequest},
   },
@@ -199,19 +199,17 @@ impl RepositoryStore {
     Ok(invalidated)
   }
 
-  pub fn evict_idle(&self) -> usize {
-    let mut state = self.state.lock().expect("repository store lock");
-    let previous = state.entries.len();
-    state
-      .entries
-      .retain(|_, entry| Arc::strong_count(&entry.repository) > 1);
-    previous - state.entries.len()
-  }
-
-  pub async fn shutdown(&self, deadline: Duration) -> ReadShutdown {
-    self.writes.close();
+  /// Stop repository work and report any reads or writes that still own resources.
+  pub async fn shutdown(&self, deadline: Duration) -> Result<()> {
     self.state.lock().expect("repository store lock").closed = true;
-    self.reads.shutdown(deadline).await
+    self.writes.close();
+    let reads = self.reads.shutdown(deadline).await;
+    let writes = self.writes.unfinished();
+    ensure!(
+      reads.is_empty() && writes.is_empty(),
+      "unfinished repository reads {reads:?}, writes {writes:?}"
+    );
+    Ok(())
   }
 
   #[command("git.initialize")]

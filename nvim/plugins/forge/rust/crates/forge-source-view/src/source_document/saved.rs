@@ -80,8 +80,7 @@ pub(super) async fn open(
   let diff = service.diff.clone();
   let syntax = service.syntax.clone();
   let document_id = id.clone();
-  let (sender, receiver) = tokio::sync::oneshot::channel();
-  tokio::spawn(async move {
+  let opening = tokio::spawn(async move {
     let prepared = async {
       let patch_fallback = matches!(&input, SavedInput::Patch(_));
       let (original, model) = saved_worker(syntax.pool(), move || match input {
@@ -127,9 +126,9 @@ pub(super) async fn open(
       }
     }
     .await;
-    let _ = sender.send((admission, prepared));
+    (admission, prepared)
   });
-  let (admission, prepared) = receiver.await.context("saved source opening task ended")?;
+  let (admission, prepared) = opening.await.context("saved source opening task ended")?;
   let (original, object, prepared, buffer) = match prepared? {
     SavedOpening::Prepared {
       original,
@@ -318,7 +317,6 @@ pub(super) async fn saved_input(
   };
   let diff = service.diff.clone();
   let syntax = service.syntax.clone();
-  let (sender, receiver) = tokio::sync::oneshot::channel();
   tokio::spawn(async move {
     let _operation = operation.lock().await;
     let result = async {
@@ -416,11 +414,10 @@ pub(super) async fn saved_input(
         view.fail(request);
       }
     }
-    let _ = sender.send(result);
-  });
-  receiver
-    .await
-    .context("saved source preparation task ended")?
+    result
+  })
+  .await
+  .context("saved source preparation task ended")?
 }
 
 async fn prepare_saved(

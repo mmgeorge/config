@@ -47,7 +47,7 @@ strip-ansi-escapes = { workspace = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
-tokio-util = { workspace = true, features = ["compat"] }
+tokio-util = { workspace = true, features = ["compat", "rt"] }
 toml = { workspace = true }
 toml_edit = { version = "0.23", features = ["serde"] }
 tracing = { workspace = true }

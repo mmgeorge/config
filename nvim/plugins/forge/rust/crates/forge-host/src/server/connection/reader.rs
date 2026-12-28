@@ -16,11 +16,11 @@ pub(super) struct Reader {
 impl Reader {
   // A blocked stdin read must outlive Tokio shutdown without holding up process exit.
   pub(super) fn stdin() -> io::Result<Self> {
-    let (sender, mut receiver) = mpsc::channel(2);
+    let (sender, receiver) = mpsc::channel(2);
     std::thread::Builder::new()
       .name("forge-input".into())
       .spawn(move || read_stdin(sender))?;
-    let chunks = futures_util::stream::poll_fn(move |cx| receiver.poll_recv(cx));
+    let chunks = tokio_stream::wrappers::ReceiverStream::new(receiver);
     Ok(Self::new(StreamReader::new(chunks)))
   }
 

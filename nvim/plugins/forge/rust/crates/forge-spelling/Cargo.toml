@@ -13,6 +13,7 @@ sha2 = { workspace = true }
 symspell_rs = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["rt", "sync", "time"] }
+tokio-util = { workspace = true, features = ["rt"] }
 unicode-segmentation = { workspace = true }
 
 [dev-dependencies]

@@ -955,6 +955,7 @@ async fn dense_section_moves_publish_contiguous_splices() {
 #[tokio::test]
 async fn mixed_lfs_section_unstages_and_stages_whole_files() {
   use forge_git::test_support::git;
+  use gix::bstr::ByteSlice;
   let (directory, service, ..) = fixture().await;
   let root = directory.path();
   let asset = "asset.ts";
@@ -994,8 +995,12 @@ async fn mixed_lfs_section_unstages_and_stages_whole_files() {
           .all(|target| target.state == forge_git::writer::WriteTargetState::Completed),
       "{outcome:?}"
     );
-    assert_eq!(git(root, &["show", ":asset.ts"]), expected_pointer.as_bytes());
-    assert_eq!(git(root, &["show", ":sample.txt"]), expected_text);
+    let repository = gix::open(root).unwrap();
+    let index = repository.open_index().unwrap();
+    for (path, expected) in [(asset, expected_pointer.as_bytes()), ("sample.txt", expected_text.as_slice())] {
+      let entry = index.entry_by_path(path.as_bytes().as_bstr()).unwrap();
+      assert_eq!(repository.find_blob(entry.id).unwrap().data, expected, "{action} {path}");
+    }
     let worktree = if action == "discard" {
       git(root, &["cat-file", "--filters", "HEAD:asset.ts"])
     }
