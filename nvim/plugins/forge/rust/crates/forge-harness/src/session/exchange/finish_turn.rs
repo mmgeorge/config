@@ -7,6 +7,9 @@ mod plan;
 mod reply;
 
 use {
+  crate::session::checks::CheckSupervisor,
+  crate::session::questions::SessionQuestions,
+  crate::session::timeline::SessionTimeline,
   super::*,
   crate::session::{
     ExchangeOutcome,
@@ -15,6 +18,7 @@ use {
     },
   },
   forge_exchange::change::PinnedDiffRevisions,
+  std::sync::Mutex,
 };
 
 /// The provider's result while the session applies it.
@@ -409,7 +413,7 @@ fn apply_report(session: &mut Session, finishing: &mut Finishing<'_>) -> Result<
   )?;
   if staged.output.goal_request.is_some()
     && session.question_model.is_some()
-    && !session.view.questions.snapshot().required_pending()
+    && !session.view.get::<SessionQuestions>().snapshot().required_pending()
     && let Some(discussion) = input.question_discussion.take()
   {
     super::start::question::finish_question_discussion(session, discussion)?;
@@ -449,7 +453,9 @@ fn resend_prompt(session: &mut Session, finishing: &mut Finishing<'_>) -> Result
     return Ok(Resend::Cancelled);
   }
   let exchange_id = &active.record().id;
-  if finished.outcome.is_err() || session.view.check_runner.has_pending_checks(exchange_id)? {
+  if finished.outcome.is_err()
+    || session.view.get::<CheckSupervisor>().has_pending_checks(exchange_id)?
+  {
     return Ok(Resend::Finish);
   }
   check_exchange_is_current(session, active.record())?;
@@ -488,7 +494,7 @@ fn next_step(session: &mut Session, finishing: &mut Finishing<'_>) -> Result<Opt
     let open = if outcome == ExchangeOutcome::Complete
       && session
         .view
-        .questions
+        .get::<SessionQuestions>()
         .has_required_exchange_work(&active.record().id, running.turn.question_replies())?
     {
       // A detached answer can arrive before the turn releases its required
@@ -504,7 +510,7 @@ fn next_step(session: &mut Session, finishing: &mut Finishing<'_>) -> Result<Opt
       && !running.turn.stopping()
       && session
         .view
-        .check_runner
+        .get::<CheckSupervisor>()
         .has_pending_checks(&active.record().id)?
     {
       Some(super::timeline_updates::pause_for_next_turn(session, active)?)
@@ -602,7 +608,7 @@ fn keep_closing_checkpoint(
 
 /// Restore the answer wait changed by a question while the turn was waiting.
 fn restore_question_state(session: &Session, exchange: &mut Exchange) -> Result<()> {
-  let timeline = SessionTimeline::lock(&session.view.timeline)?;
+  let timeline = SessionTimeline::lock(session.view.get::<Mutex<SessionTimeline>>())?;
   if let Some(current) = timeline.exchange(&exchange.id) {
     exchange.set_awaiting_input(current.awaiting_input());
   }

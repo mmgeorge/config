@@ -5,7 +5,7 @@ use {
     editor_updates::{send_command_events, send_updates},
     *,
   },
-  crate::session::{EditorUpdate, exchange::StopUpdate, input::submissions::InputSubmissionError},
+  crate::session::{OutputUpdate, exchange::StopUpdate, input::submissions::InputSubmissionError},
 };
 
 /// Apply the next cleanup result for a command that stopped its provider work.
@@ -23,7 +23,7 @@ pub(in crate::session::run) async fn finish_stopped_command(
     }) => {
       let collection = apply_provider_stop(runner, env, step, &mut work, result, true)
         .await
-        .map(|events| send_command_events(events, &env.services, step, &command_id));
+        .map(|events| send_command_events(events, env, step, &command_id));
       let action = finish_stopped_work(env, &mut work, collection).await;
       handlers::restart::recover_after_failure(runner, env, step, FailedWork::Unknown, action);
     },
@@ -41,17 +41,13 @@ pub(in crate::session::run) async fn finish_stopped_input(
   step: u64,
   finished: Result<StoppedInput, tokio::task::JoinError>,
 ) {
-  let SessionContext {
-    session_id,
-    services,
-    ..
-  } = env;
+  let SessionContext { session_id, .. } = env;
   match finished {
     Ok(StoppedInput { mut input, result }) => {
       let collection = apply_provider_stop(runner, env, step, &mut input.work, result, input.stops_request)
                 .await
                 .map(|events| {
-                    if let Err(error) = services.editor.send_batch(events) {
+                    if let Err(error) = env.output.send_batch(events) {
                         tracing::warn!(session_id, step, revision = input.input.revision, %error, "could not send input stop events");
                     }
                 });
@@ -86,11 +82,11 @@ async fn apply_provider_stop(
   work: &mut StoppedWork,
   native: Result<(), crate::session::provider::ProviderError>,
   stops_request: bool,
-) -> Result<Vec<EditorUpdate>, StopError> {
-  let updates = work.save_results(&mut *env.live.lock().await, &env.services);
+) -> Result<Vec<OutputUpdate>, StopError> {
+  let updates = work.save_results(&mut *env.live.lock().await, env);
   let write_error = match updates {
     Ok(updates) => {
-      send_updates(&mut runner.queue.commands, updates, &env.services, step).await;
+      send_updates(&mut runner.queue.commands, updates, env, step).await;
       None
     },
     Err(error) => Some(error),

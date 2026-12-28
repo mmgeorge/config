@@ -249,7 +249,8 @@ mod receipt_tests {
           event: crate::session::provider::TurnEvent::Completed(completed),
         },
       );
-      let timeline = std::sync::Arc::clone(&live.view.timeline);
+      use {crate::session::timeline::SessionTimeline, std::sync::Mutex};
+      let timeline = std::sync::Arc::clone(live.view.get::<Mutex<SessionTimeline>>());
       let context = crate::session::provider_events::exchange_event_context(
         &mut live,
         active.record(),

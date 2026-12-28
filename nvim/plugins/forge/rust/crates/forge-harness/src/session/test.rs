@@ -1,4 +1,5 @@
 use {
+  crate::session::timeline::SessionTimeline,
   super::*,
   crate::session::{
     initialize_request::{default_goal_max_turns, default_selection},
@@ -11,6 +12,7 @@ use {
     width::WidthProfile,
   },
   forge_transcript::nodes::{NodeAction, NodeRequest},
+  std::sync::Mutex,
 };
 
 mod input;
@@ -104,7 +106,7 @@ fn deny_all_sqlite(context: rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks
 }
 
 fn expand_live_tool(
-  timeline: &std::sync::Mutex<SessionTimeline>,
+  timeline: &Mutex<SessionTimeline>,
   document: &DocumentId,
   view: &ViewId,
   width: &WidthProfile,
@@ -186,7 +188,7 @@ fn native_notice_preserves_category_and_severity() {
       warning.into(),
     );
     let update = SessionUpdate::from_provider_event(&event).expect("diagnostic");
-    let EditorUpdate::Event(event) = update.editor_update("catalog").unwrap()
+    let OutputUpdate::Event(event) = update.output_update("catalog").unwrap()
     else {
       panic!("a diagnostic is an ordered event");
     };
@@ -241,7 +243,7 @@ fn live_exchange_performs_zero_mid_exchange_sqlite_commits_and_flushes_at_settle
   let mut width = WidthProfile::default();
   live
     .view
-    .timeline
+    .get::<Mutex<SessionTimeline>>()
     .lock()
     .unwrap()
     .open(document.clone(), view.clone(), width.clone())?;
@@ -321,7 +323,7 @@ fn live_exchange_performs_zero_mid_exchange_sqlite_commits_and_flushes_at_settle
         .filter(|update| matches!(update, SessionUpdate::TurnStatus { .. })),
     );
   }
-  expand_live_tool(&live.view.timeline, &document, &view, &width)?;
+  expand_live_tool(live.view.get::<Mutex<SessionTimeline>>(), &document, &view, &width)?;
   let tool_output = |update| {
     item(&tool_id, ItemEvent::Tool {
       event: ToolItemEvent::Output(update),
@@ -335,18 +337,18 @@ fn live_exchange_performs_zero_mid_exchange_sqlite_commits_and_flushes_at_settle
     &[],
   )?;
   {
-    let mut timeline = live.view.timeline.lock().unwrap();
+    let mut timeline = live.view.get::<Mutex<SessionTimeline>>().lock().unwrap();
     let text = live_transcript_text(&mut timeline, &document)?;
     assert_eq!(text.matches("prefix λ").count(), 1, "{text}");
 
     width.columns += 10;
     drop(timeline);
-    SessionTimeline::apply_request(&live.view.timeline, ViewRequest::Resize {
+    SessionTimeline::apply_request(live.view.get::<Mutex<SessionTimeline>>(), ViewRequest::Resize {
       document: document.clone(),
       view: view.clone(),
       width: width.clone(),
     })?;
-    let mut timeline = live.view.timeline.lock().unwrap();
+    let mut timeline = live.view.get::<Mutex<SessionTimeline>>().lock().unwrap();
     let text = live_transcript_text(&mut timeline, &document)?;
     assert_eq!(text.matches("prefix λ").count(), 1, "{text}");
     assert!(std::ptr::eq(
@@ -365,7 +367,7 @@ fn live_exchange_performs_zero_mid_exchange_sqlite_commits_and_flushes_at_settle
     &[],
   )?;
   {
-    let mut timeline = live.view.timeline.lock().unwrap();
+    let mut timeline = live.view.get::<Mutex<SessionTimeline>>().lock().unwrap();
     let text = live_transcript_text(&mut timeline, &document)?;
     assert_eq!(text.matches("replacement").count(), 1, "{text}");
     assert!(!text.contains("prefix λ"), "{text}");
@@ -373,7 +375,7 @@ fn live_exchange_performs_zero_mid_exchange_sqlite_commits_and_flushes_at_settle
     timeline.close(&document)?;
     timeline.open(document.clone(), view.clone(), width.clone())?;
   }
-  expand_live_tool(&live.view.timeline, &document, &view, &width)?;
+  expand_live_tool(live.view.get::<Mutex<SessionTimeline>>(), &document, &view, &width)?;
 
   // A waiting exchange still receives output from its original tool without
   // copying the body.
@@ -383,7 +385,10 @@ fn live_exchange_performs_zero_mid_exchange_sqlite_commits_and_flushes_at_settle
     &mut live,
     QueueItem::Event(tool_output(TextUpdate::Append(" suffix".into()))),
   )?;
-  let text = live_transcript_text(&mut live.view.timeline.lock().unwrap(), &document)?;
+  let text = live_transcript_text(
+    &mut live.view.get::<Mutex<SessionTimeline>>().lock().unwrap(),
+    &document,
+  )?;
   assert_eq!(text.matches("replacement suffix").count(), 1, "{text}");
   assert_eq!(text.matches("suffix").count(), 1, "{text}");
   assert!(!text.contains("prefix λ"), "{text}");
@@ -413,8 +418,8 @@ fn live_exchange_performs_zero_mid_exchange_sqlite_commits_and_flushes_at_settle
 
   let statuses = statuses
     .iter()
-    .map(|update| match update.editor_update("status")? {
-      EditorUpdate::Refresh { event, .. } => event.decode_payload(),
+    .map(|update| match update.output_update("status")? {
+      OutputUpdate::Refresh { event, .. } => event.decode_payload(),
       update => panic!("status must replace its unsent predecessor: {update:?}"),
     })
     .collect::<serde_json::Result<Vec<serde_json::Value>>>()?;
@@ -459,7 +464,10 @@ fn live_exchange_performs_zero_mid_exchange_sqlite_commits_and_flushes_at_settle
     None,
     &[],
   )?;
-  let text = live_transcript_text(&mut live.view.timeline.lock().unwrap(), &document)?;
+  let text = live_transcript_text(
+    &mut live.view.get::<Mutex<SessionTimeline>>().lock().unwrap(),
+    &document,
+  )?;
   assert_eq!(text.matches(native_input).count(), 1, "{text}");
   super::provider_events::apply_exchange_content(
     &mut live,
@@ -499,7 +507,7 @@ fn live_exchange_performs_zero_mid_exchange_sqlite_commits_and_flushes_at_settle
       &[],
     )?;
     let ptr = *message_exchange_ptr.get_or_insert_with(|| std::ptr::from_ref(active.record()));
-    let view = live.view.timeline.lock().unwrap();
+    let view = live.view.get::<Mutex<SessionTimeline>>().lock().unwrap();
     assert!(std::ptr::eq(
       view
         .exchange(&active.record().id)

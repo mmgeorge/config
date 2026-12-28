@@ -1,5 +1,6 @@
 //! Run an input directly for a test session without a server loop.
 
+use crate::history::session_cache::SessionCache;
 use super::*;
 
 #[derive(serde::Serialize)]
@@ -13,7 +14,7 @@ pub(in crate::session) async fn run_interaction(
   input: ProviderInput,
   mode: PromptMode,
   admission: Option<ExchangeAdmission>,
-) -> Result<Vec<EditorUpdate>> {
+) -> Result<Vec<OutputUpdate>> {
   let text = input.text();
   let result = run_local_prompt(session, text, mode, admission, input).await?;
   if mode == PromptMode::Chat && session.question_model.is_none() {
@@ -28,7 +29,7 @@ async fn run_local_prompt(
   mode: PromptMode,
   admission: Option<ExchangeAdmission>,
   input: ProviderInput,
-) -> Result<Vec<EditorUpdate>> {
+) -> Result<Vec<OutputUpdate>> {
   let (sink, updates) = updates::channel();
   let input_request =
     super::start::tests::begin_local_turn(session, text, mode, admission, input, sink)?;
@@ -51,8 +52,8 @@ pub(in crate::session) async fn run_local_input(
   let mut jobs = ExchangeJobs::new(updates, None);
   jobs.can_advance = true;
   let mut forwarded = Vec::new();
-  if session.provider_events.current().is_closed() {
-    let previous = session.provider_events.current();
+  if session.binding.events.current().is_closed() {
+    let previous = session.binding.events.current();
     while !previous.ready_for_replacement()? {
       match crate::session::provider_events::drain_session_events(session) {
         Ok(events) => forwarded.extend(events),
@@ -78,8 +79,8 @@ pub(in crate::session) async fn run_local_input(
     let events = registry
       .replace(&crate::session::provider::SessionId::from(session.info.id.as_str()))
       .await?;
-    session.provider_events.replace(events);
-    session.view.session_cache.clear_configuration_uncertainty();
+    session.binding.events.replace(events);
+    session.view.get::<SessionCache>().clear_configuration_uncertainty();
     crate::session::provider_events::clear_effective_capabilities(session)?;
   }
   loop {
@@ -96,7 +97,7 @@ pub(in crate::session) async fn run_local_input(
           }
         }
         else {
-          forwarded.push(update.editor_update(&session.info.id)?);
+          forwarded.push(update.output_update(&session.info.id)?);
           continue;
         }
       },

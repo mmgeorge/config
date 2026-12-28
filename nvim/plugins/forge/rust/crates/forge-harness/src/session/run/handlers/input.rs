@@ -7,7 +7,7 @@ use {
   },
   crate::session::{
     command_records::{CommandRecordError, CommandState, input_outcome},
-    input::InputKind,
+    input::{InputKind, SessionInputQueue},
     input_command::{AttachmentAvailability, InputCommandError, InputCommandRun, apply_input},
   },
 };
@@ -20,18 +20,14 @@ pub(in crate::session::run) async fn finish_input(
   env: &SessionContext,
   step: u64,
 ) {
-  let SessionContext {
-    live,
-    services,
-    session_id: session,
-  } = env;
+  let SessionContext { live, session_id: session, .. } = env;
   if runner.queue.commands.storage_unavailable() {
     let mut command = run.command;
     command.fail_waiters(ExecuteCommandError::OutcomeUncommitted);
     return;
   }
-  if let Err(error) = runner.inputs.submissions.record_acceptance(services) {
-    services.provider_slot.close();
+  if let Err(error) = runner.inputs.submissions.record_acceptance(env) {
+    env.provider_slot.close();
     runner.queue.commands.fail_unrecorded(
       run.command,
       CommandRecordError::InputFailure(Box::new(error)),
@@ -40,13 +36,13 @@ pub(in crate::session::run) async fn finish_input(
     );
     return;
   }
-  match apply_input(&run, &prepared, &services.view) {
+  match apply_input(&run, &prepared, &env.view) {
     Ok(update) => {
       if update.error.is_none()
         || update.error_code == Some(crate::session::input::InputRejectedError::MissingContent)
       {
         for warning in prepared.warnings {
-          let _ = services.editor.send(
+          let _ = env.output.send(
             forge_protocol::message::SessionEvent::new(
               session.into(),
               forge_protocol::contract::SessionEventName::ProviderEvent,
@@ -68,21 +64,21 @@ pub(in crate::session::run) async fn finish_input(
         .is_some_and(|message| matches!(message.kind, InputKind::Clarification { .. }))
       {
         runner.questions.inputs.request();
-        let _ = crate::session::question_input::refresh_question_rows(&services.view);
+        let _ = crate::session::question_input::refresh_question_rows(&env.view);
       }
-      if let Err(error) = services.editor.send_input_update(&update) {
+      if let Err(error) = env.view.events::<SessionInputQueue>().emit(&update) {
         tracing::warn!(session, step, %error, "could not send input queue change");
       }
       // Changing the queue can also change which prompt the idle status shows
       // next.
       refresh_idle_status(
         &mut *live.lock().await,
-        services,
+        env,
         session,
         step,
         run.command.request.id.as_str(),
       );
-      services.view.input.changed.notify_one();
+      env.get::<SessionInputQueue>().changed.notify_one();
       match runner.queue.commands.record(&run.command.request.id) {
         Some(record) if matches!(record.state, CommandState::Finished { .. }) => {
           runner.queue.commands.complete(run.command, record);
@@ -125,12 +121,7 @@ pub(in crate::session::run) async fn handle(
   input_status: &TurnStatus,
   wake: (InputSendTarget, InputSendEvent),
 ) {
-  let SessionContext {
-    live,
-    session_id,
-    services,
-    ..
-  } = env;
+  let SessionContext { live, session_id, .. } = env;
   let (target, event) = wake;
   let mut run = runner.inputs.take(&target);
   let input = run.queued.input.clone();
@@ -138,7 +129,7 @@ pub(in crate::session::run) async fn handle(
     event,
     input_status.clone(),
     &mut *live.lock().await,
-    services,
+    env,
     &mut runner.inputs.submissions,
     crate::session::input::send::InputPermissions {
       session_closing: runner.queue.receiver.is_closed(),
@@ -151,12 +142,12 @@ pub(in crate::session::run) async fn handle(
       updates,
       input: changed,
     }) => {
-      if let Err(error) = services.editor.send_batch(events) {
+      if let Err(error) = env.output.send_batch(events) {
         tracing::warn!(session_id, step, revision = input.revision, %error, "could not send input events");
       }
-      send_updates(&mut runner.queue.commands, updates, &env.services, step).await;
+      send_updates(&mut runner.queue.commands, updates, env, step).await;
       if let Some(changed) = changed {
-        if let Err(error) = services.editor.send_input_update(&changed) {
+        if let Err(error) = env.view.events::<SessionInputQueue>().emit(&changed) {
           tracing::warn!(session_id, step, %error, "could not send input queue change");
         }
       }
@@ -173,7 +164,7 @@ pub(in crate::session::run) async fn handle(
         run.prompt_request(&input, turn.id, receipt);
       }
       if let Some(changed) = changed {
-        if let Err(error) = services.editor.send_input_update(&changed) {
+        if let Err(error) = env.view.events::<SessionInputQueue>().emit(&changed) {
           tracing::warn!(session_id, step, %error, "could not send input queue change");
         }
       }
@@ -189,18 +180,18 @@ pub(in crate::session::run) async fn handle(
       }
       drop(run);
 
-      if let Err(error) = services.editor.send_batch(events) {
+      if let Err(error) = env.output.send_batch(events) {
         tracing::warn!(session_id, step, revision = input.revision, %error, "could not send input events");
       }
       if let Some(changed) = changed {
-        if let Err(error) = services.editor.send_input_update(&changed) {
+        if let Err(error) = env.view.events::<SessionInputQueue>().emit(&changed) {
           tracing::warn!(session_id, step, %error, "could not send input queue change");
         }
       }
       // A turn that failed before it started settles its input here, after the
       // status last predicted that input's turn as `Working`.
-      refresh_idle_status(&mut *live.lock().await, services, session_id, step, input.id.as_str());
-      services.view.input.changed.notify_one();
+      refresh_idle_status(&mut *live.lock().await, env, session_id, step, input.id.as_str());
+      env.get::<SessionInputQueue>().changed.notify_one();
     },
     Err(error) => {
       if let Some(ActiveCommand::Task(task)) = runner.command.as_mut() {
@@ -222,11 +213,11 @@ pub(in crate::session::run) async fn handle(
         },
       )
       .expect("provider diagnostic is serializable");
-      if let Err(send_error) = services.editor.send(diagnostic) {
+      if let Err(send_error) = env.output.send(diagnostic) {
         tracing::warn!(session_id, step, revision = input.revision, %send_error, "could not send input failure");
       }
       if !safe {
-        runner.provider.begin_stop(services);
+        runner.provider.begin_stop(env);
       }
       let receipt = if matches!(&error, OperationError::StorageUncommitted)
         || runner.queue.commands.storage_unavailable()
@@ -236,35 +227,35 @@ pub(in crate::session::run) async fn handle(
       else {
         run
           .queued
-          .record_failure(error.diagnostic(), &mut runner.inputs.submissions, services)
+          .record_failure(error.diagnostic(), &mut runner.inputs.submissions, env)
       };
       let (changed, submission_error) = match receipt {
         Ok(changed) => (changed, None),
         Err(failure) => {
           tracing::error!(session_id, step, %failure, "input receipt failed");
           if safe && failure.blocks_provider_work() {
-            runner.provider.fail(services, SESSION_FAILED);
+            runner.provider.fail(env, SESSION_FAILED);
           }
           (None, Some(failure))
         },
       };
       if safe {
         drop(run);
-        services.view.input.changed.notify_one();
+        env.get::<SessionInputQueue>().changed.notify_one();
       }
       else {
         let mut input = run.retain(error, submission_error);
-        if let Err(error) = services
-          .editor
+        if let Err(error) = env
+          .output
           .send_batch(std::mem::take(&mut input.terminal_events))
         {
           tracing::warn!(session_id, step, revision = input.input.revision, %error, "could not send input events");
         }
 
-        runner.cleanup.stop_input(input, services);
+        runner.cleanup.stop_input(input, env);
       }
       if let Some(changed) = changed {
-        if let Err(error) = services.editor.send_input_update(&changed) {
+        if let Err(error) = env.view.events::<SessionInputQueue>().emit(&changed) {
           tracing::warn!(session_id, step, %error, "could not send input queue change");
         }
       }
@@ -279,11 +270,7 @@ pub(in crate::session::run) async fn submission_update(
   step: u64,
   update: SubmissionUpdate,
 ) -> WakeEnd {
-  let SessionContext {
-    session_id,
-    services,
-    ..
-  } = env;
+  let SessionContext { session_id, .. } = env;
   let submission = match update {
     SubmissionUpdate::Evidence(id) => id,
     SubmissionUpdate::Unavailable(id) => {
@@ -296,18 +283,18 @@ pub(in crate::session::run) async fn submission_update(
   match runner
     .inputs
     .submissions
-    .apply(&submission, InputOutcome::Acceptance, services)
+    .apply(&submission, InputOutcome::Acceptance, env)
   {
     Ok(update) => {
       if let Some(update) = update {
-        if let Err(error) = services.editor.send_input_update(&update) {
+        if let Err(error) = env.view.events::<SessionInputQueue>().emit(&update) {
           tracing::warn!(session_id, step, %error, "could not send input queue change");
         }
         // Acceptance of task input acknowledged the task entry or
         // continuation; a held native turn may not settle for a long
         // time, so clients must see the accepted task state now.
         if carries_task_input {
-          send_task_state(&env.live, services, None, step).await;
+          send_task_state(env, None, step).await;
         }
       }
     },
@@ -315,7 +302,7 @@ pub(in crate::session::run) async fn submission_update(
       tracing::error!(session_id, step, %error, "input receipt acceptance failed");
       runner.inputs.submissions.suspend_watch(&submission);
       if error.blocks_provider_work() {
-        runner.provider.fail(services, SESSION_FAILED);
+        runner.provider.fail(env, SESSION_FAILED);
       }
     },
   }

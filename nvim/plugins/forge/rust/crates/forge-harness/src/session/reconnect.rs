@@ -1,8 +1,9 @@
 //! Pause outgoing session updates until the reconnect response is sent.
 
+use crate::session::input::SessionInputQueue;
 use super::{
-  editor::{EditorError, ReconnectLease},
-  services::SessionServices,
+  output::{OutputError, ReconnectLease},
+  SessionView, SessionOutput,
 };
 
 /// Keep the output lease through the response send.
@@ -33,7 +34,7 @@ pub(crate) enum ReconnectError {
   #[error("reconnect snapshot could not be captured")]
   Snapshot(#[source] crate::error::HarnessError),
   #[error(transparent)]
-  Editor(#[from] EditorError),
+  Editor(#[from] OutputError),
 }
 
 impl ReconnectError {
@@ -44,14 +45,14 @@ impl ReconnectError {
       Self::QueueFull => "reconnect_queue_full",
       Self::ReplyLost => "reconnect_observation_lost",
       Self::Snapshot(_) => "reconnect_snapshot_unavailable",
-      Self::Editor(EditorError::OutputBusy) => "reconnect_output_busy",
-      Self::Editor(EditorError::ReconnectExpired) => "reconnect_expired",
+      Self::Editor(OutputError::OutputBusy) => "reconnect_output_busy",
+      Self::Editor(OutputError::ReconnectExpired) => "reconnect_expired",
       Self::Editor(
-        EditorError::IdentityConflict
-        | EditorError::SessionMismatch
-        | EditorError::SequenceExhausted
-        | EditorError::Unavailable
-        | EditorError::Codec(_),
+        OutputError::IdentityConflict
+        | OutputError::SessionMismatch
+        | OutputError::SequenceExhausted
+        | OutputError::Unavailable
+        | OutputError::Codec(_),
       ) => "reconnect_publication_unavailable",
     }
   }
@@ -60,14 +61,14 @@ impl ReconnectError {
 /// Capture state at a coherent boundary in the editor event stream.
 pub(super) fn capture(
   snapshot: impl FnOnce() -> crate::error::Result<crate::session::LiveSessionSnapshot>,
-  services: &SessionServices,
+  view: &SessionView,
+  output: &std::sync::Arc<SessionOutput>,
 ) -> Result<ReconnectSnapshot, ReconnectError> {
-  let lease = services.editor.lease_reconnect()?;
-  let event_cursor = services.editor.event_cursor();
+  let lease = output.lease_reconnect()?;
+  let event_cursor = output.event_cursor();
   let snapshot = snapshot().map_err(ReconnectError::Snapshot)?;
-  let input = services
-    .view
-    .input
+  let input = view
+    .get::<SessionInputQueue>()
     .snapshot()
     .map_err(ReconnectError::Snapshot)?;
   let response = ReconnectResponse {

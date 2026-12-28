@@ -4,48 +4,48 @@ use {
   super::{ProviderState, SessionLoop, scheduling},
   crate::{
     error::Result,
+    history::session_cache::SessionCache,
     session::{
-      EditorUpdate, Session, command::CommandId, command_queue::CommandQueue,
-      services::SessionServices,
+      OutputUpdate, Session, command::CommandId, command_queue::CommandQueue,
+      context::SessionContext, input::SessionInputQueue, provider::SessionProvider,
+      timeline::SessionTimeline,
     },
   },
   forge_protocol::{contract::SessionEventName, message::SessionEvent},
-  tokio::sync::Mutex,
 };
 
 /// Send task changes even if the client that requested them disconnected.
 pub(super) async fn send_task_state(
-  live: &Mutex<Session>,
-  services: &SessionServices,
+  services: &SessionContext,
   command: Option<&CommandId>,
   step: u64,
 ) {
-  if let Err(error) = send_session_snapshot(live, services).await {
+  if let Err(error) = send_session_snapshot(services).await {
     tracing::warn!(step, command = command.map(CommandId::as_str), %error, "task state update failed");
   }
 }
 
 /// Send the committed session snapshot with any timeline patch it implies.
-async fn send_session_snapshot(live: &Mutex<Session>, services: &SessionServices) -> Result<()> {
+async fn send_session_snapshot(services: &SessionContext) -> Result<()> {
   let view = &services.view;
   let (snapshot, patch) = {
-    let live = live.lock().await;
+    let live = services.live.lock().await;
     let mut snapshot = live.live_snapshot()?;
     let patch = view
-      .timeline
+      .get::<std::sync::Mutex<SessionTimeline>>()
       .lock()
       .map_err(|_| {
         crate::error::HarnessError::Rejected("session timeline lock poisoned".to_owned())
       })?
       .refresh_task_notices(
-        &view.session_cache,
+        view.get::<SessionCache>(),
         snapshot.status.clone(),
         snapshot.check_status.take(),
         snapshot.status_thoughts,
       )?;
     (snapshot, patch)
   };
-  let mut events: Vec<EditorUpdate> = vec![
+  let mut events: Vec<OutputUpdate> = vec![
     SessionEvent::new(
       view.session_id().to_owned(),
       SessionEventName::SessionChanged,
@@ -57,7 +57,7 @@ async fn send_session_snapshot(live: &Mutex<Session>, services: &SessionServices
     .into(),
   ];
   events.extend(patch.into_update());
-  services.editor.send_batch(events)?;
+  services.output.send_batch(events)?;
   Ok(())
 }
 
@@ -69,7 +69,7 @@ async fn send_session_snapshot(live: &Mutex<Session>, services: &SessionServices
 /// prediction standing unless the status is rendered again.
 pub(super) fn refresh_idle_status(
   live: &mut Session,
-  services: &SessionServices,
+  services: &SessionContext,
   session: &str,
   step: u64,
   source: &str,
@@ -77,7 +77,7 @@ pub(super) fn refresh_idle_status(
   let result =
     crate::session::exchange::timeline_updates::refresh_idle_status(live).and_then(|events| {
       if !events.is_empty() {
-        services.editor.send_batch(events)?;
+        services.output.send_batch(events)?;
       }
       Ok(())
     });
@@ -87,7 +87,7 @@ pub(super) fn refresh_idle_status(
 }
 
 /// Publish the session's current activity, including immediately after Stop.
-pub(super) fn publish_activity(runner: &SessionLoop, services: &SessionServices) {
+pub(super) fn publish_activity(runner: &SessionLoop, services: &SessionContext) {
   use crate::session::ActivityPhase;
 
   let phase = match runner.provider.state {
@@ -131,24 +131,23 @@ pub(super) fn publish_activity(runner: &SessionLoop, services: &SessionServices)
     .activity
     .write()
     .unwrap_or_else(std::sync::PoisonError::into_inner) = activity;
-  services.editor.refresh(event);
+  services.output.refresh(event);
 }
 
 /// Flush transcript edits whose batching deadline has passed.
-pub(super) fn flush_visual_batch(services: &SessionServices, session: &str, step: u64) {
+pub(super) fn flush_visual_batch(services: &SessionContext, session: &str, step: u64) {
   if !services
-    .editor
+    .output
     .document_deadline()
     .is_some_and(|deadline| deadline <= tokio::time::Instant::now())
   {
     return;
   }
   let result = services
-    .view
-    .timeline
+    .get::<std::sync::Mutex<SessionTimeline>>()
     .lock()
     .map_err(|_| crate::error::HarnessError::Rejected("session timeline lock poisoned".to_owned()))
-    .and_then(|mut timeline| services.editor.flush_document(&mut timeline, false));
+    .and_then(|mut timeline| services.output.flush_document(&mut timeline, false));
   if let Err(error) = result {
     tracing::warn!(session, step, %error, "document flush failed");
   }
@@ -156,13 +155,13 @@ pub(super) fn flush_visual_batch(services: &SessionServices, session: &str, step
 
 /// Send a command's events in one batch.
 pub(super) fn send_command_events(
-  events: Vec<EditorUpdate>,
-  services: &SessionServices,
+  events: Vec<OutputUpdate>,
+  services: &SessionContext,
   step: u64,
   command: &CommandId,
 ) {
   let session = services.view.session_id();
-  if let Err(error) = services.editor.send_batch(events) {
+  if let Err(error) = services.output.send_batch(events) {
     tracing::warn!(session, step, command = command.as_str(), %error, "command update failed");
   }
 }
@@ -172,18 +171,18 @@ pub(super) fn send_command_events(
 pub(super) async fn send_updates(
   commands: &mut CommandQueue,
   updates: impl IntoIterator<Item = crate::session::updates::SessionUpdate>,
-  services: &SessionServices,
+  services: &SessionContext,
   step: u64,
 ) {
   let session = services.view.session_id();
   for update in updates {
     if update.changes_input_readiness() {
-      services.view.input.changed.notify_one();
+      services.get::<SessionInputQueue>().changed.notify_one();
     }
     if let crate::session::updates::SessionUpdate::Configuration { catalog, .. } = &update {
-      services.provider.publish(catalog.as_ref().clone()).await;
+      services.get::<SessionProvider>().publish(catalog.as_ref().clone()).await;
     }
-    if let Err(error) = services.editor.send_update(update) {
+    if let Err(error) = services.output.send_update(update) {
       tracing::error!(session, step, %error, "could not send required editor event");
       commands.retention_failed(session, step);
       services.provider_slot.close();

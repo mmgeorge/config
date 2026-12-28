@@ -11,6 +11,7 @@ mod task;
 pub(super) mod tests;
 
 use {
+  crate::session::questions::SessionQuestions,
   super::*,
   crate::session::{input::InputKind, provider::submission::Submission},
 };
@@ -74,7 +75,9 @@ impl Opening<'_> {
 
   /// Decide whether question selection needs I/O.
   pub(crate) fn requires_question_catalog(&self, live: &Session) -> Result<bool> {
-    if !self.is_question_message() && !live.view.questions.snapshot().required_pending() {
+    if !self.is_question_message()
+      && !live.view.get::<SessionQuestions>().snapshot().required_pending()
+    {
       return Ok(false);
     }
     Ok(question::read_question_model(live)?.model.is_some())
@@ -285,7 +288,7 @@ fn skip_finished_check_setup(session: &mut Session, opening: &Opening<'_>) -> Re
   if opening.is_staged()
     || !matches!(&opening.input.kind, InputKind::User)
     || !crate::session::project_checks::plan_is_configuring_checks(session)?
-    || session.view.questions.snapshot().required_pending()
+    || session.view.get::<SessionQuestions>().snapshot().required_pending()
   {
     return Ok(false);
   }

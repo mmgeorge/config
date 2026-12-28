@@ -2,7 +2,7 @@
 
 use {
   super::*,
-  crate::session::{SendStage, exchange::StopUpdate, services::StopResources},
+  crate::session::{SendStage, exchange::StopUpdate, turn_stop::StopResources},
 };
 
 /// The provider's answer about whether it received the prompt.
@@ -122,7 +122,7 @@ impl RunningInput {
     storage_unavailable: bool,
   ) -> Result<ExchangeProgress> {
     if self.jobs.finished() {
-      event.send_events(|events| env.services.editor.send_batch(events).map_err(Into::into));
+      event.send_events(|events| env.output.send_batch(events).map_err(Into::into));
       if let ExchangeEvent::ToolCallback(request) = event {
         request.reject(crate::session::provider::ProviderError::MutationUnconfirmed);
       }
@@ -136,7 +136,7 @@ impl RunningInput {
       self.keep_unapplied(event);
       crate::error::bail!("cannot update the exchange after session storage failed");
     }
-    event.send_events(|events| env.services.editor.send_batch(events).map_err(Into::into));
+    event.send_events(|events| env.output.send_batch(events).map_err(Into::into));
     // Most streaming writes need no lock or blocking task.
     if matches!(&event, ExchangeEvent::Streamed(events) if events.is_empty())
       && self

@@ -1,6 +1,14 @@
 //! Answer session requests that run outside the session's update loop.
 
 use {
+  crate::session::checks::CheckSupervisor,
+  crate::session::input::SessionInputQueue,
+  crate::session::name::SessionName,
+  crate::session::provider::SessionProvider,
+  crate::session::provider::approval::Approvals,
+  crate::session::tasks::SessionTasks,
+};
+use {
   super::{SessionHandle, advisory, lock_session},
   crate::{
     error::{Context, Result, ensure},
@@ -46,12 +54,12 @@ pub(super) async fn handle(
   mut request: Request,
 ) -> Result<CommandOutput> {
   use RuntimeMethod::*;
-  let view = &handle.services.view;
+  let view = &handle.view;
   let session = view.session_id();
   let output = match method {
-    SessionInputGet => CommandOutput::encode(view.input.snapshot()?),
+    SessionInputGet => CommandOutput::encode(handle.get::<SessionInputQueue>().snapshot()?),
     SessionRename => {
-      CommandOutput::encode(handle.services.name.rename(session, request.decode_params()?)?)
+      CommandOutput::encode(handle.get::<SessionName>().rename(session, request.decode_params()?)?)
     },
     SessionExchangeRollbackPreview => {
       CommandOutput::encode(rollback_preview(&view.data_root, session, &request.decode_params()?)?)
@@ -65,16 +73,16 @@ pub(super) async fn handle(
     SessionAgentHistoryList => CommandOutput::encode(lock_session(handle).await?.agent_history()?),
     SessionCheckList => CommandOutput::encode(check_catalog(handle)?),
     SessionCheckIgnoreSet => {
-      CommandOutput::encode(view.check_runner.set_definition_ignore(request.take_params()?)?)
+      CommandOutput::encode(handle.get::<CheckSupervisor>().set_definition_ignore(request.take_params()?)?)
     },
     SessionCheckDelete => {
       let check: DeleteCheck = request.take_params()?;
-      let catalog = view.check_runner.delete_definition(&check.check_id, &check.expected_revision)?;
+      let catalog = handle.get::<CheckSupervisor>().delete_definition(&check.check_id, &check.expected_revision)?;
       CommandOutput::encode(catalog)
     },
     SessionApprovalResolve => {
       let params: Resolve = request.take_params()?;
-      view.approvals.resolve_for_session(session, &params.approval_id, &params.answer_list)?;
+      handle.get::<Approvals>().resolve_for_session(session, &params.approval_id, &params.answer_list)?;
       CommandOutput::encode(Resolution { resolved: true })
     },
     SessionProviderModelList => CommandOutput::encode(models(handle, data_root, session).await?),
@@ -131,20 +139,20 @@ fn record_prompt(
   session: &str,
   RecordPrompt(draft): RecordPrompt,
 ) -> Result<RecordedPrompt> {
-  let view = &handle.services.view;
+  let view = &handle.view;
   let mut store = HistoryWriter::lease_for(&view.data_root)?;
-  store.record_prompt_history(session, view.input.workspace(), &draft)?;
+  store.record_prompt_history(session, handle.get::<SessionInputQueue>().workspace(), &draft)?;
   Ok(RecordedPrompt { recorded: true })
 }
 
 fn check_catalog(handle: &SessionHandle) -> Result<Catalog> {
-  let task = handle.services.tasks.current()?;
+  let task = handle.get::<SessionTasks>().current()?;
   let task_id = task.as_ref().map(|task| task.id.as_str());
-  handle.services.view.check_runner.catalog(task_id)
+  handle.get::<CheckSupervisor>().catalog(task_id)
 }
 
 async fn models(handle: &SessionHandle, data_root: &Path, session: &str) -> Result<Vec<ProviderModel>> {
-  let catalog = handle.services.provider.catalog.read().await.clone();
+  let catalog = handle.get::<SessionProvider>().catalog.read().await.clone();
   let selected = HistoryWriter::lease_for(data_root)?
     .load_session(session)?
     .context("model catalog session is missing")?;
@@ -164,7 +172,7 @@ async fn models(handle: &SessionHandle, data_root: &Path, session: &str) -> Resu
 
 async fn capabilities(handle: &SessionHandle) -> Result<CapabilityMenu> {
   let provider = handle.provider_handle();
-  let thread = handle.services.provider.catalog.read().await.inspection_thread()?;
+  let thread = handle.get::<SessionProvider>().catalog.read().await.inspection_thread()?;
   let manifest = tokio::time::timeout(Duration::from_secs(30), provider.capability_report(&thread))
     .await
     .context("capability discovery exceeded 30 seconds")??;
@@ -175,13 +183,13 @@ async fn capabilities(handle: &SessionHandle) -> Result<CapabilityMenu> {
   Ok(CapabilityMenu::compose(
     provider.descriptor().label.clone(),
     manifest,
-    &handle.services.view.snapshot()?.permission_state,
+    &handle.view.snapshot()?.permission_state,
   ))
 }
 
 async fn skills(handle: &SessionHandle) -> Result<Vec<SkillDefinition>> {
   let provider = handle.provider_handle();
-  let catalog = handle.services.provider.catalog.read().await.clone();
+  let catalog = handle.get::<SessionProvider>().catalog.read().await.clone();
   let context = provider.query_context(&catalog).await?;
   provider.reported_skills(context).await
 }
@@ -190,7 +198,7 @@ async fn instructions(
   handle: &SessionHandle,
   selection: Option<InstructionSelection>,
 ) -> Result<Vec<InstructionSource>> {
-  let catalog = handle.services.provider.catalog.read().await.clone();
+  let catalog = handle.get::<SessionProvider>().catalog.read().await.clone();
   handle.provider_handle().instruction_catalog(&catalog, selection).await
 }
 
@@ -205,7 +213,7 @@ async fn mcp_servers(handle: &SessionHandle, mut request: Request) -> Result<Vec
   }
   let params: ListMcp = request.take_params()?;
   let provider = handle.provider_handle();
-  let catalog = handle.services.provider.catalog.read().await.clone();
+  let catalog = handle.get::<SessionProvider>().catalog.read().await.clone();
   let context = provider.query_context(&catalog).await?;
   provider::mcp::snapshot(&provider, context, None, params.details).await
 }

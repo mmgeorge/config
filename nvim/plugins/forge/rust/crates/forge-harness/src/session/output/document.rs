@@ -1,7 +1,7 @@
 //! Batch document wakes until their transcript changes are available.
 
 use {
-  super::EditorError,
+  super::OutputError,
   crate::session::{
     phase::SessionPhase,
     timeline::{SessionTimeline, TimelineChange},
@@ -26,9 +26,9 @@ impl DocumentUpdates {
     &self,
     change: TimelineChange,
     epoch: uuid::Uuid,
-  ) -> Result<(), EditorError> {
+  ) -> Result<(), OutputError> {
     let change = DocumentChange::new(change, epoch);
-    let mut wakes = self.0.lock().map_err(|_| EditorError::Unavailable)?;
+    let mut wakes = self.0.lock().map_err(|_| OutputError::Unavailable)?;
     match &mut wakes.pending {
       Some(pending) => pending.change.overlay(change),
       None => {
@@ -68,12 +68,12 @@ impl DocumentUpdates {
     force: bool,
     changed: &Notify,
   ) -> crate::error::Result<()> {
-    let mut wakes = self.0.lock().map_err(|_| EditorError::Unavailable)?;
+    let mut wakes = self.0.lock().map_err(|_| OutputError::Unavailable)?;
     if !force && !wakes.flush_due() {
       return Ok(());
     }
     // Send a handoff even when rendering fails. It carries the committed
-    // session status and prompts the editor to sync, where an invalid
+    // session status and prompts the output to sync, where an invalid
     // transcript reports that it must reopen.
     let handoff = std::mem::take(&mut wakes.handoff_needs_flush);
     let pending = wakes.pending.take();
@@ -93,8 +93,8 @@ impl DocumentUpdates {
 
   /// Require a flush before sending a handoff and discard wakes covered by its
   /// revision.
-  pub(super) fn retain_handoff(&self, revision: u64) -> Result<(), EditorError> {
-    let mut wakes = self.0.lock().map_err(|_| EditorError::Unavailable)?;
+  pub(super) fn retain_handoff(&self, revision: u64) -> Result<(), OutputError> {
+    let mut wakes = self.0.lock().map_err(|_| OutputError::Unavailable)?;
     wakes.handoff_needs_flush = true;
     if wakes
       .pending
@@ -114,20 +114,20 @@ impl DocumentUpdates {
   }
 
   /// Check whether the next ordered handoff still needs the transcript flushed.
-  pub(super) fn handoff_needs_flush(&self) -> Result<bool, EditorError> {
+  pub(super) fn handoff_needs_flush(&self) -> Result<bool, OutputError> {
     self
       .0
       .lock()
       .map(|wakes| wakes.handoff_needs_flush)
-      .map_err(|_| EditorError::Unavailable)
+      .map_err(|_| OutputError::Unavailable)
   }
 
   /// Take the materialized wake after the caller has checked outbound order.
-  pub(super) fn take_ready(&self, session: &str) -> Result<Option<SessionEvent>, EditorError> {
+  pub(super) fn take_ready(&self, session: &str) -> Result<Option<SessionEvent>, OutputError> {
     let ready = self
       .0
       .lock()
-      .map_err(|_| EditorError::Unavailable)?
+      .map_err(|_| OutputError::Unavailable)?
       .ready
       .take();
     ready.map(|change| change.encode(session)).transpose()
@@ -170,7 +170,7 @@ impl DocumentChange {
   }
 
   /// Encode the event once, after any merging.
-  pub(super) fn encode(self, session: &str) -> Result<SessionEvent, EditorError> {
+  pub(super) fn encode(self, session: &str) -> Result<SessionEvent, OutputError> {
     Ok(SessionEvent::new(session.to_owned(), SessionEventName::DocumentChanged, self)?)
   }
 
@@ -220,8 +220,8 @@ mod tests {
   use {
     super::*,
     crate::session::{
-      editor::{
-        SessionEditor,
+      output::{
+        SessionOutput,
         tests::{ordered, read, update},
       },
       timeline::StatusState,
@@ -230,12 +230,12 @@ mod tests {
     forge_protocol::outbound::channel,
   };
 
-  /// A later editor sync would hide a delayed flush or a stale running check.
+  /// A later client sync would hide a delayed flush or a stale running check.
   #[tokio::test(start_paused = true)]
   async fn document_wakes_merge_behind_sequenced_events() -> crate::error::Result<()> {
-    let editor = SessionEditor::new("garden")?;
+    let output = SessionOutput::new("garden")?;
     let (sender, mut receiver) = channel();
-    editor.attach(sender)?;
+    output.attach(sender)?;
     let mut timeline = SessionTimeline::new("garden".into());
     let mut initial = TimelineChange::status_changed("garden".into(), 1);
     initial.status = Some((&StatusState::idle("garden", false)).into());
@@ -244,31 +244,31 @@ mod tests {
       .as_mut()
       .expect("the change has a status")
       .active_check_run = Some("drainage".into());
-    editor.send(initial)?;
-    let deadline = editor
+    output.send(initial)?;
+    let deadline = output
       .document_deadline()
       .expect("first wake schedules a flush");
     tokio::time::advance(Duration::from_millis(32)).await;
     let idle = timeline.reconcile(Vec::new(), Some(StatusState::idle("garden", false)))?;
     let revision = idle.revision;
-    editor.send_update(SessionUpdate::DocumentChanged(idle))?;
-    editor.send_update(SessionUpdate::DocumentChanged(TimelineChange::status_changed(
+    output.send_update(SessionUpdate::DocumentChanged(idle))?;
+    output.send_update(SessionUpdate::DocumentChanged(TimelineChange::status_changed(
       "garden".into(),
       revision + 1,
     )))?;
-    assert_eq!(editor.document_deadline(), Some(deadline));
-    editor.send(update("soil tested")?)?;
-    assert_eq!(read(&mut receiver)?, ordered(&editor, 1, update("soil tested")?)?);
-    editor.flush_document(&mut timeline, false)?;
-    editor.drive(true)?;
+    assert_eq!(output.document_deadline(), Some(deadline));
+    output.send(update("soil tested")?)?;
+    assert_eq!(read(&mut receiver)?, ordered(&output, 1, update("soil tested")?)?);
+    output.flush_document(&mut timeline, false)?;
+    output.drive(true)?;
     assert!(receiver.try_recv().is_err());
 
     tokio::time::sleep_until(deadline).await;
-    editor.flush_document(&mut timeline, false)?;
-    editor.drive(true)?;
+    output.flush_document(&mut timeline, false)?;
+    output.drive(true)?;
     let wake = read(&mut receiver)?;
     assert_eq!(wake.event, DOCUMENT_WAKE);
-    assert_eq!(editor.event_cursor().sequence, 1);
+    assert_eq!(output.event_cursor().sequence, 1);
     assert_eq!(
       wake.decode_payload::<serde_json::Value>()?,
       serde_json::json!({
@@ -276,7 +276,7 @@ mod tests {
           "revision": revision + 1,
           "status": SessionPhase::Idle,
           "status_revision": revision,
-          "_live_owner_epoch": editor.event_cursor().epoch,
+          "_live_owner_epoch": output.event_cursor().epoch,
       })
     );
     Ok(())

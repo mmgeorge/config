@@ -1,6 +1,9 @@
 use {
   super::*,
-  crate::error::Result,
+  crate::{
+    error::Result,
+    session::{output::SessionOutput, service::EventEmitter},
+  },
   std::sync::{Arc, Mutex},
 };
 
@@ -17,6 +20,7 @@ fn make_runner(workspace: &std::path::Path, data: &std::path::Path) -> Arc<Check
     },
     Arc::new(Mutex::new(timeline)),
     None,
+    EventEmitter::new(Arc::new(SessionOutput::new("checks-test").unwrap())),
   )
   .unwrap()
 }

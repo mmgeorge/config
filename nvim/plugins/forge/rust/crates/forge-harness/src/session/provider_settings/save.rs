@@ -5,7 +5,7 @@ use {
     history::{database::retry_while_busy, session::repository as session_history},
     session::{
       ApprovalMode, Session, SessionInfo, preference_for_session,
-      provider::{ProviderError, ThreadIdentity, ThreadSettings},
+      provider::{ProviderError, ThreadIdentity, ThreadSettings, approval::Approvals},
     },
     settings::{ProviderPreferences, SettingScope, SettingsStore},
   },
@@ -109,7 +109,7 @@ fn apply_saved_settings(
   if let Some(revision) = validated.params.settings_revision {
     session.applied_settings_revision = Some(revision);
   }
-  let approvals = &session.view.approvals;
+  let approvals = session.view.get::<Approvals>();
   approvals.configure_timeout(&session.info.id, session.info.approval_timeout)?;
   approvals.apply_write_scope(&session.info.id, session.info.access.write_access);
   if session.info.approval_mode != previous_approval {

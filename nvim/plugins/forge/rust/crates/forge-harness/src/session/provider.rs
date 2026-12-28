@@ -100,7 +100,7 @@ pub use {
 pub(crate) struct SessionEvents(std::sync::RwLock<Arc<threads::EventQueue>>);
 
 impl SessionEvents {
-  pub(super) fn new(events: Arc<threads::EventQueue>) -> Self {
+  fn new(events: Arc<threads::EventQueue>) -> Self {
     Self(std::sync::RwLock::new(events))
   }
 
@@ -121,19 +121,14 @@ impl SessionEvents {
   }
 }
 
-/// Share the live provider and catalog with the session loop.
+/// Share the live provider, its event queue, and catalog with the session loop.
 pub(crate) struct SessionProvider {
   pub(crate) current: std::sync::RwLock<Arc<crate::session::provider::Provider>>,
+  pub(crate) events: SessionEvents,
+  pub(super) diagnostics: super::service::EventEmitter<Self>,
   pub(crate) lane: Arc<tokio::sync::RwLock<()>>,
   pub(crate) catalog: tokio::sync::RwLock<crate::session::provider::ProviderSessionSettings>,
   pub(crate) revision: AtomicU64,
-}
-
-/// Prevent provider replacement until all users of this snapshot finish.
-#[derive(Clone)]
-pub(super) struct ProviderReadGuard {
-  pub(super) provider: Arc<Provider>,
-  _lease: Arc<tokio::sync::OwnedRwLockReadGuard<()>>,
 }
 
 impl SessionProvider {
@@ -153,6 +148,11 @@ impl SessionProvider {
       .clone()
   }
 
+  /// Check whether the current binding has lost native admission.
+  pub(crate) fn binding_lost(&self) -> bool {
+    self.snapshot().session_lost()
+  }
+
   pub(crate) fn replace(&self, provider: Arc<crate::session::provider::Provider>) {
     let mut current = self
       .current
@@ -167,6 +167,34 @@ impl SessionProvider {
     *current = catalog;
     self.revision.fetch_add(1, Ordering::AcqRel);
   }
+}
+
+impl super::service::Service for SessionProvider {
+  type Event<'a> = super::event::ProviderDiagnostic<'a>;
+  type Resources<'a> = (&'a ProviderRuntime, &'a super::SessionInfo);
+
+  fn install(
+    context: &super::service::ServiceContext<'_, Self>,
+    (runtime, session): Self::Resources<'_>,
+  ) -> crate::error::Result<Arc<Self>> {
+    let events = runtime.event_queue(&SessionId::from(session.id.as_str()))?;
+    let catalog = ProviderSessionSettings::from_session(session)?;
+    Ok(Arc::new(Self {
+      current: std::sync::RwLock::new(runtime.provider.clone()),
+      events: SessionEvents::new(events),
+      diagnostics: context.events(),
+      lane: Arc::new(tokio::sync::RwLock::new(())),
+      catalog: tokio::sync::RwLock::new(catalog),
+      revision: AtomicU64::new(0),
+    }))
+  }
+}
+
+/// Prevent provider replacement until all users of this snapshot finish.
+#[derive(Clone)]
+pub(super) struct ProviderReadGuard {
+  pub(super) provider: Arc<Provider>,
+  _lease: Arc<tokio::sync::OwnedRwLockReadGuard<()>>,
 }
 
 /// Report which lock prevented access to provider operation state.

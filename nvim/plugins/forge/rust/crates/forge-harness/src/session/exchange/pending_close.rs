@@ -29,7 +29,7 @@ impl ClosingCheckpoint {
 pub(in crate::session) fn advance_pending_close(
   session: &mut Session,
   exchange: &mut Arc<Exchange>,
-  events: &mut Vec<EditorUpdate>,
+  events: &mut Vec<OutputUpdate>,
 ) -> Result<PendingClose> {
   crate::error::ensure!(!session.turn_cancellation.is_requested(), "exchange close cancelled");
   events.extend(crate::session::provider_events::drain_session_events(session)?);
@@ -99,7 +99,7 @@ pub(in crate::session) fn save_closing_checkpoint(
   session: &mut Session,
   exchange: &mut Arc<Exchange>,
   result: Result<checkpoint_settlement::FinalCheckpointResult>,
-  events: &mut Vec<EditorUpdate>,
+  events: &mut Vec<OutputUpdate>,
 ) -> Result<PendingClose> {
   if result
     .as_ref()
@@ -125,7 +125,7 @@ fn close_pending_without_checkpoint(
   session: &mut Session,
   exchange: &mut Arc<Exchange>,
   outcome: crate::session::ExchangeOutcome,
-  events: &mut Vec<EditorUpdate>,
+  events: &mut Vec<OutputUpdate>,
 ) -> Result<PendingClose> {
   events.extend(crate::session::checkpoint_settlement::save_close(
     session,
@@ -140,7 +140,7 @@ fn close_pending_without_checkpoint(
 fn finish_pending_close(
   session: &mut Session,
   exchange: &mut Arc<Exchange>,
-  events: &mut Vec<EditorUpdate>,
+  events: &mut Vec<OutputUpdate>,
 ) -> Result<PendingClose> {
   super::open_exchange::release_exchange(session, &exchange.id);
   session.save_turn_metadata()?;

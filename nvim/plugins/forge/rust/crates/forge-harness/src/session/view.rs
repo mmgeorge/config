@@ -3,13 +3,24 @@
 use {
   super::{
     timeline::{
+      SessionTimeline,
       exchange_status::ExchangeStatus,
       snapshot::{attach_plans, build_entries, load_exchanges, status_root},
     },
     *,
   },
-  crate::session::input::InputReadiness,
-  std::{borrow::Cow, collections::BTreeSet},
+  crate::{
+    history::session_cache::SessionCache,
+    plan::PlanFileStore,
+    session::{
+      checks::CheckSupervisor,
+      input::{InputReadiness, SessionInputQueue},
+      provider::approval::Approvals,
+      questions::SessionQuestions,
+      tools::lsp::LspService,
+    },
+  },
+  std::{borrow::Cow, collections::BTreeSet, sync::Mutex},
 };
 
 /// Select the exchange that supplies a session snapshot's status.
@@ -36,12 +47,9 @@ pub(super) struct TimelineSnapshot {
 /// Build current session and timeline views without locking the session update
 /// loop.
 pub(crate) struct SessionView {
-  pub(crate) timeline: Arc<std::sync::Mutex<SessionTimeline>>,
-  pub(crate) input: Arc<crate::session::input::SessionInputQueue>,
+  /// Services installed when this session opened.
+  pub(super) services: super::service::ServiceRegistry,
   pub(crate) activity: RwLock<crate::session::ActivitySnapshot>,
-  pub(crate) questions: Arc<crate::session::questions::SessionQuestions>,
-  pub(crate) session_cache: Arc<crate::history::session_cache::SessionCache>,
-  pub(super) lsp: Arc<crate::session::tools::lsp::LspService>,
   pub(crate) status_thoughts: AtomicBool,
   /// An accepted manual compaction waiting for the current work to finish.
   pub(crate) compaction_waiting: AtomicBool,
@@ -53,12 +61,57 @@ pub(crate) struct SessionView {
   pub(super) metadata: RwLock<SessionMetadata>,
   pub(super) opening_state: RwLock<Option<Arc<OpeningState>>>,
   pub(super) reserved_session: RwLock<Option<SessionInfo>>,
-  pub(crate) plan_file: Arc<PlanFileStore>,
-  pub(crate) approvals: Arc<Approvals>,
-  pub(crate) check_runner: Arc<crate::session::checks::CheckSupervisor>,
 }
 
 impl SessionView {
+  /// Borrow the service installed for this session.
+  pub(crate) fn get<T: Send + Sync + 'static>(&self) -> &Arc<T> {
+    self.services.get::<T>()
+  }
+
+  /// Create an emitter for a service's typed session events.
+  pub(crate) fn events<S: super::service::Service>(&self) -> super::service::EventEmitter<S> {
+    self.services.events::<S>()
+  }
+
+  /// Check that Stop still refers to the work selected by the editor.
+  pub(crate) fn matches_stop(&self, target: &super::command::StopTarget, operation: Option<uuid::Uuid>) -> bool {
+    use super::command::StopTarget;
+    match target {
+      StopTarget::Unspecified => true,
+      StopTarget::Absent => operation.is_none(),
+      StopTarget::Exact(id) => operation == Some(*id),
+      StopTarget::Idle {
+        runtime_epoch,
+        previous_operation,
+        operation_with_terminals,
+      } => {
+        if self.runtime_epoch() != runtime_epoch {
+          return false;
+        }
+        if operation.is_some() {
+          return operation == *operation_with_terminals;
+        }
+        let activity = self
+          .activity
+          .read()
+          .unwrap_or_else(std::sync::PoisonError::into_inner);
+        activity.last_operation_id == *previous_operation
+          && matches!(self.get::<CheckSupervisor>().active(), Ok(None))
+      },
+      StopTarget::Checks {
+        operation: selected,
+        run,
+      } => {
+        (operation.is_none() || operation == *selected)
+          && self
+            .get::<CheckSupervisor>()
+            .active()
+            .is_ok_and(|current| current.as_deref() == Some(run))
+      },
+    }
+  }
+
   pub(super) fn creation_committed(&self) -> Result<()> {
     self
       .reserved_session
@@ -127,15 +180,16 @@ impl SessionView {
   }
 
   pub(crate) fn input_readiness(&self) -> Result<InputReadiness> {
-    let awaiting_answer = self.session_cache.awaiting_answer()?;
+    let session_cache = self.get::<SessionCache>();
+    let awaiting_answer = session_cache.awaiting_answer()?;
     let mut has_approval = false;
-    for id in self.approvals.pending_exchange_ids()? {
-      has_approval |= self.session_cache.owns_exchange(&id)?;
+    for id in self.get::<Approvals>().pending_exchange_ids()? {
+      has_approval |= session_cache.owns_exchange(&id)?;
     }
     Ok(InputReadiness {
       awaiting_answer,
       has_approval,
-      checks_running: self.check_runner.active()?.is_some(),
+      checks_running: self.get::<CheckSupervisor>().active()?.is_some(),
     })
   }
 
@@ -181,7 +235,7 @@ impl SessionView {
     if self.compaction_waiting.load(Ordering::Acquire) {
       return Ok(hand_off());
     }
-    let input = self.input.snapshot()?;
+    let input = self.get::<SessionInputQueue>().snapshot()?;
     if input.messages.is_empty() && task.is_none() {
       return Ok(status);
     }
@@ -191,47 +245,26 @@ impl SessionView {
     else {
       return Ok(status);
     };
+    let questions = self.get::<SessionQuestions>();
     let task_successor = crate::session::input::task_successor_pending(
       task,
       &input,
-      &self.questions,
+      questions,
       gates,
-      |turn| self.session_cache.task_source_complete(turn),
+      |turn| self.get::<SessionCache>().task_source_complete(turn),
     )?;
-    if task_successor
-      || crate::session::input::successor_turn_pending(input, &self.questions, gates)?
-    {
+    if task_successor || crate::session::input::successor_turn_pending(input, questions, gates)? {
       return Ok(hand_off());
     }
     Ok(status)
   }
 
   pub(crate) fn session_id(&self) -> &str {
-    self.session_cache.session_id()
+    self.get::<SessionCache>().session_id()
   }
 
-  /// Toggle the session's persisted tui-test setting.
-  pub(crate) fn toggle_tui_test(&self) -> Result<bool> {
-    let session = crate::history::ReadStore::current(&self.data_root)?
-      .load_session(self.session_id())?
-      .context("session is missing")?;
-    let mut settings = crate::settings::SettingsStore::open(&self.data_root)?;
-    let enabled = !settings
-      .get(&session.workspace, &session.id, &session.provider)?
-      .desired
-      .tui_test
-      .unwrap_or(false);
-    settings.patch(
-      crate::settings::SettingTarget {
-        scope: crate::settings::SettingScope::Session,
-        workspace: &session.workspace,
-        session: &session.id,
-      },
-      &crate::settings::PortableSettings {
-        tui_test: Some(enabled),
-        ..Default::default()
-      },
-    )?;
+  /// Reflect a committed TUI setting in the opening snapshot.
+  pub(super) fn record_tui_test(&self, enabled: bool) -> Result<()> {
     let revision = self.snapshot_revision.fetch_add(1, Ordering::Relaxed) + 1;
     let mut state = self
       .opening_state
@@ -242,7 +275,7 @@ impl SessionView {
       state.revision = revision;
       state.settings.tui_test = Some(enabled);
     }
-    Ok(enabled)
+    Ok(())
   }
 
   /// Read client state while the execution session state may be busy.
@@ -288,25 +321,31 @@ impl SessionView {
   ) -> Result<TimelineSnapshot> {
     let status_thoughts = self.status_thoughts.load(Ordering::Relaxed);
     let (settings, ask_model) = self.snapshot_settings(session, None)?;
-    let runtime = self.session_cache.runtime()?;
-    let questions = self.questions.snapshot();
-    let checks = self.check_runner.snapshot(true)?;
-    let mut exchanges = load_exchanges(store, &session.id, retained, &self.timeline, &questions)?;
+    let session_cache = self.get::<SessionCache>();
+    let runtime = session_cache.runtime()?;
+    let questions = self.get::<SessionQuestions>().snapshot();
+    let checks = self.get::<CheckSupervisor>().snapshot(true)?;
+    let timeline = self.get::<Mutex<SessionTimeline>>();
+    let mut exchanges = load_exchanges(store, &session.id, retained, timeline, &questions)?;
     let plans = store.list_plan(&session.id)?;
-    let exchange_status =
-      ExchangeStatus::retained(&self.timeline, runtime.active_plan(), &exchanges)?;
+    let exchange_status = ExchangeStatus::retained(timeline, runtime.active_plan(), &exchanges)?;
     let status = self.session_phase(
       exchange_status,
       &runtime,
       metadata.compaction_started_at_ms,
       questions.required_question(),
     )?;
-    let notices = self
-      .session_cache
+    let notices = session_cache
       .task_notices(exchanges.iter().map(|exchange| exchange.id.as_str()))?;
     let retired_notices = Arc::clone(&notices.retired);
     let children = self.children()?;
-    attach_plans(store, &session.id, &mut exchanges, &self.plan_file, &plans)?;
+    attach_plans(
+      store,
+      &session.id,
+      &mut exchanges,
+      self.get::<PlanFileStore>(),
+      &plans,
+    )?;
     let entries = build_entries(exchanges, checks.history, notices, &children)?;
     let artifacts = plans
       .iter()
@@ -336,7 +375,7 @@ impl SessionView {
   pub(crate) fn live_thread_exchange(
     &self,
   ) -> Result<Option<(String, crate::session::ExchangeState)>> {
-    let timeline = SessionTimeline::lock(&self.timeline)?;
+    let timeline = SessionTimeline::lock(self.get::<Mutex<SessionTimeline>>())?;
     Ok(
       timeline
         .unfinished_exchange()
@@ -349,7 +388,7 @@ impl SessionView {
     &self,
     width: &forge_buffer::width::WidthProfile,
   ) -> Result<Option<crate::protocol::thread::InlineThreadStatus>> {
-    SessionTimeline::lock(&self.timeline)?.inline_thread_status(width)
+    SessionTimeline::lock(self.get::<Mutex<SessionTimeline>>())?.inline_thread_status(width)
   }
 
   /// Read the last exchange ID used to capture rollback authority.
@@ -367,12 +406,16 @@ impl SessionView {
 
   /// Borrow the files and identifiers used by plan operations.
   pub(crate) fn plans(&self) -> super::plan_review::SessionPlans<'_> {
-    super::plan_review::SessionPlans::new(self.session_id(), &self.data_root, &self.plan_file)
+    super::plan_review::SessionPlans::new(
+      self.session_id(),
+      &self.data_root,
+      self.get::<PlanFileStore>(),
+    )
   }
 
   /// Describe the plan's execution for a review the user opens or refreshes.
   pub(crate) async fn execution_review(&self, plan_id: &str) -> Result<Option<String>> {
-    let files = Arc::clone(&self.plan_file);
+    let files = Arc::clone(self.get::<PlanFileStore>());
     let data_root = self.data_root.clone();
     let session_id = self.session_id().to_owned();
     let plan_id = plan_id.to_owned();
@@ -416,12 +459,12 @@ impl SessionView {
     let opening_state = self.opening_settings(source)?;
     let status_thoughts = self.status_thoughts.load(Ordering::Relaxed);
     let (settings, ask_model) = self.snapshot_settings(&session, opening_state.as_deref())?;
-    session.approval_timeout = self.approvals.approval_timeout(&session.id)?;
+    session.approval_timeout = self.get::<Approvals>().approval_timeout(&session.id)?;
     // A replacement session can pause a saved task before its next durable
     // change.
-    let runtime = self.session_cache.runtime()?;
-    let questions = self.questions.snapshot();
-    let checks = self.check_runner.snapshot(false)?;
+    let runtime = self.get::<SessionCache>().runtime()?;
+    let questions = self.get::<SessionQuestions>().snapshot();
+    let checks = self.get::<CheckSupervisor>().snapshot(false)?;
     let (root, plan_list) = if source.uses_opening_settings() {
       (None, Vec::new())
     }
@@ -429,12 +472,11 @@ impl SessionView {
       (status_root(store, &session.id)?, store.list_plan(&session.id)?)
     };
     let plan = runtime.active_plan();
+    let timeline = self.get::<Mutex<SessionTimeline>>();
     let exchange_status = match source {
       SnapshotSource::Opening(exchange) => ExchangeStatus::of(plan, Some(exchange)),
-      SnapshotSource::Live => ExchangeStatus::live(&self.timeline, plan)?,
-      SnapshotSource::ClientState => {
-        ExchangeStatus::root(&self.timeline, store, plan, root.as_deref())?
-      },
+      SnapshotSource::Live => ExchangeStatus::live(timeline, plan)?,
+      SnapshotSource::ClientState => ExchangeStatus::root(timeline, store, plan, root.as_deref())?,
     };
     let status = self.session_phase(
       exchange_status,
@@ -472,7 +514,7 @@ impl SessionView {
       &session,
       &settings,
       self.subagent_tools.load(Ordering::Relaxed),
-      self.lsp.enabled(&session.id),
+      self.get::<LspService>().enabled(&session.id),
     );
     Ok(LiveSessionSnapshot {
       activity: self
@@ -535,7 +577,7 @@ impl SessionView {
     &self,
     exchange: Option<&Exchange>,
   ) -> Result<phase::SessionPhase> {
-    let runtime = self.session_cache.runtime()?;
+    let runtime = self.get::<SessionCache>().runtime()?;
     let status = ExchangeStatus::of(runtime.active_plan(), exchange);
     self.session_phase(status, &runtime, None, None)
   }
@@ -551,7 +593,7 @@ impl SessionView {
   ) -> Result<phase::SessionPhase> {
     let task = runtime.active_task.as_ref();
     let phase = exchange.phase(
-      &self.check_runner,
+      self.get::<CheckSupervisor>(),
       task,
       compaction_started_at_ms,
       runtime.active_plan(),
@@ -615,7 +657,7 @@ impl SessionView {
     source: SnapshotSource<'_>,
   ) -> Result<Vec<crate::session::provider::ApprovalRequestPresentation>> {
     let opening = source.uses_opening_settings();
-    let pending = self.approvals.pending_presentations()?;
+    let pending = self.get::<Approvals>().pending_presentations()?;
     let mut approvals = Vec::new();
     for request in pending {
       let Some(id) = request.exchange_id.as_deref()
@@ -634,7 +676,7 @@ impl SessionView {
 
   /// List live children in creation and storage ID order.
   fn children(&self) -> Result<Vec<Arc<agents::Agent>>> {
-    let mut children: Vec<_> = SessionTimeline::lock(&self.timeline)?
+    let mut children: Vec<_> = SessionTimeline::lock(self.get::<Mutex<SessionTimeline>>())?
       .agent_records()
       .values()
       .cloned()
@@ -650,7 +692,7 @@ impl SessionView {
   ) -> Result<Vec<ArtifactSummary>> {
     if let Some(state) = opening {
       let mut artifacts = state.artifacts.clone();
-      self.session_cache.include_plan_artifacts(&mut artifacts)?;
+      self.get::<SessionCache>().include_plan_artifacts(&mut artifacts)?;
       return Ok(artifacts);
     }
     Ok(

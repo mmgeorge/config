@@ -1,3 +1,8 @@
+use crate::session::timeline::SessionTimeline;
+use {
+  crate::session::input::SessionInputQueue,
+  crate::session::provider::approval::Approvals,
+};
 use {
   super::{
     super::{Session, SessionFixture, SessionHandle, mock_session},
@@ -29,7 +34,7 @@ impl InputSession {
     let root = tempfile::tempdir()?;
     crate::session::checks::configure_fixture(root.path());
     let handle = start_fixture_session(root.path(), client_id, None)?;
-    let session = handle.services.view.session_id().to_owned();
+    let session = handle.view.session_id().to_owned();
     let (sink, output) = forge_protocol::outbound::channel();
     let reader = drain_output(output);
     handle.attach_input(&sink)?;
@@ -111,16 +116,14 @@ impl InputSession {
 
   /// Read the saved exchanges for this session.
   pub(super) fn exchanges(&self) -> Result<Vec<crate::session::Exchange>> {
-    HistoryStore::read_only(&self.handle.services.view.data_root)?.list_exchange(&self.session)
+    HistoryStore::read_only(&self.handle.view.data_root)?.list_exchange(&self.session)
   }
 
   /// Read the live exchange without requiring a SQLite commit.
   pub(super) fn live_exchange(&self, id: &str) -> Option<crate::session::Exchange> {
     self
       .handle
-      .services
-      .view
-      .timeline
+      .get::<std::sync::Mutex<SessionTimeline>>()
       .lock()
       .expect("timeline lock")
       .live_exchange(id)
@@ -150,16 +153,14 @@ impl InputSession {
     id: &str,
   ) -> Result<crate::session::provider_slot::ProviderPermit> {
     self.release(id).await?;
-    Ok(self.handle.services.provider_slot.acquire().await?)
+    Ok(self.handle.provider_slot.acquire().await?)
   }
 
   /// Queue one user prompt, as the editor's composer does.
   pub(super) fn submit(&self, id: &str, text: &str) -> Result<()> {
     self
       .handle
-      .services
-      .view
-      .input
+      .get::<SessionInputQueue>()
       .apply(Self::submission(id, text, true)?)?;
     Ok(())
   }
@@ -184,17 +185,15 @@ impl InputSession {
     count: usize,
   ) -> Result<Vec<crate::session::Exchange>> {
     loop {
-      if self.handle.services.provider_slot.available_permits() == 1
+      if self.handle.provider_slot.available_permits() == 1
         && self
           .handle
-          .services
-          .view
-          .input
+          .get::<SessionInputQueue>()
           .snapshot()?
           .messages
           .is_empty()
       {
-        let exchanges = crate::history::ReadStore::current(&self.handle.services.view.data_root)?
+        let exchanges = crate::history::ReadStore::current(&self.handle.view.data_root)?
           .list_exchange(&self.session)?;
         if exchanges.len() >= count && exchanges.iter().all(|exchange| exchange.is_finished()) {
           return Ok(exchanges);
@@ -234,7 +233,7 @@ async fn queued_input_waits_for_an_editor_to_ask_for_delivery() -> Result<()> {
       .command_status(CommandId::new(barrier)?)
       .await?;
   }
-  let queue = &handle.services.view.input;
+  let queue = handle.get::<SessionInputQueue>();
   assert_eq!(queue.snapshot()?.messages[0].status(), InputStatus::Queued);
 
   handle.attach_input(&sink)?;
@@ -257,13 +256,12 @@ async fn an_expired_approval_resumes_when_a_fork_releases_the_provider() -> Resu
   let fixture = InputSession::start("pending-approval").await?;
   let handle = &fixture.handle;
   let blocked = handle
-    .services
     .provider_slot
     .try_acquire()
     .expect("idle session");
   let thread = ThreadIdentity::root(&fixture.session);
   let (sink, _events) = events::channel(InvocationScope::new(thread.clone(), "weather"));
-  let approvals = &handle.services.view.approvals;
+  let approvals = handle.get::<Approvals>();
   let request = PermissionRequest {
     id: "wind".into(),
     provider: forge_provider_api::ProviderId::new("mock")?,
@@ -281,7 +279,7 @@ async fn an_expired_approval_resumes_when_a_fork_releases_the_provider() -> Resu
         access: Default::default(),
         amendment: None,
         root_write_scope: None,
-        workspace: handle.services.view.data_root.clone(),
+        workspace: handle.view.data_root.clone(),
         session_id: fixture.session.clone(),
         settings_root: None,
       }),
@@ -353,9 +351,7 @@ async fn document_shows_admitted_inputs_while_the_session_is_busy() -> Result<()
   assert!(
     !fixture
       .handle
-      .services
-      .view
-      .input
+      .get::<SessionInputQueue>()
       .snapshot()?
       .messages
       .iter()
@@ -421,7 +417,7 @@ async fn document_shows_admitted_inputs_while_the_session_is_busy() -> Result<()
     1,
     "{lines:?}"
   );
-  let data = &fixture.handle.services.view.data_root;
+  let data = &fixture.handle.view.data_root;
   {
     let reader = crate::history::ReadStore::current(data)?;
     let connection = crate::history::test::fixture_connection(&reader);
@@ -536,7 +532,7 @@ pub(super) fn start_fixture_session(
 ) -> Result<Arc<SessionHandle>> {
   let mut request = mock_session(root, client_id);
   request.session_id = session_id.map(str::to_owned);
-  SessionHandle::start(crate::session::test::initialize(request)?)
+  Ok(SessionHandle::start(crate::session::test::initialize(request)?))
 }
 
 /// Reserve the turn in history through the session admission request.

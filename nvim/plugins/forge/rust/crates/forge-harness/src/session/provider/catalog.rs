@@ -1,4 +1,7 @@
-use serde::{Deserialize, Serialize};
+use {
+  crate::{error, session_info::SessionInfo},
+  serde::{Deserialize, Serialize},
+};
 
 /// Retain the published session defaults for resource preparation and UI reads.
 /// Native discovery receives an explicit workspace or binding context instead
@@ -19,6 +22,17 @@ pub(crate) struct ProviderSessionSettings {
 }
 
 impl ProviderSessionSettings {
+  /// Capture the published provider defaults from session metadata.
+  pub(crate) fn from_session(session: &SessionInfo) -> error::Result<Self> {
+    Ok(Self {
+      harness_session_id: session.id.clone(),
+      workspace: session.workspace.clone(),
+      access: session.access.clone(),
+      approval_mode: session.approval_mode,
+      provider_session_id: session.provider_session_id.clone().map(TryInto::try_into).transpose()?,
+    })
+  }
+
   /// Resolve the provider's root thread for this session.
   pub(crate) fn thread(
     &self,

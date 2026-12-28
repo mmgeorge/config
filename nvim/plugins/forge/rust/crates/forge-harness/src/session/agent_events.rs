@@ -4,7 +4,7 @@ use {
   crate::{
     error::{Context, Result, ensure},
     session::{
-      EditorUpdate, Exchange,
+      OutputUpdate, Exchange,
       agents::{Agent, AgentAvailability, AgentDestination, AgentKey, AgentState, ChildHistoryKey},
       provider::{HarnessEvent, InvocationScope, ThreadScope},
     },
@@ -99,7 +99,7 @@ pub(super) fn child_destinations(session: &Session) -> Result<Vec<AgentDestinati
   if origins.is_empty() {
     return Ok(Vec::new());
   }
-  let timeline = SessionTimeline::lock(&session.view.timeline)?;
+  let timeline = SessionTimeline::lock(session.view.get::<std::sync::Mutex<SessionTimeline>>())?;
   Ok(
     timeline
       .agent_records()
@@ -126,7 +126,7 @@ pub(super) fn child_summaries(
   session: &Session,
   exchange: &str,
 ) -> Result<Vec<(Arc<Agent>, ChildSummary)>> {
-  let children: Vec<_> = SessionTimeline::lock(&session.view.timeline)?
+  let children: Vec<_> = SessionTimeline::lock(session.view.get::<std::sync::Mutex<SessionTimeline>>())?
     .agent_records()
     .values()
     .filter(|agent| agent.parent_scope().exchange_id.as_str() == exchange)
@@ -163,8 +163,8 @@ fn apply_exchange_totals(
 }
 
 /// Freeze live child clocks when the active exchange ends.
-pub(super) fn retire_agents(session: &mut Session, exchange: &str) -> Result<Vec<EditorUpdate>> {
-  let keys = SessionTimeline::lock(&session.view.timeline)?
+pub(super) fn retire_agents(session: &mut Session, exchange: &str) -> Result<Vec<OutputUpdate>> {
+  let keys = SessionTimeline::lock(session.view.get::<std::sync::Mutex<SessionTimeline>>())?
     .agent_records()
     .values()
     .filter(|record| {
@@ -247,7 +247,7 @@ pub(super) fn apply_child_event(
       else {
         return Ok(vec![update]);
       };
-      let timeline = session.view.timeline.clone();
+      let timeline = session.view.get::<std::sync::Mutex<SessionTimeline>>().clone();
       let mut timeline = SessionTimeline::lock(&timeline)?;
       let Some(record) = timeline.agent_records_mut().get_mut(&history)
       else {
@@ -279,7 +279,7 @@ pub(super) fn apply_child_file_change(
     .child_key(binding, scope.thread_id())
     .cloned()
     .context("native file change has no registered child")?;
-  let timeline = session.view.timeline.clone();
+  let timeline = session.view.get::<std::sync::Mutex<SessionTimeline>>().clone();
   let mut timeline = SessionTimeline::lock(&timeline)?;
   let record = timeline
     .agent_records_mut()
@@ -299,7 +299,7 @@ fn apply_native_child(
   event: &ProviderEvent,
   now_ms: i64,
 ) -> Result<Vec<SessionUpdate>> {
-  let timeline = session.view.timeline.clone();
+  let timeline = session.view.get::<std::sync::Mutex<SessionTimeline>>().clone();
   let mut timeline = SessionTimeline::lock(&timeline)?;
   let history = match event {
     ProviderEvent::Agent {
@@ -395,7 +395,7 @@ fn register_child(
     .insert(history.clone(), Arc::new(agent));
   let result = update_child_routes(session, timeline, &history, None, Some(change));
   if result.is_err() {
-    SessionTimeline::lock(&session.view.timeline)?
+    SessionTimeline::lock(session.view.get::<std::sync::Mutex<SessionTimeline>>())?
       .agent_records_mut()
       .remove(&history);
   }
@@ -403,7 +403,7 @@ fn register_child(
 }
 
 fn retire_child_binding(session: &mut Session, binding: &BindingId) -> Result<Vec<SessionUpdate>> {
-  let keys = SessionTimeline::lock(&session.view.timeline)?
+  let keys = SessionTimeline::lock(session.view.get::<std::sync::Mutex<SessionTimeline>>())?
     .agent_records()
     .values()
     .filter(|record| record.key().binding_id() == binding)
@@ -427,7 +427,7 @@ fn retire_child_binding(session: &mut Session, binding: &BindingId) -> Result<Ve
 }
 
 fn retire_child(session: &mut Session, key: &AgentKey) -> Result<Vec<SessionUpdate>> {
-  let timeline = session.view.timeline.clone();
+  let timeline = session.view.get::<std::sync::Mutex<SessionTimeline>>().clone();
   let mut timeline = SessionTimeline::lock(&timeline)?;
   let history = key.history_key();
   let Some(record) = timeline.agent_records_mut().get_mut(&history)
@@ -459,7 +459,7 @@ fn require_child_thread(
 pub(super) fn apply_idle_child_event(
   session: &mut Session,
   event: &HarnessEvent,
-) -> Result<Vec<EditorUpdate>> {
+) -> Result<Vec<OutputUpdate>> {
   let updates = apply_child_event(session, event)?;
   super::pending_updates::editor_events(session, updates)
 }

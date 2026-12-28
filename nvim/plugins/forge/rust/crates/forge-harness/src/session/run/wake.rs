@@ -1,6 +1,12 @@
 //! Wait for session work and route each event to its handler.
 
-use super::{editor_updates::send_updates, messages::next_steering, *};
+use {
+  super::{editor_updates::send_updates, messages::next_steering, *},
+  crate::{
+    history::session_cache::SessionCache,
+    session::{input::SessionInputQueue, provider::approval::Approvals},
+  },
+};
 
 /// Apply one wake through the handler that owns its state changes.
 pub(super) async fn handle(
@@ -49,7 +55,7 @@ pub(super) async fn handle(
       return handlers::input::submission_update(runner, env, step, wake).await;
     },
     Wake::SessionUpdate(update) => {
-      send_updates(&mut runner.queue.commands, [*update], &env.services, step).await;
+      send_updates(&mut runner.queue.commands, [*update], env, step).await;
     },
     Wake::CheckEvent(wake) => {
       if let Some(request) = wake {
@@ -66,7 +72,7 @@ pub(super) async fn handle(
     },
     Wake::ShutdownRetry => {
       if let Some(shutdown) = runner.shutdown.as_mut() {
-        shutdown.retry(&env.services);
+        shutdown.retry(env);
       }
     },
     Wake::Recheck => {},
@@ -82,21 +88,16 @@ pub(super) async fn wait(
   step: u64,
   waiting_for_state: bool,
 ) {
-  let SessionContext {
-    live,
-    session_id,
-    services,
-    ..
-  } = env;
-  let allowed = scheduling::allowed_work(runner, services);
+  let SessionContext { live, session_id, .. } = env;
+  let allowed = scheduling::allowed_work(runner, env);
   let event_status = scheduling::collection_status(runner);
   let input_status = scheduling::turn_status(runner);
-  let provider_events = runner.provider.unread_events(services);
+  let provider_events = runner.provider.unread_events(env);
   let ready_now = (!waiting_for_state && !runner.checks.pending.is_empty())
-    || runner.inputs.ready(services)
+    || runner.inputs.ready(env)
     || runner.questions.tool_ready(allowed.open_question_tools);
   let timeout_waiting_for_slot =
-    !waiting_for_state && approval_timeout::ready(runner, services).unwrap_or(false);
+    !waiting_for_state && approval_timeout::ready(runner, env).unwrap_or(false);
   let SessionLoop {
     running_input,
     command,
@@ -136,12 +137,12 @@ pub(super) async fn wait(
             std::future::pending::<Wake>().await
         }, if call_pending && tracing::enabled!(tracing::Level::WARN) => wake,
         _ = std::future::ready(()), if ready_now => Wake::Recheck,
-        () = services.view.input.changed.notified() => Wake::InputChanged,
-        () = services.view.session_cache.changed.notified() => Wake::InputChanged,
-        Ok(_) = services.provider_slot.acquire(), if runner.inputs.delivery == InputDelivery::WaitForTurn => Wake::InputChanged,
+        () = env.get::<SessionInputQueue>().changed.notified() => Wake::InputChanged,
+        () = env.get::<SessionCache>().changed.notified() => Wake::InputChanged,
+        Ok(_) = env.provider_slot.acquire(), if runner.inputs.delivery == InputDelivery::WaitForTurn => Wake::InputChanged,
         // A fork can release the provider without sending any session event.
-        Ok(_) = services.provider_slot.acquire(), if timeout_waiting_for_slot => Wake::Recheck,
-        () = services.view.approvals.timeout_feedback_added.notified() => Wake::Recheck,
+        Ok(_) = env.provider_slot.acquire(), if timeout_waiting_for_slot => Wake::Recheck,
+        () = env.get::<Approvals>().timeout_feedback_added.notified() => Wake::Recheck,
         result = async {
             match &provider_events {
                 Some(events) => events.unclaimed_notified().await,
@@ -154,11 +155,11 @@ pub(super) async fn wait(
         _ = runner.questions.inputs.next(&mut runner.questions.changes), if !runner.queue.drained && !runner.queue.commands.storage_unavailable() => Wake::Recheck,
         _ = async {
             tokio::select! {
-                _ = services.editor.next_send() => {},
-                _ = services.editor.changed() => {},
-                _ = services.editor.reconnect_lease_expiry() => {},
+                _ = env.output.next_send() => {},
+                _ = env.output.changed() => {},
+                _ = env.output.reconnect_lease_expiry() => {},
                 _ = async {
-                    match services.editor.document_deadline() {
+                    match env.output.document_deadline() {
                         Some(deadline) => tokio::time::sleep_until(deadline).await,
                         None => std::future::pending().await,
                     }
@@ -224,7 +225,7 @@ pub(super) async fn take_ready(
   env: &SessionContext,
   event_budget: usize,
 ) -> Option<Wake> {
-  let task_send = scheduling::allowed_work(runner, &env.services).task_send;
+  let task_send = scheduling::allowed_work(runner, env).task_send;
   let steering_active = !runner.inputs.steering.is_empty();
   let event_status = scheduling::collection_status(runner);
   let input_status = scheduling::turn_status(runner);

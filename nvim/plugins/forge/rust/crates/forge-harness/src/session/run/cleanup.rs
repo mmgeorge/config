@@ -11,8 +11,8 @@ use {
       input::send::InputCleanup,
       provider::ProviderError,
       recovery::RecoveryAction,
-      services::{SessionServices, StopResources},
-      turn_stop::StoppedWork,
+      context::SessionContext,
+      turn_stop::{StopResources, StoppedWork},
     },
   },
   futures_util::FutureExt,
@@ -37,9 +37,9 @@ impl CleanupJobs {
     &mut self,
     command_id: CommandId,
     mut work: StoppedWork,
-    services: &SessionServices,
+    services: &SessionContext,
   ) {
-    let resources = services.stop_resources();
+    let resources = StopResources::new(services);
     self.commands.spawn(async move {
       let result = collect(&mut work, resources).await;
       StoppedCommand {
@@ -51,8 +51,8 @@ impl CleanupJobs {
   }
 
   /// Finish a failed input's work in the background.
-  pub(super) fn stop_input(&mut self, mut input: InputCleanup, services: &SessionServices) {
-    let resources = services.stop_resources();
+  pub(super) fn stop_input(&mut self, mut input: InputCleanup, services: &SessionContext) {
+    let resources = StopResources::new(services);
     self.inputs.spawn(async move {
       let result = collect(&mut input.work, resources).await;
       StoppedInput { input, result }

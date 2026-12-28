@@ -5,7 +5,7 @@ use {
     session::{
       Session, SessionInfo,
       command::{ConfigurationError, SelectionChange, SettingsFields},
-      provider::{ProviderModel, ServiceTier},
+      provider::{ProviderModel, ServiceTier, approval::Approvals},
     },
   },
   forge_provider_api::capability::{CapabilityApplication, CapabilityId},
@@ -274,7 +274,10 @@ fn validate_host_settings(
   params: &SettingsFields,
   defaults: Option<&crate::settings::PortableSettings>,
 ) -> Result<Option<crate::session::AccessPolicy>> {
-  configured.approval_timeout = session.view.approvals.approval_timeout(&session.info.id)?;
+  configured.approval_timeout = session
+    .view
+    .get::<Approvals>()
+    .approval_timeout(&session.info.id)?;
   let access = params
     .access
     .clone()

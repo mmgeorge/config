@@ -417,6 +417,18 @@ impl SubmissionStore {
   }
 }
 
+impl crate::session::service::Service for SubmissionStore {
+  type Event<'a> = std::convert::Infallible;
+  type Resources<'a> = &'a Path;
+
+  fn install(
+    _: &crate::session::service::ServiceContext<'_, Self>,
+    root: &Path,
+  ) -> Result<Arc<Self>> {
+    Self::open(root)
+  }
+}
+
 impl std::fmt::Debug for SubmissionStore {
   fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
     formatter

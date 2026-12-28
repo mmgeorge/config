@@ -110,7 +110,7 @@ pub(in crate::session) fn begin_manual_compaction(
     )?,
   };
   let interrupted = if let Some(id) = interrupted {
-    let current = SessionTimeline::lock(&session.view.timeline)?
+    let current = SessionTimeline::lock(session.view.get::<std::sync::Mutex<SessionTimeline>>())?
       .unfinished_exchange()
       .cloned();
     if let Some(exchange) = current.filter(|exchange| {
@@ -152,7 +152,7 @@ pub(in crate::session) fn begin_manual_compaction(
   let mut state = ManualCompaction {
     provider_session_id,
     task,
-    events: session.provider_events.current(),
+    events: session.binding.events.current(),
     compaction,
     record,
   };
@@ -223,7 +223,7 @@ pub(in crate::session) fn save_manual_compaction_result(
   }
   .and_then(|()| {
     crate::error::ensure!(
-      Arc::ptr_eq(&state.events, &session.provider_events.current())
+      Arc::ptr_eq(&state.events, &session.binding.events.current())
         && session.info.provider_session_id.as_deref() == Some(state.provider_session_id.as_str()),
       "provider thread changed during compaction"
     );

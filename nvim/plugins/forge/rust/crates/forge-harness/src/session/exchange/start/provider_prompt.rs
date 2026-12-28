@@ -1,6 +1,11 @@
 //! Open the provider thread and prepare the prompt's tools and event streams.
 
 use {
+  crate::session::checks::CheckSupervisor,
+  crate::session::input::SessionInputQueue,
+  crate::session::provider::approval::Approvals,
+  crate::session::questions::SessionQuestions,
+  crate::session::timeline::SessionTimeline,
   super::{
     super::{InputRequest, InputStage, RunningTurn, Turn, TurnEvents, TurnQuestions},
     ExchangeDraft, PreparedPrompt,
@@ -26,7 +31,7 @@ use {
   forge_provider_api::InvocationScope,
   std::{
     path::PathBuf,
-    sync::{Arc, atomic::AtomicBool},
+    sync::{Arc, Mutex, atomic::AtomicBool},
   },
 };
 
@@ -176,7 +181,7 @@ pub(in crate::session::exchange) fn start_provider_turn(
       .0,
     policy.clone(),
     live.turn_cancellation.requested_flag(),
-    Some(live.view.timeline.clone()),
+    Some(live.view.get::<Mutex<SessionTimeline>>().clone()),
     live.runtime.trace.clone(),
     live.source_locations.clone(),
     callback_permit.clone(),
@@ -217,7 +222,7 @@ pub(in crate::session::exchange) fn start_provider_turn(
   let (provider_event_sink, events) = crate::session::provider::events::channel(scope.clone());
   let tool_admission = Arc::new(crate::session::provider::tool_admission::ToolAdmission::default());
   tools.tool_admission = Some(tool_admission.clone());
-  let session_events = live.provider_events.current();
+  let session_events = live.binding.events.current();
   session_events.watch_tools(&scope, &tool_admission)?;
 
   let current_task = live.tasks.current()?;
@@ -305,7 +310,7 @@ pub(in crate::session::exchange) fn start_provider_turn(
     ),
     plan: TurnPlan::new(task, plan_tool_requests),
     questions: TurnQuestions::new(
-      live.view.questions.changed.subscribe(),
+      live.view.get::<SessionQuestions>().changed.subscribe(),
       live.question_model.is_none(),
     ),
     todos: None,
@@ -344,7 +349,7 @@ fn initial_prompt(session: &mut Session, prepared: &PreparedPrompt) -> Result<Pr
   }
   request.submission = Some(prepared.submission.clone());
   let root_thread = crate::session::provider::ThreadIdentity::root(&session.info.id);
-  if let Some(feedback) = session.view.approvals.take_timeout_feedback(&root_thread)? {
+  if let Some(feedback) = session.view.get::<Approvals>().take_timeout_feedback(&root_thread)? {
     request
       .input
       .push_notice(forge_provider_api::forge::Notice::PermissionTimeout {
@@ -398,7 +403,7 @@ fn open_check_tools(
   check_setup: bool,
   callback_permit: Option<TaskCallbackPermit>,
 ) -> (Arc<CheckToolScope>, CheckToolLease) {
-  CheckToolScope::open(session.view.check_runner.clone(), CheckToolContext {
+  CheckToolScope::open(session.view.get::<CheckSupervisor>().clone(), CheckToolContext {
     callback_permit,
     task_id: task.map(|task| {
       task
@@ -410,7 +415,7 @@ fn open_check_tools(
     }),
     mode,
     permission: session.info.approval_mode,
-    permissions: session.view.approvals.clone(),
+    permissions: session.view.get::<Approvals>().clone(),
     scope: scope.clone(),
     authorization_sink: events.clone(),
     // Check setup edits the project's checks in its own exchange; the session's
@@ -437,7 +442,7 @@ fn attach_pending_inputs(
   permit: Option<&TaskPermit>,
 ) -> Result<()> {
   let mut message_ids = Vec::new();
-  let queue = &session.view.input.pending;
+  let queue = &session.view.get::<SessionInputQueue>().pending;
   if let Some(id) = opening_id
     && queue.contains(id)
   {
@@ -492,7 +497,7 @@ fn include_opening_input(
         .input
         .replies()
         .context("pending input has no replies")?;
-      let action = session.view.questions.reply_disposition(
+      let action = session.view.get::<SessionQuestions>().reply_disposition(
         question.task_id.as_deref(),
         replies.iter(),
         ReplyContext::Opening {

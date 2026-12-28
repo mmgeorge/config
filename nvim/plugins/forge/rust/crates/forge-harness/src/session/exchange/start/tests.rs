@@ -1,3 +1,4 @@
+use crate::session::input::SessionInputQueue;
 use super::*;
 
 /// Preserve the mode, input and exchange selected by the local command.
@@ -43,7 +44,7 @@ async fn indexed_opening_before_turn_request_stays_unchanged_on_restore() -> Res
   };
   let mut live = crate::session::test::initialize(initialize("first", None))?;
   let session = live.info.id.clone();
-  let queue = live.view().input.clone();
+  let queue = live.view().get::<SessionInputQueue>().clone();
   let input = crate::session::command::InputId::new("opening-input")?;
   let text = "Retain this interrupted opening";
   let admitted = queue.apply(InputOperation {
@@ -146,7 +147,7 @@ async fn indexed_opening_before_turn_request_stays_unchanged_on_restore() -> Res
   assert_eq!((cause, closed_at_ms, intent), (None, None, None));
   assert!(opening.completed_at_ms().is_none());
   assert_eq!(turn_count()?, 0);
-  let queue = recovered.view().input.snapshot()?;
+  let queue = recovered.view().get::<SessionInputQueue>().snapshot()?;
   assert!(
     queue.messages.is_empty(),
     "the interrupted opening reentered the queue: {:?}",

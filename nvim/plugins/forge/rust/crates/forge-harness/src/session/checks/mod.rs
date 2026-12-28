@@ -35,9 +35,11 @@ pub(crate) use crate::settings::checks::configure_fixture;
 pub(crate) use supervisor::test_support::hold_tool_check;
 pub(crate) use {
   activity::CheckStatus,
+  check_progress::CheckEvent,
   config::CHECK_CONFIG_PATH,
   forge_checks::request::ConfigureChecks,
   reservation::{CheckReservation, MutationReservation},
+  supervisor::CheckSupervisorContext,
   tools::{CheckToolContext, CheckToolLease, CheckToolScope},
 };
 pub use {
@@ -45,5 +47,5 @@ pub use {
   explicit::execute::{CheckCommandExecutor, LocalCheckCommands},
   forge_checks::request::DetailRequest,
   model::{CheckEventKind, CheckRun, CommandCheck, LiveCheckRuns},
-  supervisor::{CheckSupervisor, CheckSupervisorContext},
+  supervisor::CheckSupervisor,
 };

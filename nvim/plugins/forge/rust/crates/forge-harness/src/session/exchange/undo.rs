@@ -132,7 +132,7 @@ pub(in crate::session) fn prepare_thread_rewind(
     exchanges: ids,
     expected_task: session.tasks.current()?,
     provider: session.provider_runtime.provider.clone(),
-    provider_events: session.provider_events.current(),
+    provider_events: session.binding.events.current(),
     tasks: session.tasks.clone(),
     native,
   })
@@ -147,7 +147,7 @@ pub(in crate::session) fn apply_thread_rewind(
   crate::error::ensure!(
     live.info.id == rewind.session_id
       && Arc::ptr_eq(&live.provider_runtime.provider, &rewind.provider)
-      && Arc::ptr_eq(&live.provider_events.current(), &rewind.provider_events)
+      && Arc::ptr_eq(&live.binding.events.current(), &rewind.provider_events)
       && crate::task::Task::matches_snapshot(
         live.tasks.current()?.as_ref(),
         rewind.expected_task.as_ref()

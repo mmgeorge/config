@@ -2,6 +2,11 @@
 //! session.
 
 use {
+  crate::session::input::SessionInputQueue,
+  crate::session::provider::SessionProvider,
+  crate::session::tasks::SessionTasks,
+};
+use {
   super::input::InputSession,
   crate::error::{Context, Result},
   forge_protocol::message::Request,
@@ -21,7 +26,6 @@ async fn stop_revokes_task_creation_while_control_is_held() -> Result<()> {
   let fixture = InputSession::start("stop-waiting-task").await?;
   let gate = fixture
     .handle
-    .services
     .command_lock
     .clone()
     .acquire_owned()
@@ -76,7 +80,7 @@ async fn stop_revokes_task_creation_while_control_is_held() -> Result<()> {
     receipt.into_result(),
     Some(Err(CommandError::Task(TaskCommandError::CommandStopped)))
   ));
-  assert!(fixture.handle.services.tasks.current()?.is_none());
+  assert!(fixture.handle.get::<SessionTasks>().current()?.is_none());
   assert!(fixture.exchanges()?.is_empty());
   drop(gate);
   fixture.finish().await
@@ -89,10 +93,9 @@ async fn stop_matches_only_the_selected_idle_session_or_terminal_operation() -> 
   use crate::session::command::StopTarget;
 
   let fixture = InputSession::start("stop-target").await?;
-  let services = &fixture.handle.services;
-  let epoch = services.view.runtime_epoch().to_owned();
-  let previous = services
-    .view
+  let view = &fixture.handle.view;
+  let epoch = view.runtime_epoch().to_owned();
+  let previous = view
     .activity
     .read()
     .map_err(|_| crate::HarnessError::Poisoned("session activity lock poisoned"))?
@@ -104,10 +107,10 @@ async fn stop_matches_only_the_selected_idle_session_or_terminal_operation() -> 
     previous_operation: previous,
     operation_with_terminals: Some(operation),
   };
-  assert!(services.matches_stop(&target, None));
-  assert!(services.matches_stop(&target, Some(operation)));
-  assert!(!services.matches_stop(&target, Some(replacement)));
-  assert!(!services.matches_stop(
+  assert!(view.matches_stop(&target, None));
+  assert!(view.matches_stop(&target, Some(operation)));
+  assert!(!view.matches_stop(&target, Some(replacement)));
+  assert!(!view.matches_stop(
     &StopTarget::Idle {
       runtime_epoch: epoch,
       previous_operation: Some(replacement),
@@ -115,7 +118,7 @@ async fn stop_matches_only_the_selected_idle_session_or_terminal_operation() -> 
     },
     None,
   ));
-  assert!(!services.matches_stop(
+  assert!(!view.matches_stop(
     &StopTarget::Idle {
       runtime_epoch: "previous-runtime".into(),
       previous_operation: previous,
@@ -123,7 +126,7 @@ async fn stop_matches_only_the_selected_idle_session_or_terminal_operation() -> 
     },
     Some(operation),
   ));
-  assert!(!services.matches_stop(
+  assert!(!view.matches_stop(
     &StopTarget::Checks {
       operation: None,
       run: "finished-check".into()
@@ -188,7 +191,6 @@ async fn write_scope_leaves_old_policy_on_commit_failure() -> Result<()> {
   assert_eq!(
     fixture
       .handle
-      .services
       .view
       .snapshot()?
       .session
@@ -224,9 +226,9 @@ async fn write_scope_leaves_old_policy_on_commit_failure() -> Result<()> {
 #[tokio::test]
 async fn shutdown_before_provider_send_keeps_the_prompt_queued() -> Result<()> {
   let fixture = InputSession::start("shutdown-before-send").await?;
-  let generation = fixture.handle.services.provider.lane.write().await;
+  let generation = fixture.handle.get::<SessionProvider>().lane.write().await;
   fixture.submit("prompt", "Keep this unsent prompt")?;
-  let queue = &fixture.handle.services.view.input;
+  let queue = fixture.handle.get::<SessionInputQueue>();
   while !queue
     .snapshot()?
     .messages

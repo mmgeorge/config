@@ -1,3 +1,4 @@
+use crate::history::session_cache::SessionCache;
 use {super::*, crate::task::ExecuteSelection};
 
 fn accept_review(live: &mut Session, request: ExecuteSelection) -> Result<()> {
@@ -12,7 +13,7 @@ fn accept_review(live: &mut Session, request: ExecuteSelection) -> Result<()> {
   let plans = live.view.plans();
   let validated = plans.validate_plan_execution(
     &selection,
-    &live.view.session_cache,
+    live.view.get::<SessionCache>(),
     live.view.execution_approval_modes()?,
   )?;
   let (next, records) = plans.prepare_execution(&validated, live.goal_max_turns, now)?;
@@ -62,10 +63,10 @@ fn reviewed_execution_fixture_with(
   document.design = design;
   let mut plan = live
     .view
-    .plan_file
+    .get::<PlanFileStore>()
     .prepare_entry(&live.info.id, "Review ownership".into(), Some(document), 1)?
     .record;
-  let (document, _, digest) = live.view.plan_file.submit_document_revision(
+  let (document, _, digest) = live.view.get::<PlanFileStore>().submit_document_revision(
     &live.info.id,
     &plan.id,
     1,
@@ -414,7 +415,7 @@ async fn submit_execution_revision(
   let task = live.tasks.current()?.unwrap();
   let mut document = live
     .view
-    .plan_file
+    .get::<PlanFileStore>()
     .read_working_document(&live.info.id, &plan.id)?;
   document.version += 1;
   document
@@ -424,7 +425,7 @@ async fn submit_execution_revision(
     .push_str(&format!("\nRevision {revision}.\n"));
   let baseline = live
     .view
-    .plan_file
+    .get::<PlanFileStore>()
     .read_working_document(&live.info.id, &plan.id)?;
   let address = start_indexed_review_turn(live, exchange, 4)?;
   let evidence = crate::session::plan_execution::plan_tool_job(
@@ -586,7 +587,7 @@ async fn resolve_revision_after_resume_reuses_the_execution_tool_approval() -> R
   let decision = live.view.plans().resolve_plan_execution(
     &selection,
     6,
-    &live.view.session_cache,
+    live.view.get::<SessionCache>(),
     live.view.execution_approval_modes()?,
   )?;
   let PlanExecutionDecision::Ready(validated) = decision

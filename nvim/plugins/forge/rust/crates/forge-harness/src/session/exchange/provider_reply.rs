@@ -1,4 +1,5 @@
 use {
+  crate::session::input::SessionInputQueue,
   super::{
     finish_turn::{FinishStep, FinishedTurn},
     *,
@@ -128,7 +129,7 @@ fn continue_steering(
   {
     return Ok(false);
   }
-  let queued = &session.view.input.pending;
+  let queued = &session.view.get::<SessionInputQueue>().pending;
   let continued = running
     .turn
     .continue_with_steering(report, |id| queued.contains(id))?;

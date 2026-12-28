@@ -170,7 +170,7 @@ pub(super) enum ExchangeEvent {
   /// Resume a session decision after the requested work has finished.
   Progress(Box<ExchangeStep>),
   Published {
-    result: Result<Vec<EditorUpdate>>,
+    result: Result<Vec<OutputUpdate>>,
     next: Box<ExchangeStep>,
   },
   UpdatesDrained,
@@ -188,14 +188,14 @@ pub(super) enum ExchangeEvent {
   EventsReady,
   UpdateFailed(std::io::Error),
   JobFailed(crate::error::HarnessError),
-  EventsSent(Result<Vec<EditorUpdate>>),
+  EventsSent(Result<Vec<OutputUpdate>>),
   MutationSent {
-    result: Result<Vec<EditorUpdate>>,
+    result: Result<Vec<OutputUpdate>>,
     cell: Arc<crate::session::provider::threads::SettlementCell>,
     id: crate::session::provider::threads::TurnMutationId,
   },
   PlanSubmissionCompleted(Result<Box<plan_submission::PlanSubmissionWrite>>),
-  Streamed(Vec<EditorUpdate>),
+  Streamed(Vec<OutputUpdate>),
   SteeringFinished(Option<crate::session::provider::SteerCommand>, SteeringGuard),
 }
 
@@ -228,7 +228,7 @@ impl ExchangeEvent {
   }
 
   /// Finish the whole update batch before acknowledging a tool change.
-  pub(crate) fn send_events(&mut self, send: impl FnOnce(Vec<EditorUpdate>) -> Result<()>) {
+  pub(crate) fn send_events(&mut self, send: impl FnOnce(Vec<OutputUpdate>) -> Result<()>) {
     let result = match self {
       Self::Published { result, .. }
       | Self::EventsSent(result)
@@ -306,7 +306,7 @@ pub(super) struct QueuedTurn {
 /// Keep final editor updates with the disposition of the submitted input.
 pub(crate) struct ExchangeResult {
   pub(super) response: Result<(), PromptFailure>,
-  pub(super) events: Vec<EditorUpdate>,
+  pub(super) events: Vec<OutputUpdate>,
 }
 
 /// Explain how the input queue should handle a turn that did not finish

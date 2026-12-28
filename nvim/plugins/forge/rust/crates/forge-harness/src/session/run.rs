@@ -3,22 +3,26 @@
 use {
   super::{
     active_command::{ActiveCommand, CommandEvent},
+    checks::CheckSupervisor,
     command::{
       Command, CommandError, CommandId, CommandOutcome, CommandRequest, ConfigurationError,
       ExecuteCommandError, InputId, InputRevision,
     },
     error::{OperationError, StopError},
     input::{
+      SessionInputQueue,
       send::{InputCleanup, InputSend, InputSendEvent, InputSendProgress, SteeringRoute},
       submissions::{InputOutcome, InputSubmissions, SubmissionUpdate},
     },
+    questions::SessionQuestions,
     recovery::{BlockReason, RecoveryAction},
-    services::SessionServices,
+    context::SessionContext,
     task_command::TaskCommandProgress,
     turn_stop::{StoppedWork, TurnStatus},
   },
   crate::{
     error::Result,
+    history::writer::HistoryWriter,
     session::{
       ExchangeAction, ExchangeEvent, ExchangeResult, InputRequest, Session, input::ScheduleError,
     },
@@ -90,6 +94,7 @@ struct SessionLoop {
   /// Background jobs that must finish before a restart or shutdown.
   cleanup: CleanupJobs,
   provider: ProviderConnection,
+  reopen_thread: super::provider_lifecycle::OpenProviderThread,
   questions: QuestionWork,
   checks: CheckWork,
   settings_retry: SettingsRetry,
@@ -110,22 +115,18 @@ struct SessionLoop {
 impl SessionLoop {
   /// Process commands and provider events until shutdown finishes.
   async fn process(mut self, env: SessionContext) {
-    let SessionContext {
-      session_id,
-      services,
-      ..
-    } = &env;
+    let SessionContext { session_id, .. } = &env;
     env.live.lock().await.session_updates = Some(self.session_update_sink.clone());
     let mut step = 0_u64;
-    match super::task_input::restore_pending_entry(services) {
+    match super::task_input::restore_pending_entry(&env) {
       Ok(Some(update)) => {
-        if let Err(error) = services.editor.send_input_update(&update) {
+        if let Err(error) = env.view.events::<SessionInputQueue>().emit(&update) {
           tracing::warn!(session_id, step, %error, "could not send input queue change");
         }
       },
       Ok(None) => {},
       Err(error) => {
-        self.fail_startup(services, "Restore task input", &error);
+        self.fail_startup(&env, "Restore task input", &error);
       },
     }
     loop {
@@ -139,18 +140,14 @@ impl SessionLoop {
   /// Apply intake and ready wakes in order until the next numbered step can
   /// start.
   async fn update(&mut self, env: &SessionContext, step: u64) -> ControlFlow<()> {
-    let SessionContext {
-      session_id,
-      services,
-      ..
-    } = env;
+    let SessionContext { session_id, .. } = env;
     let command_at_step_entry = self.command.is_some();
     let mut event_budget = EVENT_BUDGET;
     loop {
       step::begin(self, env, step);
       let had_request = self.running_input.is_some();
       let received = step::receive_events(self, env, step, event_budget < EVENT_BUDGET).await;
-      flush_visual_batch(services, session_id, step);
+      flush_visual_batch(env, session_id, step);
       storage_failure::handle(self, env, step).await;
       step::deliver_updates(self, env, step).await;
       // Apply requests already in the queue before polling more ready events.
@@ -180,7 +177,7 @@ impl SessionLoop {
       step::show_pending_compaction(self, env, step).await;
       if matches!(wake_end, WakeEnd::Finished) {
         if command_wake {
-          services.view.input.changed.notify_one();
+          env.get::<SessionInputQueue>().changed.notify_one();
         }
         tokio::task::yield_now().await;
       }
@@ -223,11 +220,7 @@ impl SessionLoop {
 
   /// Wait for earlier editor updates before serving a reconnect snapshot.
   async fn advance_reconnect(&mut self, env: &SessionContext, step: u64) {
-    let SessionContext {
-      live,
-      services,
-      session_id: session,
-    } = env;
+    let SessionContext { live, session_id: session, .. } = env;
     while let Some(request) = self.reconnect_requests.pop_front() {
       if request.is_closed() {
         continue;
@@ -241,14 +234,16 @@ impl SessionLoop {
       // runtime metadata instead of waiting. The capture may read saved
       // history, so it runs on the blocking pool.
       let capture_state = live.clone();
-      let capture_services = services.clone();
+      let view = env.view.clone();
+      let output = env.output.clone();
       let result = tokio::task::spawn_blocking(move || {
         super::reconnect::capture(
           || match capture_state.try_lock() {
             Ok(live) => live.snapshot(),
-            Err(_) => capture_services.view.snapshot(),
+            Err(_) => view.snapshot(),
           },
-          &capture_services,
+          &view,
+          &output,
         )
       })
       .await
@@ -259,7 +254,7 @@ impl SessionLoop {
       });
       if matches!(
         &result,
-        Err(super::ReconnectError::Editor(super::editor::EditorError::OutputBusy))
+        Err(super::ReconnectError::Editor(super::output::OutputError::OutputBusy))
       ) {
         self.reconnect_requests.push_front(request);
         return;
@@ -273,28 +268,13 @@ impl SessionLoop {
   /// Preserve the first startup failure for UI status and rejected commands.
   fn fail_startup(
     &mut self,
-    services: &SessionServices,
+    env: &SessionContext,
     stage: &str,
     error: &crate::error::HarnessError,
   ) {
     self
       .provider
-      .fail(services, format!("{stage}: {}", error.display_message()));
-  }
-}
-
-/// Resources shared with operations that can outlive an individual turn.
-struct SessionContext {
-  live: Arc<Mutex<Session>>,
-  session_id: String,
-  services: Arc<SessionServices>,
-}
-
-impl Drop for SessionContext {
-  fn drop(&mut self) {
-    // A registry handle can outlive the loop, including when its task is
-    // aborted.
-    self.services.editor.close();
+      .fail(env, format!("{stage}: {}", error.display_message()));
   }
 }
 
@@ -327,10 +307,10 @@ struct Inputs {
 
 impl Inputs {
   /// Check whether a change has arrived that delivery has not looked at yet.
-  fn ready(&self, services: &SessionServices) -> bool {
+  fn ready(&self, env: &SessionContext) -> bool {
     self.delivery == InputDelivery::Ready
-      && services.view.input.can_deliver()
-      && !services.provider_slot.is_closed()
+      && env.get::<SessionInputQueue>().can_deliver()
+      && !env.provider_slot.is_closed()
   }
 
   fn steering_permit(&self, input: &InputId) -> Option<tokio::sync::OwnedSemaphorePermit> {
@@ -384,10 +364,12 @@ struct RefusedSettings {
 /// Bind check requests before exposing the session and spawn the single update
 /// loop.
 pub(crate) fn start(
-  live: Arc<Mutex<Session>>,
   queue: SessionQueue,
-  services: Arc<SessionServices>,
+  context: SessionContext,
+  reopen_thread: super::provider_lifecycle::OpenProviderThread,
 ) -> tokio::task::JoinHandle<()> {
+  let env = &context;
+  let checks = env.get::<CheckSupervisor>();
   let (check_sender, check_events) = crate::session::checks::tool_runs::CheckRequests::channel();
   let (session_update_sink, session_updates) = crate::session::updates::channel();
   let mut session = SessionLoop {
@@ -395,11 +377,12 @@ pub(crate) fn start(
     queued_turn: None,
     running_input: None,
     command: None,
-    history_failures: services.history.failed(),
+    history_failures: env.get::<HistoryWriter>().failed(),
     cleanup: CleanupJobs::default(),
     provider: ProviderConnection::default(),
-    questions: QuestionWork::new(&services),
-    checks: CheckWork::new(check_events, &services),
+    reopen_thread,
+    questions: QuestionWork::new(env.get::<SessionQuestions>()),
+    checks: CheckWork::new(check_events, checks.clone()),
     settings_retry: SettingsRetry::default(),
     shutdown: None,
     pending_wake: None,
@@ -416,18 +399,9 @@ pub(crate) fn start(
     },
     reconnect_requests: VecDeque::new(),
   };
-  if let Err(error) = services
-    .view
-    .check_runner
-    .install_routes(check_sender, services.editor.clone())
-  {
-    session.fail_startup(&services, "Register check commands", &error);
+  if let Err(error) = checks.install_routes(check_sender) {
+    session.fail_startup(env, "Register check commands", &error);
   }
-  let context = SessionContext {
-    live,
-    session_id: services.view.session_id().to_owned(),
-    services,
-  };
   tokio::spawn(session.process(context))
 }
 

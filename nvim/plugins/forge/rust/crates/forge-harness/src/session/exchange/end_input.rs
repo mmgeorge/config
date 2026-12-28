@@ -9,7 +9,7 @@ use {
     checkpoints::CheckpointRecord,
     provider::threads::ThreadHandle,
     recovery::{BlockReason, RecoveryAction},
-    services::StopResources,
+    turn_stop::StopResources,
     turn_interrupt::TurnInterrupt,
   },
   start::{ExchangeDraft, PreparedPrompt},
@@ -619,7 +619,7 @@ fn save_input_close(
 fn prepare_end_report(
   session: &mut Session,
   ending: &mut EndingInput<'_>,
-) -> Result<(Vec<EditorUpdate>, Option<PendingUpdates>)> {
+) -> Result<(Vec<OutputUpdate>, Option<PendingUpdates>)> {
   let mut updates = Vec::new();
   match show_input_exchange(session, ending) {
     Ok(patch) => updates.extend(patch.map(SessionUpdate::DocumentChanged)),

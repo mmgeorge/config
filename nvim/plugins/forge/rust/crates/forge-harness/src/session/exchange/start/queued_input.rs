@@ -1,6 +1,7 @@
 //! Choose the exchange and provider input for a queued message.
 
 use {
+  crate::history::session_cache::SessionCache,
   super::{Opening, PreparedPrompt},
   crate::{
     error::{Context, Result},
@@ -107,7 +108,7 @@ fn resume_queued_input(
 fn stage_user_input(session: &mut Session, opening: &mut Opening<'_>) -> Result<PreparedPrompt> {
   // Read the task and its plan from the same snapshot. A tool can replace the
   // artifact between reads of live state.
-  let runtime = session.view.session_cache.runtime()?;
+  let runtime = session.view.get::<SessionCache>().runtime()?;
   let task = runtime.active_task.as_ref();
   let mut admission = ExchangeAdmission::chat(opening.draft.text.clone());
   let mode = match task {

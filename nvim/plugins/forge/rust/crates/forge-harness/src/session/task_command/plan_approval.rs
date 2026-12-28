@@ -1,36 +1,39 @@
 //! Record and reuse a plan approval independently of its execution turn.
 
 use {
-  super::{OperationError, now_ms, rejected},
+  super::{OperationError, now_ms, refresh_task_notices, rejected},
   crate::{
     history::{
       ApprovedExecution, ReadStore, TerminalDisposition, terminal as terminal_history,
       writer::HistoryWriter,
     },
     session::{
-      SessionServices, ValidatedPlanExecution,
+      SessionOutput, ValidatedPlanExecution,
       command::{
         Command, CommandId, PlanExecutionSelection, TaskCommand, TaskCommandError,
         TaskCommandOutcome,
       },
-      command_records::CommandState,
+      command_records::{CommandRecords, CommandState},
+      tasks::SessionTasks,
       timeline::{SessionEventKind, SessionEventRecord, TimelinePlacement},
+      view::SessionView,
     },
     task::Task,
   },
+  std::path::Path,
 };
 
 /// Check that the answered review questions are still current before requesting
 /// plan approval.
 pub(super) fn validate_answers(
   selection: &PlanExecutionSelection,
-  services: &SessionServices,
+  data_root: &Path,
 ) -> Result<(), OperationError> {
   let Some(questions) = selection.questions()
   else {
     return Ok(());
   };
-  let store = ReadStore::current(&services.view.data_root)
+  let store = ReadStore::current(data_root)
     .map_err(|error| OperationError::Domain(error.into()))?;
   let plan = store
     .load_plan(selection.source().id().as_str())
@@ -56,18 +59,19 @@ pub(super) fn committed(
   command_id: &CommandId,
   selection: &PlanExecutionSelection,
   current: Option<&Task>,
-  services: &SessionServices,
+  view: &SessionView,
+  commands: &CommandRecords,
 ) -> Result<Option<TaskCommandOutcome>, OperationError> {
-  let store = ReadStore::current(&services.view.data_root)
+  let store = ReadStore::current(&view.data_root)
     .map_err(|error| OperationError::Domain(error.into()))?;
-  let session_id = services.view.session_id();
+  let session_id = view.session_id();
   let Some(original) = terminal_history::committed_plan_acceptance(&store, session_id, selection)
     .map_err(OperationError::Domain)?
   else {
     return Ok(None);
   };
   if &original != command_id
-    && let Some(record) = services.tasks.commands.lookup(&original)
+    && let Some(record) = commands.lookup(&original)
     && !matches!(record.state, CommandState::Finished { .. })
   {
     return Err(OperationError::StorageUncommitted);
@@ -98,10 +102,11 @@ pub(super) fn record(
   selection: &PlanExecutionSelection,
   validated: &ValidatedPlanExecution,
   placement: Option<TimelinePlacement>,
-  services: &SessionServices,
+  view: &SessionView,
+  output: &SessionOutput,
 ) -> crate::error::Result<()> {
-  let mut store = HistoryWriter::lease_for(&services.view.data_root)?;
-  let session_id = services.view.session_id();
+  let mut store = HistoryWriter::lease_for(&view.data_root)?;
+  let session_id = view.session_id();
   let id = receipt_id(command_id);
   let (placement, message) = match placement {
     Some(placement) => (
@@ -142,7 +147,7 @@ pub(super) fn record(
   )?;
   drop(store);
   if new_notice {
-    services.refresh_task_notices(exchange.into_iter().collect());
+    refresh_task_notices(view, output, exchange.into_iter().collect());
   }
   Ok(())
 }
@@ -150,11 +155,12 @@ pub(super) fn record(
 /// Preserve a definite failed acceptance instead of leaving its notice waiting.
 pub(super) fn reject(
   command_id: &CommandId,
-  services: &SessionServices,
+  view: &SessionView,
+  output: &SessionOutput,
   reason: &str,
 ) -> crate::error::Result<()> {
-  let mut store = HistoryWriter::lease_for(&services.view.data_root)?;
-  let session_id = services.view.session_id();
+  let mut store = HistoryWriter::lease_for(&view.data_root)?;
+  let session_id = view.session_id();
   let id = receipt_id(command_id);
   let placement = pending_notice(&store, session_id, &id)?;
   terminal_history::reject_terminal_request(&mut store, session_id, &id, reason)?;
@@ -163,7 +169,7 @@ pub(super) fn reject(
     .as_ref()
     .and_then(TimelinePlacement::exchange_id)
     .map(str::to_owned);
-  services.refresh_task_notices(exchange.into_iter().collect());
+  refresh_task_notices(view, output, exchange.into_iter().collect());
   Ok(())
 }
 
@@ -186,7 +192,8 @@ pub(super) fn pending_notice(
 pub(super) fn withdraw_refused(
   command: &Command,
   failure: &TaskCommandError,
-  services: &SessionServices,
+  data_root: &Path,
+  tasks: &SessionTasks,
 ) -> Result<(), OperationError> {
   if !matches!(
     failure,
@@ -198,10 +205,9 @@ pub(super) fn withdraw_refused(
   else {
     return Ok(());
   };
-  let mut store = HistoryWriter::lease_for(&services.view.data_root)
+  let mut store = HistoryWriter::lease_for(data_root)
     .map_err(|error| OperationError::Domain(error.into()))?;
-  services
-    .tasks
+  tasks
     .withdraw_refused_acceptance(&mut store, selection.source().id().as_str(), now_ms()?)
     .map_err(OperationError::Domain)?;
   Ok(())

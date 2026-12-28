@@ -1,10 +1,11 @@
 //! Track the active session command and its next result.
 
+use crate::session::input::SessionInputQueue;
 use super::{
   command::{Command, ConfigurationChange, PermissionChange},
   command_queue::QueuedCommand,
   input_command::{AttachmentAvailability, InputCommandRun},
-  services::SessionServices,
+  context::SessionContext,
   task_command::{TaskCommandEvent, TaskCommandRun},
   turn_command::{TurnCommandEvent, TurnCommandRun},
   turn_stop::TurnStatus,
@@ -65,13 +66,15 @@ impl ActiveCommand {
   /// Install the domain stage after the command's active revision commits.
   pub(super) fn start(
     command: QueuedCommand,
-    services: &SessionServices,
+    services: &SessionContext,
     has_request: bool,
   ) -> Self {
     match &command.request.command {
-      Command::Task(_) => Self::Task(Box::new(TaskCommandRun::start(command, services))),
+      Command::Task(_) => {
+        Self::Task(Box::new(TaskCommandRun::start(command, services.command_lock.clone())))
+      },
       Command::Input { .. } => {
-        Self::Input(InputCommandRun::start(command, services.view.input.workspace()))
+        Self::Input(InputCommandRun::start(command, services.get::<SessionInputQueue>().workspace()))
       },
       Command::ConfigureSession(ConfigurationChange::Permission(
         PermissionChange::SetCheckEditing { enabled },

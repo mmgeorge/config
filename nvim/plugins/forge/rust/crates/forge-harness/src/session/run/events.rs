@@ -5,9 +5,12 @@ use {
   crate::{
     plan_answer::{PlanAnswerReceipt, PlanQuestionAnswerError, PlanQuestionAnswerRequest},
     session::{
-      editor::QuestionEventKey,
+      input::SessionInputQueue,
+      provider::SessionProvider,
+      questions::{QuestionEvent, SessionQuestions},
       provider_lifecycle::ProviderLifecycleError,
       question_event::{QuestionEventError, QuestionRequest, QuestionTool},
+      tasks::SessionTasks,
     },
   },
 };
@@ -19,11 +22,7 @@ pub(super) async fn handle_event(
   env: &SessionContext,
   step: u64,
 ) {
-  let SessionContext {
-    live,
-    services,
-    session_id: session,
-  } = env;
+  let SessionContext { live, session_id: session, .. } = env;
   match event {
     SessionEvent::Question(request) => handle_question_request(runner, request, env, step),
     SessionEvent::CommandStorageFailed(reason) => {
@@ -71,7 +70,7 @@ pub(super) async fn handle_event(
       runner
         .provider
         .restart
-        .request(queue, &services.provider_events.current(), reply);
+        .request(queue, &env.get::<SessionProvider>().events.current(), reply);
     },
     SessionEvent::ProviderInitialized { initialized, reply } => {
       let settings = if runner.queue.commands.storage_unavailable() {
@@ -88,12 +87,12 @@ pub(super) async fn handle_event(
       };
       let result = match settings {
         Ok(settings) => {
-          services.provider.publish(settings).await;
+          env.get::<SessionProvider>().publish(settings).await;
           Ok(())
         },
         Err(error) => {
           if matches!(error, ProviderLifecycleError::StateUnavailable) {
-            runner.provider.fail(services, SESSION_FAILED);
+            runner.provider.fail(env, SESSION_FAILED);
           }
           Err(error)
         },
@@ -129,17 +128,13 @@ pub(super) async fn apply_provider_events(
   env: &SessionContext,
   ready: Result<()>,
 ) {
-  let SessionContext {
-    live,
-    session_id,
-    services,
-  } = env;
-  let queue = services.provider_events.current();
+  let SessionContext { live, session_id, .. } = env;
+  let queue = env.get::<SessionProvider>().events.current();
   let mut live = live.lock().await;
   let applied = ready
-    .and_then(|()| Ok(runner.inputs.submissions.record_acceptance(services)?))
+    .and_then(|()| Ok(runner.inputs.submissions.record_acceptance(env)?))
     .and_then(|()| crate::session::provider_events::drain_session_events(&mut live))
-    .and_then(|events| Ok(services.editor.send_batch(events)?));
+    .and_then(|events| Ok(env.output.send_batch(events)?));
   drop(live);
   // A closed queue gets no more events, and a failed one would fail again at
   // once.
@@ -149,8 +144,8 @@ pub(super) async fn apply_provider_events(
   if let Err(error) = applied {
     let message = format!("Could not read provider events: {}", error.display_message());
     tracing::warn!(session_id, %error, "could not apply provider events");
-    if let Err(error) = services
-      .editor
+    if let Err(error) = env
+      .output
       .send(crate::session::event::provider_error(session_id, &message, None))
     {
       tracing::warn!(session_id, %error, "could not report the provider event failure");
@@ -164,7 +159,6 @@ fn handle_question_request(
   env: &SessionContext,
   step: u64,
 ) {
-  let services = &env.services;
   let session = &env.session_id;
   match request {
     QuestionRequest::AnswerPlan { answer, reply } => {
@@ -190,21 +184,22 @@ fn handle_question_request(
         let _ = reply.send(Err(QuestionEventError::AdmissionClosed));
         return;
       }
-      let view = &services.view;
-      if let Err(error) = runner.questions.waits.update(&view.questions)
+      let view = &env.view;
+      let questions = view.get::<SessionQuestions>();
+      if let Err(error) = runner.questions.waits.update(questions)
         && error.error().requires_storage_fence()
       {
         runner.queue.commands.retention_failed(session, step);
-        services.provider_slot.close();
+        env.provider_slot.close();
       }
-      let result = match change.replay(&view.questions) {
+      let result = match change.replay(questions) {
         Ok(Some(snapshot)) => Ok(snapshot),
-        Ok(None) => change.apply_new(&view.questions, &services.tasks),
+        Ok(None) => change.apply_new(questions, env.get::<SessionTasks>()),
         Err(error) => Err(error),
       };
       if result.is_ok() {
         runner.questions.inputs.request();
-        view.input.changed.notify_one();
+        view.get::<SessionInputQueue>().changed.notify_one();
         let _ = crate::session::question_input::refresh_question_rows(view);
       }
       let _ = reply.send(result);
@@ -226,15 +221,14 @@ fn answer_plan_question(
   env: &SessionContext,
   request: &PlanQuestionAnswerRequest,
 ) -> std::result::Result<PlanAnswerReceipt, QuestionEventError> {
-  let services = &env.services;
-  let view = &services.view;
+  let view = &env.view;
   let session_id = &env.session_id;
   let mut store =
     crate::history::writer::HistoryWriter::lease_for(&view.data_root).map_err(|error| {
       QuestionEventError::PlanAnswer(PlanQuestionAnswerError::State(error.into()))
     })?;
-  let result = services
-    .editor
+  let result = env
+    .output
     .ordered_mutation(QuestionEventError::AdmissionClosed, || {
       crate::history::question::commit_question_answer(
         &mut store,
@@ -244,15 +238,12 @@ fn answer_plan_question(
       )
       .map_err(QuestionEventError::PlanAnswer)
     })?;
-  let event = result
-    .notification(session_id)
-    .map_err(|error| QuestionEventError::State(error.into()))?;
-  services
-    .editor
-    .send_question(QuestionEventKey::PlanQuestionAnswer(request.operation_id().to_owned()), event)
-    .map_err(|error| QuestionEventError::State(error.into()))?;
+  env.view
+    .events::<SessionQuestions>()
+    .emit(QuestionEvent::Answered { operation_id: request.operation_id(), receipt: &result })
+    .map_err(QuestionEventError::State)?;
   drop(store);
   questions.inputs.request();
-  view.input.changed.notify_one();
+  view.get::<SessionInputQueue>().changed.notify_one();
   Ok(result)
 }

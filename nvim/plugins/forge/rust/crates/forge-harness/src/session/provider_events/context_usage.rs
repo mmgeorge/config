@@ -8,6 +8,7 @@ use {
   },
   forge_exchange::metrics::context::ContextSample,
   forge_provider_api::{BindingId, ThreadId},
+  std::sync::Mutex,
 };
 
 /// Apply a thread reading once, independently of whether a turn can claim it.
@@ -47,7 +48,7 @@ pub(in crate::session) fn apply_context_report(
     return Ok((update, None));
   };
 
-  let mut timeline = SessionTimeline::lock(&live.view.timeline)?;
+  let mut timeline = SessionTimeline::lock(live.view.get::<Mutex<SessionTimeline>>())?;
   let before = active.record().context_endpoints();
   let changed = active.update(&mut timeline, |exchange| {
     Ok(exchange.record_context_sample(

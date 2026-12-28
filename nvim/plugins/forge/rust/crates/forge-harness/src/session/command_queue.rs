@@ -25,7 +25,7 @@ pub(super) struct CommandQueue {
   records: CommandRecords,
   pending: BTreeMap<u64, QueuedCommand>,
   availability: tokio::sync::watch::Sender<QueueAvailability>,
-  editor: std::sync::Arc<super::editor::SessionEditor>,
+  output: std::sync::Arc<super::output::SessionOutput>,
 }
 
 impl CommandQueue {
@@ -118,13 +118,13 @@ impl CommandQueue {
   /// Start the FIFO with the command records shared with intake.
   pub(super) fn new(
     records: CommandRecords,
-    editor: std::sync::Arc<super::editor::SessionEditor>,
+    output: std::sync::Arc<super::output::SessionOutput>,
   ) -> Self {
     Self {
       records,
       pending: BTreeMap::new(),
       availability: tokio::sync::watch::channel(QueueAvailability::Open).0,
-      editor,
+      output,
     }
   }
 
@@ -315,7 +315,7 @@ impl CommandQueue {
   /// failed.
   pub(super) fn storage_unavailable(&self) -> bool {
     matches!(*self.availability.borrow(), QueueAvailability::StorageUnavailable)
-      || self.editor.retention_failed()
+      || self.output.retention_failed()
   }
 
   /// Close admission if an accepted command lost its record or active queue

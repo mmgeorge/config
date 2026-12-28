@@ -1,8 +1,10 @@
 //! Collect edits and editor events while the session is locked.
 
+use crate::session::input::SessionInputQueue;
+use crate::session::timeline::SessionTimeline;
 use {
   super::updates::{SessionUpdate, SessionUpdateSink},
-  crate::session::{EditorUpdate, Session},
+  crate::session::{OutputUpdate, Session},
 };
 
 /// Collect changes under the session lock and send them after releasing it.
@@ -16,7 +18,7 @@ pub(super) fn pending_updates(
 pub(super) fn pending_updates_with_events(
   session: &mut Session,
   mut updates: Vec<SessionUpdate>,
-  mut events: Vec<EditorUpdate>,
+  mut events: Vec<OutputUpdate>,
 ) -> crate::error::Result<PendingUpdates> {
   accept_updates(session, &mut updates);
   if session.event_sink.is_none() {
@@ -35,7 +37,7 @@ pub(super) fn pending_updates_with_events(
 pub(super) fn editor_events(
   session: &mut Session,
   mut updates: Vec<SessionUpdate>,
-) -> crate::error::Result<Vec<EditorUpdate>> {
+) -> crate::error::Result<Vec<OutputUpdate>> {
   accept_updates(session, &mut updates);
   let mut events = Vec::with_capacity(updates.len());
   encode_updates(session, &updates, &mut events)?;
@@ -64,17 +66,17 @@ pub(super) fn accept_updates(session: &Session, updates: &mut Vec<SessionUpdate>
     )
   });
   if updates.iter().any(SessionUpdate::changes_input_readiness) {
-    session.view.input.changed.notify_one();
+    session.view.get::<SessionInputQueue>().changed.notify_one();
   }
 }
 
 fn encode_updates(
   session: &Session,
   updates: &[SessionUpdate],
-  events: &mut Vec<EditorUpdate>,
+  events: &mut Vec<OutputUpdate>,
 ) -> crate::error::Result<()> {
   for update in updates {
-    events.push(update.editor_update(&session.info.id)?);
+    events.push(update.output_update(&session.info.id)?);
   }
   Ok(())
 }
@@ -83,7 +85,7 @@ fn take_edit_patch(session: &mut Session) -> Option<super::edits::PendingEditPat
   session
     .edits
     .as_mut()?
-    .take_patch(&session.info.id, &session.view.timeline)
+    .take_patch(&session.info.id, session.view.get::<std::sync::Mutex<SessionTimeline>>())
 }
 
 /// Own ordered session updates after the state lock is released.
@@ -91,11 +93,11 @@ pub(crate) struct PendingUpdates {
   edits: Option<super::edits::PendingEditPatch>,
   sink: Option<SessionUpdateSink>,
   pub(super) updates: Vec<SessionUpdate>,
-  pub(super) events: Vec<EditorUpdate>,
+  pub(super) events: Vec<OutputUpdate>,
 }
 
 impl PendingUpdates {
-  pub(super) fn from_events(events: Vec<EditorUpdate>) -> Self {
+  pub(super) fn from_events(events: Vec<OutputUpdate>) -> Self {
     Self {
       events,
       edits: None,
@@ -125,14 +127,14 @@ impl PendingUpdates {
 
   /// Deliver queued updates in order and collect events for non-streaming
   /// callers.
-  pub(crate) async fn send(mut self) -> crate::error::Result<Vec<EditorUpdate>> {
+  pub(crate) async fn send(mut self) -> crate::error::Result<Vec<OutputUpdate>> {
     if let Some(edits) = self.edits.take()
       && let Some(patch) = edits.resolve().await?
       && !patch.is_empty()
     {
       let update = SessionUpdate::DocumentChanged(patch);
       if self.sink.is_none() {
-        self.events.push(update.editor_update(&edits.session_id)?);
+        self.events.push(update.output_update(&edits.session_id)?);
       }
       self.updates.push(update);
     }
@@ -150,7 +152,7 @@ impl PendingUpdates {
   }
 
   /// Wait until the session has handled every update in this batch.
-  pub(crate) async fn send_and_flush(self) -> crate::error::Result<Vec<EditorUpdate>> {
+  pub(crate) async fn send_and_flush(self) -> crate::error::Result<Vec<OutputUpdate>> {
     let sink = self.sink.clone();
     let events = self.send().await?;
     if let Some(sink) = sink {

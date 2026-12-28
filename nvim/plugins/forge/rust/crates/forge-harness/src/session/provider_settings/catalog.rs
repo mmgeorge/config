@@ -4,7 +4,7 @@ use {
     error::{Context, Result},
     history::session::repository as session_history,
     session::{
-      EditorUpdate, Session, SessionInfo,
+      OutputUpdate, Session, SessionInfo,
       provider::{Provider, ProviderModel, ProviderSessionSettings},
       updates::SessionUpdate,
     },
@@ -148,7 +148,7 @@ pub(in crate::session) fn prepare_model_catalog(
 pub(crate) async fn apply_startup_catalog(
   live: &tokio::sync::Mutex<Session>,
   catalog: ModelCatalogResult,
-) -> Result<Option<EditorUpdate>> {
+) -> Result<Option<OutputUpdate>> {
   loop {
     let readers = {
       let mut live = live.lock().await;
@@ -173,7 +173,7 @@ pub(crate) fn apply_inherited_model_settings(
   session: &mut Session,
   inherited: &InheritedModelSettings,
   models: Option<&[ProviderModel]>,
-) -> Result<Option<EditorUpdate>> {
+) -> Result<Option<OutputUpdate>> {
   if session.new_session_model_verified || InheritedModelSettings::of(&session.info) != *inherited {
     return Ok(None);
   }
@@ -263,7 +263,7 @@ pub(crate) fn apply_inherited_model_settings(
     operation_id: None,
     catalog: Box::new(session.provider_session_settings()?),
   };
-  Ok(Some(update.editor_update(&session.info.id)?))
+  Ok(Some(update.output_update(&session.info.id)?))
 }
 
 #[cfg(test)]

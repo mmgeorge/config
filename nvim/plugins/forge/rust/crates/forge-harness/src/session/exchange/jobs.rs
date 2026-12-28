@@ -2,7 +2,7 @@
 
 use {
   super::*,
-  crate::session::{recovery::RecoveryAction, services::StopResources},
+  crate::session::{recovery::RecoveryAction, turn_stop::StopResources},
   futures_util::future::BoxFuture,
   std::collections::VecDeque,
   tokio::task::JoinSet,

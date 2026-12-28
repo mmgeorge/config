@@ -9,6 +9,7 @@ use {
       events::AcceptedInput,
       submission::{SubmissionRecord, SubmissionStatus},
     },
+    questions::SessionQuestions,
   },
   forge_history::turn::TurnKey,
 };
@@ -93,7 +94,7 @@ fn record_live_input(
 ) -> Result<TimelineChange> {
   let now_ms = session.clock.now_ms();
   let (prepared, incremental) = save_input(session, active.record(), input, now_ms)?;
-  let mut timeline = SessionTimeline::lock(&session.view.timeline)?;
+  let mut timeline = SessionTimeline::lock(session.view.get::<Mutex<SessionTimeline>>())?;
   if incremental && timeline.can_append_input(active.record()) {
     let (id, changed) = active.update(&mut timeline, |exchange| {
       let (prompt, changed) = exchange.apply_accepted_input(prepared);
@@ -134,14 +135,12 @@ fn save_input(
     .input_message_id
     .clone()
     .unwrap_or_else(|| receipt.as_str().to_owned());
-  let content = session
-    .view
-    .questions
-    .input_content(submission.request.input.turn(), &input.text)?;
+  let questions = session.view.get::<SessionQuestions>();
+  let content = questions.input_content(submission.request.input.turn(), &input.text)?;
   let incremental = matches!(
     content,
     UserInputContent::UserText { .. } | UserInputContent::CheckResult { .. }
-  ) && !session.view.questions.has_exchange_questions(&exchange.id);
+  ) && !questions.has_exchange_questions(&exchange.id);
   let mut prepared = exchange.prepare_accepted_input(
     &input.scope,
     id,

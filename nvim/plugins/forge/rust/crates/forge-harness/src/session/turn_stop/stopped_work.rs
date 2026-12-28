@@ -191,7 +191,7 @@ impl StoppedWork {
   pub(in crate::session) fn finish_collection(
     &self,
     live: &mut Session,
-  ) -> Result<Vec<EditorUpdate>, StopError> {
+  ) -> Result<Vec<OutputUpdate>, StopError> {
     crate::session::stop::finish_turn_collection(
       live,
       self.selected.exchange_id(),
@@ -218,7 +218,7 @@ impl StoppedWork {
   pub(in crate::session) fn save_results(
     &mut self,
     live: &mut Session,
-    services: &SessionServices,
+    services: &SessionContext,
   ) -> Result<Vec<SessionUpdate>, StopError> {
     match self.change.take() {
       None => Ok(Vec::new()),

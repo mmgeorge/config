@@ -2,9 +2,11 @@
 //! command from admission until its settings, replacement turn, or rollback has
 //! a result.
 
+use crate::session::input::SessionInputQueue;
+use crate::session::provider::SessionProvider;
 use {
   super::{
-    EditorUpdate, ExchangeEvent, Session,
+    OutputUpdate, ExchangeEvent, Session,
     command::{
       CancellationOutcome, Command, CommandError, CommandId, CommandOutcome, ConfigurationChange,
       ConfigurationOutcome, ContextCompactionOutcome, InputId, InvocationDisposition,
@@ -22,7 +24,7 @@ use {
     provider_slot::ProviderPermit,
     rollback::{RollbackCommand, RollbackError},
     rollback_job::RollbackRun,
-    services::SessionServices,
+    context::SessionContext,
     settings::settings_error,
     turn_change::{Change, Changed, SETTINGS_LIMIT, TurnChange},
     turn_stop::{
@@ -108,7 +110,7 @@ struct StartedTurn {
 }
 
 impl TurnCommandRun {
-  pub(super) fn start(command: QueuedCommand, services: &SessionServices) -> Self {
+  pub(super) fn start(command: QueuedCommand, services: &SessionContext) -> Self {
     let id = command.request.id.clone();
     let request = &command.request.command;
     let (stop, stage) = if matches!(request, Command::Rollback(job) if job.requires_collection()) {
@@ -171,8 +173,8 @@ impl TurnCommandRun {
     status: TurnStatus,
     running: Option<uuid::Uuid>,
     live: &mut Session,
-    services: &SessionServices,
-    events: &mut Vec<EditorUpdate>,
+    services: &SessionContext,
+    events: &mut Vec<OutputUpdate>,
   ) -> Progress {
     if self.starts_steering_collection(&event)
       && !self.select_steered_turn(&status, running, live, services, events)?
@@ -362,8 +364,8 @@ impl TurnCommandRun {
   fn replace_turn(
     &mut self,
     live: &mut Session,
-    services: &SessionServices,
-    events: &mut Vec<EditorUpdate>,
+    services: &SessionContext,
+    events: &mut Vec<OutputUpdate>,
   ) -> Progress {
     let inputs = self.steering().expect("steering replacement").to_vec();
     let exchange = self.change.exchange.as_ref().expect("exchange selected");
@@ -406,7 +408,7 @@ impl TurnCommandRun {
     Ok(None)
   }
 
-  fn finish_send(&self, turn: StartedTurn, services: &SessionServices) -> Progress {
+  fn finish_send(&self, turn: StartedTurn, services: &SessionContext) -> Progress {
     // Acceptance can arrive in the same batch as the turn's end.
     let accepted = *turn.acceptance.borrow();
     if let Some(drafts) = &turn.drafts {
@@ -453,14 +455,14 @@ impl TurnCommandRun {
     event: StopEvent,
     status: TurnStatus,
     live: &mut Session,
-    services: &SessionServices,
-    events: &mut Vec<EditorUpdate>,
+    services: &SessionContext,
+    events: &mut Vec<OutputUpdate>,
   ) -> Progress {
     match self.change.stop.update(event, status, live, services)? {
       StopProgress::Waiting { events: changed } => events.extend(changed),
       StopProgress::Finished(_) => {
         self.change.stop.remove_limit();
-        let lane = services.provider.lane.clone();
+        let lane = services.get::<SessionProvider>().lane.clone();
         self.stage = Stage::TakingProvider(maybe_done(Box::pin(async move {
           tokio::time::timeout(ROLLBACK_LOCK_LIMIT, lane.write_owned())
             .await
@@ -493,7 +495,7 @@ impl TurnCommandRun {
     &mut self,
     job: RollbackRun,
     live: &mut Session,
-    services: &SessionServices,
+    services: &SessionContext,
   ) -> Progress {
     let (result, updates) = job
       .save(live, services)
@@ -588,8 +590,8 @@ impl TurnCommandRun {
     status: &TurnStatus,
     running: Option<uuid::Uuid>,
     live: &mut Session,
-    services: &SessionServices,
-    events: &mut Vec<EditorUpdate>,
+    services: &SessionContext,
+    events: &mut Vec<OutputUpdate>,
   ) -> Result<bool, OperationError> {
     let exchange = live.exchange.as_ref().and_then(|open| open.shared());
     let (Some(operation_id), Some(exchange), TurnStatus::Running(scope)) =
@@ -602,7 +604,7 @@ impl TurnCommandRun {
       live,
       scope,
       &exchange,
-      &services.view.input,
+      services.get::<SessionInputQueue>(),
       inputs,
     )
     .map_err(OperationError::Domain)?;
@@ -641,9 +643,9 @@ impl TurnCommandRun {
 /// Acquire the command permit before the provider read lane, matching provider
 /// recovery. Steering already waited for command admission. A restore preview
 /// only needs the permit.
-fn acquire(command: &Command, services: &SessionServices) -> Wait<Leases> {
+fn acquire(command: &Command, services: &SessionContext) -> Wait<Leases> {
   let command_lock = services.command_lock.clone();
-  let provider = services.provider.clone();
+  let provider = services.get::<SessionProvider>().clone();
   let steering = matches!(command, Command::CancelExchange(_));
   let preview = matches!(command, Command::Rollback(_));
   let local = matches!(command, Command::ConfigureSession(ConfigurationChange::Settings(patch)) if !patch.requires_command_lock());
@@ -700,15 +702,15 @@ fn open_turn(
 /// drafts back.
 fn start_steering_turn(
   live: &mut Session,
-  services: &SessionServices,
-  events: &mut Vec<EditorUpdate>,
+  services: &SessionContext,
+  events: &mut Vec<OutputUpdate>,
   exchange: &ExchangeId,
   interrupted: &InvocationScope,
   command: &CommandId,
   mut inputs: Vec<InputId>,
   slot: ProviderPermit,
 ) -> Result<Option<(QueuedTurn, Vec<InputMessage>)>, OperationError> {
-  let queue = services.view.input.clone();
+  let queue = services.get::<SessionInputQueue>().clone();
   let mut drafts = queue.snapshot().map_err(OperationError::Domain)?.messages;
   drafts.retain(InputMessage::is_pending_steering);
   let named: HashSet<_> = inputs.iter().cloned().collect();
@@ -739,7 +741,7 @@ fn start_steering_turn(
 
 /// Give the drafts back if the provider can't have received them.
 fn unaccepted_steering(
-  services: &SessionServices,
+  services: &SessionContext,
   turn: &StartedTurn,
   drafts: &[InputMessage],
 ) -> OperationError {
@@ -759,14 +761,14 @@ fn unaccepted_steering(
 }
 
 fn restore_steering(
-  services: &SessionServices,
+  services: &SessionContext,
   drafts: &[InputMessage],
   error: HarnessError,
 ) -> OperationError {
   if storage_failure(&error) {
     return OperationError::Domain(error);
   }
-  let queue = &services.view.input;
+  let queue = services.get::<SessionInputQueue>();
   match queue.restore_unsent_steering(drafts, &format!("{error:#}")) {
     Ok(_) => OperationError::SteeringUnsent(error),
     Err(error) => OperationError::Domain(error),

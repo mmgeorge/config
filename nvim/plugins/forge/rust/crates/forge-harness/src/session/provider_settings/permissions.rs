@@ -1,9 +1,9 @@
 use {
   crate::{
     error::Result,
-    session::{PendingUpdates, Session, updates::SessionUpdate},
+    session::{PendingUpdates, Session, provider::approval::Approvals, updates::SessionUpdate},
   },
-  std::sync::atomic::Ordering,
+  std::sync::{Arc, atomic::Ordering},
 };
 
 /// Retain the exact permission authority selected before a short host commit.
@@ -140,28 +140,23 @@ pub(crate) fn commit_permission_configuration(
         && session.info.approval_mode == captured.expected_approval,
       "permission authority changed before configuration commit"
     );
+    let approvals = Arc::clone(session.view.get::<Approvals>());
     let previous = session.info.clone();
     let mut configured = previous.clone();
     configured.approval_mode = captured.selected_approval;
-    configured.approval_timeout = session.view.approvals.approval_timeout(&configured.id)?;
+    configured.approval_timeout = approvals.approval_timeout(&configured.id)?;
     if let Some(access) = &captured.selected_access {
       configured.access = access.clone();
     }
     session.info = configured;
-    session
-      .view
-      .approvals
-      .configure_timeout(&session.info.id, session.info.approval_timeout)?;
+    approvals.configure_timeout(&session.info.id, session.info.approval_timeout)?;
     if let Err(error) = session.save_session() {
-      session
-        .view
-        .approvals
-        .configure_timeout(&previous.id, previous.approval_timeout)?;
+      approvals.configure_timeout(&previous.id, previous.approval_timeout)?;
       session.info = previous;
       return Err(error);
     }
     if session.info.approval_mode != previous.approval_mode {
-      session.view.approvals.apply_approval_mode(
+      approvals.apply_approval_mode(
         &crate::session::provider::ThreadIdentity::root(&session.info.id),
         session.info.approval_mode,
       )?;
@@ -184,10 +179,7 @@ pub(crate) fn commit_permission_configuration(
       )?;
     }
     if captured.selected_access.is_some() {
-      session
-        .view
-        .approvals
-        .apply_write_scope(&session.info.id, session.info.access.write_access);
+      approvals.apply_write_scope(&session.info.id, session.info.access.write_access);
     }
     let update = SessionUpdate::Configuration {
       snapshot: Box::new(session.snapshot()?),

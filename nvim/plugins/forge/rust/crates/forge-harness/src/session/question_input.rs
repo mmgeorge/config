@@ -1,14 +1,21 @@
 //! Route committed question replies to the provider.
 
 use {
-  super::{SessionView, services::SessionServices},
+  super::{
+    SessionTimeline, SessionView, context::SessionContext,
+    questions::{QuestionEvent, SessionQuestions},
+    tasks::SessionTasks,
+  },
   crate::{
     error::Context,
-    history::pending_messages::{PendingSource, QuestionSource},
-    session::input::{InputKind, InputMessage, can_send},
+    history::pending_messages::{PendingInputs, PendingSource, QuestionSource},
+    session::{
+      input::{InputKind, InputMessage, SessionInputQueue, can_send},
+      provider::submission::SubmissionStore,
+    },
   },
   forge_exchange::input::InputId,
-  forge_protocol::message::SessionEvent,
+  std::sync::Mutex,
   tokio::time::Instant,
 };
 
@@ -39,7 +46,7 @@ impl QuestionInputs {
   }
 
   /// Reconcile sent input receipts and retry failed updates after a delay.
-  pub(super) fn update(&mut self, services: &SessionServices) -> Result<(), QuestionInputError> {
+  pub(super) fn update(&mut self, services: &SessionContext) -> crate::error::Result<()> {
     if !self.requested
       || self
         .retry_at
@@ -82,19 +89,15 @@ impl QuestionInputs {
 
   /// Reconcile the outbox with the provider receipts and send the current
   /// question revision.
-  fn reconcile(&mut self, services: &SessionServices) -> Result<(), QuestionInputError> {
-    let snapshot = services.view.questions.snapshot();
+  fn reconcile(&mut self, services: &SessionContext) -> crate::error::Result<()> {
+    let snapshot = services.get::<SessionQuestions>().snapshot();
     let revision = snapshot.revision;
     if self.sent_question_revision != Some(revision) {
-      services.view.input.changed.notify_one();
-      services.editor.send_question(
-        super::editor::QuestionEventKey::Questions(revision),
-        SessionEvent::new(
-          services.view.session_id().into(),
-          forge_protocol::contract::SessionEventName::QuestionsChanged,
-          snapshot,
-        )?,
-      )?;
+      services.get::<SessionInputQueue>().changed.notify_one();
+      services
+        .view
+        .events::<SessionQuestions>()
+        .emit(QuestionEvent::Changed(snapshot))?;
       self.sent_question_revision = Some(revision);
     }
     Ok(())
@@ -103,12 +106,12 @@ impl QuestionInputs {
 
 /// Select a committed reply under its original operation identity.
 pub(super) fn pending_reply(
-  services: &SessionServices,
+  services: &SessionContext,
   active: Option<&crate::session::provider::InvocationScope>,
   in_flight: impl Fn(&str) -> bool,
 ) -> crate::error::Result<Option<InputMessage>> {
-  let view = &services.view;
-  let pending = &view.input.pending;
+  let pending = services.get::<PendingInputs>();
+  let questions = services.get::<SessionQuestions>();
   for message in pending.snapshot() {
     let PendingSource::Question(QuestionSource {
       exchange_ids: _,
@@ -131,8 +134,8 @@ pub(super) fn pending_reply(
       .replies()
       .and_then(|replies| replies.split_first())
       .context("pending question batch has no replies")?;
-    let task = services.tasks.current()?;
-    let disposition = view.questions.reply_disposition(
+    let task = services.get::<SessionTasks>().current()?;
+    let disposition = questions.reply_disposition(
       task_id.as_deref(),
       std::iter::once(reply).chain(additional_replies),
       ReplyContext::Direct {
@@ -167,9 +170,9 @@ pub(super) fn pending_reply(
 /// A plan or exchange clarification uses its existing discussion model and
 /// exact target.
 pub(super) fn pending_clarification(
-  services: &SessionServices,
+  services: &SessionContext,
 ) -> crate::error::Result<Option<InputMessage>> {
-  for pending in services.view.input.pending.snapshot() {
+  for pending in services.get::<PendingInputs>().snapshot() {
     let PendingSource::Clarification {
       target,
       text,
@@ -201,12 +204,12 @@ pub(super) fn pending_clarification(
 /// Check whether a committed pending row can be offered through this live
 /// invocation.
 pub(super) fn can_send_pending(
-  services: &SessionServices,
+  services: &SessionContext,
   id: &str,
   active: Option<&crate::session::provider::InvocationScope>,
 ) -> crate::error::Result<bool> {
   services
-    .submissions
+    .get::<SubmissionStore>()
     .can_send_pending(services.view.session_id(), id, active)
 }
 
@@ -217,8 +220,9 @@ pub(super) fn can_send_pending(
 /// before acknowledging a committed question change. The caller may still hold
 /// the session lock while waiting for that acknowledgement.
 pub(super) fn refresh_question_rows(view: &SessionView) -> crate::error::Result<()> {
+  let timeline = view.get::<Mutex<SessionTimeline>>();
   let exchange_id = {
-    let timeline = view.timeline.lock().map_err(|_| {
+    let timeline = timeline.lock().map_err(|_| {
       crate::error::HarnessError::Rejected("session timeline lock poisoned".to_owned())
     })?;
     let Some(exchange) = timeline.unfinished_exchange()
@@ -227,8 +231,8 @@ pub(super) fn refresh_question_rows(view: &SessionView) -> crate::error::Result<
     };
     exchange.id.clone()
   };
-  let questions = view.questions.exchange_questions(&exchange_id)?;
-  let mut timeline = view.timeline.lock().map_err(|_| {
+  let questions = view.get::<SessionQuestions>().exchange_questions(&exchange_id)?;
+  let mut timeline = timeline.lock().map_err(|_| {
     crate::error::HarnessError::Rejected("session timeline lock poisoned".to_owned())
   })?;
   let Some(exchange) = timeline
@@ -242,13 +246,4 @@ pub(super) fn refresh_question_rows(view: &SessionView) -> crate::error::Result<
     return Ok(());
   };
   timeline.update_question_rows(&exchange_id, rows)
-}
-
-/// Explain why a question update could not be sent.
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum QuestionInputError {
-  #[error("question event could not be encoded")]
-  Codec(#[from] serde_json::Error),
-  #[error("question notification could not be retained")]
-  Editor(#[from] super::editor::EditorError),
 }

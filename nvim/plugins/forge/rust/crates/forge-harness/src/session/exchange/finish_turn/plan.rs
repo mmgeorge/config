@@ -1,5 +1,9 @@
 //! Record the progress of a planning turn.
 
+use crate::{
+  plan::PlanFileStore,
+  session::questions::SessionQuestions,
+};
 use super::*;
 
 /// Record a planning turn's progress once, even if a newer provider result
@@ -41,7 +45,7 @@ fn record_plan_progress(
   if context.discussion && plan.artifact.state == PlanState::AwaitingReview {
     return Ok(());
   }
-  if session.view.questions.snapshot().required_pending() {
+  if session.view.get::<SessionQuestions>().snapshot().required_pending() {
     return Ok(());
   }
   // Incomplete turns cannot advance check setup or planning.
@@ -55,16 +59,11 @@ fn record_plan_progress(
   else {
     return Ok(());
   };
-  let document = session
-    .view
-    .plan_file
-    .read_working_document(&session.info.id, &context.plan_id)?;
+  let plan_file = session.view.get::<PlanFileStore>();
+  let document = plan_file.read_working_document(&session.info.id, &context.plan_id)?;
   let progressed =
     configured || (!context.configures_checks && document.version != context.before_version);
-  let (draft_changed, _) = session
-    .view
-    .plan_file
-    .authoring_progress(&session.info.id, &document)?;
+  let (draft_changed, _) = plan_file.authoring_progress(&session.info.id, &document)?;
   match session.tasks.record_task_turn(
     &current.permit(),
     &exchange.id,

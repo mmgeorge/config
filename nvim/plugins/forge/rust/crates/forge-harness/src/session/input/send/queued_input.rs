@@ -1,6 +1,8 @@
 //! Decide whether a claimed input can still be sent.
 
 use {
+  crate::history::session_cache::SessionCache,
+  crate::session::input::SessionInputQueue,
   crate::{
     history::pending_messages::PendingMessage,
     session::{
@@ -13,7 +15,7 @@ use {
           InputSubmissions,
         },
       },
-      services::SessionServices,
+      context::SessionContext,
     },
   },
   std::sync::Arc,
@@ -54,7 +56,7 @@ impl QueuedInput {
     &self,
     reason: String,
     submissions: &mut InputSubmissions,
-    services: &SessionServices,
+    services: &SessionContext,
   ) -> Result<Option<InputUpdate>, InputSubmissionError> {
     if let Some(id) = submissions.registered_input(&self.input) {
       return submissions.apply(
@@ -66,9 +68,7 @@ impl QueuedInput {
         services,
       );
     }
-    let update = services
-      .view
-      .input
+    let update = services.get::<SessionInputQueue>()
       .set_status_if_current(
         self.input.id.as_str(),
         InputMatch::Claimed(self.input.revision),
@@ -86,7 +86,7 @@ impl QueuedInput {
   /// Check whether the session can still send this input.
   pub(super) fn interruption(
     &self,
-    services: &SessionServices,
+    services: &SessionContext,
     session_closing: bool,
   ) -> Result<Option<InputAbandonment>, OperationError> {
     let direct = self.direct_source();
@@ -99,9 +99,7 @@ impl QueuedInput {
       false
     }
     else {
-      let (status, suspended) = services
-        .view
-        .input
+      let (status, suspended) = services.get::<SessionInputQueue>()
         .status(self.input.id.as_str())
         .map_err(OperationError::Domain)?;
       if status != Some(InputStatus::Sending) {
@@ -127,7 +125,7 @@ impl QueuedInput {
   /// draft.
   fn steering_block_reason(
     &self,
-    services: &SessionServices,
+    services: &SessionContext,
     direct: bool,
   ) -> Result<Option<InputAbandonment>, OperationError> {
     if !can_send(&services.view, &self.message, direct).map_err(OperationError::Domain)? {
@@ -135,15 +133,13 @@ impl QueuedInput {
     }
     let suspended = !direct
       && !self.message.kind.runs_while_queue_paused()
-      && services
-        .view
-        .input
+      && services.get::<SessionInputQueue>()
         .is_suspended()
         .map_err(OperationError::Domain)?;
     Ok(
       (suspended
         || *services.cancellation.subscribe().borrow()
-        || services.view.session_cache.configuration_is_uncertain())
+        || services.view.get::<SessionCache>().configuration_is_uncertain())
       .then_some(InputAbandonment::ReturnToQueue),
     )
   }

@@ -867,6 +867,21 @@ impl SessionTasks {
   }
 }
 
+impl crate::session::service::Service for SessionTasks {
+  type Event<'a> = std::convert::Infallible;
+  type Resources<'a> = ();
+
+  fn install(
+    context: &crate::session::service::ServiceContext<'_, Self>,
+    (): (),
+  ) -> Result<Arc<Self>> {
+    Ok(Arc::new(Self::new(
+      context.get::<SessionCache>()?,
+      context.get::<CommandRecords>()?.as_ref().clone(),
+    )?))
+  }
+}
+
 /// Report whether an exchange's latest turn completed normally, the only
 /// outcome that may advance planning or check setup. Running turns and other
 /// outcomes leave the plan where it stands.

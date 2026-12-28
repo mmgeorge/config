@@ -110,7 +110,7 @@ fn verify_execution_phase(
   pending: &PendingExecutionPhase,
   exchange: &Exchange,
   outcome: ExchangeOutcome,
-  events: &mut Vec<EditorUpdate>,
+  events: &mut Vec<OutputUpdate>,
 ) -> Result<Option<VerifiedPhase>> {
   if outcome != ExchangeOutcome::Complete
     || !crate::session::tasks::latest_turn_completed_normally(exchange)
@@ -148,7 +148,7 @@ fn append_execution_report(exchange: &mut ActiveExchange, phase: PreparedPhaseCl
   }
 }
 
-fn unknown_outcome_warning(exchange: &Exchange) -> Result<Option<EditorUpdate>> {
+fn unknown_outcome_warning(exchange: &Exchange) -> Result<Option<OutputUpdate>> {
   let message = if exchange.state() == ExchangeState::Unknown {
     "The provider finished the turn without a confirmed outcome."
   }
@@ -173,5 +173,5 @@ fn unknown_outcome_warning(exchange: &Exchange) -> Result<Option<EditorUpdate>> 
     },
   };
   let update = updates::SessionUpdate::Diagnostic { diagnostic };
-  Ok(Some(update.editor_update(&exchange.session_id)?))
+  Ok(Some(update.output_update(&exchange.session_id)?))
 }

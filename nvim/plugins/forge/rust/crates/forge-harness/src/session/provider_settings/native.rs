@@ -177,7 +177,8 @@ pub(crate) fn provider_settings_update(
         .desired
     },
   };
-  session.view.session_cache.ensure_configuration_certain()?;
+  let session_cache = session.view.get::<SessionCache>();
+  session_cache.ensure_configuration_certain()?;
   Ok(Some(ProviderSettingsUpdate {
     deadline: None,
     configuration: configured.into(),
@@ -185,7 +186,7 @@ pub(crate) fn provider_settings_update(
     baseline: Arc::clone(&validated.baseline),
     runtime: Arc::clone(&session.provider_runtime),
     thread: ThreadIdentity::root(&session.info.id),
-    session_cache: Arc::clone(&session.view.session_cache),
+    session_cache: Arc::clone(session_cache),
   }))
 }
 

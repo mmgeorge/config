@@ -1,4 +1,8 @@
 use {
+  crate::session::checks::CheckSupervisor,
+  crate::session::input::SessionInputQueue,
+};
+use {
   super::*,
   crate::protocol::session::{DeleteSession, DeletedSession},
   forge_protocol::CommandOutput,
@@ -67,8 +71,8 @@ async fn delete_stopping_session(
   crate::history::writer::HistoryWriter::lease_for(Path::new(&registry.initialize.data_root))?
     .delete_session(target)?;
   if let Some(handle) = selected {
-    handle.services.provider_slot.close();
-    handle.services.command_lock.close();
+    handle.provider_slot.close();
+    handle.command_lock.close();
     sessions.handles.remove(target);
   }
   sessions.stopped_epochs.remove(target);
@@ -89,22 +93,20 @@ fn require_idle_deletion(handle: &SessionHandle) -> Result<()> {
     }
   };
   let _control = handle
-    .services
     .command_lock
     .clone()
     .try_acquire_owned()
     .map_err(|error| blocked(error, "control work"))?;
   let _execution = handle
-    .services
     .provider_slot
     .try_acquire()
     .map_err(|error| blocked(error, "execution"))?;
   ensure!(
-    handle.services.view.input.snapshot()?.messages.is_empty(),
+    handle.get::<SessionInputQueue>().snapshot()?.messages.is_empty(),
     "cannot delete a session with queued input"
   );
   ensure!(
-    handle.services.view.check_runner.active()?.is_none(),
+    handle.get::<CheckSupervisor>().active()?.is_none(),
     "cannot delete a session with active checks"
   );
   Ok(())

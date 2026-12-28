@@ -3,26 +3,23 @@
 use super::{
   command::{Command, ConfigurationChange, ConfigurationOutcome, PermissionChange},
   command_queue::QueuedCommand,
-  services::SessionServices,
 };
 
 /// Commit a validated local policy without taking native execution or cleanup
 /// ownership.
 pub(super) fn apply_configuration(
   command: &QueuedCommand,
-  services: &SessionServices,
   live: &mut crate::session::Session,
 ) -> Result<ConfigurationOutcome, ConfigurationCommitError> {
-  let outcome = commit_configuration(command, services, live)?;
-  let snapshot = services
+  let outcome = commit_configuration(command, live)?;
+  let snapshot = live
     .view
     .snapshot()
     .map_err(ConfigurationCommitError::Snapshot)?;
-  services
-    .editor
-    .send_batch(vec![
+  live.output
+    .send(
       forge_protocol::message::SessionEvent::new(
-        services.view.session_id().into(),
+        live.view.session_id().into(),
         forge_protocol::contract::SessionEventName::SessionConfigured,
         crate::session::event::EventDetails::Configuration {
           snapshot: &snapshot,
@@ -30,7 +27,7 @@ pub(super) fn apply_configuration(
         },
       )
       .expect("session event is serializable"),
-    ])
+    )
     .map_err(ConfigurationCommitError::SendUpdates)?;
   Ok(outcome)
 }
@@ -38,10 +35,8 @@ pub(super) fn apply_configuration(
 /// Apply the local policy before sending the updated view.
 fn commit_configuration(
   command: &QueuedCommand,
-  services: &SessionServices,
   live: &mut crate::session::Session,
 ) -> Result<ConfigurationOutcome, ConfigurationCommitError> {
-  let view = &services.view;
   let change = match &command.request.command {
     Command::ConfigureSession(change) => change,
     Command::Task(_)
@@ -62,8 +57,7 @@ fn commit_configuration(
       })
     },
     ConfigurationChange::Permission(PermissionChange::ToggleTuiTest) => {
-      let enabled = view
-        .toggle_tui_test()
+      let enabled = toggle_tui_test(&live.view)
         .map_err(ConfigurationCommitError::Settings)?;
       Ok(ConfigurationOutcome::TuiTest { enabled })
     },
@@ -74,12 +68,39 @@ fn commit_configuration(
   }
 }
 
+/// Toggle the session's persisted tui-test setting.
+fn toggle_tui_test(view: &super::SessionView) -> crate::error::Result<bool> {
+  use crate::error::Context;
+  let session = crate::history::ReadStore::current(&view.data_root)?
+    .load_session(view.session_id())?
+    .context("session is missing")?;
+  let mut settings = crate::settings::SettingsStore::open(&view.data_root)?;
+  let enabled = !settings
+    .get(&session.workspace, &session.id, &session.provider)?
+    .desired
+    .tui_test
+    .unwrap_or(false);
+  settings.patch(
+    crate::settings::SettingTarget {
+      scope: crate::settings::SettingScope::Session,
+      workspace: &session.workspace,
+      session: &session.id,
+    },
+    &crate::settings::PortableSettings {
+      tui_test: Some(enabled),
+      ..Default::default()
+    },
+  )?;
+  view.record_tui_test(enabled)?;
+  Ok(enabled)
+}
+
 /// Explain why a configuration change could not be committed.
 #[derive(Debug, thiserror::Error)]
 pub(super) enum ConfigurationCommitError {
   /// The committed policy could not be sent to the editor.
   #[error("could not send configuration update: {0}")]
-  SendUpdates(#[source] super::editor::EditorError),
+  SendUpdates(#[source] super::output::OutputError),
   /// The committed policy snapshot could not be read.
   #[error("configuration snapshot failed: {0}")]
   Snapshot(#[source] crate::error::HarnessError),

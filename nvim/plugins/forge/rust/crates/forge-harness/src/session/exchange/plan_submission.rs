@@ -1,4 +1,5 @@
 use {
+  crate::history::session_cache::SessionCache,
   super::*,
   crate::session::provider::threads::{
     MutationAdmission, SettlementCell, TurnMutationGuard, TurnMutationId,
@@ -112,7 +113,7 @@ pub(in crate::session) fn commit_plan_submission(
   permit: &crate::task::TaskPermit,
   entry_id: Option<&crate::task::TaskInputId>,
   write: Box<PlanSubmissionWrite>,
-) -> Result<EditorUpdate> {
+) -> Result<OutputUpdate> {
   let task = session
     .tasks
     .current()?
@@ -151,7 +152,7 @@ pub(in crate::session) fn commit_plan_submission(
   let resolution = if lifecycle_kind == PlanLifecycleKind::RevisionCreated {
     session
       .view
-      .session_cache
+      .get::<SessionCache>()
       .runtime()?
       .revision_request
       .as_deref()

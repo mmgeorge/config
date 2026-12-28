@@ -44,6 +44,15 @@ pub(crate) use {
   wait::{LocalQuestionWait, QuestionWait, QuestionWaitError},
 };
 
+/// Publish a committed revision or the receipt for a plan answer.
+pub(crate) enum QuestionEvent<'a> {
+  Changed(Arc<QuestionSnapshot>),
+  Answered {
+    operation_id: &'a str,
+    receipt: &'a crate::plan_answer::PlanAnswerReceipt,
+  },
+}
+
 /// Address one revision and make duplicate mutations safely repeatable.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct QuestionCommand {
@@ -776,6 +785,24 @@ impl SessionQuestions {
       pending_replies,
       changed_questions: BTreeSet::new(),
     })
+  }
+}
+
+impl crate::session::service::Service for SessionQuestions {
+  type Event<'a> = QuestionEvent<'a>;
+  type Resources<'a> = (&'a crate::session::SessionInfo, u64);
+
+  fn install(
+    context: &crate::session::service::ServiceContext<'_, Self>,
+    (session, revision): Self::Resources<'_>,
+  ) -> Result<Arc<Self>> {
+    Ok(Arc::new(Self::open_session(
+      &session.id,
+      Path::new(&session.workspace),
+      Some(revision),
+      context.get::<HistoryWriter>()?.as_ref().clone(),
+      context.get::<PendingInputs>()?,
+    )?))
   }
 }
 

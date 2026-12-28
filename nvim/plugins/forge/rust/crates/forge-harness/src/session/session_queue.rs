@@ -1,4 +1,4 @@
-//! Queue commands, provider events, and editor requests for one running
+//! Queue commands, provider events, and output requests for one running
 //! session.
 
 #[cfg(test)]
@@ -36,10 +36,10 @@ impl SessionQueue {
   /// Open a session queue and its sender using the session's command records.
   pub(crate) fn open(
     records: CommandRecords,
-    editor: Arc<super::SessionEditor>,
+    output: Arc<super::SessionOutput>,
   ) -> (SessionSender, Self) {
-    let session_id = editor.session_id().to_owned();
-    let commands = CommandQueue::new(records.clone(), editor);
+    let session_id = output.session_id().to_owned();
+    let commands = CommandQueue::new(records.clone(), output);
     let (sender, receiver) = mpsc::channel(SESSION_QUEUE_CAPACITY);
     let intake = Arc::new(CommandIntake {
       records: std::sync::Mutex::new(Some(records)),
@@ -250,7 +250,7 @@ impl SessionSender {
       .await
   }
 
-  /// Queue an editor command with its original ID so retries reuse the recorded
+  /// Queue an output command with its original ID so retries reuse the recorded
   /// result.
   #[cfg(test)]
   pub(crate) async fn execute_identified(

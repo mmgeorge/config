@@ -1,7 +1,7 @@
 //! Build provider requests using the session's current settings and task.
 
 use {
-  super::{provider::ProviderPrompt, tools::ToolContext, *},
+  super::{provider::ProviderPrompt, questions::SessionQuestions, tools::ToolContext, *},
   crate::{
     history::session_cache::RuntimeSnapshot,
     plan::{PlanAuthoringScope, PlanDocument},
@@ -16,7 +16,8 @@ pub(crate) fn input_submission_request(
   input: ProviderInput,
   mode: PromptMode,
 ) -> Result<ProviderRequest> {
-  let input = input.with_open_questions(session.view.questions.snapshot().prompt_questions());
+  let questions = session.view.get::<SessionQuestions>().snapshot();
+  let input = input.with_open_questions(questions.prompt_questions());
   Ok(ProviderRequest {
     send_tracker: forge_provider_api::submission::SendTracker::default(),
     harness_session_id: session.info.id.clone(),
@@ -130,7 +131,7 @@ fn tool_context(session: &Session, mode: PromptMode) -> Result<ToolContext> {
   let (generation, runtime) = session.tasks.callback_snapshot()?;
   let task = runtime.active_task.as_ref();
   let tools = ToolContext {
-    session_permissions: Some(session.view.approvals.clone()),
+    session_permissions: Some(session.view.get::<Approvals>().clone()),
     permission_policy: Some(permission_policy),
     tasks: Some(session.tasks.clone()),
     task_permit: task.map(|task| task.permit()),
@@ -143,7 +144,7 @@ fn tool_context(session: &Session, mode: PromptMode) -> Result<ToolContext> {
   let prompt_task = task_section(session, mode, &runtime, authoring.as_ref())?.map(Arc::new);
   let exchange = session.exchange.as_ref();
   Ok(ToolContext {
-    questions: Some(session.view.questions.clone()),
+    questions: Some(session.view.get::<SessionQuestions>().clone()),
     question_events: session.question_events.clone(),
     question_exchange_id: exchange.map(|exchange| exchange.exchange_id.clone()),
     question_discussion: session.question_model.is_some(),
@@ -169,7 +170,7 @@ fn read_plan_draft(session: &Session, plan: Option<&PlanRecord>) -> Result<Optio
   };
   match session
     .view
-    .plan_file
+    .get::<PlanFileStore>()
     .read_working_document(&session.info.id, &plan.id)
   {
     Ok(document) => Ok(Some(document)),
@@ -213,7 +214,7 @@ fn plan_authoring(
     .filter(|plan| plan.state != crate::plan::PlanState::ConfiguringChecks);
   Ok(plan.map(|plan| {
     PlanAuthoringScope::new(
-      session.view.plan_file.clone(),
+      session.view.get::<PlanFileStore>().clone(),
       session.info.id.clone(),
       plan.id.clone(),
       session.info.access.write_access,

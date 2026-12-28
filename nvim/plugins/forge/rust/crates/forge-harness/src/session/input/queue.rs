@@ -244,8 +244,7 @@ impl SessionInputQueue {
     self.changed.notify_one();
   }
 
-  /// Discard unsent drafts after collecting the provider work this owner
-  /// admitted.
+  /// Discard drafts and pending inputs after provider work stops.
   pub(crate) fn retire(&self) {
     let mut state = self
       .state
@@ -256,7 +255,8 @@ impl SessionInputQueue {
     state.submitted.clear();
     state.operation.clear();
     state.provisional_stops.clear();
-    self.changed.notify_one();
+    drop(state);
+    self.pending.retire();
   }
 
   /// Commit the ordered state and its new admission evidence before releasing
@@ -1323,6 +1323,25 @@ impl SessionInputQueue {
       return Err(InputRejectedError::SendStarted);
     }
     Ok(message)
+  }
+}
+
+impl crate::session::service::Service for SessionInputQueue {
+  type Event<'a> = &'a InputUpdate;
+  type Resources<'a> = &'a crate::session::SessionInfo;
+
+  fn install(
+    context: &crate::session::service::ServiceContext<'_, Self>,
+    session: &crate::session::SessionInfo,
+  ) -> Result<Arc<Self>> {
+    Ok(Arc::new(Self::open(
+      context.get::<crate::history::writer::HistoryWriter>()?.as_ref().clone(),
+      &session.id,
+      session.purpose == crate::session::SessionPurpose::InlineDiscussion,
+      &context.get::<crate::session::provider::submission::SubmissionStore>()?,
+      std::path::Path::new(&session.workspace),
+      context.get::<CommandRecords>()?.as_ref().clone(),
+    )?))
   }
 }
 

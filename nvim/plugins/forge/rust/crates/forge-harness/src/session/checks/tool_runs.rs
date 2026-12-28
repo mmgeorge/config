@@ -418,7 +418,7 @@ mod tests {
   async fn queued_fix_preserves_start_order() -> crate::error::Result<()> {
     let root = tempfile::tempdir()?;
     let (live, scope) = session(root.path())?;
-    let mut runs = ToolCheckRuns::new(live.view.check_runner.clone());
+    let mut runs = ToolCheckRuns::new(live.view.get::<CheckSupervisor>().clone());
     let command = |operation, id| check_request(&live, scope.clone(), operation, id);
     let (active, mut active_reply) = command(Operation::Check, "active")?;
     runs.accept(active);
@@ -472,7 +472,7 @@ mod tests {
   {
     let root = tempfile::tempdir()?;
     let (live, scope) = session(root.path())?;
-    let runner = live.view.check_runner.clone();
+    let runner = live.view.get::<CheckSupervisor>().clone();
     let mut runs = ToolCheckRuns::new(Arc::clone(&runner));
     let (request, mut response) = check_request(&live, scope, Operation::Check, "verify-chart")?;
     runs.accept(request);
@@ -523,7 +523,7 @@ mod tests {
     id: &str,
   ) -> crate::error::Result<(CheckRequest, oneshot::Receiver<Result<CheckRunIds, CheckRequestError>>)>
   {
-    let runner = &session.view.check_runner;
+    let runner = session.view.get::<CheckSupervisor>();
     use super::super::explicit::{Command, Mapping, Mappings, Selector, SelectorType};
     let mappings = |program: &str| Mappings {
       select: vec![Mapping {

@@ -2,15 +2,16 @@
 //! validation, pausing, and compaction. Each caller decides what to send
 //! afterwards.
 
+use crate::session::provider::SessionProvider;
 use {
   super::{
-    EditorUpdate, PolicyBaseline, Session, ValidatedSettings,
+    OutputUpdate, PolicyBaseline, Session, ValidatedSettings,
     command::{CommandError, ContextCompactionId, SessionConfigurationPatch},
     compaction::{self, Compaction},
     error::{OperationError, StopError},
     provider::{ExchangeId, ProviderReadGuard, tool_admission::WriteScopeDrain},
     provider_slot::ProviderPermit,
-    services::SessionServices,
+    context::SessionContext,
     settings::{self, ModelList, SettingsCheck, SettingsWrite},
     turn_stop::{
       PAUSE, StopEvent, StopOutcome, StopProgress, StopPurpose, StoppedWork, TurnStatus, TurnStop,
@@ -121,8 +122,8 @@ impl TurnChange {
     event: StopEvent,
     status: TurnStatus,
     live: &mut Session,
-    services: &SessionServices,
-    events: &mut Vec<EditorUpdate>,
+    services: &SessionContext,
+    events: &mut Vec<OutputUpdate>,
     closing: bool,
   ) -> Progress {
     if matches!(event, StopEvent::Overdue) {
@@ -184,7 +185,7 @@ impl TurnChange {
     change: Change,
     status: TurnStatus,
     live: &mut Session,
-    services: &SessionServices,
+    services: &SessionContext,
   ) -> Progress {
     let purpose = match change {
       Change::Settings(patch) => {
@@ -223,7 +224,7 @@ impl TurnChange {
     validation: Validation,
     status: TurnStatus,
     live: &mut Session,
-    services: &SessionServices,
+    services: &SessionContext,
   ) -> Progress {
     if let Validation::SelectStop(patch) = validation
       && let Some(purpose) = settings::required_stop(&settings)
@@ -244,7 +245,7 @@ impl TurnChange {
     patch: Box<SessionConfigurationPatch>,
     status: TurnStatus,
     live: &mut Session,
-    services: &SessionServices,
+    services: &SessionContext,
   ) -> Progress {
     self
       .policy
@@ -253,8 +254,7 @@ impl TurnChange {
     else {
       return self.drain_finished(patch, status, live);
     };
-    let admission = services
-      .provider_events
+    let admission = services.get::<SessionProvider>().events
       .current()
       .tool_admission(turn)
       .map_err(|error| OperationError::Domain(error.into()))?
@@ -308,7 +308,7 @@ impl TurnChange {
     &mut self,
     change: Change,
     live: &mut Session,
-    services: &SessionServices,
+    services: &SessionContext,
     closing: bool,
   ) -> Progress {
     if self.stop.is_input() {

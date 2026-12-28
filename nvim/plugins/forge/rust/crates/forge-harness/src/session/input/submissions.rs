@@ -1,6 +1,9 @@
 //! Track each submitted input until the queue and provider have settled it.
 
 use {
+  crate::history::writer::HistoryWriter,
+  crate::session::input::SessionInputQueue,
+  crate::session::tasks::SessionTasks,
   super::{
     InputKind, InputKindExt as _, InputMatch, InputMessage, InputRoute, InputStatus, InputUpdate,
     can_send,
@@ -8,7 +11,7 @@ use {
   crate::session::{
     command::InputRevision,
     provider::submission::{RetiredFor, Submission, SubmissionRetirement, SubmissionStatus},
-    services::SessionServices,
+    context::SessionContext,
   },
   forge_provider_api::SubmissionId,
   futures_util::StreamExt,
@@ -96,7 +99,7 @@ impl InputSubmissions {
     &self,
     input: &InputRevision,
     submission: &SubmissionId,
-    services: &SessionServices,
+    services: &SessionContext,
   ) -> Result<crate::session::input::InputMessage, InputSubmissionError> {
     let tracked = self
       .pending
@@ -117,9 +120,7 @@ impl InputSubmissions {
     }
     let message = match &tracked.source {
       InputSource::Direct(message) | InputSource::Pending(message) => message.clone(),
-      InputSource::Queue(_) => services
-        .view
-        .input
+      InputSource::Queue(_) => services.get::<SessionInputQueue>()
         .sending_message(input.id.as_str(), InputMatch::Receipt(submission))
         .map_err(InputSubmissionError::Queue)?
         .ok_or(InputSubmissionError::StaleInput)?,
@@ -182,7 +183,7 @@ impl InputSubmissions {
     &mut self,
     id: &SubmissionId,
     outcome: InputOutcome,
-    services: &SessionServices,
+    services: &SessionContext,
   ) -> Result<Option<InputUpdate>, InputSubmissionError> {
     let tracked = self
       .pending
@@ -226,7 +227,7 @@ impl InputSubmissions {
   /// progress.
   pub(in crate::session) fn record_acceptance(
     &mut self,
-    services: &SessionServices,
+    services: &SessionContext,
   ) -> Result<(), InputSubmissionError> {
     for tracked in self.pending.values_mut() {
       tracked.record_acceptance(services)?;
@@ -241,7 +242,7 @@ impl InputSubmissions {
     input: InputRevision,
     submission: Arc<Submission>,
     direct: Option<(InputMessage, InputRoute)>,
-    services: &SessionServices,
+    services: &SessionContext,
   ) -> Result<Option<InputUpdate>, InputSubmissionError> {
     let record = submission.record().map_err(InputSubmissionError::Receipt)?;
     if record.request.scope.session_id.as_str() != services.view.session_id()
@@ -253,6 +254,7 @@ impl InputSubmissions {
     else {
       return Err(InputSubmissionError::AlreadyRegistered);
     };
+    let queue = services.get::<SessionInputQueue>();
     let (source, route) = if let Some((message, route)) = direct {
       if message.id != input.id || message.revision != input.revision {
         return Err(InputSubmissionError::StaleInput);
@@ -260,9 +262,7 @@ impl InputSubmissions {
       (InputSource::Direct(message), route)
     }
     else {
-      let message = services
-        .view
-        .input
+      let message = queue
         .sending_message(input.id.as_str(), InputMatch::Claimed(input.revision))
         .map_err(InputSubmissionError::Queue)?
         .ok_or(InputSubmissionError::StaleInput)?;
@@ -283,7 +283,7 @@ impl InputSubmissions {
         .map_err(InputSubmissionError::Receipt)?;
     }
     let source = match source {
-      InputSource::Direct(message) if services.view.input.pending.contains(input.id.as_str()) => {
+      InputSource::Direct(message) if queue.pending.contains(input.id.as_str()) => {
         InputSource::Pending(message)
       },
       source => source,
@@ -325,7 +325,7 @@ impl InputSubmissions {
 /// Capture the task revision before the provider accepts its input.
 fn task_permit_for_input(
   kind: &InputKind,
-  services: &SessionServices,
+  services: &SessionContext,
 ) -> Result<Option<crate::task::TaskPermit>, InputSubmissionError> {
   let Some((_, revision, _)) = kind.task_input()
   else {
@@ -333,7 +333,7 @@ fn task_permit_for_input(
   };
   Ok(
     services
-      .tasks
+      .get::<SessionTasks>()
       .current()
       .map_err(InputSubmissionError::Task)?
       .filter(|task| &task.revision == revision)
@@ -388,7 +388,7 @@ enum SubmissionProgress {
 impl TrackedSubmission {
   fn accept(
     &mut self,
-    services: &SessionServices,
+    services: &SessionContext,
   ) -> Result<Option<InputUpdate>, InputSubmissionError> {
     if !self.accepted {
       return Err(InputSubmissionError::AcceptanceUnconfirmed);
@@ -420,7 +420,7 @@ impl TrackedSubmission {
   fn finish_direct(
     &mut self,
     outcome: InputOutcome,
-    services: &SessionServices,
+    services: &SessionContext,
   ) -> Result<Option<InputUpdate>, InputSubmissionError> {
     let requeue = match &outcome {
       InputOutcome::Abandoned(InputAbandonment::Cancelled) => {
@@ -447,7 +447,7 @@ impl TrackedSubmission {
     &mut self,
     result: InputSendResult,
     unsent_steer: bool,
-    services: &SessionServices,
+    services: &SessionContext,
   ) -> Result<InputUpdate, InputSubmissionError> {
     let result = if let InputSendResult::Failed(reason) = result {
       let submission = &self.submission;
@@ -499,7 +499,7 @@ impl TrackedSubmission {
   fn abandon(
     &mut self,
     reason: InputAbandonment,
-    services: &SessionServices,
+    services: &SessionContext,
   ) -> Result<InputUpdate, InputSubmissionError> {
     let requeue = reason.returns_to_queue();
     let retirement = self.retire(requeue, services)?;
@@ -523,9 +523,7 @@ impl TrackedSubmission {
     else if matches!(reason, InputAbandonment::FollowUp)
       && retirement == SubmissionRetirement::Cancelled
     {
-      services
-        .view
-        .input
+      services.get::<SessionInputQueue>()
         .follow_up_if_current(self.input.id.as_str(), self.guard())
         .map_err(InputSubmissionError::Queue)?
         .ok_or(InputSubmissionError::StaleInput)?
@@ -545,7 +543,7 @@ impl TrackedSubmission {
   fn retire(
     &mut self,
     requeue: bool,
-    services: &SessionServices,
+    services: &SessionContext,
   ) -> Result<SubmissionRetirement, InputSubmissionError> {
     let retirement = if requeue {
       self.submission.retire(Some(RetiredFor::Queue))
@@ -562,7 +560,7 @@ impl TrackedSubmission {
 
   fn wait_for_append(
     &mut self,
-    services: &SessionServices,
+    services: &SessionContext,
   ) -> Result<InputUpdate, InputSubmissionError> {
     let update = self.set_status(services, Some(InputStatus::Accepted), None)?;
     self.progress = SubmissionProgress::AwaitingInputAppend;
@@ -627,13 +625,11 @@ impl TrackedSubmission {
   /// attempt.
   fn set_status(
     &mut self,
-    services: &SessionServices,
+    services: &SessionContext,
     status: Option<InputStatus>,
     error: Option<String>,
   ) -> Result<InputUpdate, InputSubmissionError> {
-    let update = services
-      .view
-      .input
+    let update = services.get::<SessionInputQueue>()
       .set_status_if_current(
         self.input.id.as_str(),
         self.guard(),
@@ -650,11 +646,9 @@ impl TrackedSubmission {
   /// Keep an unsent user prompt in the queue for retry.
   fn restore_input(
     &mut self,
-    services: &SessionServices,
+    services: &SessionContext,
   ) -> Result<InputUpdate, InputSubmissionError> {
-    let update = services
-      .view
-      .input
+    let update = services.get::<SessionInputQueue>()
       .restore_unsent(self.input.id.as_str(), self.guard(), None)
       .map_err(InputSubmissionError::Queue)?
       .ok_or(InputSubmissionError::StaleInput)?;
@@ -674,7 +668,7 @@ impl TrackedSubmission {
   }
 
   /// Commit task activation before exposing native acceptance to host reducers.
-  fn record_acceptance(&mut self, services: &SessionServices) -> Result<(), InputSubmissionError> {
+  fn record_acceptance(&mut self, services: &SessionContext) -> Result<(), InputSubmissionError> {
     if self.accepted
       || !matches!(
         self
@@ -690,8 +684,8 @@ impl TrackedSubmission {
     if matches!(self.source, InputSource::Pending(_)) && self.route == InputRoute::Steering {
       let id = self.input.id.as_str();
       services
-        .history
-        .exclusive(|_| services.view.input.pending.remove_with_view(id))
+        .get::<HistoryWriter>()
+        .exclusive(|_| services.get::<SessionInputQueue>().pending.remove_with_view(id))
         .map_err(|error| InputSubmissionError::Queue(error.into()))?;
     }
     if let Some((kind, revision, id)) = self.source.kind().task_input() {
@@ -699,9 +693,9 @@ impl TrackedSubmission {
       // The acknowledgement commits through the history writer, after every
       // write queued before it.
       services
-        .history
+        .get::<HistoryWriter>()
         .exclusive(|store| {
-          services.tasks.acknowledge_input(
+          services.get::<SessionTasks>().acknowledge_input(
             store,
             kind,
             revision,
@@ -724,7 +718,7 @@ impl TrackedSubmission {
 ///
 /// Input from any other source leaves tasks unchanged.
 pub(super) fn pause_task(
-  services: &SessionServices,
+  services: &SessionContext,
   kind: &InputKind,
 ) -> Result<(), InputSubmissionError> {
   let Some((_, revision, _)) = kind.task_input()
@@ -732,8 +726,8 @@ pub(super) fn pause_task(
     return Ok(());
   };
   services
-    .history
-    .exclusive(|store| match services.tasks.pause(store, revision, now_ms()?) {
+    .get::<HistoryWriter>()
+    .exclusive(|store| match services.get::<SessionTasks>().pause(store, revision, now_ms()?) {
       Ok(_) => Ok(()),
       Err(error) if matches!(error.kind(), crate::error::HarnessError::StaleTaskError(_)) => Ok(()),
       Err(error) => Err(InputSubmissionError::Task(error)),

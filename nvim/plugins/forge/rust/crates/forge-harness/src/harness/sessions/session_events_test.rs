@@ -1,3 +1,9 @@
+use crate::session::timeline::SessionTimeline;
+use {
+  crate::session::checks::CheckSupervisor,
+  crate::session::input::SessionInputQueue,
+  crate::session::provider::SessionProvider,
+};
 use {
   super::*,
   crate::{
@@ -61,8 +67,8 @@ async fn open_root_binding(
   }
   .await;
   handle.attach_input(message_sink)?;
-  let store = HistoryStore::read_only(&handle.services.view.data_root)?;
-  let session = handle.services.view.session_id();
+  let store = HistoryStore::read_only(&handle.view.data_root)?;
+  let session = handle.view.session_id();
   let prior_exchange_count = store.list_exchange(session)?.len();
   handle
     .input_request(
@@ -86,8 +92,8 @@ async fn open_root_binding(
             .is_some_and(|exchange| exchange.state() == crate::session::ExchangeState::Complete)
       };
       if settled
-        && handle.services.view.input.snapshot()?.messages.is_empty()
-        && !handle.services.provider_events.current().has_pending()?
+        && handle.get::<SessionInputQueue>().snapshot()?.messages.is_empty()
+        && !handle.get::<SessionProvider>().events.current().has_pending()?
         && provider.event_sink(thread).await.is_ok()
       {
         break Ok::<(), crate::error::HarnessError>(());
@@ -125,12 +131,12 @@ async fn provider_events_do_not_wait_for_session_state() -> Result<()> {
     },
   );
   install_event_provider(&mut live, &provider);
-  let handle = SessionHandle::start(live)?;
+  let handle = SessionHandle::start(live);
   let (message_sink, mut output) = forge_protocol::outbound::channel();
   handle.attach_editor(&message_sink)?;
   open_root_binding(&handle, &provider, &thread, &message_sink).await?;
   let state_guard = handle.session.lock().await;
-  let exchange = HistoryStore::read_only(&handle.services.view.data_root)?
+  let exchange = HistoryStore::read_only(&handle.view.data_root)?
     .latest_exchange(&session_id)?
     .context("settled exchange missing")?;
   let turn = exchange
@@ -193,7 +199,7 @@ async fn provider_events_do_not_wait_for_session_state() -> Result<()> {
     Ok::<_, crate::session::provider::ProviderError>(())
   });
   producer.await??;
-  assert!(handle.services.provider_events.current().has_pending()?);
+  assert!(handle.get::<SessionProvider>().events.current().has_pending()?);
   // The connection can still send the first prompt's messages. Only the
   // fixture's own observations need the session state and must wait for
   // its release.
@@ -239,7 +245,7 @@ async fn provider_events_do_not_wait_for_session_state() -> Result<()> {
     Ok::<_, crate::error::HarnessError>(())
   }
   .await?;
-  let store = HistoryStore::read_only(&handle.services.view.data_root)?;
+  let store = HistoryStore::read_only(&handle.view.data_root)?;
   let thread_id = thread.thread_id();
   let persisted = crate::history::compaction::load_session(
     &store,
@@ -397,7 +403,7 @@ async fn shutdown_drains_background_terminal_evidence_before_releasing_lease() -
   });
   install_event_provider(&mut live, &provider);
   let execution = live.provider_threads();
-  let handle = SessionHandle::start(live)?;
+  let handle = SessionHandle::start(live);
   let (message_sink, mut output) = forge_protocol::outbound::channel();
   let reader = tokio::spawn(async move {
     while output.recv().await.is_some() {}
@@ -406,14 +412,14 @@ async fn shutdown_drains_background_terminal_evidence_before_releasing_lease() -
   handle.attach_input(&message_sink)?;
   let mut input = ApplyInput::submit("background-input", "Run background command")?.operation;
   input.id = "submit-background-command".into();
-  handle.services.view.input.apply(input)?;
+  handle.get::<SessionInputQueue>().apply(input)?;
   let exchange_id = tokio::time::timeout(std::time::Duration::from_secs(2), async {
     loop {
       let scope = recorded.lock().unwrap().clone();
       // Native completion does not close the exchange while a certified
       // terminal lives.
       if let Some(scope) = scope {
-        let live = handle.services.view.timeline.lock().unwrap();
+        let live = handle.get::<std::sync::Mutex<SessionTimeline>>().lock().unwrap();
         if let Some(exchange) = live.live_exchange(scope.exchange_id.as_str())
           && exchange
             .turn
@@ -440,7 +446,7 @@ async fn shutdown_drains_background_terminal_evidence_before_releasing_lease() -
   );
   let released = tokio::time::timeout(
     std::time::Duration::from_secs(2),
-    handle.services.provider_slot.acquire(),
+    handle.provider_slot.acquire(),
   )
   .await
   .context("native Stop did not release its exchange")??;
@@ -454,7 +460,7 @@ async fn shutdown_drains_background_terminal_evidence_before_releasing_lease() -
     closing_session.session.lock().await.release_lease()?;
     Ok::<_, crate::error::HarnessError>(())
   });
-  while !handle.services.provider_events.current().has_pending()? {
+  while !handle.get::<SessionProvider>().events.current().has_pending()? {
     if shutdown.is_finished() {
       drop(state_guard);
       shutdown.await.context("shutdown worker failed")??;
@@ -562,7 +568,7 @@ impl BackgroundTerminalFixture {
       },
     );
     install_event_provider(&mut live, &native);
-    let handle = SessionHandle::start(live)?;
+    let handle = SessionHandle::start(live);
     let (sink, mut output) = forge_protocol::outbound::channel();
     let errors = Arc::new(std::sync::Mutex::new(Vec::new()));
     let reported_errors = errors.clone();
@@ -597,7 +603,7 @@ impl BackgroundTerminalFixture {
   }
 
   fn submit(&self, id: &str) -> Result<()> {
-    let queue = &self.handle.services.view.input;
+    let queue = self.handle.get::<SessionInputQueue>();
     let mut input = ApplyInput::queue(id, id)?.operation;
     input.pause_revision = queue.snapshot()?.pause_revision;
     queue.apply(input)?;
@@ -626,7 +632,7 @@ impl BackgroundTerminalFixture {
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
       loop {
         {
-          let timeline = self.handle.services.view.timeline.lock().unwrap();
+          let timeline = self.handle.get::<std::sync::Mutex<SessionTimeline>>().lock().unwrap();
           if let Some(exchange) = timeline.live_exchange(scope.exchange_id.as_str())
             && ready(exchange)
           {
@@ -649,7 +655,7 @@ impl BackgroundTerminalFixture {
     expected: &str,
     ready: impl Fn(&crate::session::Exchange) -> bool,
   ) -> Result<crate::session::Exchange> {
-    let store = HistoryStore::read_only(&self.handle.services.view.data_root)?;
+    let store = HistoryStore::read_only(&self.handle.view.data_root)?;
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
       loop {
         if let Some(exchange) = store.load_exchange(scope.exchange_id.as_str())?
@@ -736,11 +742,11 @@ impl BackgroundTerminalFixture {
       install(crate::session::test::fixture_connection(&live))?;
     }
     let writer =
-      crate::history::writer::HistoryWriter::for_root(&self.handle.services.view.data_root)?;
+      crate::history::writer::HistoryWriter::for_root(&self.handle.view.data_root)?;
     let connection = writer.connection()?;
     install(&connection)?;
     drop(connection);
-    let reader = crate::history::ReadStore::current(&self.handle.services.view.data_root)?;
+    let reader = crate::history::ReadStore::current(&self.handle.view.data_root)?;
     install(crate::history::test::fixture_connection(&reader))?;
     Ok(())
   }
@@ -772,7 +778,7 @@ async fn background_terminals_keep_their_exchange_open() -> Result<()> {
     .live_exchange_when(&first, "two admitted terminals", |exchange| exchange.tools().count() == 2)
     .await?;
   let finish_check = crate::session::checks::hold_tool_check(
-    fixture.handle.services.view.check_runner.clone(),
+    fixture.handle.get::<CheckSupervisor>().clone(),
     &exchange,
     "background-owed-check",
   )?;
@@ -790,7 +796,7 @@ async fn background_terminals_keep_their_exchange_open() -> Result<()> {
 
   let execution = tokio::time::timeout(
     std::time::Duration::from_secs(2),
-    fixture.handle.services.provider_slot.acquire(),
+    fixture.handle.provider_slot.acquire(),
   )
   .await
   .context("the completed native turn did not release pending check results")??;
@@ -802,7 +808,7 @@ async fn background_terminals_keep_their_exchange_open() -> Result<()> {
   );
   finish_check()?;
   let writer =
-    crate::history::writer::HistoryWriter::for_root(&fixture.handle.services.view.data_root)?;
+    crate::history::writer::HistoryWriter::for_root(&fixture.handle.view.data_root)?;
   let pending = writer
     .pending(first.thread().session_id().as_str())
     .context("check recipient")?;

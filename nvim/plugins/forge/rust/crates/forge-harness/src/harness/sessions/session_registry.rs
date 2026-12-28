@@ -1,3 +1,4 @@
+use crate::session::input::SessionInputQueue;
 use {super::*, crate::session::SessionOpening, forge_buffer::identity::DocumentId};
 
 /// Keep session handles and explicit stop markers for one editor connection.
@@ -30,7 +31,7 @@ pub(super) struct SessionEntries {
 }
 
 /// Share a transcript with the blocking reads that load its history.
-pub(super) type SharedTimeline = Arc<std::sync::Mutex<crate::session::timeline::SessionTimeline>>;
+pub(super) type SharedTimeline = Arc<std::sync::Mutex<SessionTimeline>>;
 
 impl SessionEntries {
   /// Find the read-only transcript that a document belongs to.
@@ -82,7 +83,7 @@ impl crate::session::tools::origin::OriginInput for SessionRegistry {
     // leave it suspended.
     let (can_steer, pause_revision) = match mode {
       OriginMessageMode::Queue => (false, 0),
-      OriginMessageMode::Steer => (true, handle.services.view.input.pause_revision()?),
+      OriginMessageMode::Steer => (true, handle.get::<SessionInputQueue>().pause_revision()?),
     };
     // The queue shows the turn's label, which names the sender; the model
     // receives the typed `<session_message>` turn.
@@ -113,9 +114,7 @@ impl crate::session::tools::origin::OriginInput for SessionRegistry {
     let operation_id = command.id.clone();
     let admitted = handle.execute_command(command, &client_sink, None).await;
     let receipt = handle
-      .services
-      .view
-      .input
+      .get::<SessionInputQueue>()
       .operation(operation_id.as_str())?;
     match (admitted, receipt) {
       (_, Some(receipt)) => match receipt.error {
@@ -242,7 +241,7 @@ impl SessionRegistry {
       return Ok((None, saved));
     }
     let session = self.open_session(session_id).await?;
-    let timeline = session.services.view.timeline.clone();
+    let timeline = session.get::<std::sync::Mutex<SessionTimeline>>().clone();
     Ok((Some(session), timeline))
   }
 
@@ -310,7 +309,7 @@ impl SessionRegistry {
       live.view().session_id() == session_id,
       "resolved Harness session has a different ID than {session_id}"
     );
-    SessionHandle::start(live)
+    Ok(SessionHandle::start(live))
   }
 
   /// Read saved session metadata without waiting for live work.

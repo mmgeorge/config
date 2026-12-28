@@ -1,19 +1,23 @@
-//! Send session events through the attached editor connection.
+//! Retain and send ordered session events through the attached connection.
 
 mod document;
+mod events;
+mod questions;
 
 use {
-  self::document::{DOCUMENT_WAKE, DocumentChange, DocumentUpdates},
+  self::{
+    document::{DOCUMENT_WAKE, DocumentChange, DocumentUpdates},
+    questions::QuestionEvents,
+  },
   super::{
-    event::{ProviderDiagnostic, Severity},
     timeline::{SessionTimeline, TimelineChange},
-    updates::{EditorUpdate, RefreshKey, SessionUpdate},
+    updates::{OutputUpdate, RefreshKey, SessionUpdate},
   },
   crate::protocol::input::EventCursor,
-  forge_protocol::{contract::SessionEventName, message::SessionEvent, outbound},
+  forge_protocol::{message::SessionEvent, outbound},
   futures_util::future::BoxFuture,
   std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, VecDeque},
     future::{pending, poll_fn},
     sync::{
       Arc, Mutex, MutexGuard, Weak,
@@ -39,7 +43,7 @@ pub(super) enum QuestionEventKey {
 
 /// Report why an editor event or reconnect response could not be accepted.
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum EditorError {
+pub(crate) enum OutputError {
   #[error("reconnect response lease expired before confirmation")]
   ReconnectExpired,
   #[error("session output is already reserved")]
@@ -58,7 +62,7 @@ pub(crate) enum EditorError {
 
 /// Use the connection writer when attached. Keep required events only until a
 /// send can start.
-pub(crate) struct SessionEditor {
+pub(crate) struct SessionOutput {
   session: String,
   epoch: Uuid,
   sequence: AtomicU64,
@@ -68,11 +72,11 @@ pub(crate) struct SessionEditor {
   retention_failed: AtomicBool,
 }
 
-impl SessionEditor {
+impl SessionOutput {
   /// Create detached editor output for one session.
-  pub(crate) fn new(session: &str) -> Result<Self, EditorError> {
+  pub(crate) fn new(session: &str) -> Result<Self, OutputError> {
     if session.trim().is_empty() {
-      return Err(EditorError::SessionMismatch);
+      return Err(OutputError::SessionMismatch);
     }
     Ok(Self {
       session: session.into(),
@@ -91,7 +95,7 @@ impl SessionEditor {
   }
 
   /// Attach the connection's event writer independently of an RPC request.
-  pub(crate) fn attach(&self, transport: outbound::Sender) -> Result<(), EditorError> {
+  pub(crate) fn attach(&self, transport: outbound::Sender) -> Result<(), OutputError> {
     let mut output = self.output()?;
     if output
       .transport
@@ -129,7 +133,7 @@ impl SessionEditor {
 
   /// Batch transcript edits in memory. Keep handoffs ordered with commands and
   /// session changes.
-  pub(super) fn send_update(&self, update: SessionUpdate) -> Result<(), EditorError> {
+  pub(super) fn send_update(&self, update: SessionUpdate) -> Result<(), OutputError> {
     let required = match &update {
       SessionUpdate::DocumentChanged(change) => change.is_handoff(),
       SessionUpdate::Agent { .. }
@@ -149,8 +153,8 @@ impl SessionEditor {
       | SessionUpdate::CheckFailure { .. } => true,
     };
     let result = update
-      .editor_update(&self.session)
-      .map_err(EditorError::from)
+      .output_update(&self.session)
+      .map_err(OutputError::from)
       .and_then(|update| self.send(update));
     if required {
       return result;
@@ -161,25 +165,9 @@ impl SessionEditor {
     Ok(())
   }
 
-  /// Send the committed input queue change to the editor.
-  pub(super) fn send_input_update(
-    &self,
-    update: &super::input::InputUpdate,
-  ) -> Result<(), EditorError> {
-    self.send(self.input_event(update)?)
-  }
-
-  /// Encode an input queue change for a batch of command events.
-  pub(super) fn input_event(
-    &self,
-    update: &super::input::InputUpdate,
-  ) -> Result<SessionEvent, EditorError> {
-    Ok(SessionEvent::new(self.session.clone(), SessionEventName::InputChanged, update)?)
-  }
-
   /// Send an update, merging document changes and complete snapshots that are
   /// still unsent.
-  pub(crate) fn send(&self, update: impl Into<EditorUpdate>) -> Result<(), EditorError> {
+  pub(crate) fn send(&self, update: impl Into<OutputUpdate>) -> Result<(), OutputError> {
     let update = update.into();
     self.check_session(&update)?;
     self.accept(&mut *self.output()?, update)
@@ -189,9 +177,9 @@ impl SessionEditor {
   /// session.
   pub(crate) fn send_batch(
     &self,
-    updates: Vec<impl Into<EditorUpdate>>,
-  ) -> Result<(), EditorError> {
-    let updates: Vec<EditorUpdate> = updates.into_iter().map(Into::into).collect();
+    updates: Vec<impl Into<OutputUpdate>>,
+  ) -> Result<(), OutputError> {
+    let updates: Vec<OutputUpdate> = updates.into_iter().map(Into::into).collect();
     for update in &updates {
       self.check_session(update)?;
     }
@@ -207,61 +195,29 @@ impl SessionEditor {
     &self,
     key: QuestionEventKey,
     event: SessionEvent,
-  ) -> Result<(), EditorError> {
+  ) -> Result<(), OutputError> {
     if event.session_id != self.session {
-      return Err(EditorError::SessionMismatch);
+      return Err(OutputError::SessionMismatch);
     }
     let digest = forge_plan::digest_serialized(&event)?;
     let mut output = self.output()?;
-    match key {
-      QuestionEventKey::Questions(revision) => {
-        if let Some((previous, saved)) = &output.question_revision {
-          if revision < *previous {
-            return Ok(());
-          }
-          if revision == *previous {
-            return same_event(saved, &digest);
-          }
-        }
-        self.send_refresh(&mut output, RefreshKey::Questions, revision, event)?;
-        output.question_revision = Some((revision, digest));
-      },
-      QuestionEventKey::PlanQuestionAnswer(id) => {
-        if let Some(saved) = output.answers.get(&id) {
-          return same_event(saved, &digest);
-        }
-        self.send_required(&mut output, event)?;
-        output.answers.insert(id, digest);
-      },
+    if output.questions.already_sent(&key, &digest)? {
+      return Ok(());
     }
+    match &key {
+      QuestionEventKey::Questions(revision) => {
+        self.send_refresh(&mut output, RefreshKey::Questions, *revision, event)?;
+      },
+      QuestionEventKey::PlanQuestionAnswer(_) => self.send_required(&mut output, event)?,
+    }
+    output.questions.record(key, digest);
     Ok(())
   }
 
   /// Send an editor refresh and log failures for callers without a reply.
-  pub(crate) fn refresh(&self, event: impl Into<EditorUpdate>) {
+  pub(crate) fn refresh(&self, event: impl Into<OutputUpdate>) {
     if let Err(error) = self.send(event) {
       tracing::warn!(session_id = %self.session, %error, "could not accept editor update");
-    }
-  }
-
-  /// Report a native interrupt diagnostic independently of the command
-  /// response.
-  pub(super) fn stop_interrupt(
-    &self,
-    session: &str,
-    code: &'static str,
-    message: &str,
-    severity: Option<Severity>,
-  ) {
-    let event =
-      SessionEvent::new(session.to_owned(), SessionEventName::ProviderEvent, ProviderDiagnostic {
-        code: Some(code),
-        text: message,
-        data: severity,
-      })
-      .expect("provider diagnostic is serializable");
-    if let Err(error) = self.send(event) {
-      tracing::warn!(session, code, %error, "could not send Stop diagnostic");
     }
   }
 
@@ -315,10 +271,10 @@ impl SessionEditor {
   }
 
   /// Pause event output while the reconnect response is captured and sent.
-  pub(super) fn lease_reconnect(self: &Arc<Self>) -> Result<ReconnectLease, EditorError> {
+  pub(super) fn lease_reconnect(self: &Arc<Self>) -> Result<ReconnectLease, OutputError> {
     let mut output = self.output()?;
     if output.reconnect.is_some() || output.sending.is_some() {
-      return Err(EditorError::OutputBusy);
+      return Err(OutputError::OutputBusy);
     }
     let id = Uuid::new_v4();
     output.reconnect = Some(ReconnectReservation {
@@ -327,7 +283,7 @@ impl SessionEditor {
     });
     self.changed.notify_one();
     Ok(ReconnectLease {
-      editor: Arc::downgrade(self),
+      output: Arc::downgrade(self),
       id,
     })
   }
@@ -338,15 +294,15 @@ impl SessionEditor {
     &self,
     lease: &ReconnectLease,
     transport: Option<outbound::Sender>,
-  ) -> Result<(), EditorError> {
-    if !std::ptr::eq(lease.editor.as_ptr(), self) {
-      return Err(EditorError::SessionMismatch);
+  ) -> Result<(), OutputError> {
+    if !std::ptr::eq(lease.output.as_ptr(), self) {
+      return Err(OutputError::SessionMismatch);
     }
     let mut output = self.output()?;
     if !output.reconnect.is_some_and(|reservation| {
       reservation.id == lease.id && Instant::now() < reservation.deadline
     }) {
-      return Err(EditorError::ReconnectExpired);
+      return Err(OutputError::ReconnectExpired);
     }
     if let Some(transport) = transport {
       output.transport = Some(transport);
@@ -371,7 +327,7 @@ impl SessionEditor {
   }
 
   /// Offer one pending event without waiting for connection capacity.
-  pub(super) fn drive(&self, allow_start: bool) -> Result<(), EditorError> {
+  pub(super) fn drive(&self, allow_start: bool) -> Result<(), OutputError> {
     let mut output = self.output()?;
     if !allow_start || !output.can_send() {
       return Ok(());
@@ -428,34 +384,34 @@ impl SessionEditor {
     .await;
   }
 
-  fn output(&self) -> Result<MutexGuard<'_, Output>, EditorError> {
-    let output = self.output.lock().map_err(|_| EditorError::Unavailable)?;
+  fn output(&self) -> Result<MutexGuard<'_, Output>, OutputError> {
+    let output = self.output.lock().map_err(|_| OutputError::Unavailable)?;
     if output.closed {
-      return Err(EditorError::Unavailable);
+      return Err(OutputError::Unavailable);
     }
     Ok(output)
   }
 
-  fn accept(&self, output: &mut Output, update: EditorUpdate) -> Result<(), EditorError> {
+  fn accept(&self, output: &mut Output, update: OutputUpdate) -> Result<(), OutputError> {
     match update {
-      EditorUpdate::Document(change) if change.is_handoff() => self.keep_handoff(output, change),
-      EditorUpdate::Document(change) => {
+      OutputUpdate::Document(change) if change.is_handoff() => self.keep_handoff(output, change),
+      OutputUpdate::Document(change) => {
         self.document.retain(change, self.epoch)?;
         self.changed.notify_one();
         Ok(())
       },
-      EditorUpdate::Refresh {
+      OutputUpdate::Refresh {
         key,
         revision,
         event,
       } => self.send_refresh(output, key, revision, event),
-      EditorUpdate::Event(event) => self.send_required(output, event),
+      OutputUpdate::Event(event) => self.send_required(output, event),
     }
   }
 
   /// Queue a handoff in order. The transcript must be flushed before it is
   /// sent.
-  fn keep_handoff(&self, output: &mut Output, change: TimelineChange) -> Result<(), EditorError> {
+  fn keep_handoff(&self, output: &mut Output, change: TimelineChange) -> Result<(), OutputError> {
     let revision = change.revision;
     let event = DocumentChange::new(change, self.epoch).encode(&self.session)?;
     self.document.retain_handoff(revision)?;
@@ -465,15 +421,12 @@ impl SessionEditor {
     Ok(())
   }
 
-  fn send_required(&self, output: &mut Output, mut event: SessionEvent) -> Result<(), EditorError> {
+  fn send_required(&self, output: &mut Output, event: SessionEvent) -> Result<(), OutputError> {
     output.keep_status_before_event();
-    if output.required.is_empty() && output.can_send() {
-      let transport = output.transport.as_ref().expect("output can send");
-      let Some(pending) = self.try_send(transport, event)? else { return Ok(()) };
-      event = pending;
+    if let Some(event) = self.try_send_now(output, event)? {
+      output.required.push_back(event);
+      self.changed.notify_one();
     }
-    output.required.push_back(event);
-    self.changed.notify_one();
     Ok(())
   }
 
@@ -482,8 +435,8 @@ impl SessionEditor {
     output: &mut Output,
     key: RefreshKey,
     revision: u64,
-    mut event: SessionEvent,
-  ) -> Result<(), EditorError> {
+    event: SessionEvent,
+  ) -> Result<(), OutputError> {
     if output
       .refreshes
       .get(&key)
@@ -491,42 +444,42 @@ impl SessionEditor {
     {
       return Ok(());
     }
-    if output.required.is_empty() && output.can_send() {
-      let transport = output.transport.as_ref().expect("output can send");
-      let Some(pending) = self.try_send(transport, event)? else {
+    match self.try_send_now(output, event)? {
+      Some(event) => {
+        output.refreshes.insert(key, Refresh { event, revision });
+        self.changed.notify_one();
+      },
+      None => {
         output.refreshes.remove(&key);
-        return Ok(());
-      };
-      event = pending;
+      },
     }
-    output.refreshes.insert(key, Refresh { event, revision });
-    self.changed.notify_one();
     Ok(())
   }
 
-  fn try_send(
+  fn try_send_now(
     &self,
-    transport: &outbound::Sender,
+    output: &Output,
     mut event: SessionEvent,
-  ) -> Result<Option<SessionEvent>, EditorError> {
+  ) -> Result<Option<SessionEvent>, OutputError> {
+    if !output.required.is_empty() || !output.can_send() {
+      return Ok(Some(event));
+    }
+    let transport = output.transport.as_ref().expect("output can send");
     let sequence = self.stamp_event(&mut event)?;
-    match transport.try_send(event) {
-      Ok(()) => {
-        self.sequence.store(sequence, Ordering::Release);
-        Ok(None)
-      }
+    match self.offer(transport, event, sequence) {
+      Ok(()) => Ok(None),
       Err(TrySendError::Full(event) | TrySendError::Closed(event)) => Ok(Some(event)),
     }
   }
 
-  fn stamp_event(&self, event: &mut SessionEvent) -> Result<u64, EditorError> {
+  fn stamp_event(&self, event: &mut SessionEvent) -> Result<u64, OutputError> {
     let sequence = self.sequence
       .load(Ordering::Relaxed)
       .checked_add(1)
       .filter(|value| i64::try_from(*value).is_ok())
       .ok_or_else(|| {
         self.retention_failed.store(true, Ordering::Release);
-        EditorError::SequenceExhausted
+        OutputError::SequenceExhausted
       })?;
     event.stamp_event_cursor(EventCursor { epoch: self.epoch, sequence })?;
     Ok(sequence)
@@ -539,15 +492,26 @@ impl SessionEditor {
     event: SessionEvent,
     sequence: u64,
   ) -> Option<SessionEvent> {
-    match transport.try_send(event) {
+    match self.offer(&transport, event, sequence) {
       Ok(()) => self.changed.notify_one(),
       Err(TrySendError::Full(event)) => {
         output.sending = Some(Box::pin(async move { transport.send(event).await }));
-      }
+        self.sequence.store(sequence, Ordering::Release);
+      },
       Err(TrySendError::Closed(event)) => return Some(event),
     }
-    self.sequence.store(sequence, Ordering::Release);
     None
+  }
+
+  fn offer(
+    &self,
+    transport: &outbound::Sender,
+    event: SessionEvent,
+    sequence: u64,
+  ) -> Result<(), TrySendError<SessionEvent>> {
+    transport.try_send(event)?;
+    self.sequence.store(sequence, Ordering::Release);
+    Ok(())
   }
 
   fn release_reconnect(&self, id: Uuid) {
@@ -559,13 +523,13 @@ impl SessionEditor {
     }
   }
 
-  fn check_session(&self, update: &EditorUpdate) -> Result<(), EditorError> {
+  fn check_session(&self, update: &OutputUpdate) -> Result<(), OutputError> {
     let session_id = match update {
-      EditorUpdate::Document(change) => &change.session_id,
-      EditorUpdate::Refresh { event, .. } | EditorUpdate::Event(event) => &event.session_id,
+      OutputUpdate::Document(change) => &change.session_id,
+      OutputUpdate::Refresh { event, .. } | OutputUpdate::Event(event) => &event.session_id,
     };
     if *session_id != self.session {
-      return Err(EditorError::SessionMismatch);
+      return Err(OutputError::SessionMismatch);
     }
     Ok(())
   }
@@ -573,14 +537,14 @@ impl SessionEditor {
 
 /// Pause events until the reconnect response is sent or abandoned.
 pub(crate) struct ReconnectLease {
-  editor: Weak<SessionEditor>,
+  output: Weak<SessionOutput>,
   id: Uuid,
 }
 
 impl Drop for ReconnectLease {
   fn drop(&mut self) {
-    if let Some(editor) = self.editor.upgrade() {
-      editor.release_reconnect(self.id);
+    if let Some(output) = self.output.upgrade() {
+      output.release_reconnect(self.id);
     }
   }
 }
@@ -595,8 +559,7 @@ struct Output {
   /// detached.
   required: VecDeque<SessionEvent>,
   refreshes: BTreeMap<RefreshKey, Refresh>,
-  question_revision: Option<(u64, String)>,
-  answers: HashMap<String, String>,
+  questions: QuestionEvents,
 }
 
 impl Output {
@@ -629,15 +592,6 @@ struct Refresh {
 struct ReconnectReservation {
   id: Uuid,
   deadline: Instant,
-}
-
-fn same_event(saved: &str, digest: &str) -> Result<(), EditorError> {
-  if saved == digest {
-    Ok(())
-  }
-  else {
-    Err(EditorError::IdentityConflict)
-  }
 }
 
 #[cfg(test)]

@@ -17,11 +17,10 @@ pub(super) async fn respond(
   };
   CommandOutput::encode(snapshot.response)?.send(request.id, sink).await?;
   if let Err(error) = handle
-    .services
-    .editor
+    .output
     .confirm_reconnect(&snapshot.lease, Some(sink.clone()))
   {
-    tracing::warn!(session_id = handle.services.view.session_id(), %error, "could not confirm editor reconnect");
+    tracing::warn!(session_id = handle.view.session_id(), %error, "could not confirm editor reconnect");
   }
   Ok(())
 }

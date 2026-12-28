@@ -10,10 +10,11 @@ use {
   crate::{
     error::Result,
     session::{
-      Session, SessionInfo, command::ConfigurationError, provider::Provider, updates::SessionUpdate,
+      Session, SessionInfo, command::ConfigurationError, provider::Provider, timeline::SessionTimeline,
+      updates::SessionUpdate,
     },
   },
-  std::sync::Arc,
+  std::sync::{Arc, Mutex},
 };
 pub(crate) use {
   application::retry_patch,
@@ -125,8 +126,8 @@ pub(crate) fn finish_configuration(
       snapshot.show_token_usage,
       snapshot.show_context_growth,
     );
-    let mut timeline = crate::session::timeline::SessionTimeline::lock_for_display(
-      &session.view.timeline,
+    let mut timeline = SessionTimeline::lock_for_display(
+      session.view.get::<Mutex<SessionTimeline>>(),
       display,
       None,
     )?;

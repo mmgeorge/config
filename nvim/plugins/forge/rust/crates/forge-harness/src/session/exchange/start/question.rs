@@ -1,6 +1,7 @@
 //! Start a clarification or resume the exchange that asked a required question.
 
 use {
+  crate::session::questions::SessionQuestions,
   super::{Opening, PreparedPrompt},
   crate::{
     error::{Context, Result},
@@ -76,7 +77,7 @@ pub(super) fn prepare_question_discussion(
   session: &mut Session,
   opening: &Opening<'_>,
 ) -> Result<Option<QuestionDiscussion>> {
-  let snapshot = session.view.questions.snapshot();
+  let snapshot = session.view.get::<SessionQuestions>().snapshot();
   if !opening.is_question_message() && !snapshot.required_pending() {
     return Ok(None);
   }
@@ -149,7 +150,7 @@ pub(super) fn resume_required_answer(
   else {
     return Ok(None);
   };
-  let snapshot = session.view.questions.snapshot();
+  let snapshot = session.view.get::<SessionQuestions>().snapshot();
   let question = snapshot
     .questions
     .iter()

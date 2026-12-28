@@ -14,7 +14,7 @@ use {
       check as check_history, preferences::WorkspaceExclusion, saved_timeline,
       writer::HistoryWriter,
     },
-    session::{editor::SessionEditor, timeline::SessionTimeline, updates::SessionUpdate},
+    session::{service::EventEmitter, timeline::SessionTimeline},
     workspace_lock::RepositoryAccess,
   },
   forge_exchange::checks::now_ms,
@@ -27,7 +27,7 @@ use {
 };
 
 /// Binds check history to one session, workspace, and storage location.
-pub struct CheckSupervisorContext {
+pub(crate) struct CheckSupervisorContext {
   /// Execute workspace-defined commands under this session's cancellation
   /// scope.
   pub executor: Arc<dyn super::CheckCommandExecutor>,
@@ -55,6 +55,7 @@ pub struct CheckSupervisor {
   timeline: Arc<Mutex<SessionTimeline>>,
   state: Mutex<CheckStateStore>,
   pending_inputs: Option<Arc<crate::history::pending_messages::PendingInputs>>,
+  events: EventEmitter<super::CheckSupervisor>,
   routes: OnceLock<CheckRoutes>,
   changed: tokio::sync::Notify,
 }
@@ -62,10 +63,11 @@ pub struct CheckSupervisor {
 impl CheckSupervisor {
   /// Open check history after the session owner has settled detached exchange
   /// work.
-  pub fn open(
+  pub(crate) fn open(
     scope: CheckSupervisorContext,
     timeline: Arc<Mutex<SessionTimeline>>,
     pending_inputs: Option<Arc<crate::history::pending_messages::PendingInputs>>,
+    events: EventEmitter<super::CheckSupervisor>,
   ) -> Result<Arc<Self>> {
     let CheckSupervisorContext {
       executor,
@@ -89,6 +91,7 @@ impl CheckSupervisor {
       timeline,
       state: Mutex::new(state),
       pending_inputs,
+      events,
       routes: OnceLock::new(),
       changed: Default::default(),
     }))
@@ -669,17 +672,13 @@ impl CheckSupervisor {
     self.update(&run)
   }
 
-  /// Install check requests and session output together.
-  pub(crate) fn install_routes(
-    &self,
-    requests: CheckRequests,
-    editor: Arc<SessionEditor>,
-  ) -> Result<()> {
+  /// Connect check requests to the session loop and start publishing progress.
+  pub(crate) fn install_routes(&self, requests: CheckRequests) -> Result<()> {
     self
       .routes
       .set(CheckRoutes {
         requests,
-        progress: CheckProgressUpdates::new(editor),
+        progress: CheckProgressUpdates::new(self.events.clone()),
       })
       .map_err(|_| {
         crate::error::HarnessError::Rejected("check routes already installed".to_owned())
@@ -1354,11 +1353,25 @@ impl CheckSupervisor {
 
   fn report_failure(&self, run_id: &str, error: String) {
     if let Some(routes) = self.routes.get() {
-      routes.progress.error(SessionUpdate::CheckFailure {
-        run_id: run_id.to_owned(),
-        error,
-      });
+      routes.progress.error(run_id.to_owned(), error);
     }
+  }
+}
+
+impl crate::session::service::Service for CheckSupervisor {
+  type Event<'a> = super::CheckEvent;
+  type Resources<'a> = CheckSupervisorContext;
+
+  fn install(
+    context: &crate::session::service::ServiceContext<'_, Self>,
+    resources: CheckSupervisorContext,
+  ) -> Result<Arc<Self>> {
+    Self::open(
+      resources,
+      context.get::<Mutex<SessionTimeline>>()?,
+      Some(context.get::<crate::history::pending_messages::PendingInputs>()?),
+      context.events(),
+    )
   }
 }
 

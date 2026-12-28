@@ -1,6 +1,7 @@
 //! Route expired approval replies back to the active task or next chat turn.
 
 use {
+  crate::session::provider::approval::Approvals,
   super::{super::InputRequest, ExchangeDraft, Input},
   crate::{
     error::Result,
@@ -14,6 +15,7 @@ use {
     },
     task::{TaskStatus, TaskTurnId},
   },
+  std::sync::Mutex,
 };
 
 /// Drop approval-timeout feedback that a normally completed exchange already
@@ -33,7 +35,7 @@ pub(in crate::session::exchange) fn discard_answered_timeout_feedback(
   }
   session
     .view
-    .approvals
+    .get::<Approvals>()
     .discard_settled_timeout_feedback(&ThreadIdentity::root(&session.info.id), exchange)
 }
 
@@ -44,13 +46,13 @@ pub(in crate::session) fn begin_timeout_turn(
   sink: SessionUpdateSink,
 ) -> Result<(Option<InputRequest>, PendingUpdates)> {
   let root_thread = ThreadIdentity::root(&session.info.id);
-  let feedback = session.view.approvals.take_timeout_feedback(&root_thread)?;
+  let feedback = session.view.get::<Approvals>().take_timeout_feedback(&root_thread)?;
   let input_request = if let Some(feedback) = feedback {
     // Normal settlement discards this feedback. When a different turn starts
     // first, that turn takes it, so automatic dispatch uses the latest executed
     // exchange.
     let (display, completed_turn) = {
-      let timeline = SessionTimeline::lock(&session.view.timeline)?;
+      let timeline = SessionTimeline::lock(session.view.get::<Mutex<SessionTimeline>>())?;
       let exchange = timeline.latest_executed_root_exchange();
       (
         feedback.display(exchange)?,

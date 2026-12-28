@@ -1,5 +1,6 @@
 //! Run provider turns, apply session commands and keep the active exchange
 //! available between turns.
+use crate::history::session_cache::SessionCache;
 use crate::history::session::repository as session_history;
 pub use crate::session_info::{HarnessPreference, SessionInfo, SessionPurpose};
 pub(crate) use crate::{
@@ -104,7 +105,8 @@ pub use forge_exchange::{ExchangeChange, ToolEdit};
 pub(crate) mod provider_lifecycle;
 
 /// Resources retained by a running session.
-mod services;
+mod context;
+pub(crate) mod service;
 
 mod task_command;
 
@@ -113,7 +115,7 @@ mod task_input;
 mod turn_interrupt;
 mod turn_stop;
 
-pub(crate) use services::SessionServices;
+pub(crate) use context::SessionContext;
 
 pub(crate) mod run;
 
@@ -129,12 +131,11 @@ mod session_queue;
 /// Hold a mutation's place until its command or question enters the session queue.
 pub(crate) type RequestTurn = Option<tokio::sync::OwnedMutexGuard<()>>;
 
-pub mod editor;
+pub(crate) mod output;
 
-pub(crate) use {editor::SessionEditor, updates::EditorUpdate};
+pub(crate) use {output::SessionOutput, updates::OutputUpdate};
 
 mod question_input;
-pub(crate) use question_input::QuestionInputError;
 
 mod question_event;
 
@@ -219,13 +220,13 @@ mod tool_callback;
 pub(crate) use tool_callback::ToolRejectedError;
 pub(crate) mod updates;
 use {pending_updates::PendingUpdates, updates::SessionUpdate};
-mod name;
+pub(crate) mod name;
 mod new_session;
 mod open;
 pub(crate) mod plan_entry;
 mod project_checks;
 mod stop;
-mod view;
+pub(crate) mod view;
 pub use fork::ForkTarget;
 pub(crate) use {
   self::plan_execution::PlanToolReply, new_session::NewSessionModel, open::SessionOpening,
@@ -338,9 +339,10 @@ pub struct Session {
   /// When saved history's latest exchange opened, if it was still setting up
   /// checks.
   cold_check_setup: Option<i64>,
+  pub(crate) output: Arc<SessionOutput>,
   view: Arc<SessionView>,
   pub(crate) name: Arc<name::SessionName>,
-  pub(crate) provider_events: Arc<provider::SessionEvents>,
+  pub(crate) binding: Arc<provider::SessionProvider>,
   store: HistoryStore,
   pub(crate) submission_store: Arc<crate::session::provider::submission::SubmissionStore>,
   /// The session is a chat forked to another provider, so its turns ask storage
@@ -354,9 +356,6 @@ pub struct Session {
   /// ID of the empty exchange hidden by Stop. A missing history row alone
   /// cannot confirm cancellation.
   removed_exchange_id: Option<forge_provider_api::ExchangeId>,
-  /// Shares admitted review documents between view requests and serialized
-  /// question turns.
-  pub(crate) plan_review: Arc<crate::plan::review_document::PlanReviewStore>,
   client_id: String,
   provider_runtime: Arc<ProviderRuntime>,
   info: SessionInfo,
@@ -486,7 +485,7 @@ impl Session {
         &self.info,
         &self.client_id,
       )?;
-      SessionTimeline::lock(&self.view.timeline)?.commit_fork_lineage();
+      SessionTimeline::lock(self.view.get::<std::sync::Mutex<SessionTimeline>>())?.commit_fork_lineage();
     }
     else {
       session_history::insert_session(&self.store, &self.info, &self.client_id)?;
@@ -509,8 +508,9 @@ impl Session {
     let runtime = ProviderRuntime::new(provider, self.runtime.trace.clone());
     runtime.install_test_event_queue(
       &provider::SessionId::from(self.info.id.as_str()),
-      self.provider_events.current(),
+      self.binding.events.current(),
     );
+    self.binding.replace(runtime.provider.clone());
     self.provider_runtime = Arc::new(runtime);
   }
 
@@ -551,25 +551,14 @@ impl Session {
     Arc::clone(&self.turn_cancellation)
   }
 
-  /// Clone the provider control boundary for out-of-band active-turn requests.
+  /// Get the provider paired with the current runtime generation.
   pub(crate) fn provider_handle(&self) -> Arc<Provider> {
     Arc::clone(&self.provider_runtime.provider)
   }
 
   /// Get the settings used to look up this session in the provider catalog.
   pub(crate) fn provider_session_settings(&self) -> Result<ProviderSessionSettings> {
-    Ok(ProviderSessionSettings {
-      harness_session_id: self.info.id.clone(),
-      workspace: self.info.workspace.clone(),
-      access: self.info.access.clone(),
-      approval_mode: self.info.approval_mode,
-      provider_session_id: self
-        .info
-        .provider_session_id
-        .clone()
-        .map(TryInto::try_into)
-        .transpose()?,
-    })
+    ProviderSessionSettings::from_session(&self.info)
   }
 
   /// Capture the current configuration for a native conversation without
@@ -711,7 +700,7 @@ impl Session {
   }
 
   /// Ask the editor to read the session state again.
-  fn state_changed(&self) -> Result<EditorUpdate> {
+  fn state_changed(&self) -> Result<OutputUpdate> {
     #[derive(Serialize)]
     struct StateChanged {}
     self.event(forge_protocol::contract::SessionEventName::StateChanged, StateChanged {})
@@ -721,7 +710,7 @@ impl Session {
     &self,
     name: forge_protocol::contract::SessionEventName,
     payload: impl Serialize,
-  ) -> Result<EditorUpdate> {
+  ) -> Result<OutputUpdate> {
     Ok(SessionEvent::new(self.info.id.clone(), name, payload)?.into())
   }
 
@@ -730,7 +719,7 @@ impl Session {
     if self.following_usage.is_some()
       || self
         .view
-        .session_cache
+        .get::<SessionCache>()
         .has_open_exchange(Some(&removed.id))?
     {
       return Ok(());
@@ -790,7 +779,7 @@ impl Session {
   }
 
   fn save_turn_metadata(&mut self) -> Result<()> {
-    let approval_timeout = self.view.approvals.approval_timeout(&self.info.id)?;
+    let approval_timeout = self.view.get::<Approvals>().approval_timeout(&self.info.id)?;
     let (name, updated_at_ms) = session_history::save_completed_session_metadata(
       &self.store,
       &self.info.id,
@@ -806,7 +795,7 @@ impl Session {
   }
 
   fn save_session(&mut self) -> Result<()> {
-    self.info.approval_timeout = self.view.approvals.approval_timeout(&self.info.id)?;
+    self.info.approval_timeout = self.view.get::<Approvals>().approval_timeout(&self.info.id)?;
     let now_ms = self.clock.now_ms();
     self.info.acquire_lease(&self.client_id)?;
     self.info.updated_at_ms = now_ms;

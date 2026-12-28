@@ -2,8 +2,18 @@
 //! timeline.
 
 use {
-  super::*,
-  crate::history::{SessionMetadata, session::repository as session_history},
+  super::{
+    *,
+    checks::{CheckSupervisor, CheckSupervisorContext},
+    command_records::CommandRecords,
+    input::SessionInputQueue,
+    output::SessionOutput,
+    provider::submission::SubmissionStore,
+    questions::SessionQuestions,
+    service::ServiceRegistry,
+    tasks::SessionTasks,
+  },
+  crate::history::{SessionMetadata, session::repository as session_history, writer::HistoryWriter},
   forge_history::session::row::SessionConfiguration,
 };
 
@@ -88,7 +98,6 @@ pub(super) fn open_with_clock(
     },
   };
   let now_ms = clock.now_ms();
-  let approvals = Arc::new(Approvals::new(Arc::clone(&runtime.permission_store)));
   let requested_new_session_name = request.new_session_name.as_deref().map(str::trim);
   let force_new_session = requested_new_session_name.is_some();
   let selected =
@@ -276,9 +285,12 @@ pub(super) fn open_with_clock(
       .validate_access(&session.access)
       .context("provider cannot enforce read-only discussion access")?;
   }
-  approvals.configure_timeout(&session.id, session.approval_timeout)?;
+  let output = Arc::new(SessionOutput::new(&session.id)?);
+  let mut registry = ServiceRegistry::new(output.clone());
+  registry.provide(runtime.permission_store.clone())?;
+  let approvals = registry.install::<Approvals>(&session)?;
   store.lock_session(&session.id, &request.client_id)?;
-  let submission_store = crate::session::provider::submission::SubmissionStore::open(&data_root)?;
+  let submission_store = registry.install::<SubmissionStore>(&data_root)?;
   let provisional = interactive && created_session;
   if moved {
     session_history::resume_workspace(
@@ -362,10 +374,8 @@ pub(super) fn open_with_clock(
   runtime
     .lsp
     .set_enabled(&session.id, shared.desired.lsp_tools.unwrap_or(true));
-  let timeline = Arc::new(std::sync::Mutex::new(SessionTimeline::with_clock(
-    session.id.clone(),
-    Arc::clone(&clock),
-  )));
+  let timeline =
+    registry.install::<std::sync::Mutex<SessionTimeline>>((&session.id, Arc::clone(&clock)))?;
   if let Some(lineage) = native_fork
     .as_ref()
     .and_then(|fork| fork.pending.record.lineage(fork.pending.notice.clone()))
@@ -373,59 +383,37 @@ pub(super) fn open_with_clock(
     SessionTimeline::lock(&timeline)?.stage_fork_lineage(lineage);
   }
   let heading_display = shared.desired.heading_display();
-  let commands = crate::session::command_records::CommandRecords::default();
-  let history_writer = crate::history::writer::HistoryWriter::for_root(&data_root)?;
-  let input = Arc::new(crate::session::input::SessionInputQueue::open(
-    history_writer.clone(),
-    &session.id,
-    session.purpose == crate::session::SessionPurpose::InlineDiscussion,
-    &submission_store,
-    Path::new(&session.workspace),
-    commands.clone(),
-  )?);
-  let check_runner = crate::session::checks::CheckSupervisor::open(
-    crate::session::checks::CheckSupervisorContext {
-      executor: runtime.check_commands.clone(),
-      session_id: session.id.clone(),
-      data_root: data_root.clone(),
-      workspace: PathBuf::from(&session.workspace),
-    },
-    Arc::clone(&timeline),
-    Some(Arc::clone(&input.pending)),
-  )?;
+  registry.provide(Arc::new(CommandRecords::default()))?;
+  let history_writer = HistoryWriter::for_root(&data_root)?;
+  registry.provide(Arc::new(history_writer.clone()))?;
+  let input = registry.install::<SessionInputQueue>(&session)?;
+  registry.provide(input.pending.clone())?;
+  registry.install::<CheckSupervisor>(CheckSupervisorContext {
+    executor: runtime.check_commands.clone(),
+    session_id: session.id.clone(),
+    data_root: data_root.clone(),
+    workspace: PathBuf::from(&session.workspace),
+  })?;
   let mut plan_file = PlanFileStore::new(&data_root, &session.workspace)?;
   plan_file.analysis =
     Arc::new(crate::plan::analysis::PlanAnalysisCache::new(Some(runtime.syntax.clone())));
   let plan_file = Arc::new(plan_file);
-  let questions = Arc::new(crate::session::questions::SessionQuestions::open_session(
-    &session.id,
-    Path::new(&session.workspace),
-    Some(question_revision),
-    history_writer.clone(),
-    Arc::clone(&input.pending),
-  )?);
+  registry.install::<SessionQuestions>((&session, question_revision))?;
   history_writer.attach_pending(&session.id, &input.pending)?;
-  let name =
-    Arc::new(name::SessionName::new(crate::history::session_lease::session_metadata_writer(
-      &store,
-      &session.id,
-      &request.client_id,
-    )?));
-  let provider_events = Arc::new(provider::SessionEvents::new(
-    provider_runtime.event_queue(&provider::SessionId::from(session.id.as_str()))?,
-  ));
+  let name = registry.install::<name::SessionName>((&store, &session, &request.client_id))?;
+  let binding = registry.install::<provider::SessionProvider>((&provider_runtime, &session))?;
+  registry.provide(if created_session {
+    store.new_session_cache(&session.id)?
+  } else {
+    store.session_cache(&session.id)?
+  })?;
+  registry.provide(runtime.lsp.clone())?;
+  registry.provide(plan_file)?;
+  registry.provide(Arc::new(crate::plan::review_document::PlanReviewStore::default()))?;
+  let tasks = registry.install::<SessionTasks>(())?;
   let view = Arc::new(SessionView {
-    timeline,
-    input,
+    services: registry,
     activity: RwLock::new(Default::default()),
-    questions,
-    session_cache: if created_session {
-      store.new_session_cache(&session.id)?
-    }
-    else {
-      store.session_cache(&session.id)?
-    },
-    lsp: runtime.lsp.clone(),
     status_thoughts: AtomicBool::new(shared.desired.status_thoughts.unwrap_or(true)),
     subagent_tools: AtomicBool::new(shared.desired.subagent_tools.unwrap_or(true)),
     compaction_waiting: AtomicBool::new(false),
@@ -449,9 +437,6 @@ pub(super) fn open_with_clock(
       context_usage: session.context_usage.clone(),
       compaction_started_at_ms: None,
     }),
-    plan_file,
-    approvals,
-    check_runner,
   });
   // Decided once: only a chat forked to another provider ever owes a handoff,
   // so other sessions never read history while preparing a turn.
@@ -484,16 +469,14 @@ pub(super) fn open_with_clock(
     },
     question_model: None,
     question_events: None,
-    tasks: Arc::new(crate::session::tasks::SessionTasks::new(
-      view.session_cache.clone(),
-      commands,
-    )?),
+    tasks,
+    output,
     submission_store,
     context_growth: Default::default(),
     compactions: Default::default(),
     view,
     name,
-    provider_events,
+    binding,
     checkpoint: match &workspace_kind {
       WorkspaceKind::Git(workspace) if session.git_checkpoints_enabled() => {
         Some(GitCheckpoint::new(workspace))
@@ -510,7 +493,6 @@ pub(super) fn open_with_clock(
     last_settings_change: None,
     applied_settings_revision: None,
     goal_max_turns: request.goal_max_turns,
-    plan_review: Arc::new(crate::plan::review_document::PlanReviewStore::default()),
     event_sink: None,
     clock,
     exchange: None,
@@ -546,7 +528,7 @@ pub(super) fn open_with_clock(
     };
   {
     let mut timeline =
-      SessionTimeline::lock_for_display(&live.view.timeline, heading_display, None)?;
+      SessionTimeline::lock_for_display(&timeline, heading_display, None)?;
     if root_history {
       timeline.mark_root_history();
     }

@@ -4,8 +4,9 @@
 use {
   super::SESSION_QUEUE_CAPACITY,
   crate::session::{
-    question_event::QuestionTool, question_input::QuestionInputs, questions::QuestionWaits,
-    services::SessionServices,
+    question_event::QuestionTool,
+    question_input::QuestionInputs,
+    questions::{QuestionWaits, SessionQuestions},
   },
   std::collections::VecDeque,
   tokio::sync::watch,
@@ -21,9 +22,10 @@ pub(super) struct QuestionWork {
 }
 
 impl QuestionWork {
-  pub(super) fn new(services: &SessionServices) -> Self {
+  /// Subscribe to changes in the session's questions.
+  pub(super) fn new(questions: &SessionQuestions) -> Self {
     Self {
-      changes: services.view.questions.changed.subscribe(),
+      changes: questions.changed.subscribe(),
       inputs: QuestionInputs::default(),
       waits: QuestionWaits::default(),
       tools: VecDeque::new(),

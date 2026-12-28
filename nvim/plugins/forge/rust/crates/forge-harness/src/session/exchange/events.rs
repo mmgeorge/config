@@ -1,6 +1,10 @@
 //! Apply an input or provider event while holding the session lock.
 
-use super::*;
+use crate::{
+  session::questions::SessionQuestions,
+  session::timeline::SessionTimeline,
+};
+use {super::*, std::sync::Mutex};
 
 pub(super) fn start_input(
   input_request: &mut InputRequest,
@@ -203,7 +207,7 @@ fn update_questions(
 ) -> Result<ExchangeAction> {
   let questions = session
     .view
-    .questions
+    .get::<SessionQuestions>()
     .exchange_questions(&exchange.record().id)?;
   let awaited = questions
     .iter()
@@ -213,7 +217,7 @@ fn update_questions(
     })
     .map(|question| question.id.as_str().to_owned())
     .collect::<std::collections::BTreeSet<_>>();
-  let mut timeline = SessionTimeline::lock(&session.view.timeline)?;
+  let mut timeline = SessionTimeline::lock(session.view.get::<Mutex<SessionTimeline>>())?;
   let rows_changed = exchange.update(&mut timeline, |record| {
     if !record.set_question_waits(&awaited, session.clock.now_ms()) {
       return Ok(None);
@@ -246,7 +250,7 @@ fn apply_events(
   while let Some(queued) = running.turn.events.pop() {
     if todos::apply_change(
       &session.provider_runtime.provider,
-      &session.view.timeline,
+      session.view.get::<Mutex<SessionTimeline>>(),
       active.record(),
       &running.turn,
       &mut running.todos,

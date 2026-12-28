@@ -1,5 +1,7 @@
 //! Check attachments off the session loop before applying an input action.
 
+use crate::session::input::SessionInputQueue;
+use crate::session::questions::SessionQuestions;
 use {
   super::{
     SessionView,
@@ -7,7 +9,7 @@ use {
     command_queue::QueuedCommand,
   },
   crate::session::{
-    EditorUpdate,
+    OutputUpdate,
     input::{InputAction, InputKind, InputMessage, InputOperation, InputUpdate},
   },
   std::collections::HashSet,
@@ -115,7 +117,7 @@ pub(crate) async fn prepare_provisional_input(
   operation: &mut InputOperation,
   workspace: &std::path::Path,
   session: &str,
-) -> crate::error::Result<Vec<EditorUpdate>> {
+) -> crate::error::Result<Vec<OutputUpdate>> {
   let prepared = scan_attachments(&operation.action, workspace).next().await;
   prepared.apply_to(&mut operation.action);
   prepared
@@ -171,19 +173,19 @@ pub(super) fn apply_input(
   view: &SessionView,
 ) -> Result<InputUpdate, InputCommandError> {
   let mut operation = view
-    .input
+    .get::<SessionInputQueue>()
     .command_input(&run.command.request)
     .map_err(InputCommandError::Domain)?;
   prepared.apply_to(&mut operation.action);
   if let InputAction::Submit { message } = &mut operation.action
     && matches!(message.kind, InputKind::Clarification { .. })
   {
-    let snapshot = view.input.snapshot().map_err(InputCommandError::Domain)?;
+    let snapshot = view.get::<SessionInputQueue>().snapshot().map_err(InputCommandError::Domain)?;
     submit_clarification(view, &operation.id, message)?;
     return Ok(InputUpdate::question_committed(operation.id, snapshot));
   }
   view
-    .input
+    .get::<SessionInputQueue>()
     .apply(operation)
     .map_err(|error| match error.into_kind() {
       crate::error::HarnessError::InputRejectedError(rejection) => {
@@ -212,7 +214,7 @@ fn submit_clarification(
       revision,
     } => {
       view
-        .questions
+        .get::<SessionQuestions>()
         .apply(crate::session::questions::QuestionCommand {
           operation_id: operation_id.to_owned(),
           attachments: std::mem::take(&mut message.attachments),
@@ -234,7 +236,7 @@ fn submit_clarification(
     },
     InputSubmissionTarget::PlanReview { .. } => {
       let replay = view
-        .questions
+        .get::<SessionQuestions>()
         .has_clarification_operation(operation_id)
         .map_err(InputCommandError::Domain)?;
       if !replay
@@ -244,7 +246,7 @@ fn submit_clarification(
         return Err(reject());
       }
       view
-        .questions
+        .get::<SessionQuestions>()
         .submit_targeted_clarification(operation_id, message)
         .map_err(InputCommandError::Domain)
     },

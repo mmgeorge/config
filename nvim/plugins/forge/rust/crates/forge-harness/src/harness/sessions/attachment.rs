@@ -1,4 +1,5 @@
 //! Attach one editor view to the live handle and its original provider startup.
+use crate::session::input::SessionInputQueue;
 use {super::*, crate::protocol::session::Attachment};
 
 /// Decode the view that a request asks to attach, if it names one.
@@ -69,8 +70,8 @@ pub(super) async fn send_attached<S: serde::Serialize>(
     return Ok(());
   }
   let sink = sink.clone();
-  let session = handle.services.view.session_id().to_owned();
-  let runtime_epoch = handle.services.view.runtime_epoch().to_owned();
+  let session = handle.view.session_id().to_owned();
+  let runtime_epoch = handle.view.runtime_epoch().to_owned();
   // The startup watch closes with the session. Never reopen it on behalf of
   // this view.
   tokio::spawn(async move {
@@ -104,14 +105,14 @@ fn open_attachment(
   request: Attachment,
   event_cursor: crate::protocol::input::EventCursor<uuid::Uuid>,
 ) -> Result<Baseline> {
-  let view = &handle.services.view;
+  let view = &handle.view;
   let mut prepared = None;
   // Ordinary streaming is merged at installation. Only saved-history changes
   // require another read. Confirm the session is open before each attempt.
   loop {
     ensure!(!handle.input_stopping.load(Ordering::Acquire), "session is closing");
     let mut timeline = view
-      .timeline
+      .get::<std::sync::Mutex<SessionTimeline>>()
       .lock()
       .map_err(|_| crate::HarnessError::Poisoned("session timeline lock poisoned"))?;
     if let Some(capture) =
@@ -148,7 +149,7 @@ pub(super) fn sync_pending_input(
   timeline: &mut crate::session::timeline::SessionTimeline,
 ) -> Result<crate::session::input::InputSnapshot> {
   let admitted = handle.sender.admitted_prompts()?;
-  let input = handle.services.view.input.snapshot()?;
+  let input = handle.get::<SessionInputQueue>().snapshot()?;
   let route = handle.automatic_prompt_status_route()?;
   let steering = handle
     .parent_input

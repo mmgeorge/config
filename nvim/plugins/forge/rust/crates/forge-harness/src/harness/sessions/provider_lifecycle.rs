@@ -1,6 +1,10 @@
 //! Open provider bindings and forward native events to the session.
 
 use {
+  crate::session::input::SessionInputQueue,
+  crate::session::provider::SessionProvider,
+};
+use {
   super::*,
   crate::session::provider_lifecycle::{
     OpenProviderThread, ProviderInitialization, ProviderLifecycleError,
@@ -54,11 +58,10 @@ async fn open_provider_thread(
     return Err(ProviderLifecycleError::SessionClosed);
   }
   let revision = session_handle
-    .services
-    .provider
+    .get::<SessionProvider>()
     .revision
     .load(Ordering::Acquire);
-  let session_id = session_handle.services.view.session_id();
+  let session_id = session_handle.view.session_id();
   let thread = crate::session::provider::ThreadIdentity::root(session_id);
   provider
     .check_startup_resources(&thread)
@@ -134,8 +137,7 @@ async fn open_provider_thread(
   }
   if revision
     != session_handle
-      .services
-      .provider
+      .get::<SessionProvider>()
       .revision
       .load(Ordering::Acquire)
     || !Arc::ptr_eq(&provider, &session_handle.provider_handle())
@@ -177,7 +179,7 @@ pub(super) async fn startup(
     else {
       return;
     };
-    let session_id = handle.services.view.session_id();
+    let session_id = handle.view.session_id();
     let inherited_model_catalog =
       crate::session::provider_settings::inherited_model_catalog(&*handle.session.lock().await)
         .transpose();
@@ -189,7 +191,7 @@ pub(super) async fn startup(
         .check_startup_resources(&thread)
         .map_err(|error| ProviderLifecycleError::SessionUnavailable(error.to_string()));
     }
-    if result.is_ok() && handle.services.view.input.is_provisional() {
+    if result.is_ok() && handle.get::<SessionInputQueue>().is_provisional() {
       result = handle
         .commit_provisional_input(&provider)
         .map_err(|error| ProviderLifecycleError::SessionUnavailable(error.to_string()));
@@ -223,11 +225,10 @@ pub(super) async fn startup(
         .provider_startup_error
         .lock()
         .expect("provider startup state poisoned") = Some(error.clone());
-      let session_id = handle.services.view.session_id();
+      let session_id = handle.view.session_id();
       // Keep startup collection independent of a disconnected or saturated UI.
       let reported_error = match handle
-        .services
-        .editor
+        .output
         .send(provider_error(session_id, &message, None))
       {
         Ok(_) => error,

@@ -7,6 +7,9 @@
 mod stopped_work;
 
 pub(super) use stopped_work::{StoppedWork, Unrecorded};
+use crate::session::checks::CheckSupervisor;
+use crate::session::input::SessionInputQueue;
+use crate::session::provider::SessionProvider;
 use {
   super::{
     Exchange, ExchangeActivity, ExchangeEvent, Session, StopReason,
@@ -17,11 +20,11 @@ use {
       ExchangeId, InvocationScope, ProviderError, ProviderReadGuard, ThreadIdentity, ThreadScope,
       threads::ExchangeCollection as CollectedTurn,
     },
-    services::{SessionServices, StopResources},
+    context::SessionContext,
     turn_interrupt::TurnInterrupt,
     updates::{PendingCleanup, SessionUpdate},
   },
-  crate::session::EditorUpdate,
+  crate::session::OutputUpdate,
   futures_util::future::{BoxFuture, MaybeDone, maybe_done},
   std::{collections::VecDeque, pin::Pin, sync::Arc},
   tokio::{
@@ -29,6 +32,26 @@ use {
     task::JoinHandle,
   },
 };
+
+/// Resources a cancellation worker retains during native and host collection.
+#[derive(Clone)]
+pub(super) struct StopResources {
+  pub(super) session_id: String,
+  pub(super) provider: Arc<SessionProvider>,
+  pub(super) permissions: Arc<super::provider::approval::Approvals>,
+  pub(super) checks: Arc<CheckSupervisor>,
+}
+
+impl StopResources {
+  pub(super) fn new(context: &SessionContext) -> Self {
+    Self {
+      session_id: context.session_id.clone(),
+      provider: Arc::clone(context.get()),
+      permissions: Arc::clone(context.get()),
+      checks: Arc::clone(context.get()),
+    }
+  }
+}
 
 /// Report whether Stop still needs to wait for a provider turn.
 #[derive(Clone)]
@@ -114,7 +137,7 @@ pub(super) enum StopOutcome {
 
 /// Report changes before a caller continues with the stopped exchange.
 pub(super) enum StopProgress {
-  Waiting { events: Vec<EditorUpdate> },
+  Waiting { events: Vec<OutputUpdate> },
   Finished(StopOutcome),
 }
 
@@ -242,20 +265,20 @@ impl TurnStop {
   pub(super) fn for_command(
     id: CommandId,
     purpose: StopPurpose,
-    services: &SessionServices,
+    services: &SessionContext,
     permit: Option<OwnedSemaphorePermit>,
   ) -> Self {
     Self::start(StopSource::Command(id), purpose, services, permit)
   }
 
-  pub(super) fn for_shutdown(services: &SessionServices) -> Self {
+  pub(super) fn for_shutdown(services: &SessionContext) -> Self {
     Self::start(StopSource::Shutdown(uuid::Uuid::new_v4()), StopPurpose::Cancel, services, None)
   }
 
   fn start(
     source: StopSource,
     purpose: StopPurpose,
-    services: &SessionServices,
+    services: &SessionContext,
     permit: Option<OwnedSemaphorePermit>,
   ) -> Self {
     let timing = StopTiming::new(&source, purpose, tokio::time::Instant::now());
@@ -374,8 +397,8 @@ impl TurnStop {
     &'a mut self,
     status: TurnStatus,
     live: &'a mut Session,
-    services: &'a SessionServices,
-    events: &'a mut Vec<EditorUpdate>,
+    services: &'a SessionContext,
+    events: &'a mut Vec<OutputUpdate>,
   ) -> StopScope<'a> {
     StopScope {
       live,
@@ -395,7 +418,7 @@ impl TurnStop {
     event: StopEvent,
     status: TurnStatus,
     live: &mut Session,
-    services: &SessionServices,
+    services: &SessionContext,
   ) -> Result<StopProgress, OperationError> {
     let mut events = Vec::new();
     match event {
@@ -476,7 +499,7 @@ impl TurnStop {
     self.began() && self.source.stops_checks(self.selected.purpose)
   }
 
-  fn report_slow(&mut self, services: &SessionServices) -> Result<EditorUpdate, StopError> {
+  fn report_slow(&mut self, services: &SessionContext) -> Result<OutputUpdate, StopError> {
     let timing = self.timing.as_mut();
     let cleanup = timing
       .and_then(StopTiming::report_slow)
@@ -485,7 +508,7 @@ impl TurnStop {
       operation_id: self.source.operation_id(),
       cleanup,
     }
-    .editor_update(services.view.session_id())
+    .output_update(services.view.session_id())
     .map_err(|error| StopError::Domain(error.into()))
   }
 }
@@ -508,12 +531,12 @@ async fn wait_until(
 /// The session state one step of the stop can read and change.
 struct StopScope<'a> {
   live: &'a mut Session,
-  services: &'a SessionServices,
+  services: &'a SessionContext,
   status: TurnStatus,
   source: &'a StopSource,
   selected: &'a mut SelectedTurn,
   timing: &'a mut Option<StopTiming>,
-  events: &'a mut Vec<EditorUpdate>,
+  events: &'a mut Vec<OutputUpdate>,
 }
 
 impl StopScope<'_> {
@@ -618,9 +641,7 @@ impl StopScope<'_> {
     self.suspend_input()?;
     let checks = if self.source.stops_checks(purpose) {
       self
-        .services
-        .view
-        .check_runner
+        .services.get::<CheckSupervisor>()
         .cancel_active_for_collection()
         .map_err(stop_error)?
     }
@@ -640,7 +661,7 @@ impl StopScope<'_> {
       .push_back(ExchangeEvent::Stop(StopUpdate::Started(purpose.reason())));
     self.services.cancellation.block_submissions();
     Ok(Some(RunningWork {
-      resources: self.services.stop_resources(),
+      resources: StopResources::new(self.services),
       checks,
       cancel_approvals: purpose != StopPurpose::WriteScope,
       provider_guard: self.selected.provider_guard.clone(),
@@ -657,14 +678,14 @@ impl StopScope<'_> {
       .ok_or(StopError::Uncertain)?;
     let provider = match &self.selected.provider_guard {
       Some(guard) => guard.provider.clone(),
-      None => self.services.provider.snapshot(),
+      None => self.services.get::<SessionProvider>().snapshot(),
     };
     Ok(Arc::new(TurnInterrupt::new(
       engine,
       scope,
       None,
       provider,
-      Some(self.services.stop_resources()),
+      Some(StopResources::new(self.services)),
     )))
   }
 
@@ -680,14 +701,12 @@ impl StopScope<'_> {
     };
     let lost = super::stop::cancel_open_questions(self.live).map_err(stop_error)?;
     let notices = super::stop::report_lost_questions(self.live, &lost).map_err(stop_error)?;
-    self.services.refresh_task_notices(notices);
+    super::task_command::refresh_task_notices(&self.services.view, &self.services.output, notices);
     let update = self
-      .services
-      .view
-      .input
+      .services.get::<SessionInputQueue>()
       .suspend(true, command)
       .map_err(stop_error)?;
-    let event = self.services.editor.input_event(&update);
+    let event = update.event(&self.services.session_id);
     self.events.push(
       event
         .map_err(|error| StopError::Domain(error.into()))?
@@ -759,7 +778,7 @@ impl StopScope<'_> {
     advance: impl FnOnce(
       &mut Session,
       &mut Arc<Exchange>,
-      &mut Vec<EditorUpdate>,
+      &mut Vec<OutputUpdate>,
     ) -> crate::error::Result<PendingClose>,
   ) -> Result<PendingClose, StopError> {
     let exchange = self.selected.closing.as_mut().ok_or(StopError::Uncertain)?;

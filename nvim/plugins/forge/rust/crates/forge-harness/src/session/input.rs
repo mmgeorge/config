@@ -225,6 +225,18 @@ pub struct InputUpdate {
 }
 
 impl InputUpdate {
+  /// Encode a committed queue change for individual or grouped delivery.
+  pub(crate) fn event(
+    &self,
+    session: &str,
+  ) -> std::result::Result<forge_protocol::message::SessionEvent, serde_json::Error> {
+    forge_protocol::message::SessionEvent::new(
+      session.to_owned(),
+      forge_protocol::contract::SessionEventName::InputChanged,
+      self,
+    )
+  }
+
   /// Acknowledge a targeted clarification committed outside the user input
   /// queue.
   pub(crate) fn question_committed(operation_id: String, snapshot: InputSnapshot) -> Self {

@@ -1,3 +1,7 @@
+use {
+  crate::session::input::SessionInputQueue,
+  crate::session::questions::SessionQuestions,
+};
 use super::{
   question_event_test::{context, creation, fixture},
   *,
@@ -31,12 +35,10 @@ async fn answer(
 
 /// Wait for the reply recovered after the session releases an abandoned wait.
 async fn await_outbox(handle: &SessionHandle, message: &str) -> Result<()> {
-  let mut changed = handle.services.view.questions.changed.subscribe();
+  let mut changed = handle.get::<SessionQuestions>().changed.subscribe();
   loop {
     if handle
-      .services
-      .view
-      .questions
+      .get::<SessionQuestions>()
       .pending_replies()?
       .iter()
       .any(|reply| reply.id == message)
@@ -61,13 +63,13 @@ async fn abandoned_wait_recovers_a_previously_suppressed_answer_once() -> Result
   answer(&handle, &question, "answer-before-abandonment").await?;
   let settled = crate::session::command::CommandId::new("settled")?;
   handle.sender.command_status(settled.clone()).await?;
-  assert!(handle.services.view.questions.pending_replies()?.is_empty());
-  assert!(handle.services.view.input.snapshot()?.messages.is_empty());
+  assert!(handle.get::<SessionQuestions>().pending_replies()?.is_empty());
+  assert!(handle.get::<SessionInputQueue>().snapshot()?.messages.is_empty());
   drop(wait);
   await_outbox(&handle, "answer-before-abandonment").await?;
   handle.sender.command_status(settled).await?;
-  assert_eq!(handle.services.view.questions.pending_replies()?.len(), 1);
-  assert!(handle.services.view.input.snapshot()?.messages.is_empty());
+  assert_eq!(handle.get::<SessionQuestions>().pending_replies()?.len(), 1);
+  assert!(handle.get::<SessionInputQueue>().snapshot()?.messages.is_empty());
   handle.finish_session_task().await?;
   Ok(())
 }

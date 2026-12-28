@@ -1,5 +1,6 @@
 //! Track provider compaction and keep its timeline row at the original exchange
 //! or session.
+use crate::session::questions::SessionQuestions;
 use {
   super::*,
   crate::{
@@ -268,7 +269,7 @@ fn update_standalone_compaction(
     return Ok(None);
   };
   let snapshot = session.live_snapshot()?;
-  let patch = SessionTimeline::lock(&session.view.timeline)?.update_compaction(
+  let patch = SessionTimeline::lock(session.view.get::<std::sync::Mutex<SessionTimeline>>())?.update_compaction(
     *row_id,
     *display_at_ms,
     &active.compaction,
@@ -284,7 +285,7 @@ pub(super) fn apply_idle_compaction(
   session: &mut Session,
   event: HarnessEvent,
   now_ms: i64,
-) -> Result<Vec<EditorUpdate>> {
+) -> Result<Vec<OutputUpdate>> {
   let root = ThreadIdentity::root(&session.info.id);
   let CompactionUpdate {
     turn, compaction, ..
@@ -402,7 +403,7 @@ pub(super) fn apply_running_compaction(
     && let SavedCompaction::Exchange(edit) = &saved
     && edit.exchange_id != interaction.id
   {
-    let patch = SessionTimeline::lock(&session.view.timeline)?
+    let patch = SessionTimeline::lock(session.view.get::<std::sync::Mutex<SessionTimeline>>())?
       .update_retained_exchange_compaction(
         (&interaction.id, ExchangeState::Running),
         edit,
@@ -451,7 +452,7 @@ fn record_root_compaction(
     now_ms,
     origin,
   )?;
-  let mut timeline = SessionTimeline::lock(&session.view.timeline)?;
+  let mut timeline = SessionTimeline::lock(session.view.get::<std::sync::Mutex<SessionTimeline>>())?;
   active.update(&mut timeline, |exchange| {
     let (_, changed) = exchange
       .update_compaction(&retained.node)
@@ -493,7 +494,7 @@ fn update_restart_compaction(
   clear_collection: bool,
 ) -> Result<TimelineChange> {
   {
-    let mut timeline = SessionTimeline::lock(&session.view.timeline)?;
+    let mut timeline = SessionTimeline::lock(session.view.get::<std::sync::Mutex<SessionTimeline>>())?;
     active.update(&mut timeline, |exchange| {
       exchange.record_compaction(compaction, session.clock.now_ms());
       if clear_collection {
@@ -793,7 +794,7 @@ fn render_standalone_compaction(
   if let Some((_, patch)) = update_standalone_compaction(session, thread_id, operation_id)? {
     return Ok(patch);
   }
-  let document = SessionTimeline::lock(&session.view.timeline)?.refresh_saved_compaction(
+  let document = SessionTimeline::lock(session.view.get::<std::sync::Mutex<SessionTimeline>>())?.refresh_saved_compaction(
     &session.store,
     thread_id,
     operation_id,
@@ -815,7 +816,7 @@ fn update_idle_compaction(
     // exchange's compaction phase. Reconcile their composed status when either
     // is active.
     if standalone_compaction_start(session).is_some()
-      || session.view.questions.snapshot().required_pending()
+      || session.view.get::<SessionQuestions>().snapshot().required_pending()
     {
       return Ok(None);
     }
@@ -824,7 +825,7 @@ fn update_idle_compaction(
   else {
     None
   };
-  SessionTimeline::lock(&session.view.timeline)?.update_retained_exchange_compaction(
+  SessionTimeline::lock(session.view.get::<std::sync::Mutex<SessionTimeline>>())?.update_retained_exchange_compaction(
     (&root, state),
     edit,
     settled_phase,

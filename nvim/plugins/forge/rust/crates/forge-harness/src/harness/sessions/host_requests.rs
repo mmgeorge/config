@@ -1,5 +1,10 @@
 //! Handle host requests that do not need an open session.
 use {
+  crate::session::checks::CheckSupervisor,
+  crate::session::input::SessionInputQueue,
+  crate::session::provider::SessionProvider,
+};
+use {
   super::*,
   crate::{
     history::session::repository as session_history,
@@ -155,7 +160,7 @@ async fn shared_request(
     let id = session_id.as_deref().context("discussion status requires a fork ID")?;
     let handle = registry.get(id).await;
     let status = match handle {
-      Some(handle) => handle.services.view.inline_thread_status(&params.width)?,
+      Some(handle) => handle.view.inline_thread_status(&params.width)?,
       None => None,
     };
     return Ok(CommandOutput::encode(status)?);
@@ -165,7 +170,7 @@ async fn shared_request(
       && let Some(id) = session_id.as_deref()
       && let Some(handle) = registry.get(id).await
     {
-      handle.services.view.live_thread_exchange()?
+      handle.view.live_thread_exchange()?
     }
     else {
       None
@@ -403,7 +408,7 @@ async fn open_thread(
     })
     .await
     .context("standalone discussion initialization worker failed")??;
-    let child = SessionHandle::start(live)?;
+    let child = SessionHandle::start(live);
     registry
       .sessions
       .write()
@@ -458,8 +463,7 @@ async fn settings(
   };
   let workspace = if let Some(handle) = &handle {
     handle
-      .services
-      .provider
+      .get::<SessionProvider>()
       .catalog
       .read()
       .await
@@ -715,7 +719,7 @@ async fn commit_resource_settings<T>(
   commit: impl FnOnce() -> Result<T>,
 ) -> Result<T> {
   if let Some(handle) = handle.filter(|_| !changes.is_empty()) {
-    let request = handle.services.provider.catalog.read().await.clone();
+    let request = handle.get::<SessionProvider>().catalog.read().await.clone();
     return handle
       .provider_handle()
       .commit_resource_settings(request, &changes, commit)
@@ -738,7 +742,7 @@ where
   let (adapter, query) = if let Some(handle) = handle {
     let adapter = handle.provider_handle();
     ensure!(adapter.descriptor().kind.as_str() == provider, "session provider changed");
-    let request = handle.services.provider.catalog.read().await.clone();
+    let request = handle.get::<SessionProvider>().catalog.read().await.clone();
     let query = adapter.query_context(&request).await?;
     (adapter, query)
   }
@@ -752,7 +756,7 @@ where
     .await
     .context("provider discovery exceeded 30 seconds");
   if let Some(handle) = handle {
-    let request = handle.services.provider.catalog.read().await.clone();
+    let request = handle.get::<SessionProvider>().catalog.read().await.clone();
     ensure!(
       Arc::ptr_eq(&adapter, &handle.provider_handle())
         && adapter.query_context(&request).await? == query,
@@ -783,8 +787,7 @@ async fn profiles(
     .unwrap_or_else(|| registry.initialize.provider.kind.clone());
   let workspace = match &handle {
     Some(handle) => handle
-      .services
-      .provider
+      .get::<SessionProvider>()
       .catalog
       .read()
       .await
@@ -826,7 +829,7 @@ async fn profiles(
     }
   }
   let parent_model = if needs_models && let Some(handle) = &handle {
-    let session = handle.services.view.snapshot()?.session;
+    let session = handle.view.snapshot()?.session;
     Some(session.resolved_model.unwrap_or(session.model))
   }
   else {
@@ -965,7 +968,7 @@ async fn list_sessions(
     .handles
     .iter()
     .map(|(session_id, handle)| {
-      let queue = handle.services.view.input.snapshot()?;
+      let queue = handle.get::<SessionInputQueue>().snapshot()?;
       Ok((session_id.clone(), !queue.messages.is_empty()))
     })
     .collect::<Result<std::collections::HashMap<_, _>>>()?;
@@ -998,18 +1001,18 @@ async fn require_idle_source(
   else {
     return Ok(None);
   };
-  let permit = handle.services.provider_slot.try_acquire().map_err(|_| {
+  let permit = handle.provider_slot.try_acquire().map_err(|_| {
     crate::error::HarnessError::Rejected(
       "cannot fork to another provider while the chat is working; wait for it to finish or stop it"
         .to_string(),
     )
   })?;
   ensure!(
-    !handle.services.view.input.has_pending()?.1,
+    !handle.get::<SessionInputQueue>().has_pending()?.1,
     "cannot fork to another provider while the chat has queued input; send or clear it first"
   );
   ensure!(
-    handle.services.view.check_runner.active()?.is_none(),
+    handle.get::<CheckSupervisor>().active()?.is_none(),
     "cannot fork to another provider while checks are running; wait for them to finish or cancel them"
   );
   Ok(Some(permit))
@@ -1112,15 +1115,15 @@ async fn create_session(
   .await
   .context("new session initialization worker failed")??;
   drop(idle);
-  let handle = SessionHandle::start(live)?;
-  let session_id = handle.services.view.session_id().to_owned();
+  let handle = SessionHandle::start(live);
+  let session_id = handle.view.session_id().to_owned();
   registry
     .sessions
     .write()
     .await
     .handles
     .insert(session_id, handle.clone());
-  let event_cursor = handle.services.editor.event_cursor();
+  let event_cursor = handle.output.event_cursor();
   let snapshot = handle.attachment_snapshot()?;
   attachment::send_attached(&handle, request.id, message_sink, event_cursor, snapshot, attachment)
     .await?;

@@ -1,7 +1,8 @@
 use {
+  crate::session::questions::SessionQuestions,
   super::{
     super::{
-      EditorUpdate, ExchangeState, InputRequest, PromptMode,
+      OutputUpdate, ExchangeState, InputRequest, PromptMode,
       exchange::{Input, start::ExchangeDraft},
       phase::SessionPhase,
       updates,
@@ -9,7 +10,7 @@ use {
     test_support::{fixture_state, repository},
   },
   crate::error::{Context, Result},
-  std::sync::Arc,
+  std::sync::{Arc, Mutex},
 };
 
 /// Keep a detached question's exchange paused across turn end until the reply
@@ -42,7 +43,7 @@ async fn detached_required_answer_resumes_the_original_exchange() -> Result<()> 
 
     let optional = live
       .view
-      .questions
+      .get::<SessionQuestions>()
       .ask("optional-tool", &original.id, QuestionOrigin::Tool(None), vec![QuestionDraft {
         header: "Notes".into(),
         question: "Anything else?".into(),
@@ -52,7 +53,7 @@ async fn detached_required_answer_resumes_the_original_exchange() -> Result<()> 
       .remove(0);
     let question_id = live
       .view
-      .questions
+      .get::<SessionQuestions>()
       .ask("required-tool", &original.id, QuestionOrigin::Tool(None), vec![QuestionDraft {
         header: "Format".into(),
         question: "Which format?".into(),
@@ -73,7 +74,7 @@ async fn detached_required_answer_resumes_the_original_exchange() -> Result<()> 
     };
     if answer_before_turn_end {
       let answer = Arc::new(std::sync::Mutex::new(Some(answer.clone())));
-      let questions = live.view.questions.clone();
+      let questions = live.view.get::<SessionQuestions>().clone();
       let descriptor = live.provider_runtime.provider.descriptor().clone();
       let provider = EventFixtureProvider::new(descriptor, move |request, _, start, _| {
         let answer = answer.clone();
@@ -138,11 +139,11 @@ async fn detached_required_answer_resumes_the_original_exchange() -> Result<()> 
     );
 
     if !answer_before_turn_end {
-      live.view.questions.apply(answer)?;
+      live.view.get::<SessionQuestions>().apply(answer)?;
     }
     let packet = live
       .view
-      .questions
+      .get::<SessionQuestions>()
       .pending_replies()?
       .into_iter()
       .find(|message| message.kind == QuestionMessageKind::Answer)
@@ -173,7 +174,7 @@ async fn detached_required_answer_resumes_the_original_exchange() -> Result<()> 
     assert!(
       live
         .view
-        .questions
+        .get::<SessionQuestions>()
         .snapshot()
         .questions
         .iter()
@@ -252,7 +253,7 @@ async fn restarted_steering_leaves_status_before_the_next_provider_event() -> Re
   exchange.pause_for_restart(4)?;
   crate::session::exchange::timeline_updates::update_live_exchange(&state, exchange)?;
   let document = DocumentId("meadow".into());
-  let opened = SessionTimeline::lock(&state.view.timeline)?.open(
+  let opened = SessionTimeline::lock(state.view.get::<Mutex<SessionTimeline>>())?.open(
     document.clone(),
     ViewId("map".into()),
     WidthProfile::default(),
@@ -263,7 +264,7 @@ async fn restarted_steering_leaves_status_before_the_next_provider_event() -> Re
     .context("missing pending steering")?;
   tokio::time::advance(std::time::Duration::from_millis(delay + 1)).await;
   let revision = opened.transcript.revision;
-  let before = SessionTimeline::lock(&state.view.timeline)?
+  let before = SessionTimeline::lock(state.view.get::<Mutex<SessionTimeline>>())?
     .sync(&document, revision)?
     .status
     .context("missing steering row")?;
@@ -288,7 +289,7 @@ async fn restarted_steering_leaves_status_before_the_next_provider_event() -> Re
     crate::session::exchange::open_exchange::live_exchange(&state, staged.exchange_id.as_str())?
       .context("staged exchange")?;
   assert!(exchange.pending_status_inputs().next().is_none());
-  let after = SessionTimeline::lock(&state.view.timeline)?
+  let after = SessionTimeline::lock(state.view.get::<Mutex<SessionTimeline>>())?
     .sync(&document, revision)?
     .status
     .context("steering row was not removed")?;
@@ -301,13 +302,13 @@ async fn restarted_steering_leaves_status_before_the_next_provider_event() -> Re
   Ok(())
 }
 
-fn latest_transcript_status(updates: &[EditorUpdate]) -> Result<SessionPhase> {
+fn latest_transcript_status(updates: &[OutputUpdate]) -> Result<SessionPhase> {
   // The local driver can deliver a new update before forwarding earlier
   // buffered events.
   updates
     .iter()
     .filter_map(|update| match update {
-      EditorUpdate::Document(change) => Some((change.revision, change.status()?)),
+      OutputUpdate::Document(change) => Some((change.revision, change.status()?)),
       _ => None,
     })
     .reduce(|latest, next| if next.0 > latest.0 { next } else { latest })

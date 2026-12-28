@@ -1,6 +1,7 @@
 //! Configure task entries and attach plan evidence to a turn.
 
 use {
+  crate::plan::PlanFileStore,
   super::{
     super::{ExchangeAction, PendingUpdates},
     Opening, OpeningStep, PreparedPrompt,
@@ -295,7 +296,7 @@ pub(super) fn planning_context(
   let plan_id = plan.artifact.id.clone();
   let before_version = session
     .view
-    .plan_file
+    .get::<PlanFileStore>()
     .read_working_document(&session.info.id, &plan_id)?
     .version;
   Ok(Some(PlanningContext {

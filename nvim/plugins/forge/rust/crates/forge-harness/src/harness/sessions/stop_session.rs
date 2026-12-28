@@ -1,6 +1,10 @@
 //! Collect and unload a single saved session at the editor's request.
 
 use {
+  crate::plan::review_document::PlanReviewStore,
+  crate::session::input::SessionInputQueue,
+};
+use {
   super::{session_handle::retain_shutdown_failure, *},
   crate::protocol::session::StoppedSession,
   forge_protocol::CommandOutput,
@@ -34,7 +38,7 @@ async fn stop(registry: &SessionRegistry, session_id: &str) -> Result<String> {
   else {
     crate::error::bail!("Harness session is already closing");
   };
-  let runtime_epoch = handle.services.view.runtime_epoch().to_owned();
+  let runtime_epoch = handle.view.runtime_epoch().to_owned();
   sessions
     .stopped_epochs
     .insert(session_id.to_owned(), runtime_epoch.clone());
@@ -55,8 +59,8 @@ async fn stop(registry: &SessionRegistry, session_id: &str) -> Result<String> {
   }
 
   handle.session.lock().await.release_lease()?;
-  handle.services.provider_slot.close();
-  handle.services.command_lock.close();
+  handle.provider_slot.close();
+  handle.command_lock.close();
   registry.sessions.write().await.handles.remove(session_id);
   Ok(runtime_epoch)
 }
@@ -71,7 +75,7 @@ pub(super) async fn collect(
 ) -> Result<Option<crate::session::provider_lifecycle::ProviderLifecycleError>> {
   let mut failure = None;
   let mut startup_failure = None;
-  if let Err(error) = handle.plan_review.close_all() {
+  if let Err(error) = handle.get::<PlanReviewStore>().close_all() {
     retain_shutdown_failure(&mut failure, error);
   }
   // Keep the workers and provider slot available for a retry if the session
@@ -99,8 +103,7 @@ pub(super) async fn collect(
       }
     }
   }
-  handle.services.view.input.pending.retire();
-  handle.services.view.input.retire();
+  handle.get::<SessionInputQueue>().retire();
 
   let execution = handle.session.lock().await.provider_threads();
   if let Err(error) = execution

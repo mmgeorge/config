@@ -302,7 +302,8 @@ fn steering_transfers_in_order_until_session_closes() -> Result<()> {
     ("between", "draft between".into()),
     ("before", "draft before".into())
   ]);
-  queue.pending.retire();
+  queue.retire();
+  assert!(!queue.pending.is_live());
   assert!(queue.pending.is_empty());
   assert!(open()?.snapshot()?.messages.is_empty());
   Ok(())

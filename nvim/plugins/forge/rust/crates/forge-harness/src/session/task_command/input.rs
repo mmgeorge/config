@@ -1,9 +1,11 @@
 //! Find the input reserved by a task command and announce concurrent goal
 //! replacement.
 
+use crate::session::input::SessionInputQueue;
+use crate::session::tasks::SessionTasks;
 use crate::{
   session::{
-    SessionServices,
+    SessionContext,
     command::{TaskCommandCheckpoint, TaskSynchronizationError},
     input::{InputDraft, InputKind, InputMessage},
     task_input,
@@ -14,10 +16,10 @@ use crate::{
 /// Find the unchanged pending input recorded in the task command's checkpoint.
 pub(super) fn claim(
   checkpoint: &TaskCommandCheckpoint,
-  services: &SessionServices,
+  context: &SessionContext,
 ) -> Result<InputMessage, TaskSynchronizationError> {
-  let current = services
-    .tasks
+  let current = context
+    .get::<SessionTasks>()
     .current()
     .map_err(|_| TaskSynchronizationError::StateUnavailable)?;
   let TaskCommandCheckpoint::InputPending { task, input } = checkpoint
@@ -32,12 +34,12 @@ pub(super) fn claim(
   {
     return Err(TaskSynchronizationError::TargetChanged);
   }
-  let snapshot = services
+  let snapshot = context
     .view
-    .input
+    .get::<SessionInputQueue>()
     .snapshot()
     .map_err(|_| TaskSynchronizationError::StateUnavailable)?;
-  let pending = task_input::pending(services, current.as_ref(), &snapshot)
+  let pending = task_input::pending(context, current.as_ref(), &snapshot)
     .map_err(|_| TaskSynchronizationError::StateUnavailable)?;
   pending
     .filter(|message| message.id.as_str() == input.as_str())

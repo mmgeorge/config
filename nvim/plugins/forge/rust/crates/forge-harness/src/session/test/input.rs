@@ -11,7 +11,7 @@ use {
       provider::{ThreadScope, test_support::host_fixture_provider},
     },
   },
-  std::sync::{Arc, atomic::Ordering},
+  std::sync::{Arc, Mutex, atomic::Ordering},
 };
 
 struct BoundarySteeringProvider {
@@ -235,7 +235,11 @@ async fn settled_steering_receipt_preserves_the_successors_status() -> Result<()
 
   let input_id = "north-roost";
   let text = "Include the north roost";
-  let input = admit_steering(&state.view.input, input_id, ProviderInput::from_user_text(text))?;
+  let input = admit_steering(
+    state.view.get::<SessionInputQueue>(),
+    input_id,
+    ProviderInput::from_user_text(text),
+  )?;
   let receipt = state.submission_store.prepare_input(
     &state.provider_session_settings()?,
     input,
@@ -276,7 +280,7 @@ async fn settled_steering_receipt_preserves_the_successors_status() -> Result<()
     crate::session::exchange::timeline_updates::update_live_exchange(&state, successor)?;
   assert!(matches!(published.status(), Some(SessionPhase::Working { .. })));
   let revision = {
-    let timeline = SessionTimeline::lock(&state.view.timeline)?;
+    let timeline = SessionTimeline::lock(state.view.get::<Mutex<SessionTimeline>>())?;
     assert!(
       timeline
         .exchange(&original_id)
@@ -296,7 +300,7 @@ async fn settled_steering_receipt_preserves_the_successors_status() -> Result<()
   )?;
   assert!(*receipt.input_appended().borrow());
   assert!(events.is_empty());
-  assert_eq!(SessionTimeline::lock(&state.view.timeline)?.revision(), revision);
+  assert_eq!(SessionTimeline::lock(state.view.get::<Mutex<SessionTimeline>>())?.revision(), revision);
   let saved = state
     .store
     .load_exchange(&original_id)?
@@ -396,7 +400,7 @@ async fn cancelled_terminal_releases_undispatched_steering_before_retention() ->
   let catalog = live.provider_session_settings()?;
   live.turn_cancellation().arm();
   let input = admit_steering(
-    &live.view.input,
+    live.view.get::<SessionInputQueue>(),
     "cancelled-followup",
     ProviderInput::from_user_text("Retain café 東京"),
   )?;
@@ -484,9 +488,9 @@ async fn assert_deferred_steering(input: ProviderInput) -> Result<()> {
                 let pending = crate::history::pending_messages::PendingMessage::prepare(
                     "boundary-message".into(), session_id.clone(), &input,
                 )?;
-                history.lease()?.claim_pending(&view.input.pending, pending)?;
+                history.lease()?.claim_pending(&view.get::<SessionInputQueue>().pending, pending)?;
             } else {
-                input = admit_steering(&view.input, "boundary-message", input)?;
+                input = admit_steering(view.get::<SessionInputQueue>(), "boundary-message", input)?;
             }
         }
         let label = input.text();
@@ -540,7 +544,7 @@ async fn assert_deferred_steering(input: ProviderInput) -> Result<()> {
         assert_eq!(*provider.input.lock().unwrap(), ["initial request".to_owned(), wire_input.clone()]);
         assert_eq!(exchange.response().unwrap().1.text(), answer);
         assert!(exchange.input_node("boundary-message").is_none());
-        assert!(live.view.input.pending.get("boundary-message").is_none());
+        assert!(live.view.get::<SessionInputQueue>().pending.get("boundary-message").is_none());
         Ok::<(), crate::error::HarnessError>(())
     }.await
 }

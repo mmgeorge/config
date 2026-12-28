@@ -251,7 +251,7 @@ pub(super) fn save_close(
   outcome: ExchangeOutcome,
   capture: Option<Result<FinalCheckpointResult>>,
   phase: Option<&crate::session::tasks::PreparedPhaseClose>,
-) -> Result<Vec<EditorUpdate>> {
+) -> Result<Vec<OutputUpdate>> {
   let unavailable = match capture {
     None => None,
     Some(Err(error)) => Some(crate::error::display_error_chain(&error)),
@@ -287,7 +287,7 @@ fn commit_close(
   outcome: ExchangeOutcome,
   capture: Option<FinalCheckpointResult>,
   phase: Option<&crate::session::tasks::PreparedPhaseClose>,
-) -> Result<Vec<EditorUpdate>> {
+) -> Result<Vec<OutputUpdate>> {
   let approval = super::plan_review::approval::approval_prepare(session, exchange, outcome)?;
   let mut closed = exchange.clone();
   let children = super::agent_events::child_summaries(session, &closed.id)?;
@@ -342,7 +342,7 @@ pub(super) fn prepare_stopped_checkpoint(session: &Session) -> Result<Option<Fin
 pub(super) fn finish_stopped_close(
   session: &mut Session,
   capture: Result<FinalCheckpointResult>,
-) -> Result<Vec<EditorUpdate>> {
+) -> Result<Vec<OutputUpdate>> {
   let Some(mut active) = session.exchange.take_if(|active| active.stopped())
   else {
     return Ok(Vec::new());
@@ -366,7 +366,7 @@ pub(super) fn finish_stopped_close(
 fn task_close_event(
   session: &Session,
   decision: Option<crate::task::TaskKind>,
-) -> Result<Vec<EditorUpdate>> {
+) -> Result<Vec<OutputUpdate>> {
   let mut events = Vec::new();
   match decision {
     Some(crate::task::TaskKind::Plan) => {

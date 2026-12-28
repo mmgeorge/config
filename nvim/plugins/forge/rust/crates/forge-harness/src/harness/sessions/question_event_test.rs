@@ -1,10 +1,15 @@
+use crate::session::timeline::SessionTimeline;
+use {
+  crate::session::questions::SessionQuestions,
+  crate::session::tasks::SessionTasks,
+};
 use super::*;
 
 /// Start a session that can process questions without a native provider.
 pub(super) async fn question_session() -> Result<(tempfile::TempDir, Arc<SessionHandle>)> {
   let root = tempfile::tempdir()?;
   let live = crate::session::test::initialize(mock_session(root.path(), "question-events"))?;
-  let handle = SessionHandle::start(live)?;
+  let handle = SessionHandle::start(live);
   Ok((root, handle))
 }
 
@@ -12,7 +17,7 @@ pub(super) async fn question_session() -> Result<(tempfile::TempDir, Arc<Session
 /// intake.
 pub(super) async fn fixture() -> Result<(tempfile::TempDir, Arc<SessionHandle>, String)> {
   let (root, handle) = question_session().await?;
-  let session = handle.services.view.session_id();
+  let session = handle.view.session_id();
   let exchange = crate::session::Exchange {
     finalization_error: None,
     collection: None,
@@ -50,13 +55,11 @@ pub(super) async fn fixture() -> Result<(tempfile::TempDir, Arc<SessionHandle>, 
     awaiting_input: false,
     clock: crate::session::ExchangeClock::Paused { elapsed_ms: 0 },
   };
-  let mut store = HistoryStore::open(&handle.services.view.data_root)?;
+  let mut store = HistoryStore::open(&handle.view.data_root)?;
   store.save_exchange_opening(&exchange)?;
   let id = exchange.id.clone();
   handle
-    .services
-    .view
-    .timeline
+    .get::<std::sync::Mutex<SessionTimeline>>()
     .lock()
     .map_err(|_| {
       crate::error::HarnessError::Rejected("question fixture timeline unavailable".to_owned())
@@ -78,8 +81,8 @@ pub(super) fn context(
 ) -> crate::session::tools::ToolContext {
   let mut context =
     crate::session::tools::ToolContext::inactive(crate::session::provider::PromptMode::Chat);
-  context.bind_test_tasks(handle.services.tasks.clone());
-  context.questions = Some(handle.services.view.questions.clone());
+  context.bind_test_tasks(handle.get::<SessionTasks>().clone());
+  context.questions = Some(handle.get::<SessionQuestions>().clone());
   context.question_events = Some(handle.sender.question_events());
   context.question_exchange_id = Some(exchange.into());
   context

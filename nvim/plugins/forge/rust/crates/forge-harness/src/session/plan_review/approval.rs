@@ -1,11 +1,14 @@
 //! Record review decisions and apply them when their exchange closes.
 
+use crate::history::session_cache::SessionCache;
+use crate::plan::PlanFileStore;
+use crate::session::questions::SessionQuestions;
 use {
   super::{SessionPlans, ValidatedPlanExecution, source_drift},
   crate::{
     error::{Context, Result},
     plan::{PlanExecutionState, PlanLifecycleKind, PlanLifecycleRecord, PlanRecord, PlanState},
-    session::{ActiveElicitation, EditorUpdate, Exchange, Session},
+    session::{ActiveElicitation, OutputUpdate, Exchange, Session},
   },
   std::sync::Arc,
 };
@@ -31,7 +34,7 @@ pub(in crate::session) struct RecordedPlanApproval {
 pub(in crate::session) fn plan_review_question_event(
   session: &Session,
   plan_id: &str,
-) -> Result<Vec<EditorUpdate>> {
+) -> Result<Vec<OutputUpdate>> {
   // Read committed history: the question handler recorded them outside this
   // session state's store, which may still hold the plan as it was before
   // acceptance.
@@ -139,13 +142,13 @@ pub(in crate::session) fn approval_prepare(
   else {
     return submitted_approval_prepare(session, exchange, outcome);
   };
-  let runtime = session.view.session_cache.runtime()?;
+  let runtime = session.view.get::<SessionCache>().runtime()?;
   let current = runtime.active_task.as_ref();
   let checked = (|| -> Result<()> {
     crate::error::ensure!(
       outcome == crate::session::ExchangeOutcome::Complete
         && crate::session::tasks::latest_turn_completed_normally(exchange)
-        && !session.view.questions.snapshot().required_pending(),
+        && !session.view.get::<SessionQuestions>().snapshot().required_pending(),
       "planning exchange did not complete normally"
     );
     approval.permit.validate_turn(current)?;
@@ -153,7 +156,7 @@ pub(in crate::session) fn approval_prepare(
       .active_plan()
       .context("reviewed plan is no longer active")?;
     approval.selection.source().validate(plan)?;
-    let source = session.view.plan_file.capture_review_source(
+    let source = session.view.get::<PlanFileStore>().capture_review_source(
       &session.info.id,
       &plan.id,
       (plan.submitted_version == Some(plan.document_version)).then_some(plan.model_revision),
@@ -208,11 +211,11 @@ fn submitted_approval_prepare(
 ) -> Result<Option<crate::session::tasks::ApprovedPlanClose>> {
   if outcome != crate::session::ExchangeOutcome::Complete
     || !crate::session::tasks::latest_turn_completed_normally(exchange)
-    || live.view.questions.snapshot().required_pending()
+    || live.view.get::<SessionQuestions>().snapshot().required_pending()
   {
     return Ok(None);
   }
-  let runtime = live.view.session_cache.runtime()?;
+  let runtime = live.view.get::<SessionCache>().runtime()?;
   let Some(task) = runtime.active_task.as_ref()
   else {
     return Ok(None);
@@ -254,11 +257,11 @@ fn submitted_approval_prepare(
   let document =
     live
       .view
-      .plan_file
+      .get::<PlanFileStore>()
       .read_submitted_document(&session.id, &plan.id, plan.model_revision)?;
   let working = live
     .view
-    .plan_file
+    .get::<PlanFileStore>()
     .read_working_document(&session.id, &plan.id)?;
   let design = &document.design;
   let baseline = amendment

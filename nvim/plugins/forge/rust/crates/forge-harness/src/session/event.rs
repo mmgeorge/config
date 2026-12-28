@@ -33,7 +33,7 @@ pub(super) enum Severity {
 /// Encode a provider diagnostic for the editor.
 #[derive(serde::Serialize)]
 #[serde(tag = "kind", rename = "error")]
-pub(super) struct ProviderDiagnostic<'a> {
+pub(crate) struct ProviderDiagnostic<'a> {
   #[serde(skip_serializing_if = "Option::is_none")]
   pub(super) code: Option<&'a str>,
   pub(super) text: &'a str,

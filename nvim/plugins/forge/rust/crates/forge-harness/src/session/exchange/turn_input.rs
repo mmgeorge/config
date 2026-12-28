@@ -1,12 +1,16 @@
 //! Open or continue an exchange with the input accepted by its provider turn.
 
 use {
+  crate::session::input::SessionInputQueue,
+  crate::session::questions::SessionQuestions,
+  crate::session::timeline::SessionTimeline,
   super::*,
   crate::session::provider::{
     ThreadIdentity,
     submission::{SubmissionRecord, SubmissionStatus},
   },
   forge_provider_api::{QuestionReply, SubmissionId, forge::TurnKind},
+  std::sync::Mutex,
 };
 
 /// Record the new or resumed exchange before sending the next turn.
@@ -45,7 +49,8 @@ pub(super) fn admit_exchange(
         && admission.plan_event_id.is_none() =>
     {
       let status = session.view.exchange_status(Some(&exchange))?;
-      SessionTimeline::lock(&session.view.timeline)?.admit_root_exchange(
+      let timeline = session.view.get::<Mutex<SessionTimeline>>();
+      SessionTimeline::lock(timeline)?.admit_root_exchange(
         Arc::clone(&exchange),
         &status,
         session.view.status_thoughts.load(Ordering::Relaxed),
@@ -90,7 +95,7 @@ fn open_exchange(
 ) -> Result<Exchange> {
   let opening = match &admission.opening {
     crate::session::ExchangeOpening::User { .. } => {
-      let content = session.view.questions.input_content(input.turn(), text)?;
+      let content = session.view.get::<SessionQuestions>().input_content(input.turn(), text)?;
       crate::session::ExchangeOpening::User { content }
     },
     opening => opening.clone(),
@@ -247,7 +252,7 @@ pub(super) fn prompt_id(
   Ok(
     session
       .view
-      .input
+      .get::<SessionInputQueue>()
       .snapshot()?
       .messages
       .iter()
@@ -265,7 +270,7 @@ fn apply_turn_input(
   restarted: Vec<String>,
 ) -> Result<TimelineChange> {
   let status = session.view.exchange_status(Some(exchange))?;
-  let patch = SessionTimeline::lock(&session.view.timeline)?
+  let patch = SessionTimeline::lock(session.view.get::<Mutex<SessionTimeline>>())?
     .append_turn_input(previous, exchange, restarted, &status)?;
   match patch {
     Some(patch) => Ok(patch),
@@ -354,7 +359,7 @@ pub(in crate::session) fn pending_restart_steering(
   exchange: &Exchange,
   queue: &crate::session::input::SessionInputQueue,
   inputs: &[crate::session::command::InputId],
-) -> Result<(bool, Vec<EditorUpdate>)> {
+) -> Result<(bool, Vec<OutputUpdate>)> {
   let events = crate::session::provider_events::drain_session_events(session)?;
   let snapshot = queue.snapshot()?;
   let pending = exchange.state() == ExchangeState::Running
@@ -373,7 +378,7 @@ pub(in crate::session) fn adopt_restart_steering(
   queue: &crate::session::input::SessionInputQueue,
   operation: &crate::session::command::CommandId,
   inputs: &[crate::session::command::InputId],
-) -> Result<Vec<EditorUpdate>> {
+) -> Result<Vec<OutputUpdate>> {
   let mut events = crate::session::provider_events::drain_session_events(session)?;
   let previous =
     super::open_exchange::waiting_exchange(session)?.context("missing interrupted exchange")?;

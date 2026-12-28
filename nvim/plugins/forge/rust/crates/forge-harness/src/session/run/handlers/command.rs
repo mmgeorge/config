@@ -10,6 +10,7 @@ use {
     session::{
       command::ConfigurationChange,
       command_records::CommandRecordError,
+      input::SessionInputQueue,
       input_command::InputCommandRun,
       rollback::{RollbackError, RollbackOutcome},
       turn_command::{TurnCommandEvent, TurnCommandRun},
@@ -25,12 +26,7 @@ pub(in crate::session::run) async fn handle(
   input_status: &TurnStatus,
   wake: CommandEvent,
 ) -> WakeEnd {
-  let SessionContext {
-    live,
-    session_id,
-    services,
-    ..
-  } = env;
+  let SessionContext { live, session_id, .. } = env;
   match wake {
     CommandEvent::Input(prepared) => {
       let run = match runner.command.as_mut() {
@@ -60,7 +56,6 @@ pub(in crate::session::run) async fn handle(
       else {
         let applied = crate::session::configuration::apply_configuration(
           &queued,
-          services,
           &mut *live.lock().await,
         );
         match applied {
@@ -91,19 +86,19 @@ pub(in crate::session::run) async fn handle(
       }
     },
     CommandEvent::Task(event) => {
-      let task_send = scheduling::allowed_work(runner, services).task_send;
+      let task_send = scheduling::allowed_work(runner, env).task_send;
       let Some(ActiveCommand::Task(mut run)) = runner.command.take()
       else {
         unreachable!("task facts belong to the retained active task command")
       };
       let id = run.command.request.id.clone();
       tracing::debug!(session_id, step, "updating task command");
-      let progress = match runner.inputs.submissions.record_acceptance(services) {
+      let progress = match runner.inputs.submissions.record_acceptance(env) {
         Ok(()) => run.update(
           event,
           input_status.clone(),
           &mut *live.lock().await,
-          services,
+          env,
           !runner.queue.commands.storage_unavailable(),
           task_send == crate::session::task_command::TaskSendGate::Open,
         ),
@@ -126,7 +121,7 @@ pub(in crate::session::run) async fn handle(
         _ => None,
       };
       if let Some(reason) = rejection
-        && let Err(error) = run.reject_recorded_acceptance(services, &reason)
+        && let Err(error) = run.reject_recorded_acceptance(env, &reason)
       {
         tracing::error!(session_id, step, %error, "task acceptance rejection could not be recorded");
         runner.queue.commands.retention_failed(session_id, step);
@@ -134,26 +129,26 @@ pub(in crate::session::run) async fn handle(
       queue_stop_events(runner.running_input.as_mut(), || run.take_turn_event());
       match progress {
         Ok(TaskCommandProgress::SendInput { message, permits }) => {
-          services.cancellation.arm();
+          env.cancellation.arm();
           runner.inputs.prompt = Some(InputSend::start(
             *message,
             permits.provider,
             permits.command_permit,
             None,
-            services,
+            env,
           ));
           // Publish the new task revision before reporting its confirmed
           // dispatch.
-          send_task_state(&env.live, services, Some(&id), step).await;
+          send_task_state(env, Some(&id), step).await;
           runner.command = Some(ActiveCommand::Task(run));
         },
         Ok(TaskCommandProgress::GoalChanged { message, permit }) => {
           messages::ask_provider_to_wrap_up(runner, env, *message, permit).await;
-          send_task_state(&env.live, services, Some(&id), step).await;
+          send_task_state(env, Some(&id), step).await;
           runner.command = Some(ActiveCommand::Task(run));
         },
         Ok(TaskCommandProgress::Waiting { events }) => {
-          send_command_events(events, &env.services, step, &id);
+          send_command_events(events, env, step, &id);
           runner.command = Some(ActiveCommand::Task(run));
         },
         Ok(TaskCommandProgress::Finished { outcome, events }) => {
@@ -165,21 +160,18 @@ pub(in crate::session::run) async fn handle(
               Some(crate::session::command::TaskCommandCheckpoint::InputPending { .. })
             )
           {
-            let suspension = services.view.input.snapshot().and_then(|input| {
+            let queue = env.get::<SessionInputQueue>();
+            let suspension = queue.snapshot().and_then(|input| {
               if input.suspended {
                 Ok(None)
               }
               else {
-                services
-                  .view
-                  .input
-                  .suspend(true, Some(id.as_str()))
-                  .map(Some)
+                queue.suspend(true, Some(id.as_str())).map(Some)
               }
             });
             match suspension {
               Ok(Some(update)) => {
-                if let Err(error) = services.editor.send_input_update(&update) {
+                if let Err(error) = env.view.events::<SessionInputQueue>().emit(&update) {
                   tracing::warn!(session_id, step, %error, "could not send input queue change");
                 }
               },
@@ -204,7 +196,7 @@ pub(in crate::session::run) async fn handle(
               failure: crate::session::command::TaskSynchronizationError::InputUnavailable,
               ..
             })
-          ) && let Err(error) = run.pause_after_send_failure(services)
+          ) && let Err(error) = run.pause_after_send_failure(env)
           {
             runner.queue.commands.fail_unrecorded(
               run.command,
@@ -214,8 +206,8 @@ pub(in crate::session::run) async fn handle(
             );
             return WakeEnd::RestartStep;
           }
-          send_task_state(&env.live, services, Some(&id), step).await;
-          send_command_events(events, &env.services, step, &id);
+          send_task_state(env, Some(&id), step).await;
+          send_command_events(events, env, step, &id);
           runner.queue.commands.finish(
             run.command,
             outcome.map(CommandOutcome::Task),
@@ -252,10 +244,10 @@ pub(in crate::session::run) async fn handle(
           }
           runner.cleanup.failed_restart = Some(failed_restart);
           if unsent {
-            let _ = run.pause_after_send_failure(services);
+            let _ = run.pause_after_send_failure(env);
           }
           let (queued, work) = run.into_stopped_work();
-          runner.provider.begin_stop(services);
+          runner.provider.begin_stop(env);
           if task_update_timed_out {
             runner.queue.commands.finish(
               queued,
@@ -283,10 +275,10 @@ pub(in crate::session::run) async fn handle(
           else {
             finish_stopped(&mut runner.queue, env, step, queued, error);
           }
-          runner.cleanup.stop_command(id, work, services);
+          runner.cleanup.stop_command(id, work, env);
         },
       }
-      services.view.input.changed.notify_one();
+      env.get::<SessionInputQueue>().changed.notify_one();
     },
     CommandEvent::Turn(event) => {
       return apply_turn_command(runner, env, step, input_status, event).await;
@@ -302,12 +294,7 @@ async fn apply_turn_command(
   turn: &TurnStatus,
   event: TurnCommandEvent,
 ) -> WakeEnd {
-  let SessionContext {
-    live,
-    session_id,
-    services,
-    ..
-  } = env;
+  let SessionContext { live, session_id, .. } = env;
   let Some(ActiveCommand::Turn(mut run)) = runner.command.take()
   else {
     unreachable!("the event belongs to the active command")
@@ -321,7 +308,7 @@ async fn apply_turn_command(
   let id = run.command.request.id.clone();
   let stage = event.name();
   let mut events = Vec::new();
-  let recorded = runner.inputs.submissions.record_acceptance(services);
+  let recorded = runner.inputs.submissions.record_acceptance(env);
   let progress = match recorded {
     Ok(()) if !runner.queue.commands.storage_unavailable() => run.update(
       event,
@@ -331,15 +318,15 @@ async fn apply_turn_command(
         .as_ref()
         .and_then(RunningInput::started_turn),
       &mut *live.lock().await,
-      services,
+      env,
       &mut events,
     ),
     Ok(()) => Err(OperationError::StorageUncommitted),
     Err(error) => Err(OperationError::Domain(error.into())),
   };
   queue_stop_events(runner.running_input.as_mut(), || run.take_turn_event());
-  send_command_events(events, services, step, &id);
-  send_updates(&mut runner.queue.commands, run.take_updates(), services, step).await;
+  send_command_events(events, env, step, &id);
+  send_updates(&mut runner.queue.commands, run.take_updates(), env, step).await;
   if let Some(turn) = run.take_new_turn() {
     runner.queued_turn = Some(turn);
   }
@@ -363,11 +350,7 @@ fn finish_turn_command(
   run: TurnCommandRun,
   result: Result<CommandOutcome, CommandError>,
 ) {
-  let SessionContext {
-    session_id,
-    services,
-    ..
-  } = env;
+  let SessionContext { session_id, .. } = env;
   if matches!(&result, Ok(outcome) if outcome.configuration_resume_failed()) {
     runner.cleanup.failed_restart = Some(FailedRestart {
       command: run.command.request.id.clone(),
@@ -376,15 +359,15 @@ fn finish_turn_command(
     });
   }
   if matches!(&result, Ok(CommandOutcome::Rollback(RollbackOutcome::Restored))) {
-    services.editor.expedite_document();
+    env.output.expedite_document();
   }
   let unrecovered = matches!(&result, Err(CommandError::Rollback(RollbackError::RecoveryRequired)));
   let (command, work) = run.into_stopped_work();
   if unrecovered {
-    runner.provider.begin_stop(services);
+    runner.provider.begin_stop(env);
     runner
       .cleanup
-      .stop_command(command.request.id.clone(), work, services);
+      .stop_command(command.request.id.clone(), work, env);
   }
   runner
     .queue
@@ -419,7 +402,7 @@ async fn join_steering(
   if commands.next_command().is_some_and(Command::is_prompt)
     && let Some(input) = commands.start(None, &env.session_id, step)
   {
-    let workspace = env.services.view.input.workspace();
+    let workspace = env.get::<SessionInputQueue>().workspace();
     run.handoff_input = Some(InputCommandRun::start(input, workspace));
     runner.command = Some(ActiveCommand::Turn(run));
     return;
@@ -435,11 +418,7 @@ fn fail_turn_command(
   run: TurnCommandRun,
   error: OperationError,
 ) {
-  let SessionContext {
-    session_id,
-    services,
-    ..
-  } = env;
+  let SessionContext { session_id, .. } = env;
   let id = run.command.request.id.clone();
   match error {
     OperationError::Validation(error) => {
@@ -461,7 +440,7 @@ fn fail_turn_command(
     },
     error => {
       let mut failed_restart = FailedRestart::new(id.clone());
-      runner.provider.begin_stop(services);
+      runner.provider.begin_stop(env);
       let (queued, work) = run.into_stopped_work();
       let error = match error {
         OperationError::SteeringUnsent(error) => {
@@ -483,7 +462,7 @@ fn fail_turn_command(
         Err(error) => finish_stopped(&mut runner.queue, env, step, queued, error),
       }
       runner.cleanup.failed_restart = Some(failed_restart);
-      runner.cleanup.stop_command(id, work, services);
+      runner.cleanup.stop_command(id, work, env);
     },
   }
 }

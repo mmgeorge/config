@@ -2,9 +2,12 @@
 
 use {
   super::*,
-  crate::session::{
-    provider::terminal_status::BackgroundTerminalStatus,
-    timeline::{SessionTimeline, TranscriptSync, ViewReply, ViewRequest, diff_view::DiffUpdate},
+  crate::{
+    plan::review_document::PlanReviewStore,
+    session::{
+      provider::{SessionProvider, terminal_status::BackgroundTerminalStatus},
+      timeline::{SessionTimeline, TranscriptSync, ViewReply, ViewRequest, diff_view::DiffUpdate},
+    },
   },
   forge_buffer::patch::BufferSnapshot,
   forge_plan_review::review_document::WalkthroughResponse,
@@ -62,7 +65,8 @@ pub(super) async fn render_view(
   session: &Arc<SessionHandle>,
   request: ViewRequest,
 ) -> Result<SessionViewReply> {
-  let session_view = &session.services.view;
+  let session_view = &session.view;
+  let reviews = session.get::<PlanReviewStore>();
   match &request {
     ViewRequest::PlanOpen {
       expanded_files,
@@ -75,7 +79,7 @@ pub(super) async fn render_view(
       saved_source_digest,
       focused_annotation: _,
     } => {
-      let admission = session.plan_review.admit(document.clone())?;
+      let admission = reviews.admit(document.clone())?;
       let mut source = if let Some(revision) = revision {
         let source = session_view
           .plans()
@@ -108,7 +112,7 @@ pub(super) async fn render_view(
         source,
         width.clone(),
       )?;
-      return Ok(SessionViewReply::Review(session.plan_review.insert(document, admission)?));
+      return Ok(SessionViewReply::Review(reviews.insert(document, admission)?));
     },
     ViewRequest::PlanBody {
       document,
@@ -116,8 +120,7 @@ pub(super) async fn render_view(
       file,
     } => {
       return Ok(SessionViewReply::Review(
-        session
-          .plan_review
+        reviews
           .load_body(document, saved_source_digest, file, &host.syntax)
           .await?,
       ));
@@ -128,12 +131,10 @@ pub(super) async fn render_view(
     } => {
       if matches!(input.action.as_str(), "walkthrough_next" | "walkthrough_previous") {
         return Ok(SessionViewReply::Walkthrough(Box::new(
-          session.plan_review.walkthrough(input, &host.syntax).await?,
+          reviews.walkthrough(input, &host.syntax).await?,
         )));
       }
-      let result = session
-        .plan_review
-        .action(input.clone(), selected_blocks.as_deref())?;
+      let result = reviews.action(input.clone(), selected_blocks.as_deref())?;
       return Ok(SessionViewReply::Review(result));
     },
     ViewRequest::PlanDefinition {
@@ -141,16 +142,14 @@ pub(super) async fn render_view(
       source,
       target,
     } => {
-      return Ok(SessionViewReply::Review(session.plan_review.definition(input, source, target)?));
+      return Ok(SessionViewReply::Review(reviews.definition(input, source, target)?));
     },
     ViewRequest::PlanSaveAnnotations {
       document,
       saved_source_digest,
       annotation,
     } => {
-      session
-        .plan_review
-        .save_annotations(document, saved_source_digest, annotation.clone())?;
+      reviews.save_annotations(document, saved_source_digest, annotation.clone())?;
       return Ok(SessionViewReply::Saved { saved: true });
     },
     ViewRequest::PlanView {
@@ -158,19 +157,20 @@ pub(super) async fn render_view(
       view,
       width,
     } => {
-      return Ok(SessionViewReply::Review(session.plan_review.view(
+      return Ok(SessionViewReply::Review(reviews.view(
         document,
         view.clone(),
         width.clone(),
       )?));
     },
     ViewRequest::PlanClose { document } => {
-      session.plan_review.close(document).await?;
+      reviews.close(document).await?;
       return Ok(SessionViewReply::Empty {});
     },
     _ => {},
   }
-  render_transcript(host, registry, Some(session), &session_view.timeline, request).await
+  let timeline = session.get::<std::sync::Mutex<SessionTimeline>>();
+  render_transcript(host, registry, Some(session), timeline, request).await
 }
 
 /// Serve a transcript document. Without a live `session`, the editor asks for
@@ -186,7 +186,7 @@ pub(super) async fn render_transcript(
   let result = match request {
     ViewRequest::Highlight { document } => {
       let workspace = match session {
-        Some(session) => PathBuf::from(&session.services.provider.catalog.read().await.workspace),
+        Some(session) => PathBuf::from(&session.get::<SessionProvider>().catalog.read().await.workspace),
         None => registry.runtime.workspace_kind().path().to_owned(),
       };
       crate::session::timeline::syntax::highlight(
@@ -260,8 +260,8 @@ pub(super) async fn generate_session_name(
   mut generation: TextGenerationConfig,
   opening_exchange_id: Option<String>,
 ) -> Result<String> {
-  let data_root = session.services.view.data_root.clone();
-  let session_id = session.services.view.session_id().to_owned();
+  let data_root = session.view.data_root.clone();
+  let session_id = session.view.session_id().to_owned();
   let outline = tokio::task::spawn_blocking(move || {
     let store = crate::history::ReadStore::current(&data_root)?;
     match opening_exchange_id {
@@ -272,8 +272,7 @@ pub(super) async fn generate_session_name(
   .await
   .context("read the session naming outline")??;
   let workspace = session
-    .services
-    .provider
+    .get::<SessionProvider>()
     .catalog
     .read()
     .await
@@ -302,15 +301,14 @@ pub(super) async fn generate_recap(
   model: String,
 ) -> Result<String> {
   let history = {
-    let store = crate::history::ReadStore::current(&session.services.view.data_root)?;
+    let store = crate::history::ReadStore::current(&session.view.data_root)?;
     crate::session::provider::text_generation::indexed_recap(
       &store,
-      session.services.view.session_id(),
+      session.view.session_id(),
     )?
   };
   let workspace = session
-    .services
-    .provider
+    .get::<SessionProvider>()
     .catalog
     .read()
     .await
@@ -323,7 +321,7 @@ pub(super) async fn generate_recap(
     model,
     reasoning_effort: None,
     service_tier: Default::default(),
-    data_root: session.services.view.data_root.clone(),
+    data_root: session.view.data_root.clone(),
   };
   host
     .utility_providers
@@ -333,7 +331,7 @@ pub(super) async fn generate_recap(
 
 /// Ask the owning provider to terminate only the addressed terminal.
 pub(super) async fn terminate_terminal(session: &SessionHandle, id: String) -> Result<()> {
-  let request = session.services.provider.catalog.read().await.clone();
+  let request = session.get::<SessionProvider>().catalog.read().await.clone();
   tokio::time::timeout(
     Duration::from_secs(8),
     session

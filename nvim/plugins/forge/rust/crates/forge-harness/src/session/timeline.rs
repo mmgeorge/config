@@ -1491,6 +1491,18 @@ impl SessionTimeline {
   }
 }
 
+impl crate::session::service::Service for Mutex<SessionTimeline> {
+  type Event<'a> = std::convert::Infallible;
+  type Resources<'a> = (&'a str, Arc<dyn crate::clock::Clock>);
+
+  fn install(
+    _: &crate::session::service::ServiceContext<'_, Self>,
+    (session_id, clock): Self::Resources<'_>,
+  ) -> Result<Arc<Self>> {
+    Ok(Arc::new(Mutex::new(SessionTimeline::with_clock(session_id.into(), clock))))
+  }
+}
+
 struct SteeringAvailability {
   exchange: forge_provider_api::ExchangeId,
   candidates: Vec<crate::session::command::InputId>,

@@ -1,6 +1,7 @@
 //! A prepared steer can outlive the turn it captured while the failed session
 //! awaits replacement.
 
+use crate::session::provider::submission::SubmissionStore;
 use {
   super::bootstrap::{drain_output, initialize, service_with},
   crate::error::{Context, Result},
@@ -35,13 +36,13 @@ async fn a_failed_turn_refuses_steering_captured_while_it_ran() -> Result<()> {
     (target, live.provider_session_settings()?)
   };
   let text = "Sent after the turn failed";
-  let submission = handle.services.submissions.prepare_input(
+  let submission = handle.get::<SubmissionStore>().prepare_input(
     &catalog,
     crate::session::provider::ProviderInput::from_user_text(text),
     None,
   )?;
   failure.finish.send(()).unwrap();
-  while handle.services.view.activity.read().unwrap().phase
+  while handle.view.activity.read().unwrap().phase
     != crate::session::ActivityPhase::Unavailable
   {
     tokio::time::sleep(Duration::from_secs(1)).await;

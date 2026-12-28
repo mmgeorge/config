@@ -6,7 +6,7 @@ use {
     prepare::InputClaim,
   },
   crate::session::{
-    EditorUpdate, ExchangeResult,
+    OutputUpdate, ExchangeResult,
     command::InputRevision,
     error::OperationError,
     exchange::QueuedTurn,
@@ -29,14 +29,14 @@ pub(in crate::session) struct InputCleanup {
   pub(in crate::session) stops_request: bool,
   pub(in crate::session) work: StoppedWork,
   pub(in crate::session) provider_permit: Option<ProviderPermit>,
-  pub(in crate::session) terminal_events: Vec<EditorUpdate>,
+  pub(in crate::session) terminal_events: Vec<OutputUpdate>,
 }
 
 /// Describe the committed editor updates, request handoff, or terminal result
 /// of one update.
 pub(in crate::session) enum InputSendProgress {
   Waiting {
-    events: Vec<EditorUpdate>,
+    events: Vec<OutputUpdate>,
     updates: Vec<SessionUpdate>,
     input: Option<InputUpdate>,
   },
@@ -47,7 +47,7 @@ pub(in crate::session) enum InputSendProgress {
     input: Option<InputUpdate>,
   },
   Finished {
-    events: Vec<EditorUpdate>,
+    events: Vec<OutputUpdate>,
     input: Option<InputUpdate>,
   },
 }

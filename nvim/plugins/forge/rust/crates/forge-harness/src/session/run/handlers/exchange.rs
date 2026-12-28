@@ -3,7 +3,9 @@
 use {
   super::super::{cleanup::StoppedTurn, editor_updates::send_updates, *},
   crate::session::{
-    checkpoint_settlement::FinalCheckpointJob, provider::ProviderError,
+    checkpoint_settlement::FinalCheckpointJob,
+    input::SessionInputQueue,
+    provider::{ProviderError, SessionProvider, approval::Approvals},
     turn_interrupt::TurnInterrupt, updates::SessionUpdate,
   },
 };
@@ -54,7 +56,7 @@ pub(in crate::session::run) async fn handle(
   let event = match wake {
     // Committed output can outlive its input during failure collection.
     ExchangeWake::Update(update) => {
-      send_updates(&mut runner.queue.commands, [*update], &env.services, step).await;
+      send_updates(&mut runner.queue.commands, [*update], env, step).await;
       return;
     },
     ExchangeWake::Event(event) => *event,
@@ -67,20 +69,15 @@ pub(in crate::session::run) async fn handle(
     }
     return;
   };
-  let SessionContext {
-    live,
-    session_id,
-    services,
-    ..
-  } = env;
-  let progress = match runner.inputs.submissions.record_acceptance(services) {
+  let SessionContext { live, session_id, .. } = env;
+  let progress = match runner.inputs.submissions.record_acceptance(env) {
     Ok(()) => {
       input
         .update(env, event, runner.queue.commands.storage_unavailable())
         .await
     },
     Err(error) => {
-      services.provider_slot.close();
+      env.provider_slot.close();
       runner.queue.commands.retention_failed(session_id, step);
       match event {
         ExchangeEvent::ToolCallback(request) => {
@@ -101,7 +98,7 @@ pub(in crate::session::run) async fn handle(
         .request
         .as_ref()
         .and_then(|request| request.interrupt_target());
-      let interrupt = TurnInterrupt::select(target, None, &live, services);
+      let interrupt = TurnInterrupt::select(target, None, &live, env);
       (error, InputEnd::Unhandled(interrupt))
     },
   };
@@ -115,7 +112,6 @@ async fn finish_turn(
   step: u64,
   result: Box<ExchangeResult>,
 ) {
-  let services = &env.services;
   let input = runner
     .running_input
     .take()
@@ -131,11 +127,11 @@ async fn finish_turn(
   let catalog = env.live.lock().await.provider_session_settings();
   let outcome = match catalog {
     Ok(catalog) => {
-      services.provider.publish(catalog).await;
+      env.get::<SessionProvider>().publish(catalog).await;
       Ok(result)
     },
     Err(error) => {
-      services.provider_slot.close();
+      env.provider_slot.close();
       Err(error)
     },
   };
@@ -154,7 +150,7 @@ async fn finish_turn(
   resolve_turn(&mut runner.inputs, id, outcome, env, step);
   // Readiness answers Waiting while provider work is active, so input
   // requeued during this turn needs a wake once the turn releases execution.
-  services.view.input.changed.notify_one();
+  env.get::<SessionInputQueue>().changed.notify_one();
 }
 
 fn collect_failed_turn(
@@ -175,12 +171,12 @@ fn collect_failed_turn(
       command.input_send_refused(input.id, format!("{error:#}"));
     }
   }
-  runner.provider.begin_stop(&env.services);
+  runner.provider.begin_stop(env);
   runner.cleanup.turns.spawn(finish_ended_input(
     Some(input),
     error,
     end,
-    env.services.view.approvals.clone(),
+    env.get::<Approvals>().clone(),
     env.session_id.clone(),
   ));
 }
@@ -201,7 +197,7 @@ fn resolve_turn(
     return;
   }
   if let Ok(result) = outcome
-    && let Err(error) = env.services.editor.send_batch(result.events)
+    && let Err(error) = env.output.send_batch(result.events)
   {
     tracing::warn!(session = %env.session_id, step, %error, "failed to send final editor events");
   }
@@ -243,12 +239,12 @@ pub(in crate::session::run) async fn finish_ended_turn(
   // A failed editor send can leave committed settings in the remainder of the
   // batch.
   let mut updates = std::mem::take(&mut ended.updates).into_iter();
-  send_updates(&mut runner.queue.commands, updates.by_ref(), &env.services, step).await;
+  send_updates(&mut runner.queue.commands, updates.by_ref(), env, step).await;
   if let Some(catalog) = updates.rev().find_map(|update| match update {
     SessionUpdate::Configuration { catalog, .. } => Some(catalog),
     _ => None,
   }) {
-    env.services.provider.publish(*catalog).await;
+    env.get::<SessionProvider>().publish(*catalog).await;
   }
   let mut finalization = None;
   if let Some(stop) = &mut ended.stop {
@@ -297,7 +293,7 @@ fn settle_failed_turn(
       publish_retirement(env, step, &cleanup);
     }
     if matches!(action, RecoveryAction::Block(_)) {
-      report_stop_failure(&env.services, &cleanup, finalization.as_ref());
+      report_stop_failure(env, &cleanup, finalization.as_ref());
     }
   }
   let mut error = match cleanup {
@@ -330,7 +326,7 @@ fn settle_failed_turn(
       reject_queued_turn(runner, &reason, env, step);
     }
     if !stop.retired && action == RecoveryAction::Keep {
-      env.services.cancellation.arm();
+      env.cancellation.arm();
     }
   }
   handlers::restart::recover_after_failure(runner, env, step, failed, action);
@@ -384,23 +380,19 @@ async fn advance_stopped_close(
     },
   };
   drop(live);
-  if let Err(error) = env.services.editor.send_batch(events) {
+  if let Err(error) = env.output.send_batch(events) {
     tracing::warn!(session = %env.session_id, %error, "could not send stopped exchange updates");
   }
   job
 }
 
 fn publish_retirement(env: &SessionContext, step: u64, cleanup: &Result<(), ProviderError>) {
-  let SessionContext {
-    session_id,
-    services,
-    ..
-  } = env;
+  let SessionContext { session_id, .. } = env;
   let event = match cleanup {
     Ok(()) => SessionUpdate::Terminals {
       inventory: forge_provider_api::terminal::TerminalInventory::complete(Vec::new()),
     }
-    .editor_update(session_id)
+    .output_update(session_id)
     .expect("terminal event is serializable"),
     Err(error) => forge_protocol::message::SessionEvent::new(
       session_id.clone(),
@@ -414,13 +406,13 @@ fn publish_retirement(env: &SessionContext, step: u64, cleanup: &Result<(), Prov
     .expect("provider diagnostic is serializable")
     .into(),
   };
-  if let Err(error) = services.editor.send(event) {
+  if let Err(error) = env.output.send(event) {
     tracing::warn!(session_id, step, %error, "publish stopped cleanup result");
   }
 }
 
 fn report_stop_failure(
-  services: &SessionServices,
+  env: &SessionContext,
   cleanup: &Result<(), ProviderError>,
   finalization: Option<&crate::HarnessError>,
 ) {
@@ -432,8 +424,8 @@ fn report_stop_failure(
     .chain(finalization.iter().map(|error| format!("{error:#}")))
     .collect::<Vec<_>>();
   if !failures.is_empty() {
-    services.editor.stop_interrupt(
-      services.view.session_id(),
+    crate::session::turn_interrupt::report_interrupt(
+      env.get::<SessionProvider>(),
       "stop_host_cleanup_failed",
       &format!("Forge could not finish host cleanup after Stop. {}", failures.join(". ")),
       Some(crate::session::event::Severity::Error),

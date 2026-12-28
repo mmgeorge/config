@@ -1045,6 +1045,20 @@ impl Approvals {
   }
 }
 
+impl crate::session::service::Service for Approvals {
+  type Event<'a> = std::convert::Infallible;
+  type Resources<'a> = &'a crate::session::SessionInfo;
+
+  fn install(
+    context: &crate::session::service::ServiceContext<'_, Self>,
+    session: &crate::session::SessionInfo,
+  ) -> Result<Arc<Self>> {
+    let approvals = Self::new(context.get::<RwLock<PermissionStore>>()?);
+    approvals.configure_timeout(&session.id, session.approval_timeout)?;
+    Ok(Arc::new(approvals))
+  }
+}
+
 /// Decide a request that saved rules or the approval mode settle without the
 /// user.
 fn decide_automatically(

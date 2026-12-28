@@ -2,12 +2,14 @@
 //! commands.
 use {
   super::{
-    SessionView,
+    SessionTimeline, SessionView,
+    context::SessionContext,
     question_event::{QuestionCreation, QuestionEventError, QuestionTool, QuestionToolCall},
-    questions::{LocalQuestionWait, QuestionWaits},
-    services::SessionServices,
+    questions::{LocalQuestionWait, QuestionWaits, SessionQuestions},
+    tasks::SessionTasks,
   },
   crate::session::provider::ThreadScope,
+  std::sync::Mutex,
   tokio::sync::oneshot,
 };
 
@@ -28,16 +30,17 @@ impl QuestionToolAdmission<'_> {
   pub(super) fn apply(
     self,
     request: QuestionTool,
-    services: &SessionServices,
+    services: &SessionContext,
     waits: &mut QuestionWaits,
   ) -> bool {
     let view = &services.view;
+    let questions = view.get::<SessionQuestions>();
     match request {
       QuestionTool::Change { change, reply } => {
-        let result = match change.replay(&view.questions) {
+        let result = match change.replay(questions) {
           Ok(Some(snapshot)) => Ok(snapshot),
           Ok(None) => validate_live_call(change.tool_call(), self, view)
-            .and_then(|()| change.apply_new(&view.questions, &services.tasks)),
+            .and_then(|()| change.apply_new(questions, services.get::<SessionTasks>())),
           Err(error) => Err(error),
         };
         respond(reply, result)
@@ -46,17 +49,17 @@ impl QuestionToolAdmission<'_> {
         mut creation,
         reply,
       } => {
-        let result = match creation.replay(&view.questions) {
+        let result = match creation.replay(questions) {
           Ok(Some(ids)) => Ok(ids),
           Ok(None) => validate_live_call(creation.call(), self, view)
             .and_then(|()| validate_creation(&mut creation, services))
-            .and_then(|()| creation.publish(&view.questions)),
+            .and_then(|()| creation.publish(questions)),
           Err(error) => Err(error),
         };
         respond(reply, result)
       },
       QuestionTool::Wait { creation, reply } => {
-        let result = match creation.replay_wait(&view.questions) {
+        let result = match creation.replay_wait(questions) {
           Ok(Some(ids)) => register_wait(waits, creation, Some(ids), services),
           Ok(None) => validate_live_call(creation.call(), self, view)
             .and_then(|()| register_wait(waits, creation, None, services)),
@@ -72,10 +75,10 @@ fn register_wait(
   waits: &mut QuestionWaits,
   mut creation: QuestionCreation,
   existing: Option<Vec<super::questions::QuestionId>>,
-  services: &SessionServices,
+  services: &SessionContext,
 ) -> Result<super::questions::QuestionWait, QuestionEventError> {
   waits.check_registration()?;
-  let questions = &services.view.questions;
+  let questions = services.get::<SessionQuestions>();
   let local = match existing {
     Some(ids) => LocalQuestionWait::register(questions, ids).map_err(QuestionEventError::State)?,
     None => {
@@ -88,11 +91,11 @@ fn register_wait(
 
 fn validate_creation(
   creation: &mut QuestionCreation,
-  services: &SessionServices,
+  services: &SessionContext,
 ) -> Result<(), QuestionEventError> {
-  creation.validate_task(&services.tasks)?;
+  creation.validate_task(services.get::<SessionTasks>())?;
   let view = &services.view;
-  let timeline = view.timeline.lock().map_err(|_| {
+  let timeline = view.get::<Mutex<SessionTimeline>>().lock().map_err(|_| {
     QuestionEventError::State(crate::error::HarnessError::Rejected(
       "session timeline lock poisoned".to_owned(),
     ))
@@ -123,7 +126,7 @@ fn validate_live_call(
       Err(QuestionEventError::ForeignScope)
     };
   };
-  let timeline = view.timeline.lock().map_err(|_| {
+  let timeline = view.get::<Mutex<SessionTimeline>>().lock().map_err(|_| {
     QuestionEventError::State(crate::error::HarnessError::Rejected(
       "session timeline lock poisoned".to_owned(),
     ))

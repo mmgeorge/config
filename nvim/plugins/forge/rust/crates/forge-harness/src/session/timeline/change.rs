@@ -1,6 +1,6 @@
 use {
   super::StatusState,
-  crate::session::{phase::SessionPhase, updates::EditorUpdate},
+  crate::session::{phase::SessionPhase, updates::OutputUpdate},
 };
 
 /// Session status accompanying a transcript revision.
@@ -35,8 +35,8 @@ pub struct TimelineChange {
 impl TimelineChange {
   /// Get the editor update, or none when the transcript and status did not
   /// change.
-  pub(crate) fn into_update(self) -> Option<EditorUpdate> {
-    (!self.is_empty()).then_some(EditorUpdate::Document(self))
+  pub(crate) fn into_update(self) -> Option<OutputUpdate> {
+    (!self.is_empty()).then_some(OutputUpdate::Document(self))
   }
 
   /// Wake the editor for an independent status document change at the same

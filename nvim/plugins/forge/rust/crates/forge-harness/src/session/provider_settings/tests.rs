@@ -2,6 +2,7 @@ use {
   super::ResourceSelection,
   crate::{
     error::{Context, Result},
+    history::session_cache::SessionCache,
     session::{
       HarnessEvent,
       command::{SessionConfigurationPatch, SettingsFields},
@@ -201,7 +202,7 @@ async fn settings_change_preserves_ordered_history() -> Result<()> {
   let mut retained = Vec::new();
   async {
     loop {
-      retained.extend(live.provider_events.current().drain()?);
+      retained.extend(live.binding.events.current().drain()?);
       if [&first_identity, &second_identity]
         .iter()
         .all(|expected| retained.iter().any(|event| is_identity(event, expected)))
@@ -281,7 +282,7 @@ async fn settings_change_preserves_ordered_history() -> Result<()> {
     );
   }
   assert_eq!(live.info.provider_session_id.as_deref(), Some("configured-history-1"));
-  assert!(!live.view.session_cache.configuration_is_uncertain());
+  assert!(!live.view.get::<SessionCache>().configuration_is_uncertain());
   runtime.collect_retained_work().await?;
   thread.close().await?;
   fixture.provider_handle().shutdown().await?;
@@ -323,7 +324,10 @@ async fn defaults_write_failure_leaves_the_session_unchanged() -> Result<()> {
     let saved = live.store.load_session(&live.info.id)?.unwrap();
     assert_eq!(saved.approval_mode, approval);
     assert_eq!(saved.effort, live.info.effort);
-    assert_eq!(live.view.session_cache.configuration_is_uncertain(), provider_written);
+    assert_eq!(
+      live.view.get::<SessionCache>().configuration_is_uncertain(),
+      provider_written
+    );
     live.provider_threads().collect_retained_work().await?;
     fixture.provider_handle().shutdown().await?;
   }

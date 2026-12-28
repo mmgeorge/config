@@ -3,8 +3,15 @@
 
 use {
   super::*,
-  crate::{history::session::repository as session_history, session::ExchangeChange},
+  crate::{
+    history::{
+      pending_messages::PendingInputs, session::repository as session_history,
+      session_cache::SessionCache,
+    },
+    session::{ExchangeChange, checks::CheckSupervisor},
+  },
   forge_provider_api::TurnEvent,
+  std::sync::Mutex,
 };
 
 pub(super) mod accepted_input;
@@ -166,7 +173,7 @@ pub(super) fn apply_exchange_content(
     }
   }
   let previous_source_count = interaction.source_node_count();
-  let timeline_lock = Arc::clone(&session.view.timeline);
+  let timeline_lock = Arc::clone(session.view.get::<Mutex<SessionTimeline>>());
   let context = exchange_event_context(
     session,
     interaction,
@@ -328,7 +335,10 @@ fn pending_response_checks(
   }) {
     return Ok(Vec::new());
   }
-  session.view.check_runner.pending_exchange_checks(exchange)
+  session
+    .view
+    .get::<CheckSupervisor>()
+    .pending_exchange_checks(exchange)
 }
 
 /// Resolve pending checks and the original submission before locking the
@@ -360,7 +370,7 @@ pub(super) fn exchange_event_context<'a>(
     store: &mut session.store,
     submissions: &session.submission_store,
     submission,
-    pending: &session.view.input.pending,
+    pending: session.view.get::<PendingInputs>(),
     pending_message_ids,
     access_label,
     pending_checks,
@@ -691,7 +701,7 @@ fn apply_effective_capabilities(
   session.capability = capability;
   session.latest_manifest = Some(manifest);
   drop(published);
-  session.view.session_cache.changed.notify_one();
+  session.view.get::<SessionCache>().changed.notify_one();
   Ok(())
 }
 
@@ -702,8 +712,9 @@ fn apply_provider_retry(
   address: &forge_provider_api::TurnAddress,
   event: &provider::RetryEvent,
 ) -> Result<Vec<SessionUpdate>> {
+  let timeline = session.view.get::<Mutex<SessionTimeline>>();
   let changed =
-    active.update(&mut *SessionTimeline::lock(&session.view.timeline)?, |exchange| {
+    active.update(&mut *SessionTimeline::lock(timeline)?, |exchange| {
       if exchange.state() != ExchangeState::Running || !exchange.has_turn(address) {
         return Ok(false);
       }
@@ -737,7 +748,7 @@ fn update_approval(
   update: &PermissionApprovalEvent,
 ) -> Result<Vec<SessionUpdate>> {
   if update.is_requested()
-    && !session.view.approvals.has_pending_request(
+    && !session.view.get::<Approvals>().has_pending_request(
       update.request_id().as_str(),
       scope,
       approval_source,
@@ -746,7 +757,7 @@ fn update_approval(
     return Ok(Vec::new());
   }
 
-  let mut timeline = SessionTimeline::lock(&session.view.timeline)?;
+  let mut timeline = SessionTimeline::lock(session.view.get::<Mutex<SessionTimeline>>())?;
   let activity_changed = interaction.update(&mut timeline, |exchange| {
     let previous = (exchange.clock, exchange.metrics.awaiting_approval());
     if !exchange.record_approval(scope, update, session.clock.now_ms())? {
@@ -779,8 +790,8 @@ fn update_approval(
 }
 
 /// Drain pending provider events in order when no turn is processing them.
-pub(super) fn drain_session_events(session: &mut Session) -> Result<Vec<EditorUpdate>> {
-  let queue = session.provider_events.current();
+pub(super) fn drain_session_events(session: &mut Session) -> Result<Vec<OutputUpdate>> {
+  let queue = session.binding.events.current();
   // The active turn drains its own events and leaves any remainder for the
   // session.
   if queue.call_claimed() {
@@ -797,7 +808,7 @@ pub(super) fn drain_session_events(session: &mut Session) -> Result<Vec<EditorUp
 pub(super) fn apply_session_event(
   session: &mut Session,
   provider_event: QueueItem,
-) -> Result<Vec<EditorUpdate>> {
+) -> Result<Vec<OutputUpdate>> {
   let provider_event = match provider_event {
     QueueItem::HostFileChange {
       binding_id,
@@ -906,9 +917,9 @@ pub(super) fn apply_session_event(
 fn idle_provider_events(
   session: &mut Session,
   provider_event: &HarnessEvent,
-) -> Result<Vec<EditorUpdate>> {
+) -> Result<Vec<OutputUpdate>> {
   Ok(match apply_thread_update(session, provider_event)? {
-    Some(update) => vec![update.editor_update(&session.info.id)?],
+    Some(update) => vec![update.output_update(&session.info.id)?],
     None => Vec::new(),
   })
 }

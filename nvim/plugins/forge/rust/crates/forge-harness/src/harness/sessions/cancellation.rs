@@ -1,5 +1,7 @@
 //! Decode cancellation requests and await the session's result.
 
+use crate::session::timeline::SessionTimeline;
+use crate::session::input::SessionInputQueue;
 use {
   super::*,
   forge_protocol::CommandOutput,
@@ -110,10 +112,8 @@ pub(super) async fn stop(
   handle.attach_editor(sender)?;
   if let Some((stopped, input)) =
     handle
-      .services
-      .view
-      .input
-      .stop_provisional(id.as_str(), &stop, || handle.services.matches_stop(&stop.target, None))?
+      .get::<SessionInputQueue>()
+      .stop_provisional(id.as_str(), &stop, || handle.view.matches_stop(&stop.target, None))?
   {
     let outcome = CommandOutcome::Cancelled(if stopped {
       CancellationOutcome::Stopped
@@ -124,25 +124,21 @@ pub(super) async fn stop(
     // Provisional Stop leaves no command row. The queue revision and receipt ID
     // still prevent a retry from cancelling later input.
     if stopped {
-      handle.services.editor.send(SessionEvent::new(
-        handle.services.view.session_id().to_owned(),
-        forge_protocol::contract::SessionEventName::InputChanged,
-        crate::session::input::InputUpdate {
-          operation_id: Some(id.as_str().to_owned()),
-          revision: input.revision,
-          pause_revision: input.pause_revision,
-          suspended: input.suspended,
-          snapshot: Some(input.clone()),
-          ..Default::default()
-        },
-      )?)?;
+      handle.view.events::<SessionInputQueue>().emit(&crate::session::input::InputUpdate {
+        operation_id: Some(id.as_str().to_owned()),
+        revision: input.revision,
+        pause_revision: input.pause_revision,
+        suspended: input.suspended,
+        snapshot: Some(input.clone()),
+        ..Default::default()
+      })?;
     }
     return Ok(CommandOutput::encode(cancel_receipt(id.as_str(), outcome, 0, 0, input))?);
   }
   let result = execute_stop(handle, id, stop, sender, turn).await;
   let response = match result {
     Ok(result) => {
-      let input = handle.services.view.input.snapshot()?;
+      let input = handle.get::<SessionInputQueue>().snapshot()?;
       cancel_receipt(result.id.as_str(), result.outcome, result.sequence, result.revision, input)
     },
     Err(error) => return Ok(CommandOutput::failure(error.code(), error.to_string())),
@@ -249,12 +245,10 @@ pub(super) fn capture_steering_interrupt(
     return Ok(None);
   };
   let admitted = handle.sender.admitted_prompts()?;
-  let queue = handle.services.view.input.snapshot()?;
+  let queue = handle.get::<SessionInputQueue>().snapshot()?;
   let steering = {
     let timeline = handle
-      .services
-      .view
-      .timeline
+      .get::<std::sync::Mutex<SessionTimeline>>()
       .lock()
       .map_err(|_| crate::error::HarnessError::Poisoned("session timeline lock poisoned"))?;
     crate::session::input::interrupt_candidates(

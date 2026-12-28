@@ -1,9 +1,12 @@
 //! Select queued input from committed question and send state without acquiring
 //! transport resources.
 
-use crate::session::{
-  input::{InputKind, InputKindExt, InputMessage, InputSnapshot, InputStatus},
-  questions::SessionQuestions,
+use crate::{
+  history::session_cache::SessionCache,
+  session::{
+    input::{InputKind, InputKindExt, InputMessage, InputSnapshot, InputStatus, SessionInputQueue},
+    questions::SessionQuestions,
+  },
 };
 
 /// Report why a session could not process its next message.
@@ -66,7 +69,7 @@ pub(in crate::session) fn can_send(
     task::{TaskInputStatus, TaskStatus},
   };
 
-  let pending = direct && view.input.pending.contains(message.id.as_str());
+  let pending = direct && view.get::<SessionInputQueue>().pending.contains(message.id.as_str());
   match &message.kind {
     InputKind::Question {
       question_id,
@@ -79,7 +82,7 @@ pub(in crate::session) fn can_send(
       if direct && !pending {
         return Ok(
           view
-            .questions
+            .get::<SessionQuestions>()
             .pending_replies()?
             .iter()
             .any(|reply| reply.id == message.id.as_str()),
@@ -87,7 +90,7 @@ pub(in crate::session) fn can_send(
       }
       if pending
         && view
-          .input
+          .get::<SessionInputQueue>()
           .pending
           .awaits_tool_confirmation(message.id.as_str())
       {
@@ -99,7 +102,7 @@ pub(in crate::session) fn can_send(
       {
         return Ok(false);
       }
-      let runtime = view.session_cache.runtime()?;
+      let runtime = view.get::<SessionCache>().runtime()?;
       let task = runtime.active_task.as_ref();
       let (context, required) = if pending {
         (ReplyContext::Claimed { task }, ReplyAction::IncludeWithTurn)
@@ -116,7 +119,7 @@ pub(in crate::session) fn can_send(
       let replies = std::iter::once(reply).chain(additional_replies);
       Ok(
         view
-          .questions
+          .get::<SessionQuestions>()
           .reply_disposition(task_id.as_deref(), replies, context)?
           == required,
       )
@@ -130,7 +133,7 @@ pub(in crate::session) fn can_send(
     },
     InputKind::GoalChanged { revision } | InputKind::TaskEntry { revision, .. } => Ok(
       view
-        .session_cache
+        .get::<SessionCache>()
         .runtime()?
         .active_task
         .as_ref()
@@ -146,7 +149,7 @@ pub(in crate::session) fn can_send(
       ..
     } => Ok(
       view
-        .session_cache
+        .get::<SessionCache>()
         .runtime()?
         .active_task
         .as_ref()

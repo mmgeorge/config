@@ -1,10 +1,13 @@
 //! Start a turn when an approval expires and no other input can carry the
 //! feedback.
 
-use super::{editor_updates::send_updates, *};
+use {
+  super::{editor_updates::send_updates, *},
+  crate::{history::session_cache::SessionCache, session::provider::approval::Approvals},
+};
 
 /// Check whether an expired approval may start its own turn now.
-pub(super) fn ready(runner: &SessionLoop, services: &SessionServices) -> Result<bool> {
+pub(super) fn ready(runner: &SessionLoop, services: &SessionContext) -> Result<bool> {
   Ok(scheduling::allowed_work(runner, services).start_approval_timeout && waiting(services)?)
 }
 
@@ -16,11 +19,11 @@ pub(super) async fn start(
   step: u64,
   waiting_for_state: &mut bool,
 ) -> Result<()> {
-  if !ready(runner, &env.services)? {
+  if !ready(runner, env)? {
     return Ok(());
   }
   // A prompt that acquires the provider first carries the feedback itself.
-  let Ok(provider_permit) = env.services.provider_slot.try_acquire()
+  let Ok(provider_permit) = env.provider_slot.try_acquire()
   else {
     return Ok(());
   };
@@ -34,7 +37,7 @@ pub(super) async fn start(
     crate::session::exchange::start::approval_timeout::begin_timeout_turn(session, sink.clone())
   })?;
   drop(session);
-  send_updates(&mut runner.queue.commands, pending.into_updates(), &env.services, step).await;
+  send_updates(&mut runner.queue.commands, pending.into_updates(), env, step).await;
   if let Some(request) = request {
     runner.queued_turn = Some(QueuedTurn {
       id: uuid::Uuid::new_v4(),
@@ -48,13 +51,13 @@ pub(super) async fn start(
 
 /// Check for expired approvals that neither Stop nor an open plan question
 /// holds back.
-pub(super) fn waiting(services: &SessionServices) -> Result<bool> {
+pub(super) fn waiting(services: &SessionContext) -> Result<bool> {
   let view = &services.view;
   let root = crate::session::provider::ThreadIdentity::root(view.session_id());
-  if services.cancellation.is_requested() || !view.approvals.has_timeout_feedback(&root)? {
+  if services.cancellation.is_requested() || !view.get::<Approvals>().has_timeout_feedback(&root)? {
     return Ok(false);
   }
-  let cache = view.session_cache.runtime()?;
+  let cache = view.get::<SessionCache>().runtime()?;
   let plan = cache.active_plan();
   Ok(!plan.is_some_and(|plan| plan.review_questions().is_some()))
 }

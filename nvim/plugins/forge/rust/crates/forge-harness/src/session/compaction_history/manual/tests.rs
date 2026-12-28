@@ -41,7 +41,7 @@ async fn compaction_preserves_capabilities_and_rejects_unconfirmed_evidence() ->
   let resolved_model = live.info.resolved_model.clone();
   let document = DocumentId("live-compaction".into());
   {
-    live.view.timeline.lock().unwrap().open_with_history(
+    live.view.get::<std::sync::Mutex<SessionTimeline>>().lock().unwrap().open_with_history(
       &live.store,
       document.clone(),
       ViewId("compaction-view".into()),
@@ -74,7 +74,7 @@ async fn compaction_preserves_capabilities_and_rejects_unconfirmed_evidence() ->
       output: Ok(completed),
     })?;
     // Rendering must not read SQLite either.
-    live.view.timeline.lock().unwrap().flush_document()?;
+    live.view.get::<std::sync::Mutex<SessionTimeline>>().lock().unwrap().flush_document()?;
     Ok(saved)
   })();
   crate::history::test::fixture_connection(&live.store)
@@ -92,7 +92,7 @@ async fn compaction_preserves_capabilities_and_rejects_unconfirmed_evidence() ->
   assert_eq!(live.info.context_usage.as_ref().unwrap().used, 100);
   assert_eq!(measure_successor(&mut live, "after-manual", 100), None);
   {
-    let attached = live.view.timeline.lock().unwrap().snapshot(&document)?;
+    let attached = live.view.get::<std::sync::Mutex<SessionTimeline>>().lock().unwrap().snapshot(&document)?;
     let compacted = |snapshot: &forge_buffer::patch::BufferSnapshot| {
       snapshot
         .block

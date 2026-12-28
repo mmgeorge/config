@@ -1,12 +1,12 @@
 use {
-  super::{EditorError, EventCursor, QuestionEventKey, SessionEditor},
+  super::{OutputError, EventCursor, QuestionEventKey, SessionOutput},
   crate::{
     error::Result,
     session::{
       ContextUsage,
       phase::SessionPhase,
       timeline::{SessionTimeline, StatusState},
-      updates::{EditorUpdate, SessionUpdate},
+      updates::{OutputUpdate, SessionUpdate},
     },
   },
   forge_protocol::{
@@ -22,30 +22,30 @@ use {
 /// Send a blocked answer after the replacement connection's snapshot cursor.
 #[tokio::test]
 async fn reconnect_preserves_unsent_answer_after_its_cursor() -> Result<()> {
-  let editor = Arc::new(SessionEditor::new("garden")?);
+  let output = Arc::new(SessionOutput::new("garden")?);
   let (sender, mut old) = outbound::channel();
-  editor.attach(sender.clone())?;
-  editor.send(update("soil tested")?)?;
-  assert_eq!(read(&mut old)?, ordered(&editor, 1, update("soil tested")?)?);
+  output.attach(sender.clone())?;
+  output.send(update("soil tested")?)?;
+  assert_eq!(read(&mut old)?, ordered(&output, 1, update("soil tested")?)?);
   fill(&sender)?;
 
-  send_answer(&editor)?;
-  send_answer(&editor)?;
-  let lease = editor.lease_reconnect()?;
-  let cursor = editor.event_cursor();
+  send_answer(&output)?;
+  send_answer(&output)?;
+  let lease = output.lease_reconnect()?;
+  let cursor = output.event_cursor();
   assert_eq!(cursor.sequence, 1);
-  assert!(!editor.retention_failed());
+  assert!(!output.retention_failed());
 
   let (sender, mut connected) = outbound::channel();
-  editor.confirm_reconnect(&lease, Some(sender))?;
-  editor.drive(true)?;
+  output.confirm_reconnect(&lease, Some(sender))?;
+  output.drive(true)?;
   assert!(connected.try_recv().is_err());
   drop(lease);
-  editor.drive(true)?;
+  output.drive(true)?;
 
-  assert_eq!(editor.event_cursor().epoch, cursor.epoch);
-  assert_eq!(read(&mut connected)?, ordered(&editor, 2, answer()?)?);
-  editor.drive(true)?;
+  assert_eq!(output.event_cursor().epoch, cursor.epoch);
+  assert_eq!(read(&mut connected)?, ordered(&output, 2, answer()?)?);
+  output.drive(true)?;
   assert!(connected.try_recv().is_err());
   Ok(())
 }
@@ -53,18 +53,18 @@ async fn reconnect_preserves_unsent_answer_after_its_cursor() -> Result<()> {
 /// Resume a single large event after cancelling a wait for queue capacity.
 #[tokio::test]
 async fn blocked_send_preserves_order_and_survives_cancelled_waits() -> Result<()> {
-  let editor = SessionEditor::new("garden")?;
+  let output = SessionOutput::new("garden")?;
   let (sender, mut receiver) = outbound::channel();
-  editor.attach(sender.clone())?;
+  output.attach(sender.clone())?;
   fill(&sender)?;
   let text = "iris".repeat(4 * 1024 * 1024 + 1);
-  editor.send_batch(vec![update(&text)?, update("second")?])?;
-  editor.drive(true)?;
-  assert!(editor.next_send().now_or_never().is_none());
+  output.send_batch(vec![update(&text)?, update("second")?])?;
+  output.drive(true)?;
+  assert!(output.next_send().now_or_never().is_none());
 
   drain_filler(&mut receiver)?;
-  editor.next_send().await;
-  editor.drive(true)?;
+  output.next_send().await;
+  output.drive(true)?;
   let first = read(&mut receiver)?;
   assert_eq!(first.event, SessionEventName::StateChanged.as_str());
   #[derive(serde::Deserialize)]
@@ -76,36 +76,36 @@ async fn blocked_send_preserves_order_and_survives_cancelled_waits() -> Result<(
   let payload = first.decode_payload::<Update<'_>>()?;
   assert!(payload.text == text.as_str(), "the complete update should survive the blocked send");
   assert_eq!(payload.cursor.sequence, 1);
-  assert_eq!(read(&mut receiver)?, ordered(&editor, 2, update("second")?)?);
+  assert_eq!(read(&mut receiver)?, ordered(&output, 2, update("second")?)?);
   Ok(())
 }
 
 /// Release even a blocked send when the loop exits with an outstanding session
 /// handle.
 #[tokio::test]
-async fn shutdown_releases_a_blocked_editor_connection() -> Result<()> {
-  let editor = SessionEditor::new("garden")?;
+async fn shutdown_releases_a_blocked_connection() -> Result<()> {
+  let output = SessionOutput::new("garden")?;
   let (sender, mut receiver) = outbound::channel();
   fill(&sender)?;
-  editor.attach(sender)?;
-  editor.send(update("irrigation scheduled")?)?;
-  editor.drive(true)?;
-  assert!(editor.next_send().now_or_never().is_none());
+  output.attach(sender)?;
+  output.send(update("irrigation scheduled")?)?;
+  output.drive(true)?;
+  assert!(output.next_send().now_or_never().is_none());
 
-  editor.close();
+  output.close();
   drain_filler(&mut receiver)?;
   assert!(matches!(receiver.recv().now_or_never(), Some(None)));
   let (replacement, _reader) = outbound::channel();
-  assert!(matches!(editor.attach(replacement), Err(EditorError::Unavailable)));
+  assert!(matches!(output.attach(replacement), Err(OutputError::Unavailable)));
   Ok(())
 }
 
 /// Deliver the last blocked usage update before the rollback that clears it.
 #[test]
 fn blocked_usage_cannot_overtake_rollback() -> Result<()> {
-  let editor = SessionEditor::new("garden")?;
+  let output = SessionOutput::new("garden")?;
   let (sender, mut receiver) = outbound::channel();
-  editor.attach(sender.clone())?;
+  output.attach(sender.clone())?;
   fill(&sender)?;
 
   let usage = |used: u64| {
@@ -116,24 +116,24 @@ fn blocked_usage_cannot_overtake_rollback() -> Result<()> {
         remaining_percent: 100 - used as u8,
       },
     }
-    .editor_update("garden")
+    .output_update("garden")
   };
   let rollback =
     event(SessionEventName::InteractionRolledBack, serde_json::json!({ "id": "planting" }))?;
-  editor.send(usage(20)?)?;
-  editor.send(usage(30)?)?;
-  editor.send(rollback.clone())?;
+  output.send(usage(20)?)?;
+  output.send(usage(30)?)?;
+  output.send(rollback.clone())?;
 
   drain_filler(&mut receiver)?;
-  editor.drive(true)?;
-  editor.drive(true)?;
-  let EditorUpdate::Refresh { event: newest, .. } = usage(30)?
+  output.drive(true)?;
+  output.drive(true)?;
+  let OutputUpdate::Refresh { event: newest, .. } = usage(30)?
   else {
     panic!("usage must replace its unsent predecessor");
   };
-  assert_eq!(read(&mut receiver)?, ordered(&editor, 1, newest)?);
-  assert_eq!(read(&mut receiver)?, ordered(&editor, 2, rollback)?);
-  editor.drive(true)?;
+  assert_eq!(read(&mut receiver)?, ordered(&output, 1, newest)?);
+  assert_eq!(read(&mut receiver)?, ordered(&output, 2, rollback)?);
+  output.drive(true)?;
   assert!(receiver.try_recv().is_err());
   Ok(())
 }
@@ -141,27 +141,27 @@ fn blocked_usage_cannot_overtake_rollback() -> Result<()> {
 /// Keep a failed send out of reconnect output even when the producer retries.
 #[tokio::test]
 async fn interrupted_send_reconnects_without_replaying_the_started_event() -> Result<()> {
-  let editor = Arc::new(SessionEditor::new("garden")?);
+  let output = Arc::new(SessionOutput::new("garden")?);
   let (sender, receiver) = outbound::channel();
-  editor.attach(sender.clone())?;
+  output.attach(sender.clone())?;
   fill(&sender)?;
-  send_answer(&editor)?;
-  editor.drive(true)?;
-  assert!(editor.next_send().now_or_never().is_none());
-  assert!(matches!(editor.lease_reconnect(), Err(EditorError::OutputBusy)));
+  send_answer(&output)?;
+  output.drive(true)?;
+  assert!(output.next_send().now_or_never().is_none());
+  assert!(matches!(output.lease_reconnect(), Err(OutputError::OutputBusy)));
   drop(receiver);
-  editor.next_send().await;
+  output.next_send().await;
 
-  let lease = editor.lease_reconnect()?;
-  assert_eq!(editor.event_cursor().sequence, 1);
-  send_answer(&editor)?;
-  editor.send(update("next")?)?;
+  let lease = output.lease_reconnect()?;
+  assert_eq!(output.event_cursor().sequence, 1);
+  send_answer(&output)?;
+  output.send(update("next")?)?;
   let (sender, mut receiver) = outbound::channel();
-  editor.confirm_reconnect(&lease, Some(sender))?;
+  output.confirm_reconnect(&lease, Some(sender))?;
   drop(lease);
-  editor.drive(true)?;
-  assert_eq!(read(&mut receiver)?, ordered(&editor, 2, update("next")?)?);
-  editor.drive(true)?;
+  output.drive(true)?;
+  assert_eq!(read(&mut receiver)?, ordered(&output, 2, update("next")?)?);
+  output.drive(true)?;
   assert!(receiver.try_recv().is_err());
   Ok(())
 }
@@ -169,7 +169,7 @@ async fn interrupted_send_reconnects_without_replaying_the_started_event() -> Re
 /// Keep only the newest complete question set while disconnected.
 #[tokio::test]
 async fn detached_questions_keep_the_newest_revision() -> Result<()> {
-  let editor = SessionEditor::new("garden")?;
+  let output = SessionOutput::new("garden")?;
   let questions = |revision: u64| {
     event(
       SessionEventName::QuestionsChanged,
@@ -177,13 +177,13 @@ async fn detached_questions_keep_the_newest_revision() -> Result<()> {
     )
   };
   for revision in [4, 6, 5, 6] {
-    editor.send_question(QuestionEventKey::Questions(revision), questions(revision)?)?;
+    output.send_question(QuestionEventKey::Questions(revision), questions(revision)?)?;
   }
   let (sender, mut receiver) = outbound::channel();
-  editor.attach(sender)?;
-  editor.drive(true)?;
-  assert_eq!(read(&mut receiver)?, ordered(&editor, 1, questions(6)?)?);
-  editor.drive(true)?;
+  output.attach(sender)?;
+  output.drive(true)?;
+  assert_eq!(read(&mut receiver)?, ordered(&output, 1, questions(6)?)?);
+  output.drive(true)?;
   assert!(receiver.try_recv().is_err());
   Ok(())
 }
@@ -192,9 +192,9 @@ async fn detached_questions_keep_the_newest_revision() -> Result<()> {
 /// writer.
 #[tokio::test]
 async fn handoff_waits_for_transcript_before_later_results() -> Result<()> {
-  let editor = SessionEditor::new("garden")?;
+  let output = SessionOutput::new("garden")?;
   let (sender, mut receiver) = outbound::channel();
-  editor.attach(sender)?;
+  output.attach(sender)?;
   let mut timeline = SessionTimeline::new("garden".into());
   let mut status = StatusState::idle("garden", false);
   status.status = SessionPhase::Working {
@@ -206,16 +206,16 @@ async fn handoff_waits_for_transcript_before_later_results() -> Result<()> {
   };
   let handoff = timeline.reconcile(Vec::new(), Some(status.clone()))?;
   let revision = handoff.revision;
-  editor.send_batch(vec![EditorUpdate::Document(handoff), update("next")?.into()])?;
-  editor.drive(true)?;
+  output.send_batch(vec![OutputUpdate::Document(handoff), update("next")?.into()])?;
+  output.drive(true)?;
   assert!(receiver.try_recv().is_err());
 
-  editor.flush_document(&mut timeline, false)?;
-  editor.drive(true)?;
-  editor.drive(true)?;
+  output.flush_document(&mut timeline, false)?;
+  output.drive(true)?;
+  output.drive(true)?;
   let sent = read(&mut receiver)?;
   assert_eq!(sent.event, SessionEventName::DocumentChanged.as_str());
-  let epoch = editor.event_cursor().epoch;
+  let epoch = output.event_cursor().epoch;
   assert_eq!(
     sent.decode_payload::<serde_json::Value>()?,
     serde_json::json!({
@@ -226,42 +226,42 @@ async fn handoff_waits_for_transcript_before_later_results() -> Result<()> {
         "_live_publication": EventCursor { epoch, sequence: 1 },
     })
   );
-  assert_eq!(read(&mut receiver)?, ordered(&editor, 2, update("next")?)?);
+  assert_eq!(read(&mut receiver)?, ordered(&output, 2, update("next")?)?);
   Ok(())
 }
 
 /// Reject confirmations for abandoned reconnect responses.
 #[tokio::test(start_paused = true)]
 async fn reconnect_lease_expiration_rejects_late_confirmation() -> Result<()> {
-  let editor = Arc::new(SessionEditor::new("garden")?);
-  let expired = editor.lease_reconnect()?;
-  editor.reconnect_lease_expiry().await;
-  let current = editor.lease_reconnect()?;
+  let output = Arc::new(SessionOutput::new("garden")?);
+  let expired = output.lease_reconnect()?;
+  output.reconnect_lease_expiry().await;
+  let current = output.lease_reconnect()?;
   assert!(matches!(
-    editor.confirm_reconnect(&expired, None),
-    Err(EditorError::ReconnectExpired)
+    output.confirm_reconnect(&expired, None),
+    Err(OutputError::ReconnectExpired)
   ));
   drop(expired);
-  assert!(matches!(editor.lease_reconnect(), Err(EditorError::OutputBusy)));
-  editor.confirm_reconnect(&current, None)?;
+  assert!(matches!(output.lease_reconnect(), Err(OutputError::OutputBusy)));
+  output.confirm_reconnect(&current, None)?;
   Ok(())
 }
 
 /// Refuse a whole group when one event is addressed to another session.
 #[test]
 fn invalid_batch_preserves_sequence_and_order_of_later_events() -> Result<()> {
-  let editor = SessionEditor::new("garden")?;
+  let output = SessionOutput::new("garden")?;
   let (sender, mut receiver) = outbound::channel();
-  editor.attach(sender)?;
+  output.attach(sender)?;
   let mut foreign = update("other")?;
   foreign.session_id = "orchard".into();
   assert!(matches!(
-    editor.send_batch(vec![update("first")?, foreign]),
-    Err(EditorError::SessionMismatch)
+    output.send_batch(vec![update("first")?, foreign]),
+    Err(OutputError::SessionMismatch)
   ));
   assert!(receiver.try_recv().is_err());
-  editor.send(update("next")?)?;
-  assert_eq!(read(&mut receiver)?, ordered(&editor, 1, update("next")?)?);
+  output.send(update("next")?)?;
+  assert_eq!(read(&mut receiver)?, ordered(&output, 1, update("next")?)?);
   Ok(())
 }
 
@@ -273,19 +273,19 @@ pub(super) fn read(receiver: &mut outbound::Receiver) -> Result<SessionEvent> {
 }
 
 pub(super) fn ordered(
-  editor: &SessionEditor,
+  output: &SessionOutput,
   sequence: u64,
   mut event: SessionEvent,
 ) -> Result<SessionEvent> {
   event.stamp_event_cursor(EventCursor {
-    epoch: editor.event_cursor().epoch,
+    epoch: output.event_cursor().epoch,
     sequence,
   })?;
   Ok(event)
 }
 
-fn send_answer(editor: &SessionEditor) -> Result<()> {
-  editor.send_question(QuestionEventKey::PlanQuestionAnswer("seed-choice".into()), answer()?)?;
+fn send_answer(output: &SessionOutput) -> Result<()> {
+  output.send_question(QuestionEventKey::PlanQuestionAnswer("seed-choice".into()), answer()?)?;
   Ok(())
 }
 

@@ -92,7 +92,7 @@ async fn capture_rollback(handle: &SessionHandle, target: RollbackAction) -> Res
     RollbackAction::Prepare(input) => {
       let latest = match input.latest_exchange_id {
         Some(latest) => latest,
-        None => handle.services.view.latest_rollback_exchange_id()?,
+        None => handle.view.latest_rollback_exchange_id()?,
       };
       Ok(RollbackCommand::Prepare(RollbackSelection::new(input.exchange_id, latest)))
     },

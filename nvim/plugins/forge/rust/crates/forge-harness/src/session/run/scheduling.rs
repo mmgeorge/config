@@ -2,7 +2,9 @@
 
 use {
   super::*,
-  crate::session::{SendStage, task_command::TaskSendGate},
+  crate::session::{
+    SendStage, provider::SessionProvider, task_command::TaskSendGate, timeline::SessionTimeline,
+  },
 };
 
 /// Commands that can interrupt a pending send or change the queue during
@@ -73,14 +75,16 @@ pub(super) struct AllowedWork {
 /// Let Stop interrupt a send while ordinary commands wait.
 pub(super) fn select_command(
   runner: &SessionLoop,
-  services: &SessionServices,
+  services: &SessionContext,
 ) -> Option<CommandStart> {
   let command = runner.command.as_ref();
   let turn = runner.running_input.as_ref();
-  let binding_lost = services.binding_lost();
+  let timeline = services.get::<std::sync::Mutex<SessionTimeline>>();
+  let provider = services.get::<SessionProvider>();
+  let binding_lost = provider.binding_lost();
   let storage_failed = runner.queue.commands.storage_unavailable();
   let restart_active = runner.provider.restart.active();
-  let listener_closed = services.provider_events.current().is_closed();
+  let listener_closed = provider.events.current().is_closed();
   let head = runner
     .queue
     .commands
@@ -97,7 +101,7 @@ pub(super) fn select_command(
     turn
       .filter(|turn| {
         matches!(
-          turn.send_stage(&services.view.timeline),
+          turn.send_stage(timeline),
           SendStage::Unsent | SendStage::InFlight
         )
       })
@@ -131,7 +135,7 @@ pub(super) fn select_command(
       || next == Some(NextCommand::Cancel))
     && next.is_some()
     && turn
-      .is_none_or(|turn| can_run_during_send(turn.send_stage(&services.view.timeline), queue_only));
+      .is_none_or(|turn| can_run_during_send(turn.send_stage(timeline), queue_only));
   if failed_rejection
     || queue_during_cleanup
     || ordinary_start
@@ -144,13 +148,14 @@ pub(super) fn select_command(
   }
 }
 
-pub(super) fn allowed_work(runner: &SessionLoop, services: &SessionServices) -> AllowedWork {
+pub(super) fn allowed_work(runner: &SessionLoop, services: &SessionContext) -> AllowedWork {
   let command = runner.command.as_ref();
   let turn = runner.running_input.as_ref();
-  let binding_lost = services.binding_lost();
+  let provider = services.get::<SessionProvider>();
+  let binding_lost = provider.binding_lost();
   let storage_failed = runner.queue.commands.storage_unavailable();
   let restart_active = runner.provider.restart.active();
-  let listener_closed = services.provider_events.current().is_closed();
+  let listener_closed = provider.events.current().is_closed();
   let ready = runner.provider.ready();
   let failed = runner.provider.failed();
   let commands_waiting = runner.queue.commands.next_command().is_some();

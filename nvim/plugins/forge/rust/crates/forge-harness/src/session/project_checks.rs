@@ -1,3 +1,5 @@
+use crate::session::checks::CheckSupervisor;
+use crate::session::questions::SessionQuestions;
 use super::*;
 
 /// Report whether an ordinary follow-up continues unfinished check setup from
@@ -7,7 +9,7 @@ pub(super) fn continued_check_setup(session: &Session) -> Result<bool> {
     return Ok(false);
   }
   let active = super::exchange::open_exchange::current_exchange(session)?;
-  let timeline = SessionTimeline::lock(&session.view.timeline)?;
+  let timeline = SessionTimeline::lock(session.view.get::<std::sync::Mutex<SessionTimeline>>())?;
   let previous = active.as_deref().or_else(|| timeline.latest_exchange());
   let opened_at_ms = match previous {
     Some(exchange)
@@ -27,7 +29,7 @@ pub(super) fn continued_check_setup(session: &Session) -> Result<bool> {
   drop(timeline);
   let published = session
     .view
-    .check_runner
+    .get::<CheckSupervisor>()
     .has_configuration_evidence(opened_at_ms, None)?;
   Ok(!published)
 }
@@ -58,7 +60,7 @@ pub(super) fn advance_configured_plan_now(
       task.status(),
       crate::task::TaskStatus::Running | crate::task::TaskStatus::Waiting
     )
-    || session.view.questions.snapshot().required_pending()
+    || session.view.get::<SessionQuestions>().snapshot().required_pending()
   {
     return Ok(false);
   }
@@ -69,7 +71,7 @@ pub(super) fn advance_configured_plan_now(
   };
   let published = session
     .view
-    .check_runner
+    .get::<CheckSupervisor>()
     .has_configuration_evidence(plan.artifact.created_at_ms, Some(&snapshot.digest))?;
   if !published {
     return Ok(false);
@@ -78,7 +80,7 @@ pub(super) fn advance_configured_plan_now(
     Some(turn_id) => turn_id,
     None => {
       let active = super::exchange::open_exchange::current_exchange(session)?;
-      let timeline = SessionTimeline::lock(&session.view.timeline)?;
+      let timeline = SessionTimeline::lock(session.view.get::<std::sync::Mutex<SessionTimeline>>())?;
       active
         .as_deref()
         .or_else(|| timeline.latest_exchange())
@@ -95,17 +97,17 @@ pub(super) fn advance_configured_plan_now(
   let plan_id = plan.id.clone();
   let document = session
     .view
-    .plan_file
+    .get::<PlanFileStore>()
     .read_working_document(&session.info.id, &plan_id)?;
   if !session
     .view
-    .plan_file
+    .get::<PlanFileStore>()
     .authoring_directory(&session.info.id, &plan_id)
     .exists()
   {
     session
       .view
-      .plan_file
+      .get::<PlanFileStore>()
       .authoring_create(&session.info.id, &document)?;
   }
   PlanStateMachine::apply(&mut plan, PlanEvent::ChecksConfigured, session.clock.now_ms())?;

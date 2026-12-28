@@ -3,12 +3,12 @@
 use {
   super::queued_input::QueuedInput,
   crate::session::{
-    EditorUpdate, InputRequest, Session,
+    OutputUpdate, InputRequest, Session,
     command::SessionConfigurationPatch,
     error::OperationError,
     input::{InputKind, submissions::InputAbandonment},
     provider::ProviderReadGuard,
-    services::SessionServices,
+    context::SessionContext,
     settings::settings_error,
     turn_change::{Change, Changed, TurnChange},
     turn_stop::{PAUSE, StopEvent, TurnStatus, TurnStop},
@@ -68,8 +68,8 @@ impl Preparation {
     event: StopEvent,
     status: TurnStatus,
     live: &mut Session,
-    services: &SessionServices,
-    events: &mut Vec<EditorUpdate>,
+    services: &SessionContext,
+    events: &mut Vec<OutputUpdate>,
     closing: bool,
   ) -> Result<Option<PreparedInput>, OperationError> {
     if let Some(prepared) = self.prepared.take() {

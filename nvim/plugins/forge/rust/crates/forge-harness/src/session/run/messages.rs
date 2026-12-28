@@ -2,9 +2,14 @@
 
 use {
   super::*,
-  crate::session::{
-    input::{InputKind, InputMessage, InputRoute, can_send},
-    provider_slot::ProviderPermit,
+  crate::{
+    history::session_cache::SessionCache,
+    session::{
+      input::{InputKind, InputMessage, InputRoute, SessionInputQueue, can_send},
+      provider::{SessionProvider, submission::SubmissionStore},
+      provider_slot::ProviderPermit,
+      questions::SessionQuestions,
+    },
   },
   forge_exchange::input::SteeringPriority,
   futures_util::StreamExt,
@@ -27,18 +32,14 @@ pub(super) async fn schedule_next_message(
   env: &SessionContext,
   step: u64,
 ) -> Result<InputDelivery, ScheduleError> {
-  let SessionContext {
-    live,
-    services,
-    session_id: session,
-  } = env;
-  let view = &services.view;
+  let SessionContext { live, session_id: session, .. } = env;
+  let view = &env.view;
   use crate::session::input::{InputQueuePolicy, PendingInput, select_pending_input};
   // Accept queued commands before claiming input.
-  if input_blocked(runner, services) || !accepts_steering(runner) {
+  if input_blocked(runner, env) || !accepts_steering(runner) {
     return Ok(InputDelivery::WaitForChange);
   }
-  let Ok(command_permit) = services.command_lock.clone().try_acquire_owned()
+  let Ok(command_permit) = env.command_lock.clone().try_acquire_owned()
   else {
     return Ok(InputDelivery::WaitForChange);
   };
@@ -53,7 +54,7 @@ pub(super) async fn schedule_next_message(
     crate::session::exchange::open_exchange::waiting_for_checks(&live, exchange.as_deref())
       .map_err(ScheduleError::Queue)?;
   for event in events {
-    if let Err(error) = services.editor.send(event) {
+    if let Err(error) = env.output.send(event) {
       tracing::warn!(session, step, %error, "failed to publish pending session event");
     }
   }
@@ -63,7 +64,7 @@ pub(super) async fn schedule_next_message(
     .capture()
     .is_some_and(|parent| parent.is_open());
   let checks_running = ready.checks_running || waiting_for_checks;
-  let policy = if checks_running || services.provider_slot.available_permits() == 0 && receiver_open
+  let policy = if checks_running || env.provider_slot.available_permits() == 0 && receiver_open
   {
     InputQueuePolicy::AllowSteering
   }
@@ -72,7 +73,7 @@ pub(super) async fn schedule_next_message(
   };
   let at_task_boundary = matches!(policy, InputQueuePolicy::Ordered) && exchange.is_none();
   let reply_scope = if receiver_open
-    && services.provider_slot.available_permits() == 0
+    && env.provider_slot.available_permits() == 0
     && view
       .native_steer_supported()
       .map_err(ScheduleError::Queue)?
@@ -86,14 +87,14 @@ pub(super) async fn schedule_next_message(
   else {
     None
   };
-  let snapshot = view.input.snapshot().map_err(ScheduleError::Queue)?;
-  let queued = select_pending_input(&snapshot, &view.questions, policy)?;
+  let snapshot = env.get::<SessionInputQueue>().snapshot().map_err(ScheduleError::Queue)?;
+  let queued = select_pending_input(&snapshot, env.get::<SessionQuestions>(), policy)?;
   let queued = match queued {
     PendingInput::Ready(message) => Some(message),
     PendingInput::Empty | PendingInput::Waiting => None,
     PendingInput::WaitExecution if reply_scope.is_some() => None,
     PendingInput::WaitExecution
-      if services.provider_slot.available_permits() > 0 && exchange.is_some() =>
+      if env.provider_slot.available_permits() > 0 && exchange.is_some() =>
     {
       None
     },
@@ -104,9 +105,9 @@ pub(super) async fn schedule_next_message(
   };
   let after_steers =
     queued.is_none_or(|message| message.kind.is_composer_input() && !message.is_direct_prompt());
-  let reply_turn_available = !checks_running && services.provider_slot.available_permits() > 0;
+  let reply_turn_available = !checks_running && env.provider_slot.available_permits() > 0;
   let reply = if after_steers && (reply_scope.is_some() || reply_turn_available) {
-    let reply = crate::session::question_input::pending_reply(services, reply_scope, |id| {
+    let reply = crate::session::question_input::pending_reply(env, reply_scope, |id| {
       runner
         .inputs
         .steering
@@ -115,7 +116,7 @@ pub(super) async fn schedule_next_message(
     })
     .map_err(ScheduleError::Queue)?;
     if reply.is_none() && reply_turn_available {
-      crate::session::question_input::pending_clarification(services)
+      crate::session::question_input::pending_clarification(env)
         .map_err(ScheduleError::Queue)?
     }
     else {
@@ -129,8 +130,8 @@ pub(super) async fn schedule_next_message(
     reply
   }
   else if at_task_boundary && after_steers {
-    let runtime = view.session_cache.runtime().map_err(ScheduleError::Queue)?;
-    crate::session::task_input::pending(services, runtime.active_task.as_ref(), &snapshot)?
+    let runtime = view.get::<SessionCache>().runtime().map_err(ScheduleError::Queue)?;
+    crate::session::task_input::pending(env, runtime.active_task.as_ref(), &snapshot)?
   }
   else {
     None
@@ -139,14 +140,14 @@ pub(super) async fn schedule_next_message(
   else {
     return Ok(InputDelivery::WaitForChange);
   };
-  if !can_send(&services.view, message, direct.is_some()).map_err(ScheduleError::Queue)? {
+  if !can_send(&env.view, message, direct.is_some()).map_err(ScheduleError::Queue)? {
     return Ok(InputDelivery::WaitForChange);
   }
   let input = InputRevision::from(message);
 
   // Use a turn when execution is free and a steer when the current turn can
   // accept one.
-  let provider_permit = match services.provider_slot.try_acquire() {
+  let provider_permit = match env.provider_slot.try_acquire() {
     Ok(provider_permit) => {
       let gates = crate::session::input::InputReadiness {
         checks_running,
@@ -167,7 +168,7 @@ pub(super) async fn schedule_next_message(
     },
     Err(tokio::sync::TryAcquireError::Closed) => return Ok(InputDelivery::WaitForChange),
     Err(tokio::sync::TryAcquireError::NoPermits) => {
-      if !receiver_open || !steering_input_eligible(message, services, direct.is_some())? {
+      if !receiver_open || !steering_input_eligible(message, env, direct.is_some())? {
         return Ok(InputDelivery::WaitForTurn);
       }
       None
@@ -200,13 +201,12 @@ pub(super) async fn start_turn(
   env: &SessionContext,
   step: u64,
 ) -> Result<bool, ScheduleError> {
-  let services = &env.services;
   let SelectedMessage {
     input,
     direct,
     command_permit,
   } = selected;
-  if input_blocked(runner, services)
+  if input_blocked(runner, env)
     || runner.inputs.prompt.is_some()
     || !runner.inputs.steering.is_empty()
   {
@@ -226,13 +226,13 @@ pub(super) async fn start_turn(
     };
     claim
   };
-  services.cancellation.arm();
+  env.cancellation.arm();
   runner.inputs.prompt = Some(InputSend::start(
     message,
     provider_permit,
     command_permit,
     check_scope_id,
-    services,
+    env,
   ));
   Ok(true)
 }
@@ -244,16 +244,9 @@ async fn claim_queued_message(
   env: &SessionContext,
   step: u64,
 ) -> Result<Option<(InputMessage, Option<crate::session::provider::ExchangeId>)>, ScheduleError> {
-  let SessionContext {
-    live,
-    services,
-    session_id: session,
-  } = env;
-  let snapshot = services
-    .view
-    .input
-    .snapshot()
-    .map_err(ScheduleError::Queue)?;
+  let SessionContext { live, session_id: session, .. } = env;
+  let queue = env.get::<SessionInputQueue>();
+  let snapshot = queue.snapshot().map_err(ScheduleError::Queue)?;
   let Some(message) = snapshot
     .messages
     .iter()
@@ -261,10 +254,10 @@ async fn claim_queued_message(
   else {
     return Ok(None);
   };
-  if !can_send(&services.view, message, false).map_err(ScheduleError::Input)? {
+  if !can_send(&env.view, message, false).map_err(ScheduleError::Input)? {
     return Ok(None);
   }
-  let ready = services
+  let ready = env
     .view
     .input_readiness()
     .map_err(ScheduleError::Queue)?;
@@ -291,21 +284,15 @@ async fn claim_queued_message(
   if !message.can_steer {
     let events = crate::session::provider_events::drain_session_events(&mut *live.lock().await)
       .map_err(ScheduleError::Queue)?;
-    if let Err(error) = services.editor.send_batch(events) {
+    if let Err(error) = env.output.send_batch(events) {
       tracing::warn!(session, step, revision = input.revision, %error, "could not send events before scheduling input");
     }
   }
   let claim = if check_scope_id.is_some() {
-    services
-      .view
-      .input
-      .claim_steering_turn(input.id.as_str(), input.revision)
+    queue.claim_steering_turn(input.id.as_str(), input.revision)
   }
   else {
-    services
-      .view
-      .input
-      .claim(input.id.as_str(), input.revision, InputRoute::Turn)
+    queue.claim(input.id.as_str(), input.revision, InputRoute::Turn)
   }
   .map_err(ScheduleError::Queue)?;
   let Some(claim) = claim
@@ -313,7 +300,7 @@ async fn claim_queued_message(
     return Ok(None);
   };
   if let Some(update) = claim.update {
-    if let Err(error) = services.editor.send_input_update(&update) {
+    if let Err(error) = env.view.events::<SessionInputQueue>().emit(&update) {
       tracing::warn!(session, step, %error, "could not send input queue change");
     }
   }
@@ -328,18 +315,14 @@ async fn current_direct_message(
   step: u64,
 ) -> Result<Option<InputMessage>, ScheduleError> {
   use crate::session::question_input;
-  let SessionContext {
-    live,
-    services,
-    session_id: session,
-  } = env;
+  let SessionContext { live, session_id: session, .. } = env;
   let mut live = live.lock().await;
   let events = crate::session::provider_events::drain_session_events(&mut live)
     .map_err(ScheduleError::Queue)?;
   let open = crate::session::exchange::open_exchange::current_exchange(&live)
     .map_err(ScheduleError::Queue)?
     .is_some();
-  if let Err(error) = services.editor.send_batch(events) {
+  if let Err(error) = env.output.send_batch(events) {
     tracing::warn!(session, step, revision = input.revision, %error, "could not send events before scheduling input");
   }
   if !matches!(selected.kind, InputKind::CheckResult { .. })
@@ -355,35 +338,36 @@ async fn current_direct_message(
       {
         return Ok(None);
       }
-      services
-        .pending_check_result(exchange_id, None, |_| false)
-        .map_err(ScheduleError::Queue)?
+      checks::pending_check_result(
+        &env.get::<SessionInputQueue>().pending,
+        env.get::<SubmissionStore>(),
+        session,
+        exchange_id,
+        None,
+        |_| false,
+      )
+      .map_err(ScheduleError::Queue)?
     },
     InputKind::Question { .. } => {
-      question_input::pending_reply(services, None, |_| false).map_err(ScheduleError::Queue)?
+      question_input::pending_reply(env, None, |_| false).map_err(ScheduleError::Queue)?
     },
     InputKind::Clarification { .. } => {
-      question_input::pending_clarification(services).map_err(ScheduleError::Queue)?
+      question_input::pending_clarification(env).map_err(ScheduleError::Queue)?
     },
     _ => {
-      let runtime = services
-        .view
-        .session_cache
+      let runtime = env
+        .get::<SessionCache>()
         .runtime()
         .map_err(ScheduleError::Queue)?;
-      let snapshot = services
-        .view
-        .input
-        .snapshot()
-        .map_err(ScheduleError::Queue)?;
-      crate::session::task_input::pending(services, runtime.active_task.as_ref(), &snapshot)?
+      let snapshot = env.get::<SessionInputQueue>().snapshot().map_err(ScheduleError::Queue)?;
+      crate::session::task_input::pending(env, runtime.active_task.as_ref(), &snapshot)?
     },
   };
   let Some(current) = current.filter(|current| current.id == selected.id)
   else {
     return Ok(None);
   };
-  let is_current = can_send(&services.view, &current, true).map_err(ScheduleError::Queue)?;
+  let is_current = can_send(&env.view, &current, true).map_err(ScheduleError::Queue)?;
   Ok(is_current.then_some(current))
 }
 
@@ -395,10 +379,9 @@ pub(super) async fn ask_provider_to_wrap_up(
   message: InputMessage,
   permit: OwnedSemaphorePermit,
 ) {
-  let services = &env.services;
-  if !services.editor.is_attached()
+  if !env.output.is_attached()
     || !runner.provider.ready()
-    || !services.view.native_steer_supported().unwrap_or(false)
+    || !env.view.native_steer_supported().unwrap_or(false)
   {
     return;
   }
@@ -412,7 +395,7 @@ pub(super) async fn ask_provider_to_wrap_up(
   };
   runner.inputs.steering.insert(
     message.id.clone(),
-    InputSend::start_steering(message, permit, order, target, services),
+    InputSend::start_steering(message, permit, order, target, env),
   );
 }
 
@@ -423,24 +406,20 @@ pub(super) async fn steer_turn(
   env: &SessionContext,
   step: u64,
 ) -> Result<bool, ScheduleError> {
-  let SessionContext {
-    live,
-    services,
-    session_id: session,
-  } = env;
+  let SessionContext { live, session_id: session, .. } = env;
   let SelectedMessage {
     input,
     direct,
     command_permit,
   } = selected;
-  if input_blocked(runner, services) || !accepts_steering(runner) {
+  if input_blocked(runner, env) || !accepts_steering(runner) {
     return Ok(false);
   }
   let Some(order) = runner.inputs.steering_permit(&input.id)
   else {
     return Ok(false);
   };
-  let store = &services.view.input;
+  let store = env.get::<SessionInputQueue>();
   let snapshot = store.snapshot().map_err(ScheduleError::Queue)?;
   let outbox_reply = direct.is_some();
   let Some(message) = direct.or_else(|| {
@@ -452,15 +431,15 @@ pub(super) async fn steer_turn(
   else {
     return Ok(false);
   };
-  if !steering_input_eligible(&message, services, outbox_reply)?
+  if !steering_input_eligible(&message, env, outbox_reply)?
     || snapshot.suspended
       && !outbox_reply
       && !matches!(message.kind, InputKind::Question { .. } | InputKind::Clarification { .. })
-    || *services.cancellation.subscribe().borrow()
+    || *env.cancellation.subscribe().borrow()
   {
     return Ok(false);
   }
-  if !can_send(&services.view, &message, outbox_reply).map_err(ScheduleError::Queue)? {
+  if !can_send(&env.view, &message, outbox_reply).map_err(ScheduleError::Queue)? {
     return Ok(false);
   }
   let mut live = live.lock().await;
@@ -470,7 +449,7 @@ pub(super) async fn steer_turn(
   };
   let events = crate::session::provider_events::drain_session_events(&mut live)
     .map_err(ScheduleError::Queue)?;
-  if let Err(error) = services.editor.send_batch(events) {
+  if let Err(error) = env.output.send_batch(events) {
     tracing::warn!(session, step, revision = input.revision, %error, "could not send events before scheduling input");
   }
   let (message, update) = if outbox_reply {
@@ -487,10 +466,10 @@ pub(super) async fn steer_turn(
   };
   runner.inputs.steering.insert(
     input.id,
-    InputSend::start_steering(message, command_permit, order, target, services),
+    InputSend::start_steering(message, command_permit, order, target, env),
   );
   if let Some(update) = update {
-    if let Err(error) = services.editor.send_input_update(&update) {
+    if let Err(error) = env.view.events::<SessionInputQueue>().emit(&update) {
       tracing::warn!(session, step, %error, "could not send input queue change");
     }
   }
@@ -498,13 +477,13 @@ pub(super) async fn steer_turn(
 }
 
 /// Check whether pending work or a closed session prevents another send.
-pub(super) fn input_blocked(runner: &SessionLoop, services: &SessionServices) -> bool {
+pub(super) fn input_blocked(runner: &SessionLoop, env: &SessionContext) -> bool {
   runner.command.is_some()
     || runner.queued_turn.is_some()
     || runner.queue.receiver.is_closed()
     || runner.queue.commands.has_pending()
-    || services.binding_lost()
-    || services.view.session_cache.configuration_is_uncertain()
+    || env.get::<SessionProvider>().binding_lost()
+    || env.get::<SessionCache>().configuration_is_uncertain()
     || runner.queue.commands.storage_unavailable()
     || runner
       .inputs
@@ -545,7 +524,7 @@ fn accepts_steering(session: &SessionLoop) -> bool {
 /// Verify that the message can join a running turn.
 fn steering_input_eligible(
   message: &InputMessage,
-  services: &SessionServices,
+  env: &SessionContext,
   outbox_reply: bool,
 ) -> Result<bool, ScheduleError> {
   use crate::session::input::InputStatus;
@@ -557,14 +536,13 @@ fn steering_input_eligible(
   }
   Ok(match &message.kind {
     InputKind::User => true,
-    InputKind::CheckResult { .. } => services
+    InputKind::CheckResult { .. } => env
       .view
       .native_steer_supported()
       .map_err(ScheduleError::Queue)?,
     InputKind::Question { task_id, .. } => {
-      let runtime = services
-        .view
-        .session_cache
+      let runtime = env
+        .get::<SessionCache>()
         .runtime()
         .map_err(ScheduleError::Queue)?;
       outbox_reply && task_id.is_none()

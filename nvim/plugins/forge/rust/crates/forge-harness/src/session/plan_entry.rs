@@ -1,10 +1,11 @@
 //! Carry pending feedback into plan prompts and across submitted revisions.
 
+use crate::history::session_cache::SessionCache;
 use super::*;
 
 /// Get the plan the current task drafts or implements.
 fn current_plan_record(session: &Session) -> Result<Option<PlanRecord>> {
-  Ok(session.view.session_cache.runtime()?.active_plan().cloned())
+  Ok(session.view.get::<SessionCache>().runtime()?.active_plan().cloned())
 }
 
 /// Point the plan at the submission or amendment that replaces its reviewed
@@ -23,10 +24,10 @@ pub(super) fn replace_reviewed_revision(
 ) -> Result<Option<crate::task::SubmittedApproval>> {
   // The history names the replaced revision, so read it before the record moves
   // on.
-  let sent = session.view.plan_file.review_comment_history(plan)?;
+  let sent = session.view.get::<PlanFileStore>().review_comment_history(plan)?;
   let comments = session
     .view
-    .plan_file
+    .get::<PlanFileStore>()
     .review_comment_snapshot(&session.info.id, &plan.id)?;
   let has_unsent_comment = comments.has_unsent_comment(&sent);
   let unplaced = comments.carry_unsent(&sent, submitted, |body, attachments| {
@@ -71,7 +72,7 @@ pub(super) fn plan_turn_input(
   if PlanPrompt::is_revision_request(input.turn())
     && let Some(plan) = current_plan_record(session)?
   {
-    session.view.plan_file.record_sent_review(&plan)?;
+    session.view.get::<PlanFileStore>().record_sent_review(&plan)?;
   }
   Ok(input)
 }
@@ -112,7 +113,7 @@ fn pending_plan_review(
     plan.manual_changes.clone(),
   );
   if review.is_some() {
-    session.view.plan_file.record_sent_review(&plan)?;
+    session.view.get::<PlanFileStore>().record_sent_review(&plan)?;
   }
   Ok(review)
 }

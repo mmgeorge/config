@@ -1,9 +1,10 @@
 //! Undo exchanges: stop the turn, restore files, rewind the provider, then save
 //! the history.
 
+use crate::session::provider::SessionProvider;
 use {
   super::{
-    Exchange, HistoryDisposition, Session, exchange::undo::ThreadRewind, services::SessionServices,
+    Exchange, HistoryDisposition, Session, exchange::undo::ThreadRewind, context::SessionContext,
     updates::SessionUpdate,
   },
   crate::{
@@ -55,7 +56,7 @@ impl RollbackRun {
   pub(super) fn save(
     mut self,
     live: &mut Session,
-    services: &SessionServices,
+    services: &SessionContext,
   ) -> Result<
     (std::result::Result<RollbackOutcome, RollbackError>, Vec<SessionUpdate>),
     tokio::task::JoinError,
@@ -71,12 +72,12 @@ impl RollbackRun {
 /// recovery.
 fn finish(
   live: &mut Session,
-  services: &SessionServices,
+  services: &SessionContext,
   work: RollbackJobResult,
 ) -> (std::result::Result<RollbackOutcome, RollbackError>, Vec<SessionUpdate>) {
   let result = finish_rollback(live, work);
   // Discard context reads that started before the rewind.
-  services.provider.replace(live.provider_handle());
+  services.get::<SessionProvider>().replace(live.provider_handle());
   match result {
     Ok((outcome, updates)) => (Ok(outcome), updates),
     Err(error) => {
@@ -723,7 +724,7 @@ pub(super) fn rolled_back_events(
     .first()
     .context("rollback requires an exchange")?;
   let mut events = vec![SessionUpdate::InteractionRolledBack { id: first.clone() }];
-  let removed = SessionTimeline::lock(&session.view.timeline)?
+  let removed = SessionTimeline::lock(session.view.get::<std::sync::Mutex<SessionTimeline>>())?
     .refresh_saved_exchanges(&session.store, exchange_ids.iter().map(String::as_str))?;
   let added = super::exchange::timeline_updates::reconcile_timeline(session)?;
   let changes = [removed, added]

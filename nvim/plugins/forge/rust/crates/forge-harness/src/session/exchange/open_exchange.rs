@@ -1,6 +1,7 @@
 //! Open an exchange, keep it across prompts and release it when it closes.
 
 use {
+  crate::session::checks::CheckSupervisor,
   crate::{
     error::{Context, Result},
     session::{
@@ -8,12 +9,12 @@ use {
       timeline::{SessionTimeline, TimelineChange},
     },
   },
-  std::sync::Arc,
+  std::sync::{Arc, Mutex},
 };
 
 /// Prefer the exchange waiting for input over a newer queued opening.
 pub(in crate::session) fn current_exchange(session: &Session) -> Result<Option<Arc<Exchange>>> {
-  let timeline = SessionTimeline::lock(&session.view.timeline)?;
+  let timeline = SessionTimeline::lock(session.view.get::<Mutex<SessionTimeline>>())?;
   Ok(selected_exchange(session, &timeline).cloned())
 }
 
@@ -44,7 +45,7 @@ pub(in crate::session) fn waiting_exchange(session: &Session) -> Result<Option<A
 
 pub(crate) fn live_exchange(session: &Session, id: &str) -> Result<Option<Arc<Exchange>>> {
   Ok(
-    SessionTimeline::lock(&session.view.timeline)?
+    SessionTimeline::lock(session.view.get::<Mutex<SessionTimeline>>())?
       .live_exchange(id)
       .filter(|exchange| exchange.session_id == session.info.id)
       .cloned(),
@@ -53,7 +54,7 @@ pub(crate) fn live_exchange(session: &Session, id: &str) -> Result<Option<Arc<Ex
 
 pub(super) fn finalizing_exchange(session: &Session) -> Result<Option<Arc<Exchange>>> {
   Ok(
-    SessionTimeline::lock(&session.view.timeline)?
+    SessionTimeline::lock(session.view.get::<Mutex<SessionTimeline>>())?
       .finalizing_exchange()
       .cloned(),
   )
@@ -65,7 +66,7 @@ pub(in crate::session) fn timeline_exchange(
   session: &Session,
   id: &str,
 ) -> Result<Option<Arc<Exchange>>> {
-  Ok(SessionTimeline::lock(&session.view.timeline)?.shared_exchange(id))
+  Ok(SessionTimeline::lock(session.view.get::<Mutex<SessionTimeline>>())?.shared_exchange(id))
 }
 
 pub(in crate::session) fn waiting_for_checks(
@@ -74,7 +75,7 @@ pub(in crate::session) fn waiting_for_checks(
 ) -> Result<bool> {
   match exchange {
     Some(exchange) if exchange.is_waiting() => {
-      session.view.check_runner.has_pending_checks(&exchange.id)
+      session.view.get::<CheckSupervisor>().has_pending_checks(&exchange.id)
     },
     _ => Ok(false),
   }
@@ -101,7 +102,7 @@ pub(in crate::session) fn can_resume_exchange(
   session: &Session,
   target: &crate::session::provider::ExchangeId,
 ) -> Result<bool> {
-  let timeline = SessionTimeline::lock(&session.view.timeline)?;
+  let timeline = SessionTimeline::lock(session.view.get::<Mutex<SessionTimeline>>())?;
   let Some(selected) = timeline
     .live_exchange(target.as_str())
     .filter(|exchange| exchange.session_id == session.info.id)
@@ -122,7 +123,7 @@ pub(in crate::session) fn exchange_awaiting_checks(
 ) -> Result<Option<crate::session::provider::ExchangeId>> {
   let exchange_id = match waiting_exchange_id(session) {
     Some(id) => Some(id.to_owned()),
-    None => SessionTimeline::lock(&session.view.timeline)?
+    None => SessionTimeline::lock(session.view.get::<Mutex<SessionTimeline>>())?
       .running_root_exchange_id()
       .map(str::to_owned),
   };
@@ -133,7 +134,7 @@ pub(in crate::session) fn exchange_awaiting_checks(
   Ok(
     session
       .view
-      .check_runner
+      .get::<CheckSupervisor>()
       .has_pending_checks(&exchange_id)?
       .then(|| crate::session::provider::ExchangeId::from(exchange_id.as_str())),
   )

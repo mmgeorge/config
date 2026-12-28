@@ -5,6 +5,11 @@
 //! relies on.
 
 use {
+  crate::plan::review_document::PlanReviewStore,
+  crate::session::input::SessionInputQueue,
+  crate::session::tasks::SessionTasks,
+};
+use {
   super::{
     super::{SessionFixture, SessionHandle},
     bootstrap::{initialize, service},
@@ -43,7 +48,7 @@ impl ReviewFixture {
       crate::error::bail!("expected implementation task");
     };
     let files =
-      crate::plan::PlanFileStore::new(&self.handle.services.view.data_root, self.root.path())?;
+      crate::plan::PlanFileStore::new(&self.handle.view.data_root, self.root.path())?;
     let directory = files.report_directory(&self.session_id, &execution.record.id);
     std::fs::write(directory.join("implementation.md"), text)?;
     Ok(())
@@ -198,7 +203,7 @@ impl ReviewFixture {
     {
       crate::error::bail!("implementation completion was refused: {error:?}");
     }
-    Ok(self.handle.services.tasks.current()?.is_none())
+    Ok(self.handle.get::<SessionTasks>().current()?.is_none())
   }
 
   /// Open a mock session, optionally without project checks so planning starts
@@ -284,8 +289,7 @@ impl ReviewFixture {
     Ok(
       self
         .handle
-        .services
-        .tasks
+        .get::<SessionTasks>()
         .current()?
         .and_then(|task| match &task.workflow {
           crate::task::WorkflowSnapshot::Plan { plan } => Some(plan.artifact.clone()),
@@ -298,7 +302,7 @@ impl ReviewFixture {
   async fn settled(&self, what: &str, condition: impl Fn(&Self) -> Result<bool>) -> Result<()> {
     tokio::time::timeout(Duration::from_secs(8), async {
       loop {
-        if self.handle.services.provider_slot.available_permits() == 1 && condition(self)? {
+        if self.handle.provider_slot.available_permits() == 1 && condition(self)? {
           break Ok::<(), crate::error::HarnessError>(());
         }
         tokio::task::yield_now().await;
@@ -315,12 +319,10 @@ impl ReviewFixture {
       .store()
       .ok()
       .and_then(|store| store.latest_exchange(&self.session_id).ok().flatten());
-    let task = self.handle.services.tasks.current().ok().flatten();
+    let task = self.handle.get::<SessionTasks>().current().ok().flatten();
     let queue = self
       .handle
-      .services
-      .view
-      .input
+      .get::<SessionInputQueue>()
       .snapshot()
       .ok()
       .map(|snapshot| {
@@ -359,8 +361,7 @@ impl ReviewFixture {
   fn task(&self) -> Result<crate::task::Task> {
     self
       .handle
-      .services
-      .tasks
+      .get::<SessionTasks>()
       .current()?
       .context("the task disappeared")
   }
@@ -434,7 +435,7 @@ impl ReviewFixture {
   }
 
   fn store(&self) -> Result<HistoryStore> {
-    HistoryStore::open(&self.handle.services.view.data_root)
+    HistoryStore::open(&self.handle.view.data_root)
   }
 
   async fn finish(self) -> Result<()> {
@@ -707,7 +708,7 @@ async fn unfolded_rust_tests_follow_declaration_visibility() -> Result<()> {
 
   let fixture = ReviewFixture::open(true).await?;
   let files =
-    crate::plan::PlanFileStore::new(&fixture.handle.services.view.data_root, fixture.root.path())?;
+    crate::plan::PlanFileStore::new(&fixture.handle.view.data_root, fixture.root.path())?;
   let path = "tests/editor_ui_test.rs";
   let declaration = "#[testing::test]\nasync fn private_case();\n#[test]\npub fn public_case();\n#[cfg(test)]\nmod tests {\n  pub fn nested_case();\n}\n";
   let mut plan = crate::plan::test_fixture("review", "Review the editor tests.");
@@ -763,7 +764,7 @@ async fn unfolded_rust_tests_follow_declaration_visibility() -> Result<()> {
         .any(|block| block.id.0 == "plan:section:tests"),
       filter.show_tests
     );
-    let store = &fixture.handle.plan_review;
+    let store = fixture.handle.get::<PlanReviewStore>();
     store.insert(review, store.admit(document.clone())?)?;
     let mixed = fixture
       .service

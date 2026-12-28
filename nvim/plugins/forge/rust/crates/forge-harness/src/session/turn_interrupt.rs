@@ -3,6 +3,7 @@
 //! The provider gets one native interrupt. Forge warns after five seconds
 //! without an answer, and retires the provider thread after twenty.
 
+use crate::session::provider::SessionProvider;
 use {
   super::{
     TurnCancellationSignal,
@@ -13,7 +14,8 @@ use {
       threads::{ExchangeCollection, ThreadHandle},
     },
     recovery::{BlockReason, RecoveryAction},
-    services::{SessionServices, StopResources},
+    context::SessionContext,
+    turn_stop::StopResources,
   },
   std::sync::Arc,
   tokio::sync::watch,
@@ -107,11 +109,11 @@ impl TurnInterrupt {
     target: Option<InterruptTarget<'_>>,
     background: Option<Box<InvocationScope>>,
     live: &super::Session,
-    services: &SessionServices,
+    services: &SessionContext,
   ) -> Result<Option<Self>, InterruptFailure> {
     Self::find(target, background, live, services).map_err(|error| {
-      services.editor.stop_interrupt(
-        services.view.session_id(),
+      report_interrupt(
+        services.get::<SessionProvider>(),
         "stop_scope_unavailable",
         &format!("Forge could not establish which invocation to stop. {error:#}"),
         Some(Severity::Error),
@@ -124,7 +126,7 @@ impl TurnInterrupt {
     target: Option<InterruptTarget<'_>>,
     background: Option<Box<InvocationScope>>,
     live: &super::Session,
-    services: &SessionServices,
+    services: &SessionContext,
   ) -> Result<Option<Self>, ProviderError> {
     let session = ThreadIdentity::root(services.view.session_id());
     let engine = live
@@ -152,7 +154,7 @@ impl TurnInterrupt {
       scope,
       background,
       live.provider_handle(),
-      Some(services.stop_resources()),
+      Some(StopResources::new(services)),
     )))
   }
 
@@ -424,10 +426,21 @@ impl TurnInterrupt {
 
   fn notify(&self, code: &'static str, message: &str, severity: Option<Severity>) {
     if let Some(resources) = &self.resources {
-      resources
-        .editor
-        .stop_interrupt(&resources.session_id, code, message, severity);
+      report_interrupt(&resources.provider, code, message, severity);
     }
+  }
+}
+
+/// Report interrupt failures independently of the Stop reply.
+pub(super) fn report_interrupt(
+  provider: &super::provider::SessionProvider,
+  code: &'static str,
+  message: &str,
+  severity: Option<Severity>,
+) {
+  let diagnostic = super::event::ProviderDiagnostic { code: Some(code), text: message, data: severity };
+  if let Err(error) = provider.diagnostics.emit(diagnostic) {
+    tracing::warn!(code, %error, "could not send Stop diagnostic");
   }
 }
 

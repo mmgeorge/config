@@ -1,3 +1,4 @@
+use crate::session::input::SessionInputQueue;
 use {
   super::super::{HarnessHost, InitializationMode, InitializeRequest, Initialized, SessionHandle},
   crate::{error::Result, protocol::input::ApplyInput},
@@ -116,7 +117,7 @@ pub(super) async fn submit_input(
   text: &str,
   sink: &forge_protocol::outbound::Sender,
 ) -> Result<()> {
-  let pause_revision = handle.services.view.input.snapshot()?.pause_revision;
+  let pause_revision = handle.get::<SessionInputQueue>().snapshot()?.pause_revision;
   service
     .handle_request(
       Some(session_id.to_owned()),

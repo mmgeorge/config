@@ -34,7 +34,7 @@ pub(crate) enum InputStage {
 pub(crate) struct Input {
   pub(super) kind: InputKind,
   sink: updates::SessionUpdateSink,
-  pub(super) events: Vec<EditorUpdate>,
+  pub(super) events: Vec<OutputUpdate>,
   pub(super) question_discussion: Option<QuestionDiscussion>,
   pub(super) planning: Option<PlanningContext>,
 }

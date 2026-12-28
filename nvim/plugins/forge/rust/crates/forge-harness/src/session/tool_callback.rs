@@ -1,5 +1,6 @@
 //! Apply provider tool updates and acknowledge them after the editor receives
 //! the changes.
+use crate::session::questions::SessionQuestions;
 use {
   super::{exchange::jobs::ExchangeJob, *},
   crate::session::provider::CallbackReply,
@@ -191,7 +192,7 @@ pub(super) fn apply_callback(
         running.turn.settlement(),
       )?;
       let changed = {
-        let mut timeline = SessionTimeline::lock(&session.view.timeline)?;
+        let mut timeline = SessionTimeline::lock(session.view.get::<std::sync::Mutex<SessionTimeline>>())?;
         active.update(&mut timeline, |exchange| Ok(exchange.record_host_file_change(change)?))?
       };
       super::exchange::turn_report::commit_host_file_change(session, change, guard, changed)?;
@@ -261,7 +262,7 @@ pub(super) fn apply_callback(
     };
     let job =
       ExchangeJob::LivePlanSubmission(Box::new(exchange::plan_submission::PlanSubmissionJob {
-        store: session.view.plan_file.clone(),
+        store: session.view.get::<PlanFileStore>().clone(),
         session_id: session.info.id.clone(),
         plan,
         request: submit,
@@ -316,7 +317,7 @@ fn validate_goal_request(
     .permit
     .validate_goal_callback(&task, completing)?;
   crate::error::ensure!(
-    !session.view.questions.snapshot().required_pending(),
+    !session.view.get::<SessionQuestions>().snapshot().required_pending(),
     "answer all required questions before closing the goal"
   );
   crate::error::ensure!(

@@ -44,7 +44,7 @@ impl DiagnosticView {
 /// Editor output kept typed until it is sent, so queued document changes merge
 /// without decoding.
 #[derive(Clone, Debug)]
-pub(crate) enum EditorUpdate {
+pub(crate) enum OutputUpdate {
   Document(crate::session::timeline::TimelineChange),
   /// A complete snapshot that replaces an earlier unsent one with the same key.
   Refresh {
@@ -55,13 +55,13 @@ pub(crate) enum EditorUpdate {
   Event(SessionEvent),
 }
 
-impl From<SessionEvent> for EditorUpdate {
+impl From<SessionEvent> for OutputUpdate {
   fn from(event: SessionEvent) -> Self {
     Self::Event(event)
   }
 }
 
-impl From<crate::session::timeline::TimelineChange> for EditorUpdate {
+impl From<crate::session::timeline::TimelineChange> for OutputUpdate {
   fn from(change: crate::session::timeline::TimelineChange) -> Self {
     Self::Document(change)
   }
@@ -260,7 +260,7 @@ impl SessionUpdate {
 
   /// Encode everything except a document change, which can still merge before
   /// it is sent.
-  pub(crate) fn editor_update(&self, session: &str) -> Result<EditorUpdate, serde_json::Error> {
+  pub(crate) fn output_update(&self, session: &str) -> Result<OutputUpdate, serde_json::Error> {
     use forge_protocol::contract::SessionEventName;
 
     let event = match self {
@@ -289,7 +289,7 @@ impl SessionUpdate {
         SessionEventName::InteractionRolledBack,
         InteractionRolledBack { id },
       ),
-      Self::DocumentChanged(change) => return Ok(EditorUpdate::Document(change.clone())),
+      Self::DocumentChanged(change) => return Ok(OutputUpdate::Document(change.clone())),
       Self::ChecksChanged => {
         SessionEvent::new(session.to_owned(), SessionEventName::ChecksChanged, ChecksChanged {})
       },
@@ -374,12 +374,12 @@ impl SessionUpdate {
       },
     }?;
     Ok(match self.refresh_key() {
-      Some((key, revision)) => EditorUpdate::Refresh {
+      Some((key, revision)) => OutputUpdate::Refresh {
         key,
         revision,
         event,
       },
-      None => EditorUpdate::Event(event),
+      None => OutputUpdate::Event(event),
     })
   }
 

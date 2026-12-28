@@ -1,10 +1,11 @@
 //! Schedule tool checks and send results to the exchange that requested them.
 
 use {
-  super::super::{messages::SelectedMessage, *},
+  super::super::{checks::pending_check_result, messages::SelectedMessage, *},
   crate::session::{
     checks::tool_runs::{CheckRequest, CheckRequestError},
-    input::InputStatus,
+    input::{InputStatus, SessionInputQueue},
+    provider::submission::SubmissionStore,
   },
   forge_exchange::input::SteeringPriority,
 };
@@ -15,9 +16,9 @@ pub(in crate::session::run) async fn send_pending_check_result(
   env: &SessionContext,
   step: u64,
 ) -> Result<()> {
-  let services = &env.services;
-  let view = &services.view;
-  if view.input.pending.is_empty() {
+  let view = &env.view;
+  let queue = env.get::<SessionInputQueue>();
+  if queue.pending.is_empty() {
     return Ok(());
   }
   let active_scope = runner
@@ -37,7 +38,7 @@ pub(in crate::session::run) async fn send_pending_check_result(
     return Ok(());
   };
   if active_scope.is_none() {
-    let input = view.input.snapshot()?;
+    let input = queue.snapshot()?;
     if !input.suspended
       && input.messages.iter().any(|message| {
         message.steering_priority() == Some(SteeringPriority::User)
@@ -50,24 +51,25 @@ pub(in crate::session::run) async fn send_pending_check_result(
       return Ok(());
     }
   }
-  let Some(message) = services.pending_check_result(&exchange_id, active_scope.as_ref(), |id| {
-    runner
-      .inputs
-      .steering
-      .keys()
-      .any(|input| input.as_str() == id)
-  })?
+  let Some(message) = pending_check_result(
+    &queue.pending,
+    env.get::<SubmissionStore>(),
+    &env.session_id,
+    &exchange_id,
+    active_scope.as_ref(),
+    |id| runner.inputs.steering.keys().any(|input| input.as_str() == id),
+  )?
   else {
     return Ok(());
   };
   if runner.queue.drained
-    || messages::input_blocked(runner, services)
-    || !services.editor.is_attached()
+    || messages::input_blocked(runner, env)
+    || !env.output.is_attached()
     || view.input_readiness()?.has_approval
   {
     return Ok(());
   }
-  let Ok(command_permit) = services.command_lock.clone().try_acquire_owned()
+  let Ok(command_permit) = env.command_lock.clone().try_acquire_owned()
   else {
     return Ok(());
   };
@@ -76,7 +78,7 @@ pub(in crate::session::run) async fn send_pending_check_result(
     direct: Some(message),
     command_permit,
   };
-  match services.provider_slot.try_acquire() {
+  match env.provider_slot.try_acquire() {
     Ok(provider_permit) => {
       messages::start_turn(runner, selected, provider_permit, env, step).await?;
     },
@@ -95,7 +97,7 @@ pub(in crate::session::run) fn start_checks(
   env: &SessionContext,
   waiting_for_state: &mut bool,
 ) {
-  let open = scheduling::allowed_work(runner, &env.services).open_check_tools;
+  let open = scheduling::allowed_work(runner, env).open_check_tools;
   if let Some(request) = runner.checks.pending.pop_front() {
     if !open {
       request.reject(CheckRequestError::Unavailable);
@@ -127,8 +129,8 @@ fn start_check(
     Err(error) => return request.reject(CheckRequestError::Worker(error)),
   };
   for event in events {
-    if env.services.editor.send(event).is_err() {
-      runner.provider.fail(&env.services, SESSION_FAILED);
+    if env.output.send(event).is_err() {
+      runner.provider.fail(env, SESSION_FAILED);
       return request.reject(CheckRequestError::Unavailable);
     }
   }
@@ -167,11 +169,7 @@ pub(in crate::session::run) fn finish_check(
   step: u64,
   wake: Option<crate::session::checks::tool_runs::CheckRunResult>,
 ) {
-  let SessionContext {
-    session_id,
-    services,
-    ..
-  } = env;
+  let SessionContext { session_id, .. } = env;
   let Some(result) = wake
   else {
     return;
@@ -184,5 +182,5 @@ pub(in crate::session::run) fn finish_check(
     tracing::error!(session_id, step, run_id, "check collection remains unconfirmed");
     return;
   }
-  services.view.input.changed.notify_one();
+  env.get::<SessionInputQueue>().changed.notify_one();
 }

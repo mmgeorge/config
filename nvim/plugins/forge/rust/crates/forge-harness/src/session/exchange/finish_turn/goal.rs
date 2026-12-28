@@ -1,6 +1,8 @@
 //! Record what a finished turn achieved for its goal or plan execution.
 
 use {
+  crate::plan::PlanFileStore,
+  crate::session::questions::SessionQuestions,
   super::*,
   crate::task::{
     GoalRequest, GoalTermination, Task, TaskKind, TaskPermit, TaskTurnEvidence, TaskTurnId,
@@ -110,7 +112,7 @@ pub(super) fn goal_answer_arrived(
   }
   super::restore_question_state(session, finishing.active.record_mut())?;
   let exchange = finishing.active.record();
-  if session.view.questions.snapshot().required_pending()
+  if session.view.get::<SessionQuestions>().snapshot().required_pending()
     || exchange.awaiting_input()
     || session.question_model.is_some()
   {
@@ -123,7 +125,7 @@ pub(super) fn goal_answer_arrived(
 fn waits_for_user(session: &Session, exchange: &Exchange) -> bool {
   exchange.requires_user_input()
     || exchange.awaiting_input()
-    || session.view.questions.snapshot().required_pending()
+    || session.view.get::<SessionQuestions>().snapshot().required_pending()
     || session.question_model.is_some()
 }
 
@@ -161,7 +163,7 @@ fn capture_progress(
     WorkflowSnapshot::Implement { execution } => {
       return Ok(ReportStep::CapturePlannedSources {
         job: PlannedSourcesJob {
-          files: Arc::clone(&session.view.plan_file),
+          files: Arc::clone(session.view.get::<PlanFileStore>()),
           session_id: session.info.id.clone(),
           workspace: PathBuf::from(&session.info.workspace),
           plan_id: execution.record.plan_id.clone(),

@@ -1,27 +1,58 @@
 use {
-  crate::session::{editor::SessionEditor, timeline::TimelineChange, updates::SessionUpdate},
+  crate::session::{
+    service::EventEmitter,
+    timeline::TimelineChange,
+    updates::SessionUpdate,
+  },
   std::sync::{Arc, Mutex},
   tokio::{sync::mpsc, task::JoinHandle},
 };
 
+/// Publish pending check failures followed by the latest view invalidation.
+#[derive(Debug, Default)]
+pub(crate) struct CheckEvent {
+  latest_change: Option<TimelineChange>,
+  failures: Vec<CheckFailure>,
+}
+
+impl CheckEvent {
+  /// Expand one check observation into ordered session updates.
+  pub(crate) fn into_updates(self) -> impl Iterator<Item = SessionUpdate> {
+    let Self { latest_change, failures } = self;
+    let progress = latest_change.map(|change| {
+      [SessionUpdate::ChecksChanged, SessionUpdate::DocumentChanged(change)]
+    });
+    failures
+      .into_iter()
+      .map(|CheckFailure { run_id, error }| SessionUpdate::CheckFailure { run_id, error })
+      .chain(progress.into_iter().flatten())
+  }
+}
+
+#[derive(Debug)]
+struct CheckFailure {
+  run_id: String,
+  error: String,
+}
+
 /// Coalesce view invalidations while preserving error order.
 pub(super) struct CheckProgressUpdates {
-  pending: Arc<Mutex<PendingCheckUpdates>>,
+  pending: Arc<Mutex<CheckEvent>>,
   wake: mpsc::Sender<()>,
   _worker: JoinHandle<()>,
 }
 
 impl CheckProgressUpdates {
-  /// Start an editor update worker with one pending progress slot.
-  pub(super) fn new(editor: Arc<SessionEditor>) -> Self {
-    let pending = Arc::new(Mutex::new(PendingCheckUpdates::default()));
+  /// Start a check event worker with one pending progress slot.
+  pub(super) fn new(events: EventEmitter<super::CheckSupervisor>) -> Self {
+    let pending = Arc::new(Mutex::new(CheckEvent::default()));
     let (wake, mut receiver) = mpsc::channel(1);
     let queue = Arc::clone(&pending);
     let worker = tokio::spawn(async move {
       while receiver.recv().await.is_some() {
         let pending = std::mem::take(&mut *queue.lock().expect("check progress lock poisoned"));
-        if let Err(error) = pending.send(&editor) {
-          tracing::warn!(%error, "check updates could not reach the editor");
+        if let Err(error) = events.emit(pending) {
+          tracing::warn!(%error, "could not emit check progress");
         }
       }
     });
@@ -44,36 +75,14 @@ impl CheckProgressUpdates {
   }
 
   /// Queue a unique error before the next progress update.
-  pub(super) fn error(&self, update: SessionUpdate) {
+  pub(super) fn error(&self, run_id: String, error: String) {
     self
       .pending
       .lock()
       .expect("check progress lock poisoned")
-      .errors
-      .push(update);
+      .failures
+      .push(CheckFailure { run_id, error });
     let _ = self.wake.try_send(());
-  }
-}
-
-#[derive(Default)]
-struct PendingCheckUpdates {
-  latest_change: Option<TimelineChange>,
-  errors: Vec<SessionUpdate>,
-}
-
-impl PendingCheckUpdates {
-  fn send(self, editor: &SessionEditor) -> crate::error::Result<()> {
-    let mut updates = self.errors;
-    if let Some(change) = self.latest_change {
-      updates.push(SessionUpdate::ChecksChanged);
-      updates.push(SessionUpdate::DocumentChanged(change));
-    }
-    let events = updates
-      .iter()
-      .map(|update| update.editor_update(editor.session_id()))
-      .collect::<Result<Vec<_>, _>>()?;
-    editor.send_batch(events)?;
-    Ok(())
   }
 }
 
@@ -81,32 +90,32 @@ impl PendingCheckUpdates {
 mod tests {
   use {
     super::*,
-    crate::error::{Context, Result},
+    crate::{
+      error::{Context, Result},
+      session::output::SessionOutput,
+    },
     forge_protocol::{contract::SessionEventName, outbound},
   };
 
-  /// Deliver an error ahead of the single progress change that replaces earlier
-  /// ones.
+  /// Verify coalescing when several updates arrive before the worker wakes.
+  /// Public check requests cannot schedule this shared pending slot directly.
   #[tokio::test]
   async fn check_updates_preserve_errors_and_coalesce_progress() -> Result<()> {
-    let editor = Arc::new(SessionEditor::new("session")?);
-    let (sender, mut receiver) = forge_protocol::outbound::channel();
-    editor.attach(sender)?;
-    let progress = CheckProgressUpdates::new(editor);
+    let output = Arc::new(SessionOutput::new("session")?);
+    let (sender, mut receiver) = outbound::channel();
+    output.attach(sender)?;
+    let progress = CheckProgressUpdates::new(EventEmitter::new(output));
     for revision in 1..=2 {
       progress.refresh(TimelineChange::status_changed("session".into(), revision));
     }
-    progress.error(SessionUpdate::CheckFailure {
-      run_id: "run".into(),
-      error: "Check failed".into(),
-    });
+    progress.error("run".into(), "Check failed".into());
 
     for expected in [
       SessionEventName::ProviderEvent,
       SessionEventName::ChecksChanged,
     ] {
       let (outbound::Message::SessionEvent(event), _) =
-        receiver.recv().await.context("the editor disconnected")?
+        receiver.recv().await.context("the client disconnected")?
       else {
         panic!("expected a session event");
       };
