@@ -4,7 +4,7 @@ use {
     plan::PlanQuestionResponse,
     plan_answer::{AnswerPlanQuestion, PlanQuestionTarget},
   },
-  forge_protocol::{message::OutboundMessage, outbound},
+  forge_protocol::outbound,
 };
 
 const ANSWER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3600);
@@ -90,7 +90,7 @@ async fn read_answers(
       .await
       .context("the plan answer event marker did not reach output")?
       .context("the session closed its plan answer output")?;
-    let OutboundMessage::Event(event) = message else {
+    let outbound::Message::SessionEvent(event) = message else {
       panic!("expected a session event, got {message:?}");
     };
     if super::tests::output::diagnostic(&event).is_some_and(|error| error.text == boundary) {

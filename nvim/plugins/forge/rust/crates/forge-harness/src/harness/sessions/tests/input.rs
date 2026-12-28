@@ -345,7 +345,7 @@ async fn document_shows_admitted_inputs_while_the_session_is_busy() -> Result<()
   for wait in [first.as_mut(), steer.as_mut(), follow_up.as_mut()] {
     assert!(futures_util::poll!(wait).is_pending());
     let (message, _) = frames.recv().await.context("admission transport closed")?;
-    let forge_protocol::message::OutboundMessage::Event(event) = message else {
+    let forge_protocol::outbound::Message::SessionEvent(event) = message else {
       panic!("expected a session event, got {message:?}");
     };
     assert_eq!(event.event, "input_received");

@@ -3,7 +3,7 @@
 use {
   crate::error::{Context, Result},
   forge_protocol::{
-    message::{OutboundMessage, Response, SessionEvent},
+    message::{Response, SessionEvent},
     outbound,
   },
   serde::Deserialize,
@@ -15,7 +15,7 @@ use {
 /// shutdown.
 pub(super) struct Output {
   /// Inspect the messages recorded so far.
-  pub(super) frames: Arc<Mutex<Vec<OutboundMessage>>>,
+  pub(super) frames: Arc<Mutex<Vec<outbound::Message>>>,
   /// Join the reader after the fixture closes its output.
   pub(super) reader: JoinHandle<()>,
 }
@@ -69,7 +69,7 @@ pub(in crate::harness::sessions) fn diagnostic(event: &SessionEvent) -> Option<D
 pub(super) async fn response_for(output: &mut outbound::Receiver, id: u64) -> Result<Response> {
   loop {
     let (message, _) = output.recv().await.context("response stream closed")?;
-    if let OutboundMessage::Response(response) = message
+    if let outbound::Message::Response(response) = message
       && response.id == id
     {
       return Ok(response);

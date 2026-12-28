@@ -82,7 +82,7 @@ mod tests {
   use {
     super::*,
     crate::error::{Context, Result},
-    forge_protocol::{contract::SessionEventName, message::OutboundMessage},
+    forge_protocol::{contract::SessionEventName, outbound},
   };
 
   /// Deliver an error ahead of the single progress change that replaces earlier
@@ -105,7 +105,7 @@ mod tests {
       SessionEventName::ProviderEvent,
       SessionEventName::ChecksChanged,
     ] {
-      let (OutboundMessage::Event(event), _) =
+      let (outbound::Message::SessionEvent(event), _) =
         receiver.recv().await.context("the editor disconnected")?
       else {
         panic!("expected a session event");

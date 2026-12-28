@@ -45,11 +45,13 @@ fn event_payload(
   Ok(payload)
 }
 
-/// Carries a method and payload without importing the owning feature.
+/// Route a method and its parameters to an optional session.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Request {
   pub id: u64,
   pub method: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub session_id: Option<String>,
   #[serde(default)]
   pub params: Value,
 }
@@ -114,115 +116,6 @@ pub struct DocumentEvent {
   pub(crate) payload: Box<RawValue>,
 }
 
-/// Represent one reply or event on the connection.
-#[derive(Clone, Debug, Serialize)]
-#[serde(untagged)]
-pub enum OutboundMessage {
-  Response(Response),
-  Event(SessionEvent),
-  RequestEvent(RequestEvent),
-  DocumentEvent(DocumentEvent),
-}
-
-impl From<Response> for OutboundMessage {
-  fn from(message: Response) -> Self {
-    Self::Response(message)
-  }
-}
-
-impl From<SessionEvent> for OutboundMessage {
-  fn from(message: SessionEvent) -> Self {
-    Self::Event(message)
-  }
-}
-
-impl From<RequestEvent> for OutboundMessage {
-  fn from(message: RequestEvent) -> Self {
-    Self::RequestEvent(message)
-  }
-}
-
-impl From<DocumentEvent> for OutboundMessage {
-  fn from(message: DocumentEvent) -> Self {
-    Self::DocumentEvent(message)
-  }
-}
-
-impl<'de> Deserialize<'de> for OutboundMessage {
-  fn deserialize<D: Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
-    // Serde's untagged enum buffer discards the JSON slices needed by RawValue.
-    let frame = MessageFields::deserialize(input)?;
-    match (frame.id, frame.session_id, frame.request_id, frame.document) {
-      (Some(id), None, None, None) if frame.event.is_none() && frame.payload.is_none() => {
-        let outcome = match (frame.result, frame.error) {
-          (Some(result), None) => Ok(result),
-          (None, Some(error)) => Err(error),
-          _ => return Err(de::Error::custom("expected exactly one response outcome")),
-        };
-        Ok(Self::Response(Response {
-          id,
-          outcome: Arc::new(outcome),
-        }))
-      },
-      route if frame.result.is_none() && frame.error.is_none() => {
-        let event = frame
-          .event
-          .ok_or_else(|| de::Error::missing_field("event"))?;
-        let payload = frame
-          .payload
-          .ok_or_else(|| de::Error::missing_field("payload"))?;
-        match route {
-          (None, Some(session_id), None, None) => Ok(Self::Event(SessionEvent {
-            session_id,
-            event,
-            payload,
-          })),
-          (None, None, Some(request_id), None) => Ok(Self::RequestEvent(RequestEvent {
-            request_id,
-            event,
-            payload,
-          })),
-          (None, None, None, Some(document)) => Ok(Self::DocumentEvent(DocumentEvent {
-            document,
-            event,
-            payload,
-          })),
-          _ => Err(de::Error::custom("expected exactly one event owner")),
-        }
-      },
-      _ => Err(de::Error::custom("invalid message fields")),
-    }
-  }
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-struct MessageFields {
-  #[serde(deserialize_with = "present")]
-  id: Option<u64>,
-  #[serde(deserialize_with = "present")]
-  result: Option<Box<RawValue>>,
-  #[serde(deserialize_with = "present")]
-  error: Option<ProtocolError>,
-  #[serde(deserialize_with = "present")]
-  session_id: Option<String>,
-  #[serde(deserialize_with = "present")]
-  request_id: Option<u64>,
-  #[serde(deserialize_with = "present")]
-  document: Option<String>,
-  #[serde(deserialize_with = "present")]
-  event: Option<String>,
-  #[serde(deserialize_with = "present")]
-  payload: Option<Box<RawValue>>,
-}
-
-// A JSON null is a valid result or payload, distinct from a missing field.
-fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
-  input: D,
-) -> Result<Option<T>, D::Error> {
-  T::deserialize(input).map(Some)
-}
-
 impl Request {
   /// Strip routing metadata before the method handler validates its arguments.
   pub fn take_command<T: serde::de::DeserializeOwned>(&mut self) -> serde_json::Result<Option<T>> {
@@ -253,6 +146,7 @@ impl Request {
     Ok(Self {
       id,
       method: method.into(),
+      session_id: None,
       params: serde_json::to_value(params)?,
     })
   }

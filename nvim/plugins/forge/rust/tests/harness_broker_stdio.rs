@@ -16,14 +16,14 @@ use {
     },
   },
   forge_host::rpc::HandshakeResponse,
-  forge_protocol::message::{OutboundMessage, Request, Response},
+  forge_protocol::{message::{Request, Response}, outbound},
   forge_test::protocol::{input::GetInput, task::TaskCommand},
   std::{
     io::{BufRead, BufReader, Write},
     path::Path,
     process::{Child, Command, Stdio},
   },
-  support::{Envelope, SessionOpening, credit, handshake_request, initialize, result, routed},
+  support::{SessionOpening, credit, handshake_request, initialize, result, routed},
 };
 
 /// Transcript of a saved session, opened read-only.
@@ -116,7 +116,7 @@ impl BrokerProcess {
       return response;
     }
     loop {
-      if let OutboundMessage::Response(response) = self.read_message() {
+      if let outbound::Message::Response(response) = self.read_message() {
         if response.id == request_id {
           return response;
         }
@@ -125,14 +125,14 @@ impl BrokerProcess {
     }
   }
 
-  fn read_message(&mut self) -> OutboundMessage {
+  fn read_message(&mut self) -> outbound::Message {
     let line = self
       .stdout
       .recv()
       .expect("broker did not produce a JSONL message within 30 seconds")
       .unwrap();
     let message = forge_protocol::codec::from_str(&line).unwrap();
-    if let OutboundMessage::Event(event) = &message
+    if let outbound::Message::SessionEvent(event) = &message
       && event.event == "provider_event"
     {
       self.provider_notices.push(event.clone());
@@ -228,24 +228,21 @@ fn verify_background_failure(provider: BackgroundFailureProvider) {
   let missing_program = data.path().join(format!("missing-{provider_name}"));
   let mut broker = BrokerProcess::start();
   for request_id in [41, 43] {
-    broker.request(Envelope {
-      session_id: None,
-      request: Request::new(
-        request_id,
-        "repository.generation",
-        serde_json::json!({
-            "operation": "generate",
-            "workspace": workspace.path(),
-            "comparison": "head",
-            "generation": {
-                "provider": {"kind": provider_name, "command": [missing_program]},
-                "model": "default",
-                "data_root": data.path(),
-            },
-        }),
-      )
-      .unwrap(),
-    });
+    broker.request(Request::new(
+      request_id,
+      "repository.generation",
+      serde_json::json!({
+          "operation": "generate",
+          "workspace": workspace.path(),
+          "comparison": "head",
+          "generation": {
+              "provider": {"kind": provider_name, "command": [missing_program]},
+              "model": "default",
+              "data_root": data.path(),
+          },
+      }),
+    )
+    .unwrap());
     let response = broker.read_response(request_id);
     let message = &response.error().unwrap().message;
     match provider {
@@ -390,7 +387,7 @@ fn leased_session_reads_committed_history_and_resumes_after_release() {
       routed(first_id + 1, session, TaskCommand::pause(format!("pause-{first_id}"))),
       routed(first_id + 2, session, open),
     ] {
-      let id = request.request.id;
+      let id = request.id;
       broker.request(request);
       let response = broker.read_response(id);
       let error = response.error().unwrap();

@@ -2,10 +2,10 @@ use {
   crate::{
     error::{Context, Result},
     router::Router,
-    rpc::{HandshakeRequest, HandshakeResponse, IncomingRequest, ServiceConfig},
+    rpc::{HandshakeRequest, HandshakeResponse, ServiceConfig, validate_context},
   },
   forge_protocol::{
-    MAX_PENDING_FRAMES, RpcRequest, credit::Consumption, message::Response,
+    MAX_PENDING_FRAMES, RpcRequest, credit::Consumption, message::{Request, Response},
     outbound,
   },
   reader::Reader,
@@ -41,7 +41,7 @@ impl Connection {
 
   pub(super) async fn handshake(mut self) -> Result<(Self, ServiceConfig)> {
     let incoming = self.reader.next().await?.context("Forge client closed stdin before the handshake")?;
-    let id = incoming.request.id;
+    let id = incoming.id;
     let span = logging::request_span(&incoming);
     match HandshakeRequest::try_from(&incoming) {
       Ok(request) => {
@@ -107,19 +107,19 @@ impl Connection {
     Ok(())
   }
 
-  fn handle(&mut self, request: IncomingRequest, router: &Router) -> Result<()> {
+  fn handle(&mut self, request: Request, router: &Router) -> Result<()> {
     // Trace handling and any spawned task under the same request ID.
     let _span = logging::request_span(&request).entered();
-    let id = request.request.id;
+    let id = request.id;
 
     // Reject unknown methods and invalid session scopes before dispatch.
-    if let Err(error) = request.validate_context() {
+    if let Err(error) = validate_context(&request) {
       return self.reject(Response::failure(id, error));
     }
 
     // Trust the client to acknowledge each processed frame once.
-    if request.request.method == Consumption::METHOD {
-      let frames = request.request.decode_params::<Consumption>()?.frames;
+    if request.method == Consumption::METHOD {
+      let frames = request.decode_params::<Consumption>()?.frames;
       self.capacity.add_permits(frames);
       return Ok(());
     }
@@ -134,7 +134,7 @@ impl Connection {
       .map_err(|_| std::io::Error::from(std::io::ErrorKind::BrokenPipe).into())
   }
 
-  fn spawn(&mut self, request: IncomingRequest, router: &Router) -> Result<()> {
+  fn spawn(&mut self, request: Request, router: &Router) -> Result<()> {
     let task = router.dispatch(request, &self.sender)?;
     self.tasks.spawn(async move {
       task.await;

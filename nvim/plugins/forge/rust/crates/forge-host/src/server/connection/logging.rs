@@ -1,35 +1,34 @@
 //! Record request and delivery diagnostics for one channel.
 
 use {
-  crate::rpc::IncomingRequest,
-  forge_protocol::{RpcRequest, credit::Consumption, message::OutboundMessage},
+  forge_protocol::{RpcRequest, credit::Consumption, message::Request, outbound},
   tracing::Span,
 };
 
-pub(super) fn record_read(incoming: &IncomingRequest, bytes: usize) {
-  if incoming.request.method == Consumption::METHOD {
+pub(super) fn record_read(incoming: &Request, bytes: usize) {
+  if incoming.method == Consumption::METHOD {
     return;
   }
   tracing::trace!(
     target: "forge::record",
     event_name = "ipc.request",
     direction = "incoming",
-    request_id = incoming.request.id,
-    method = %incoming.request.method,
+    request_id = incoming.id,
+    method = %incoming.method,
     session_id = incoming.session_id.as_deref().unwrap_or("global"),
     bytes,
   );
 }
 
-pub(super) fn request_span(incoming: &IncomingRequest) -> Span {
-  if incoming.request.method == Consumption::METHOD {
+pub(super) fn request_span(incoming: &Request) -> Span {
+  if incoming.method == Consumption::METHOD {
     return Span::none();
   }
   tracing::info_span!(
     target: "forge::record",
     "ipc.request",
-    request_id = incoming.request.id,
-    method = %incoming.request.method,
+    request_id = incoming.id,
+    method = %incoming.method,
     session_id = incoming.session_id.as_deref().unwrap_or("global"),
   )
 }
@@ -42,13 +41,13 @@ pub(super) fn record_established() {
   );
 }
 
-pub(super) fn record_write(message: &OutboundMessage, bytes: usize, encode_us: u128, written: bool) {
+pub(super) fn record_write(message: &outbound::Message, bytes: usize, encode_us: u128, written: bool) {
   match message {
-    OutboundMessage::Response(response) => {
+    outbound::Message::Response(response) => {
       let code = response.error().map(|error| error.code.as_str());
       log_response(response.id, code, bytes, encode_us, written);
     }
-    OutboundMessage::Event(event) => tracing::trace!(
+    outbound::Message::SessionEvent(event) => tracing::trace!(
       target: "forge::record",
       event_name = "ipc.notification",
       direction = "outgoing",
@@ -56,7 +55,7 @@ pub(super) fn record_write(message: &OutboundMessage, bytes: usize, encode_us: u
       event = %event.event,
       bytes, encode_us, written,
     ),
-    OutboundMessage::RequestEvent(_) | OutboundMessage::DocumentEvent(_) => tracing::trace!(
+    outbound::Message::RequestEvent(_) | outbound::Message::DocumentEvent(_) => tracing::trace!(
       target: "forge::record",
       event_name = "ipc.message",
       direction = "outgoing",

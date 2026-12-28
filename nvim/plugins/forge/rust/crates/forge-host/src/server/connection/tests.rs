@@ -7,8 +7,8 @@ use {
   forge_protocol::{
     codec,
     contract::{DocumentEventName, SessionEventName},
-    message::{DocumentEvent, OutboundMessage, Response, SessionEvent},
-    outbound::channel,
+    message::{DocumentEvent, Response, SessionEvent},
+    outbound::{self, channel},
   },
   std::sync::Arc,
   tokio::{
@@ -183,8 +183,8 @@ async fn reads_utf8_and_a_final_unterminated_request() -> Result<()> {
   for capacity in [1, input.len()] {
     let mut reader = Reader::new(BufReader::with_capacity(capacity, input.as_bytes()));
     let first = reader.next().await?.expect("first request");
-    assert_eq!(first.request.params, "\u{1F331}");
-    assert_eq!(reader.next().await?.expect("last request").request.id, 2);
+    assert_eq!(first.params, "\u{1F331}");
+    assert_eq!(reader.next().await?.expect("last request").id, 2);
     assert!(reader.next().await?.is_none());
   }
   Ok(())
@@ -204,11 +204,11 @@ async fn cancelled_read_retains_partial_request() -> Result<()> {
   }
   writer.write_all(b"den\"}\n").await?;
   let request = reader.next().await?.expect("completed request");
-  assert_eq!(request.request.method, "garden");
+  assert_eq!(request.method, "garden");
   Ok(())
 }
 
-async fn write_message(message: impl Into<OutboundMessage>) -> Result<serde_json::Value> {
+async fn write_message(message: impl Into<outbound::Message>) -> Result<serde_json::Value> {
   let (sender, receiver) = channel();
   sender.send(message).await?;
   drop(sender);

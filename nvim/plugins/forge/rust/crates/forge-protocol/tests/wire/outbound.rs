@@ -1,8 +1,8 @@
 use {
   forge_protocol::{
     CommandOutput, MAX_PENDING_FRAMES,
-    message::{OutboundMessage, ProtocolError, Response, SessionEvent},
-    outbound::channel,
+    message::{ProtocolError, Response, SessionEvent},
+    outbound::{self, channel},
   },
   serde::{Deserialize, Serialize},
   std::io,
@@ -15,7 +15,7 @@ async fn typed_replies_preserve_text_and_structured_failure_details() {
   let first = CommandOutput::encode("001").unwrap();
   let second = CommandOutput::failure_with_details("missing", "Unknown volume", 2).unwrap();
   second.send(42, &sender).await.unwrap();
-  let (OutboundMessage::Response(rejected), _) = receiver.recv().await.unwrap() else {
+  let (outbound::Message::Response(rejected), _) = receiver.recv().await.unwrap() else {
     panic!("expected a reply");
   };
   assert_eq!(rejected.id, 42);
@@ -24,7 +24,7 @@ async fn typed_replies_preserve_text_and_structured_failure_details() {
   assert_eq!(error.details::<u32>().unwrap(), Some(2));
 
   first.send(41, &sender).await.unwrap();
-  let (OutboundMessage::Response(found), _) = receiver.recv().await.unwrap() else {
+  let (outbound::Message::Response(found), _) = receiver.recv().await.unwrap() else {
     panic!("expected a reply");
   };
   assert_eq!(found.id, 41);
@@ -59,7 +59,7 @@ async fn check_response_spans() {
     assert!(expected_span.id().is_some());
     assert_eq!(span.id(), expected_span.id());
     assert_eq!(serde_json::to_vec(&message).unwrap(), serde_json::to_vec(&response).unwrap());
-    let OutboundMessage::Response(reply) = message else { panic!("expected a reply") };
+    let outbound::Message::Response(reply) = message else { panic!("expected a reply") };
     assert_eq!(reply.id, response.id);
     assert_eq!(reply.error().map(|error| error.code.as_str()), code);
   }
@@ -101,7 +101,7 @@ fn event_cursor_replaces_a_previous_stamp_and_preserves_the_payload() {
     };
     event.stamp_event_cursor(&cursor).unwrap();
     sender.try_send(event).unwrap();
-    let (OutboundMessage::Event(event), _) = receiver.try_recv().unwrap() else {
+    let (outbound::Message::SessionEvent(event), _) = receiver.try_recv().unwrap() else {
       panic!("expected a session event");
     };
     let payload: Payload = event.decode_payload().unwrap();

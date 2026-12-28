@@ -5,7 +5,7 @@ use {
   crate::error::{Context, Result},
   forge_protocol::{
     codec,
-    message::{OutboundMessage, ProtocolError, Response},
+    message::{ProtocolError, Response},
     outbound,
   },
   std::{sync::Arc, time::Instant},
@@ -35,13 +35,13 @@ impl<Output: AsyncWrite + Unpin> Writer<Output> {
     Ok(())
   }
 
-  async fn write(&mut self, mut message: OutboundMessage) -> Result<()> {
+  async fn write(&mut self, mut message: outbound::Message) -> Result<()> {
     self.capacity.acquire().await.expect("the capacity semaphore stays open").forget();
     let started = Instant::now();
     let mut bytes = match codec::to_vec(&message) {
       Ok(bytes) => bytes,
       Err(error) => {
-        let OutboundMessage::Response(response) = message else { return Err(error.into()) };
+        let outbound::Message::Response(response) = message else { return Err(error.into()) };
         let failure = ProtocolError::new("result_encoding_failed", error.to_string());
         message = Response::failure(response.id, failure).into();
         codec::to_vec(&message)?

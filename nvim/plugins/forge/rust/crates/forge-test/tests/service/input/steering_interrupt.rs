@@ -437,7 +437,7 @@ async fn steering_interrupt_during_collection(replacement_start: ReplacementStar
   let interrupt = async {
     loop {
       let (message, _) = frames.recv().await.context("intake closed")?;
-      if let forge_protocol::message::OutboundMessage::Event(event) = message
+      if let forge_protocol::outbound::Message::SessionEvent(event) = message
         && event.event == "input_received"
       {
         break;

@@ -588,7 +588,7 @@ async fn next_interrupt_notice(client: &mut Client) -> Result<crate::fixtures::P
     status: SessionStatus,
   }
   loop {
-    let forge_protocol::message::OutboundMessage::Event(frame) = client.frame().await?
+    let forge_protocol::outbound::Message::SessionEvent(frame) = client.frame().await?
     else {
       continue;
     };

@@ -21,25 +21,14 @@ use {
   serde::{Deserialize, Serialize},
 };
 
-/// Wire request and its editor-supplied session scope.
-#[derive(Deserialize)]
-pub(crate) struct IncomingRequest {
-  #[serde(default)]
-  pub(crate) session_id: Option<String>,
-  #[serde(flatten)]
-  pub(crate) request: Request,
-}
-
-impl IncomingRequest {
-  pub(crate) fn validate_context(&self) -> Result<()> {
-    forge_protocol::contract::method_policy(&self.request.method)
-      .context("unknown Forge method")?
-      .validate_session(self.session_id.as_deref())
-      .map_err(|message| match self.request.method.as_str() {
-        Consumption::METHOD => HostError::Rpc { code: "invalid_request", message },
-        _ => HostError::Rejected(message),
-      })
-  }
+pub(crate) fn validate_context(request: &Request) -> Result<()> {
+  forge_protocol::contract::method_policy(&request.method)
+    .context("unknown Forge method")?
+    .validate_session(request.session_id.as_deref())
+    .map_err(|message| match request.method.as_str() {
+      Consumption::METHOD => HostError::Rpc { code: "invalid_request", message },
+      _ => HostError::Rejected(message),
+    })
 }
 
 /// Prune only the history root configured by the editor handshake.
@@ -62,16 +51,15 @@ pub struct HandshakeRequest {
   pub config: ServiceConfig,
 }
 
-impl TryFrom<&IncomingRequest> for HandshakeRequest {
+impl TryFrom<&Request> for HandshakeRequest {
   type Error = HostError;
 
-  fn try_from(incoming: &IncomingRequest) -> Result<Self> {
+  fn try_from(request: &Request) -> Result<Self> {
     ensure!(
-      incoming.request.method == Self::METHOD,
+      request.method == Self::METHOD,
       "first Forge request must initialize the host"
     );
-    incoming.validate_context()?;
-    let request = &incoming.request;
+    validate_context(request)?;
     // An incompatible editor may send fields the current schema rejects.
     let version = request
       .params

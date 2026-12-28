@@ -378,7 +378,7 @@ async fn idle_stop_keeps_terminal_updates_and_native_warnings_attached() -> Resu
     ))
     .await?;
   loop {
-    let forge_protocol::message::OutboundMessage::Event(frame) = test.client.frame().await?
+    let forge_protocol::outbound::Message::SessionEvent(frame) = test.client.frame().await?
     else {
       continue;
     };

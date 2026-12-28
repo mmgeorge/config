@@ -23,7 +23,7 @@ use {
     WriteAction, WriteRequest,
     rpc::{HandshakeResponse, RevisionRequest},
   },
-  forge_protocol::message::{OutboundMessage, Response},
+  forge_protocol::{message::Response, outbound},
   forge_provider_api::{
     InspectableArguments, ItemId, ReasoningKind, ToolDescriptor, ToolOutcome,
     testing::{
@@ -55,7 +55,7 @@ struct Host {
   process: tokio::process::Child,
   input: tokio::process::ChildStdin,
   output: BufReader<tokio::process::ChildStdout>,
-  progress: Vec<OutboundMessage>,
+  progress: Vec<outbound::Message>,
   recovery: tempfile::TempDir,
 }
 
@@ -103,7 +103,7 @@ impl Host {
       let mut bytes = Vec::new();
       self.output.read_until(b'\n', &mut bytes).await.unwrap();
       assert!(bytes.ends_with(b"\n"), "host closed before a complete message");
-      let response: OutboundMessage = forge_protocol::codec::from_slice(&bytes).unwrap();
+      let response: outbound::Message = forge_protocol::codec::from_slice(&bytes).unwrap();
       let credit = forge_protocol::codec::to_vec(&credit(1)).unwrap();
       self
         .input
@@ -116,13 +116,13 @@ impl Host {
         .await
         .expect("host closed during response credit");
       match response {
-        OutboundMessage::Response(reply) => {
+        outbound::Message::Response(reply) => {
           assert_eq!(reply.id, id);
           return reply;
         },
-        OutboundMessage::RequestEvent(event) => {
+        outbound::Message::RequestEvent(event) => {
           assert_eq!(event.request_id, id);
-          self.progress.push(OutboundMessage::RequestEvent(event));
+          self.progress.push(outbound::Message::RequestEvent(event));
         },
         event => self.progress.push(event),
       }
@@ -540,7 +540,7 @@ async fn commit_with_editor(
   assert_eq!(commit.target[0].state, "completed");
 }
 
-fn has_commit_progress(event: &OutboundMessage) -> bool {
+fn has_commit_progress(event: &outbound::Message) -> bool {
   #[derive(Deserialize)]
   struct Progress {
     stream: String,
@@ -548,7 +548,7 @@ fn has_commit_progress(event: &OutboundMessage) -> bool {
     _sequence: u64,
     bytes: String,
   }
-  let OutboundMessage::RequestEvent(event) = event
+  let outbound::Message::RequestEvent(event) = event
   else {
     return false;
   };

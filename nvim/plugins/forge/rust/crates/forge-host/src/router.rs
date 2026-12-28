@@ -4,9 +4,8 @@ use {
   crate::{
     HostError,
     error::{Context, Result},
-    rpc::IncomingRequest,
   },
-  forge_protocol::{Commands, Handler, RequestContext, message::Response, outbound},
+  forge_protocol::{Commands, Handler, RequestContext, message::{Request, Response}, outbound},
   std::{collections::HashMap, sync::Arc},
 };
 
@@ -30,13 +29,9 @@ impl Router {
   /// Reserve work in wire order before the connection spawns the returned task.
   pub(crate) fn dispatch(
     &self,
-    incoming: IncomingRequest,
+    mut request: Request,
     sender: &outbound::Sender,
   ) -> Result<impl Future<Output = ()> + Send + use<>> {
-    let IncomingRequest {
-      session_id,
-      request,
-    } = incoming;
     if request.method == "host.initialize" {
       return Err(HostError::Rejected("Forge host is already initialized".into()));
     }
@@ -45,7 +40,7 @@ impl Router {
       .get(request.method.as_str())
       .context("unknown Forge method")?;
     let id = request.id;
-    let context = RequestContext::new(id, session_id, sender.clone());
+    let context = RequestContext::new(id, request.session_id.take(), sender.clone());
     let task = handler(context, request)?;
     let sender = sender.clone();
     Ok(async move {

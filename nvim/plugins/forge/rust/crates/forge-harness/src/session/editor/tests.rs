@@ -12,7 +12,7 @@ use {
   forge_protocol::{
     MAX_PENDING_FRAMES,
     contract::SessionEventName,
-    message::{OutboundMessage, SessionEvent},
+    message::SessionEvent,
     outbound,
   },
   futures_util::FutureExt,
@@ -266,7 +266,7 @@ fn invalid_batch_preserves_sequence_and_order_of_later_events() -> Result<()> {
 }
 
 pub(super) fn read(receiver: &mut outbound::Receiver) -> Result<SessionEvent> {
-  let (OutboundMessage::Event(event), _) = receiver.try_recv()? else {
+  let (outbound::Message::SessionEvent(event), _) = receiver.try_recv()? else {
     panic!("expected a session event");
   };
   Ok(event)

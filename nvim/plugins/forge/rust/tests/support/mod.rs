@@ -13,7 +13,7 @@ use {
     credit::Consumption,
     message::{Request, Response},
   },
-  serde::{Deserialize, Serialize, de::DeserializeOwned},
+  serde::{Deserialize, de::DeserializeOwned},
   std::path::Path,
 };
 
@@ -23,23 +23,12 @@ pub(crate) fn executable() -> std::ffi::OsString {
   std::env::var_os("NEXTEST_BIN_EXE_forge").expect("nextest supplies the Forge executable")
 }
 
-/// Route a request to its session without adding that identity to the
-/// parameters.
-#[derive(Serialize)]
-pub(crate) struct Envelope<'session> {
-  #[serde(skip_serializing_if = "Option::is_none")]
-  pub session_id: Option<&'session str>,
-  #[serde(flatten)]
-  pub request: Request,
-}
-
 pub(crate) use forge_protocol::HostRequest;
 
-pub(crate) fn routed(id: u64, session_id: Option<&str>, request: impl HostRequest) -> Envelope<'_> {
-  Envelope {
-    session_id,
-    request: Request::new(id, request.method(), request).unwrap(),
-  }
+pub(crate) fn routed(id: u64, session_id: Option<&str>, request: impl HostRequest) -> Request {
+  let mut request = Request::new(id, request.method(), request).unwrap();
+  request.session_id = session_id.map(str::to_owned);
+  request
 }
 
 /// Acknowledge the latest batch of consumed frames.

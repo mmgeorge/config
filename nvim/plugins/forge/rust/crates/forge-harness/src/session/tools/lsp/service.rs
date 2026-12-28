@@ -681,7 +681,7 @@ mod tests {
     use forge_protocol::{
       MAX_PENDING_FRAMES,
       contract::SessionEventName,
-      message::{OutboundMessage, SessionEvent},
+      message::SessionEvent,
       outbound,
     };
 
@@ -696,12 +696,12 @@ mod tests {
     drop(sender);
 
     for _ in 0..MAX_PENDING_FRAMES {
-      let (OutboundMessage::Event(event), _) = receiver.try_recv().unwrap() else {
+      let (outbound::Message::SessionEvent(event), _) = receiver.try_recv().unwrap() else {
         panic!("expected the queued cancellation");
       };
       assert_eq!(event, queued);
     }
-    let (OutboundMessage::Event(event), _) = receiver.recv().await.unwrap() else {
+    let (outbound::Message::SessionEvent(event), _) = receiver.recv().await.unwrap() else {
       panic!("expected cleanup for the pending lookup");
     };
     assert_eq!(event, cancel);

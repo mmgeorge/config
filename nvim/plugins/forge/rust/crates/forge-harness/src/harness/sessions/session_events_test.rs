@@ -6,7 +6,7 @@ use {
       Compaction, CompactionResult, CompactionState, EventScope, ThreadIdentity, ThreadScope,
     },
   },
-  forge_protocol::message::OutboundMessage,
+  forge_protocol::outbound,
   tokio::sync::Notify,
 };
 
@@ -198,7 +198,7 @@ async fn provider_events_do_not_wait_for_session_state() -> Result<()> {
   // fixture's own observations need the session state and must wait for
   // its release.
   while let Ok((message, _)) = output.try_recv() {
-    let OutboundMessage::Event(event) = message else { continue };
+    let outbound::Message::SessionEvent(event) = message else { continue };
     let fixture_diagnostic = super::tests::output::diagnostic(&event)
       .is_some_and(|error| error.text.starts_with("provider-event-"));
     let payload: &serde_json::value::RawValue = event.decode_payload()?;
@@ -216,7 +216,7 @@ async fn provider_events_do_not_wait_for_session_state() -> Result<()> {
         .recv()
         .await
         .context("provider event output closed")?;
-      let OutboundMessage::Event(event) = message
+      let outbound::Message::SessionEvent(event) = message
       else {
         continue;
       };
@@ -569,11 +569,11 @@ impl BackgroundTerminalFixture {
     let reader = tokio::spawn(async move {
       while let Some((message, _)) = output.recv().await {
         let error = match message {
-          OutboundMessage::Response(response) => response.error().map(|error| format!("{error:?}")),
-          OutboundMessage::Event(event) => {
+          outbound::Message::Response(response) => response.error().map(|error| format!("{error:?}")),
+          outbound::Message::SessionEvent(event) => {
             super::tests::output::diagnostic(&event).map(|error| format!("{error:?}"))
           },
-          OutboundMessage::RequestEvent(_) | OutboundMessage::DocumentEvent(_) => None,
+          outbound::Message::RequestEvent(_) | outbound::Message::DocumentEvent(_) => None,
         };
         if let Some(error) = error {
           reported_errors

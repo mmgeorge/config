@@ -11,7 +11,7 @@ use {
   forge_host::rpc::{
     HandshakeRequest, HandshakeResponse, PreviewRequest, SourceStyleRequest, VersionMismatch,
   },
-  forge_protocol::message::{OutboundMessage, Response},
+  forge_protocol::{message::Response, outbound},
   forge_test::protocol::input::GetState,
   support::{HostRequest, SessionOpening, credit, handshake_request, initialize, result, routed},
   tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -67,11 +67,11 @@ impl HostProcess {
     }
   }
 
-  async fn read(&mut self, return_credit: bool) -> OutboundMessage {
+  async fn read(&mut self, return_credit: bool) -> outbound::Message {
     let mut frame = Vec::new();
     self.output.read_until(b'\n', &mut frame).await.unwrap();
     assert!(frame.ends_with(b"\n"), "host closed before a complete message");
-    let message: OutboundMessage = forge_protocol::codec::from_slice(&frame).unwrap();
+    let message: outbound::Message = forge_protocol::codec::from_slice(&frame).unwrap();
     if return_credit && self.input.is_some() {
       self.send(credit(1)).await;
     }
@@ -80,7 +80,7 @@ impl HostProcess {
 
   async fn response(&mut self, id: u64) -> Response {
     loop {
-      if let OutboundMessage::Response(response) = self.read(true).await {
+      if let outbound::Message::Response(response) = self.read(true).await {
         assert_eq!(response.id, id, "unexpected response: {response:?}");
         return response;
       }
@@ -114,7 +114,7 @@ impl HostProcess {
     self.response(5).await;
   }
 
-  async fn finish(mut self) -> (Vec<OutboundMessage>, ExitStatus) {
+  async fn finish(mut self) -> (Vec<outbound::Message>, ExitStatus) {
     self.input.take();
     let mut messages = Vec::new();
     loop {
@@ -245,7 +245,7 @@ async fn saturated_output_delays_rejections_without_closing_the_connection() {
   host.send_unknown_methods(rejected).await;
 
   for received in 1..=rejected {
-    let OutboundMessage::Response(response) = host.read(false).await else {
+    let outbound::Message::Response(response) = host.read(false).await else {
       panic!("expected a rejection");
     };
     assert_eq!(response.id, received as u64 + 1);
@@ -265,7 +265,7 @@ async fn eof_exits_with_output_waiting_for_credit() {
   let window = forge_protocol::MAX_PENDING_FRAMES;
   host.send_unknown_methods(window + 1).await;
   for _ in 0..window {
-    let OutboundMessage::Response(response) = host.read(false).await else {
+    let outbound::Message::Response(response) = host.read(false).await else {
       panic!("expected a rejection");
     };
     assert_eq!(response.error().unwrap().code, "request_failed");
@@ -282,15 +282,15 @@ async fn handshake_settings_stay_flat_and_reject_unknown_fields() {
   let mut request = handshake_request();
   request.config.status_send_timing = true;
   let mut message = routed(9, None, request);
-  assert_eq!(message.request.params["status_delivery_timing"], true);
-  assert!(message.request.params.get("config").is_none());
+  assert_eq!(message.params["status_delivery_timing"], true);
+  assert!(message.params.get("config").is_none());
 
-  message.request.params["unknown_option"] = true.into();
+  message.params["unknown_option"] = true.into();
   let mut host = HostProcess::launch();
   host.send(message).await;
   let (messages, status) = host.finish().await;
   assert!(!status.success());
-  let [OutboundMessage::Response(response)] = messages.as_slice() else {
+  let [outbound::Message::Response(response)] = messages.as_slice() else {
     panic!("expected one rejection");
   };
   assert_eq!(response.id, 9);
@@ -337,11 +337,11 @@ async fn git_cache_initialization_is_a_separate_host_request() {
 async fn handshake_parameters_cannot_initialize_a_different_method() {
   let mut host = HostProcess::launch();
   let mut request = routed(3, None, handshake_request());
-  request.request.method = "git.initialize".into();
+  request.method = "git.initialize".into();
   host.send(request).await;
   let (messages, status) = host.finish().await;
   assert!(!status.success());
-  let [OutboundMessage::Response(response)] = messages.as_slice() else {
+  let [outbound::Message::Response(response)] = messages.as_slice() else {
     panic!("expected one rejection");
   };
   assert_eq!(response.id, 3);
@@ -356,7 +356,7 @@ async fn invalid_converter_receives_a_rejection_before_exit() {
   host.send(routed(7, None, request)).await;
   let (messages, status) = host.finish().await;
   assert!(!status.success());
-  let [OutboundMessage::Response(response)] = messages.as_slice() else {
+  let [outbound::Message::Response(response)] = messages.as_slice() else {
     panic!("expected one rejection");
   };
   assert_eq!(response.id, 7);
@@ -369,7 +369,7 @@ async fn relative_history_root_is_rejected_before_the_host_exits() {
   let mut request = handshake_request();
   request.config.history_data_root = Some("local-history".into());
   host.send(routed(7, None, request)).await;
-  let OutboundMessage::Response(response) = host.read(false).await else {
+  let outbound::Message::Response(response) = host.read(false).await else {
     panic!("expected initialization rejection");
   };
   assert_eq!(response.id, 7);
@@ -394,11 +394,11 @@ async fn mismatched_editors_receive_the_embedded_version_before_host_exit() {
       });
       // A newer editor may send fields that this host cannot deserialize.
       if editor_version > version {
-        request.request.params["future_option"] = true.into();
+        request.params["future_option"] = true.into();
       }
       host.send(request).await;
       // Rejection ends the connection before transport credit starts.
-      let OutboundMessage::Response(response) = host.read(false).await
+      let outbound::Message::Response(response) = host.read(false).await
       else {
         panic!("missing mismatch reply")
       };
@@ -430,7 +430,7 @@ async fn disconnect_with_a_status_log_skips_pending_replies() {
   let (messages, status) = host.finish().await;
   assert!(status.success(), "{status}");
   assert!(!messages.iter().any(|message| {
-    matches!(message, OutboundMessage::Response(response) if response.id == 3)
+    matches!(message, outbound::Message::Response(response) if response.id == 3)
   }));
 }
 
@@ -450,7 +450,7 @@ async fn eof_cancels_pending_requests_without_a_status_log() {
     .expect("host did not exit after EOF");
   assert!(status.success(), "{status}");
   assert!(!messages.iter().any(|message| {
-    matches!(message, OutboundMessage::Response(response) if response.id == 3)
+    matches!(message, outbound::Message::Response(response) if response.id == 3)
   }));
 }
 

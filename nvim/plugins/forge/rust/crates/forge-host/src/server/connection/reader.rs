@@ -1,5 +1,6 @@
 use {
-  crate::{error::Result, rpc::IncomingRequest},
+  crate::error::Result,
+  forge_protocol::message::Request,
   std::io::{self, Cursor, Read},
   tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, Split},
@@ -30,7 +31,7 @@ impl Reader {
   }
 
   /// Decode the next request or report EOF when the client closes stdin.
-  pub(super) async fn next(&mut self) -> Result<Option<IncomingRequest>> {
+  pub(super) async fn next(&mut self) -> Result<Option<Request>> {
     let Some(bytes) = self.messages.next_segment().await? else {
       return Ok(None);
     };
