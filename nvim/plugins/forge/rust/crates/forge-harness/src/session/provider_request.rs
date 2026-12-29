@@ -1,7 +1,7 @@
 //! Build provider requests using the session's current settings and task.
 
 use {
-  super::{provider::ProviderPrompt, questions::SessionQuestions, tools::ToolContext, *},
+  super::{approvals::store::PermissionStore, provider::ProviderPrompt, questions::SessionQuestions, tools::ToolContext, *},
   crate::{
     history::session_cache::RuntimeSnapshot,
     plan::{PlanAuthoringScope, PlanDocument},
@@ -123,8 +123,8 @@ pub(crate) fn provider_prompt(
 
 fn tool_context(session: &Session, mode: PromptMode) -> Result<ToolContext> {
   let permission_policy = session
-    .runtime
-    .permission_store
+    .view
+    .get::<RwLock<PermissionStore>>()
     .write()
     .map_err(|_| crate::HarnessError::Poisoned("permission store lock poisoned"))?
     .refreshed()?;

@@ -18,6 +18,7 @@ fn claiming_and_removing_an_input_needs_no_sqlite_transaction() -> Result<()> {
     &submissions,
     root.path(),
     Default::default(),
+    Arc::default(),
   )?;
   let queued = queue.apply(queued_operation("garden")?)?;
   let writer = crate::history::writer::HistoryWriter::for_root(root.path())?;
@@ -83,6 +84,7 @@ fn accepted_input_never_returns_as_failed_and_retry_preserves_identity() -> Resu
     &submissions,
     root.path(),
     Default::default(),
+    Arc::default(),
   )?;
   input.apply(submit("message")?)?;
   let claimed = input
@@ -188,6 +190,7 @@ async fn provisional_input_replays_the_original_request_after_promotion() -> Res
     &submissions,
     root.path(),
     Default::default(),
+    Arc::default(),
   )?;
   queue.begin_provisional();
   let mut operation = queued_operation("garden")?;
@@ -278,6 +281,7 @@ fn steering_transfers_in_order_until_session_closes() -> Result<()> {
       &submissions,
       root.path(),
       Default::default(),
+      Arc::default(),
     )
   };
   let queue = open()?;
@@ -350,6 +354,7 @@ fn waiting_exchange_transfers_an_unsent_prompt_and_its_attachment() -> Result<()
     &submissions,
     directory.path(),
     Default::default(),
+    Arc::default(),
   )?;
   let transfer = |staged: &crate::session::Exchange| {
     history::transfer_steering(&queue, staged, &removed, source_start)

@@ -2,6 +2,7 @@
 
 use {
   super::super::{checks::pending_check_result, messages::SelectedMessage, *},
+  crate::history::pending_messages::PendingInputs,
   crate::session::{
     checks::tool_runs::{CheckRequest, CheckRequestError},
     input::{InputStatus, SessionInputQueue},
@@ -17,8 +18,8 @@ pub(in crate::session::run) async fn send_pending_check_result(
   step: u64,
 ) -> Result<()> {
   let view = &env.view;
-  let queue = env.get::<SessionInputQueue>();
-  if queue.pending.is_empty() {
+  let pending = env.get::<PendingInputs>();
+  if pending.is_empty() {
     return Ok(());
   }
   let active_scope = runner
@@ -38,7 +39,7 @@ pub(in crate::session::run) async fn send_pending_check_result(
     return Ok(());
   };
   if active_scope.is_none() {
-    let input = queue.snapshot()?;
+    let input = env.get::<SessionInputQueue>().snapshot()?;
     if !input.suspended
       && input.messages.iter().any(|message| {
         message.steering_priority() == Some(SteeringPriority::User)
@@ -52,7 +53,7 @@ pub(in crate::session::run) async fn send_pending_check_result(
     }
   }
   let Some(message) = pending_check_result(
-    &queue.pending,
+    pending,
     env.get::<SubmissionStore>(),
     &env.session_id,
     &exchange_id,

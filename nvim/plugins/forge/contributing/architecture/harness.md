@@ -20,7 +20,7 @@ The [shared errors](../../rust/crates/forge-harness/src/error.rs) describe failu
 
 [Session opening](../../rust/crates/forge-harness/src/session/open.rs) installs services in dependency order. A missing installation dependency or duplicate registration fails opening. The [session view](../../rust/crates/forge-harness/src/session/view.rs) retains the completed [registry](../../rust/crates/forge-harness/src/session/service.rs) so the host handle and session loop can borrow the same services by type. For example, checks and questions share the input queue’s pending messages. Workers clone the handles they need if they can outlive the operation that started them.
 
-The host handle and the session loop retain separate references to installed services. The host can read a snapshot or request Stop while a turn holds the session lock. Background workers keep only the handles they need to finish.
+Each service decides what to share during installation. Each session gets its own input queue, pending messages, command records and plan stores. Drafts and pending messages wake the same session loop. History shares a writer per state directory and a cache per live session in that directory. Sessions in the same workspace runtime share one permission store and one language service, so permission edits and pending language requests stay visible across the runtime.
 
 A typed emitter accepts an input, question or check change for one session. Acceptance lets the producer continue before the connection writer sends the event. The session admits a group of related changes under one lock, so a tool can acknowledge its mutation after the whole group succeeds. Operation streams still carry updates that the loop must apply before a producer can continue.
 

@@ -98,6 +98,8 @@ pub(crate) struct CommandRecords {
   records: Arc<Mutex<CommandEntries>>,
 }
 
+impl super::service::DefaultService for CommandRecords {}
+
 impl CommandRecords {
   /// Get the retained request and its current state.
   pub(crate) fn lookup(&self, id: &CommandId) -> Option<CommandRecord> {
@@ -409,6 +411,7 @@ mod tests {
       &submissions,
       root,
       commands,
+      Arc::default(),
     )
   }
 

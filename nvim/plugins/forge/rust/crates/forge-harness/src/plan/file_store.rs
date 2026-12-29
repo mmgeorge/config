@@ -13,6 +13,7 @@ use {
   std::{
     fs,
     path::{Path, PathBuf},
+    sync::Arc,
   },
 };
 
@@ -69,6 +70,20 @@ pub(crate) struct PreparedPlanSubmission {
   expected: PlanDocument,
   document: PlanDocument,
   rendered: RenderedPlan,
+}
+
+impl crate::session::service::Service for PlanFileStore {
+  type Event<'a> = std::convert::Infallible;
+  type Resources<'a> = (&'a Path, &'a Path, Arc<forge_syntax::syntax::SourceAnalysis>);
+
+  fn install(
+    _: &crate::session::service::ServiceContext<'_, Self>,
+    (root, workspace, syntax): Self::Resources<'_>,
+  ) -> Result<Arc<Self>> {
+    let mut files = Self::new(root, workspace)?;
+    files.analysis = Arc::new(analysis::PlanAnalysisCache::new(Some(syntax)));
+    Ok(Arc::new(files))
+  }
 }
 
 impl PlanFileStore {

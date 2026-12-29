@@ -1093,7 +1093,7 @@ impl HarnessHost {
         | RuntimeMethod::SessionLspAnalyze
     ) {
       use crate::protocol::lsp::{Accepted, Analyze, Authorize};
-      let lsp = &registry.runtime.lsp;
+      let lsp = handle.get::<crate::session::tools::lsp::LspService>();
       return match method {
         RuntimeMethod::SessionLspAuthorize => {
           let params = request.take_params::<Authorize>()?;

@@ -28,6 +28,8 @@ impl Service for SeedStock {
 
 struct GrowingTray;
 
+super::shared_service!(GrowingTray);
+
 #[derive(Debug)]
 struct Nursery {
   stock: Arc<SeedStock>,
@@ -56,9 +58,8 @@ fn missing_dependency_names_both_types_and_allows_retry() -> Result<()> {
       if message.contains("Nursery") && message.contains("SeedStock")
   ));
 
-  let stock = Arc::new(SeedStock);
-  registry.provide(stock.clone())?;
-  registry.provide(Arc::new(GrowingTray))?;
+  let stock = registry.install::<SeedStock>(&AtomicUsize::new(0))?;
+  registry.install::<GrowingTray>(Arc::new(GrowingTray))?;
   let nursery = registry.install::<Nursery>(())?;
   assert!(Arc::ptr_eq(&nursery.stock, &stock));
   Ok(())
@@ -72,32 +73,31 @@ fn duplicate_install_does_not_run_or_replace_installed_service() -> Result<()> {
   let installations = AtomicUsize::new(0);
   let stock = registry.install::<SeedStock>(&installations)?;
   assert!(registry.install::<SeedStock>(&installations).is_err());
-  assert!(registry.provide(Arc::new(SeedStock)).is_err());
   assert_eq!(installations.load(Ordering::Relaxed), 1);
 
-  registry.provide(Arc::new(GrowingTray))?;
+  registry.install::<GrowingTray>(Arc::new(GrowingTray))?;
   let nursery = registry.install::<Nursery>(())?;
   assert!(Arc::ptr_eq(&nursery.stock, &stock));
   Ok(())
 }
 
-// The public API cannot supply two different installations of a synthetic
-// type. Distinct registries must resolve their own instances.
+// Sessions share workspace services while retaining their own local state.
 #[test]
-fn dependency_identity_is_local_to_the_registry() -> Result<()> {
+fn only_shared_services_keep_the_same_identity_across_sessions() -> Result<()> {
   let mut terrace = registry("terrace")?;
   let mut orchard = registry("orchard")?;
-  let terrace_stock = Arc::new(SeedStock);
-  let orchard_stock = Arc::new(SeedStock);
-  terrace.provide(terrace_stock.clone())?;
-  orchard.provide(orchard_stock.clone())?;
-  terrace.provide(Arc::new(GrowingTray))?;
-  orchard.provide(Arc::new(GrowingTray))?;
+  let installations = AtomicUsize::new(0);
+  let terrace_stock = terrace.install::<SeedStock>(&installations)?;
+  let orchard_stock = orchard.install::<SeedStock>(&installations)?;
+  let tray = Arc::new(GrowingTray);
+  terrace.install::<GrowingTray>(tray.clone())?;
+  orchard.install::<GrowingTray>(tray.clone())?;
 
   let terrace_nursery = terrace.install::<Nursery>(())?;
   let orchard_nursery = orchard.install::<Nursery>(())?;
-  assert!(Arc::ptr_eq(terrace.get::<Nursery>(), &terrace_nursery));
-  assert!(Arc::ptr_eq(orchard.get::<Nursery>(), &orchard_nursery));
+  assert!(Arc::ptr_eq(terrace.get::<GrowingTray>(), &tray));
+  assert!(Arc::ptr_eq(orchard.get::<GrowingTray>(), &tray));
+  assert!(!Arc::ptr_eq(&terrace_stock, &orchard_stock));
   assert!(Arc::ptr_eq(&terrace_nursery.stock, &terrace_stock));
   assert!(Arc::ptr_eq(&orchard_nursery.stock, &orchard_stock));
   Ok(())
@@ -107,17 +107,16 @@ fn dependency_identity_is_local_to_the_registry() -> Result<()> {
 // dependency lookup to check that discarding the registry releases ownership.
 #[test]
 fn failed_installation_releases_dependencies_when_registry_drops() -> Result<()> {
-  let stock = Arc::new(SeedStock);
-  let witness = Arc::downgrade(&stock);
+  let witness;
   {
     let mut registry = registry("rooftop")?;
-    registry.provide(stock)?;
+    witness = Arc::downgrade(&registry.install::<SeedStock>(&AtomicUsize::new(0))?);
     let failure = registry.install::<Nursery>(()).expect_err("missing tray");
     assert!(matches!(
       failure,
       HarnessError::Rejected(message) if message.contains("GrowingTray")
     ));
-    registry.provide(Arc::new(GrowingTray))?;
+    registry.install::<GrowingTray>(Arc::new(GrowingTray))?;
     let nursery = registry.install::<Nursery>(())?;
     assert!(Arc::ptr_eq(&nursery.stock, &witness.upgrade().expect("installed stock")));
   }

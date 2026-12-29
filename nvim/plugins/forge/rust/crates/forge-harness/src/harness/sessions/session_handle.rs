@@ -54,7 +54,7 @@ pub(super) struct SessionHandle {
 
 impl SessionHandle {
   /// Borrow an installed service shared with the session loop.
-  pub(super) fn get<T: Send + Sync + 'static>(&self) -> &Arc<T> {
+  pub(super) fn get<T: crate::session::service::Service>(&self) -> &Arc<T> {
     self.view.get::<T>()
   }
 

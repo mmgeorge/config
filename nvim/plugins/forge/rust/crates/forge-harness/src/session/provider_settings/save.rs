@@ -6,6 +6,7 @@ use {
     session::{
       ApprovalMode, Session, SessionInfo, preference_for_session,
       provider::{ProviderError, ThreadIdentity, ThreadSettings, approval::Approvals},
+      tools::lsp::LspService,
     },
     settings::{ProviderPreferences, SettingScope, SettingsStore},
   },
@@ -125,8 +126,8 @@ fn apply_saved_settings(
       .subagent_tools
       .store(settings.subagent_tools.unwrap_or(true), Ordering::Relaxed);
     session
-      .runtime
-      .lsp
+      .view
+      .get::<LspService>()
       .set_enabled(&session.info.id, settings.lsp_tools.unwrap_or(true));
   }
   if let Some(enabled) = validated.params.status_thoughts {

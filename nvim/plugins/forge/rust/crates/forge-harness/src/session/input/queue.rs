@@ -11,6 +11,7 @@ use {
   },
   crate::{
     error::{Context, Result, ensure},
+    history::pending_messages::PendingInputs,
     session::{
       command::{Command, CommandRequest, ExpectedPauseRevision},
       command_records::{CommandRecordError, CommandRecords},
@@ -55,7 +56,7 @@ pub(crate) struct SessionInputQueue {
   commands: CommandRecords,
   session_id: String,
   inline_discussion: bool,
-  pub(in crate::session) pending: Arc<crate::history::pending_messages::PendingInputs>,
+  pub(super) pending: Arc<PendingInputs>,
   provisional: AtomicBool,
   /// An editor has asked the session to send queued input.
   deliver: AtomicBool,
@@ -73,8 +74,9 @@ impl SessionInputQueue {
     submissions: &Arc<crate::session::provider::submission::SubmissionStore>,
     workspace: &std::path::Path,
     commands: CommandRecords,
+    pending: Arc<PendingInputs>,
   ) -> Result<Self> {
-    let changed = Arc::default();
+    let changed = pending.changed().clone();
     let bytes = uuid::Uuid::new_v4();
     let revision = (u64::from_le_bytes(bytes.as_bytes()[..8].try_into()?) >> 16) + 1;
     let snapshot = InputSnapshot {
@@ -95,7 +97,7 @@ impl SessionInputQueue {
       commands,
       session_id: session_id.to_owned(),
       inline_discussion,
-      pending: Arc::new(crate::history::pending_messages::PendingInputs::new(Arc::clone(&changed))),
+      pending,
       provisional: AtomicBool::new(false),
       deliver: AtomicBool::new(false),
       submissions: Arc::clone(submissions),
@@ -1326,6 +1328,8 @@ impl SessionInputQueue {
   }
 }
 
+impl crate::session::service::DefaultService for PendingInputs {}
+
 impl crate::session::service::Service for SessionInputQueue {
   type Event<'a> = &'a InputUpdate;
   type Resources<'a> = &'a crate::session::SessionInfo;
@@ -1341,6 +1345,7 @@ impl crate::session::service::Service for SessionInputQueue {
       &context.get::<crate::session::provider::submission::SubmissionStore>()?,
       std::path::Path::new(&session.workspace),
       context.get::<CommandRecords>()?.as_ref().clone(),
+      context.get::<PendingInputs>()?,
     )?))
   }
 }

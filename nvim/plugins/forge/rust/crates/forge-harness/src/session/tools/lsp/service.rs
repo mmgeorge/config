@@ -123,6 +123,8 @@ pub(crate) struct LspService {
   pub(super) mutations: Arc<tokio::sync::Mutex<()>>,
 }
 
+crate::session::service::shared_service!(LspService);
+
 impl Default for LspService {
   fn default() -> Self {
     Self {

@@ -29,6 +29,7 @@ Each chapter follows one part of this flow.
 | [Languages](languages.md) | Tree-sitter assets, syntax analysis, declaration extraction, and source coordinates |
 | [Agent LSP tools](lsp.md) | Semantic queries, authorization, and result coverage |
 | [Host and protocol](host-and-protocol.md) | Executable ownership, transport, admission, cancellation, and worker shutdown |
+| [Services and callers](service-callers.md) | Host and session registrations, functions, direct callers, and Lua request routes |
 | [Harness](harness.md) | Sessions, exchanges, input queue, tasks, recovery, and compaction |
 | [Permissions](permissions.md) | Access scopes, approval modes, saved rules, and shell command analysis |
 | [Child agents](child-agents.md) | Native execution, provider limits, events, and historical assignments |

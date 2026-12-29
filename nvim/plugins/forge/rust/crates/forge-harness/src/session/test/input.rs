@@ -5,6 +5,7 @@ use {
   },
   crate::{
     error::{Context, Result, ensure},
+    history::pending_messages::PendingInputs,
     session::{
       command::InputId,
       input::{InputAction, InputMessage, InputOperation, InputRoute, SessionInputQueue},
@@ -488,7 +489,7 @@ async fn assert_deferred_steering(input: ProviderInput) -> Result<()> {
                 let pending = crate::history::pending_messages::PendingMessage::prepare(
                     "boundary-message".into(), session_id.clone(), &input,
                 )?;
-                history.lease()?.claim_pending(&view.get::<SessionInputQueue>().pending, pending)?;
+                history.lease()?.claim_pending(view.get::<PendingInputs>(), pending)?;
             } else {
                 input = admit_steering(view.get::<SessionInputQueue>(), "boundary-message", input)?;
             }
@@ -544,7 +545,7 @@ async fn assert_deferred_steering(input: ProviderInput) -> Result<()> {
         assert_eq!(*provider.input.lock().unwrap(), ["initial request".to_owned(), wire_input.clone()]);
         assert_eq!(exchange.response().unwrap().1.text(), answer);
         assert!(exchange.input_node("boundary-message").is_none());
-        assert!(live.view.get::<SessionInputQueue>().pending.get("boundary-message").is_none());
+        assert!(live.view.get::<PendingInputs>().get("boundary-message").is_none());
         Ok::<(), crate::error::HarnessError>(())
     }.await
 }

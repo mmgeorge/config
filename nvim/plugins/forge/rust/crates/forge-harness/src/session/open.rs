@@ -4,16 +4,24 @@
 use {
   super::{
     *,
+    approvals::store::PermissionStore,
     checks::{CheckSupervisor, CheckSupervisorContext},
     command_records::CommandRecords,
     input::SessionInputQueue,
     output::SessionOutput,
     provider::submission::SubmissionStore,
     questions::SessionQuestions,
-    service::ServiceRegistry,
+    service::{Service, ServiceContext, ServiceRegistry},
     tasks::SessionTasks,
+    tools::lsp::LspService,
   },
-  crate::history::{SessionMetadata, session::repository as session_history, writer::HistoryWriter},
+  crate::{
+    history::{
+      SessionMetadata, pending_messages::PendingInputs,
+      session::repository as session_history, session_cache::SessionCache, writer::HistoryWriter,
+    },
+    plan::review_document::PlanReviewStore,
+  },
   forge_history::session::row::SessionConfiguration,
 };
 
@@ -287,7 +295,7 @@ pub(super) fn open_with_clock(
   }
   let output = Arc::new(SessionOutput::new(&session.id)?);
   let mut registry = ServiceRegistry::new(output.clone());
-  registry.provide(runtime.permission_store.clone())?;
+  registry.install::<RwLock<PermissionStore>>(runtime.permission_store.clone())?;
   let approvals = registry.install::<Approvals>(&session)?;
   store.lock_session(&session.id, &request.client_id)?;
   let submission_store = registry.install::<SubmissionStore>(&data_root)?;
@@ -371,9 +379,8 @@ pub(super) fn open_with_clock(
     )
   };
   approvals.apply_write_scope(&session.id, session.access.write_access);
-  runtime
-    .lsp
-    .set_enabled(&session.id, shared.desired.lsp_tools.unwrap_or(true));
+  let lsp = registry.install::<LspService>(runtime.lsp.clone())?;
+  lsp.set_enabled(&session.id, shared.desired.lsp_tools.unwrap_or(true));
   let timeline =
     registry.install::<std::sync::Mutex<SessionTimeline>>((&session.id, Arc::clone(&clock)))?;
   if let Some(lineage) = native_fork
@@ -383,33 +390,27 @@ pub(super) fn open_with_clock(
     SessionTimeline::lock(&timeline)?.stage_fork_lineage(lineage);
   }
   let heading_display = shared.desired.heading_display();
-  registry.provide(Arc::new(CommandRecords::default()))?;
-  let history_writer = HistoryWriter::for_root(&data_root)?;
-  registry.provide(Arc::new(history_writer.clone()))?;
-  let input = registry.install::<SessionInputQueue>(&session)?;
-  registry.provide(input.pending.clone())?;
+  registry.install::<CommandRecords>(())?;
+  let history_writer = registry.install::<HistoryWriter>(&data_root)?;
+  let pending = registry.install::<PendingInputs>(())?;
+  registry.install::<SessionInputQueue>(&session)?;
   registry.install::<CheckSupervisor>(CheckSupervisorContext {
     executor: runtime.check_commands.clone(),
     session_id: session.id.clone(),
     data_root: data_root.clone(),
     workspace: PathBuf::from(&session.workspace),
   })?;
-  let mut plan_file = PlanFileStore::new(&data_root, &session.workspace)?;
-  plan_file.analysis =
-    Arc::new(crate::plan::analysis::PlanAnalysisCache::new(Some(runtime.syntax.clone())));
-  let plan_file = Arc::new(plan_file);
+  registry.install::<PlanFileStore>((
+    &data_root,
+    Path::new(&session.workspace),
+    runtime.syntax.clone(),
+  ))?;
   registry.install::<SessionQuestions>((&session, question_revision))?;
-  history_writer.attach_pending(&session.id, &input.pending)?;
+  history_writer.attach_pending(&session.id, &pending)?;
   let name = registry.install::<name::SessionName>((&store, &session, &request.client_id))?;
   let binding = registry.install::<provider::SessionProvider>((&provider_runtime, &session))?;
-  registry.provide(if created_session {
-    store.new_session_cache(&session.id)?
-  } else {
-    store.session_cache(&session.id)?
-  })?;
-  registry.provide(runtime.lsp.clone())?;
-  registry.provide(plan_file)?;
-  registry.provide(Arc::new(crate::plan::review_document::PlanReviewStore::default()))?;
+  registry.install::<SessionCache>((&store, &session.id, created_session))?;
+  registry.install::<PlanReviewStore>(())?;
   let tasks = registry.install::<SessionTasks>(())?;
   let view = Arc::new(SessionView {
     services: registry,
@@ -543,6 +544,30 @@ pub(super) fn open_with_clock(
     }
   }
   Ok(live)
+}
+
+impl Service for HistoryWriter {
+  type Event<'a> = std::convert::Infallible;
+  type Resources<'a> = &'a Path;
+
+  fn install(_: &ServiceContext<'_, Self>, root: &Path) -> Result<Arc<Self>> {
+    Ok(Arc::new(Self::for_root(root)?))
+  }
+}
+
+impl Service for SessionCache {
+  type Event<'a> = std::convert::Infallible;
+  type Resources<'a> = (&'a HistoryStore, &'a str, bool);
+
+  fn install(
+    _: &ServiceContext<'_, Self>,
+    (store, session_id, created_session): Self::Resources<'_>,
+  ) -> Result<Arc<Self>> {
+    if created_session {
+      return store.new_session_cache(session_id);
+    }
+    store.session_cache(session_id)
+  }
 }
 
 /// Change the request to match a discussion or fork, which always creates its

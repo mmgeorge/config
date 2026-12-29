@@ -248,12 +248,9 @@ pub struct PendingInputs {
 }
 
 impl PendingInputs {
-  /// Share the wake signal with the session's editor queue.
-  pub fn new(changed: Arc<tokio::sync::Notify>) -> Self {
-    Self {
-      queue: Mutex::default(),
-      changed,
-    }
+  /// Share one wake signal for pending messages and editable drafts.
+  pub fn changed(&self) -> &Arc<tokio::sync::Notify> {
+    &self.changed
   }
 
   /// Queue saved input while its session is live.

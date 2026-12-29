@@ -65,7 +65,7 @@ pub(crate) struct SessionView {
 
 impl SessionView {
   /// Borrow the service installed for this session.
-  pub(crate) fn get<T: Send + Sync + 'static>(&self) -> &Arc<T> {
+  pub(crate) fn get<T: super::service::Service>(&self) -> &Arc<T> {
     self.services.get::<T>()
   }
 

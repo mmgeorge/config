@@ -373,6 +373,7 @@ async fn admit_indexed_inspection_steer(
     &submissions,
     root,
     Default::default(),
+    Arc::default(),
   )?;
   let admitted = queue.apply(InputOperation {
     id: "admit-follow-up".into(),

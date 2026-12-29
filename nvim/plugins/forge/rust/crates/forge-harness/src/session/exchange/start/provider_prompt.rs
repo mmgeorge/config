@@ -15,6 +15,7 @@ use {
     plan::PlanExecutionState,
     session::{
       Exchange, Session, TurnCancellationSignal, TurnCancelledError,
+      approvals::store::PermissionStore,
       checks::{CheckToolContext, CheckToolLease, CheckToolScope},
       plan_execution::{PlanToolSender, PromptTask, TurnPlan},
       provider::{
@@ -23,6 +24,7 @@ use {
       },
       tasks::TaskCallbackPermit,
       tool_callback::TurnTools,
+      tools::lsp::LspService,
     },
     task::{Task, TaskPermit},
   },
@@ -30,7 +32,7 @@ use {
   forge_provider_api::InvocationScope,
   std::{
     path::PathBuf,
-    sync::{Arc, Mutex, atomic::AtomicBool},
+    sync::{Arc, Mutex, RwLock, atomic::AtomicBool},
   },
 };
 
@@ -172,8 +174,8 @@ pub(in crate::session::exchange) fn start_provider_turn(
     session,
     live.view.data_root.clone(),
     live
-      .runtime
-      .permission_store
+      .view
+      .get::<RwLock<PermissionStore>>()
       .read()
       .map_err(|_| crate::HarnessError::Poisoned("permission store lock poisoned"))?
       .open()
@@ -185,7 +187,7 @@ pub(in crate::session::exchange) fn start_provider_turn(
     live.source_locations.clone(),
     callback_permit.clone(),
   )?;
-  let (lsp, lsp_lease) = live.runtime.lsp.scope(
+  let (lsp, lsp_lease) = live.view.get::<LspService>().scope(
     live.info.id.clone(),
     prepared.exchange_id.to_string(),
     live.view.data_root.clone(),

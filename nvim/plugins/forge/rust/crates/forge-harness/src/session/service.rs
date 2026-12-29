@@ -5,14 +5,14 @@ use {
   crate::error::{HarnessError, Result},
   std::{
     any::{Any, TypeId, type_name},
-    collections::{HashMap, hash_map::Entry},
+    collections::HashMap,
     convert::Infallible,
     marker::PhantomData,
     sync::Arc,
   },
 };
 
-/// Install one session-owned object after its dependencies are available.
+/// Install a new or shared service after its dependencies are available.
 pub(crate) trait Service: Send + Sync + Sized + 'static {
   type Event<'a>: ServiceEvent + Send;
   type Resources<'a>;
@@ -22,6 +22,36 @@ pub(crate) trait Service: Send + Sync + Sized + 'static {
     resources: Self::Resources<'_>,
   ) -> Result<Arc<Self>>;
 }
+
+/// Opt into a fresh instance per session with no dependencies or events.
+pub(crate) trait DefaultService: Default + Send + Sync + 'static {}
+
+impl<T: DefaultService> Service for T {
+  type Event<'a> = Infallible;
+  type Resources<'a> = ();
+
+  fn install(_: &ServiceContext<'_, Self>, (): ()) -> Result<Arc<Self>> {
+    Ok(Arc::default())
+  }
+}
+
+/// Install an existing workspace service without changing its lifetime or identity.
+macro_rules! shared_service {
+  ($service:ty) => {
+    impl $crate::session::service::Service for $service {
+      type Event<'a> = std::convert::Infallible;
+      type Resources<'a> = std::sync::Arc<Self>;
+
+      fn install(
+        _: &$crate::session::service::ServiceContext<'_, Self>,
+        service: std::sync::Arc<Self>,
+      ) -> $crate::error::Result<std::sync::Arc<Self>> {
+        Ok(service)
+      }
+    }
+  };
+}
+pub(crate) use shared_service;
 
 /// Admit a typed change at the session output boundary.
 pub(crate) trait ServiceEvent {
@@ -46,7 +76,7 @@ impl ServiceRegistry {
   }
 
   /// Borrow a required service from the completed session registry.
-  pub(crate) fn get<T: Any + Send + Sync>(&self) -> &Arc<T> {
+  pub(crate) fn get<T: Service>(&self) -> &Arc<T> {
     self.lookup().unwrap_or_else(|| panic!("Missing session service {}", type_name::<T>()))
   }
 
@@ -65,18 +95,7 @@ impl ServiceRegistry {
     Ok(service)
   }
 
-  /// Register a dependency already owned by the workspace or session.
-  pub(crate) fn provide<T: Any + Send + Sync>(&mut self, value: Arc<T>) -> Result<()> {
-    match self.installed.entry(TypeId::of::<T>()) {
-      Entry::Occupied(_) => Err(duplicate::<T>()),
-      Entry::Vacant(entry) => {
-        entry.insert(Box::new(value));
-        Ok(())
-      }
-    }
-  }
-
-  fn lookup<T: Any>(&self) -> Option<&Arc<T>> {
+  fn lookup<T: Service>(&self) -> Option<&Arc<T>> {
     self.installed.get(&TypeId::of::<T>())?.downcast_ref()
   }
 }
@@ -88,7 +107,7 @@ pub(crate) struct ServiceContext<'a, S> {
 }
 
 impl<S: Service> ServiceContext<'_, S> {
-  pub(crate) fn get<T: Any + Send + Sync>(&self) -> Result<Arc<T>> {
+  pub(crate) fn get<T: Service>(&self) -> Result<Arc<T>> {
     self.registry.lookup::<T>().cloned().ok_or_else(|| HarnessError::Rejected(format!(
       "Cannot install {} before {}", type_name::<S>(), type_name::<T>()
     )))
