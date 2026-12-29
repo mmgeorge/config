@@ -120,13 +120,12 @@ pub(super) fn stop_exchange(
   };
   let outcome = if let Some(mut exchange) = exchange_to_stop {
     let exchange_id = exchange.id.clone();
-    let pending_inputs = session.view.get::<PendingInputs>().clone();
-    let pending_message_ids = pending_inputs.steering_ids(&exchange.id);
+    let pending_message_ids = session.view.get::<PendingInputs>().steering_ids(&exchange.id);
     let check_runner = session.view.get::<CheckSupervisor>().clone();
     let restore_prompt =
       restored_input.is_some() && exchange.input_message_id.as_deref() == restored_input;
     let outcome = if restore_prompt || exchange.is_empty_task_follow_up() {
-      check_runner.commit_exchange_stop(&exchange_id, &pending_inputs, || {
+      check_runner.commit_exchange_stop(&exchange_id, || {
         stop_history::stop_and_hide_exchange(
           &mut session.store,
           &mut exchange,
@@ -163,7 +162,7 @@ pub(super) fn stop_exchange(
       let settled_children =
         super::agent_events::prepare_child_settlement(session, &mut exchange, &children)?;
       exchange.finish(ExchangeOutcome::Cancelled, session.clock.now_ms())?;
-      check_runner.commit_exchange_stop(&exchange_id, &pending_inputs, || {
+      check_runner.commit_exchange_stop(&exchange_id, || {
         stop_history::save_stopped_exchange(
           &mut session.store,
           &exchange,
@@ -546,24 +545,19 @@ pub(super) fn retire_superseded_check_results(
     return Ok(());
   }
   let waiting = super::exchange::open_exchange::exchange_awaiting_checks(session)?;
+  let runner = session.view.get::<CheckSupervisor>();
   if waiting.as_ref().map(|id| id.as_str()) != Some(exchange.id.as_str())
-    || !session
-      .view
-      .get::<CheckSupervisor>()
-      .exchange_owes_only_retired_checks(&exchange.id)?
+    || !runner.exchange_owes_only_retired_checks(&exchange.id)?
   {
     return Ok(());
   }
-  let pending_inputs = session.view.get::<PendingInputs>().clone();
-  let runner = session.view.get::<CheckSupervisor>().clone();
-  runner.commit_exchange_stop(&exchange.id, &pending_inputs, || {
+  runner.commit_exchange_stop(&exchange.id, || {
     stop_history::remove_collected_check_results(
       &mut session.store,
       &exchange.session_id,
       &exchange.id,
     )
-  })?;
-  Ok(())
+  })
 }
 
 /// Close required questions whose tools can no longer receive answers.

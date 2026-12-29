@@ -317,7 +317,7 @@ pub struct Session {
   /// input ends.
   question_model: Option<crate::settings::AskModel>,
   pub(crate) question_events: Option<crate::session::QuestionEvents>,
-  pub(crate) tasks: Arc<crate::session::tasks::SessionTasks>,
+  tasks: Arc<tasks::SessionTasks>,
   /// Measures the context each root turn adds while it reports context.
   context_growth: forge_exchange::metrics::context::ContextGrowth,
   compactions: compaction_history::Compactions,
@@ -341,10 +341,10 @@ pub struct Session {
   cold_check_setup: Option<i64>,
   pub(crate) output: Arc<SessionOutput>,
   view: Arc<SessionView>,
-  pub(crate) name: Arc<name::SessionName>,
-  pub(crate) binding: Arc<provider::SessionProvider>,
+  name: Arc<name::SessionName>,
+  binding: Arc<provider::SessionProvider>,
   store: HistoryStore,
-  pub(crate) submission_store: Arc<crate::session::provider::submission::SubmissionStore>,
+  submission_store: Arc<provider::submission::SubmissionStore>,
   /// The session is a chat forked to another provider, so its turns ask storage
   /// whether the source conversation's `<handoff>` is still owed.
   provider_fork: bool,

@@ -3,7 +3,7 @@
 use {
   super::*,
   crate::{
-    history::session_cache::SessionCache,
+    history::{pending_messages::PendingInputs, session_cache::SessionCache},
     session::{
       input::{InputKind, InputMessage, InputRoute, SessionInputQueue, can_send},
       provider::{SessionProvider, submission::SubmissionStore},
@@ -339,7 +339,7 @@ async fn current_direct_message(
         return Ok(None);
       }
       checks::pending_check_result(
-        &env.get::<SessionInputQueue>().pending,
+        env.get::<PendingInputs>(),
         env.get::<SubmissionStore>(),
         session,
         exchange_id,

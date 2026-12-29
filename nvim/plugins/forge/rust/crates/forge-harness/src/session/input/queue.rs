@@ -55,7 +55,7 @@ pub(crate) struct SessionInputQueue {
   commands: CommandRecords,
   session_id: String,
   inline_discussion: bool,
-  pub(crate) pending: Arc<crate::history::pending_messages::PendingInputs>,
+  pub(in crate::session) pending: Arc<crate::history::pending_messages::PendingInputs>,
   provisional: AtomicBool,
   /// An editor has asked the session to send queued input.
   deliver: AtomicBool,

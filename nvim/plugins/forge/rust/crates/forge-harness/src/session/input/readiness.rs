@@ -2,9 +2,9 @@
 //! transport resources.
 
 use crate::{
-  history::session_cache::SessionCache,
+  history::{pending_messages::PendingInputs, session_cache::SessionCache},
   session::{
-    input::{InputKind, InputKindExt, InputMessage, InputSnapshot, InputStatus, SessionInputQueue},
+    input::{InputKind, InputKindExt, InputMessage, InputSnapshot, InputStatus},
     questions::SessionQuestions,
   },
 };
@@ -69,7 +69,8 @@ pub(in crate::session) fn can_send(
     task::{TaskInputStatus, TaskStatus},
   };
 
-  let pending = direct && view.get::<SessionInputQueue>().pending.contains(message.id.as_str());
+  let inputs = view.get::<PendingInputs>();
+  let pending = direct && inputs.contains(message.id.as_str());
   match &message.kind {
     InputKind::Question {
       question_id,
@@ -88,12 +89,7 @@ pub(in crate::session) fn can_send(
             .any(|reply| reply.id == message.id.as_str()),
         );
       }
-      if pending
-        && view
-          .get::<SessionInputQueue>()
-          .pending
-          .awaits_tool_confirmation(message.id.as_str())
-      {
+      if pending && inputs.awaits_tool_confirmation(message.id.as_str()) {
         return Ok(false);
       }
       if !direct

@@ -11,7 +11,7 @@ use {
   crate::{
     error::{Context, Result, ensure},
     history::{
-      check as check_history, preferences::WorkspaceExclusion, saved_timeline,
+      check as check_history, pending_messages::PendingInputs, preferences::WorkspaceExclusion, saved_timeline,
       writer::HistoryWriter,
     },
     session::{service::EventEmitter, timeline::SessionTimeline},
@@ -54,7 +54,7 @@ pub struct CheckSupervisor {
   pub(crate) workspace: PathBuf,
   timeline: Arc<Mutex<SessionTimeline>>,
   state: Mutex<CheckStateStore>,
-  pending_inputs: Option<Arc<crate::history::pending_messages::PendingInputs>>,
+  pending_inputs: Arc<PendingInputs>,
   events: EventEmitter<super::CheckSupervisor>,
   routes: OnceLock<CheckRoutes>,
   changed: tokio::sync::Notify,
@@ -66,7 +66,7 @@ impl CheckSupervisor {
   pub(crate) fn open(
     scope: CheckSupervisorContext,
     timeline: Arc<Mutex<SessionTimeline>>,
-    pending_inputs: Option<Arc<crate::history::pending_messages::PendingInputs>>,
+    pending_inputs: Arc<PendingInputs>,
     events: EventEmitter<super::CheckSupervisor>,
   ) -> Result<Arc<Self>> {
     let CheckSupervisorContext {
@@ -274,14 +274,13 @@ impl CheckSupervisor {
   pub(crate) fn commit_exchange_stop(
     &self,
     exchange_id: &str,
-    pending_inputs: &crate::history::pending_messages::PendingInputs,
     commit: impl FnOnce() -> Result<()>,
   ) -> Result<()> {
     let mut state = self
       .state
       .lock()
       .map_err(|_| crate::error::HarnessError::Poisoned("check state lock poisoned"))?;
-    let pending = pending_inputs.check_results(exchange_id);
+    let pending = self.pending_inputs.finished_check_ids(exchange_id);
     commit()?;
     let CheckStateStore {
       active,
@@ -291,7 +290,7 @@ impl CheckSupervisor {
       ..
     } = &mut *state;
     stopped_exchanges.insert(exchange_id.to_owned());
-    stopped_runs.extend(pending.into_iter().map(|(_, run_id)| run_id));
+    stopped_runs.extend(pending);
     for active in active {
       if !records
         .get(&active.run_id)
@@ -327,13 +326,7 @@ impl CheckSupervisor {
       .lock()
       .map_err(|_| crate::error::HarnessError::Poisoned("check state lock poisoned"))?;
     let running = state.exchange_checks(exchange_id).next().is_some();
-    Ok(
-      running
-        || self
-          .pending_inputs
-          .as_deref()
-          .is_some_and(|inputs| inputs.has_check_result(exchange_id)),
-    )
+    Ok(running || self.pending_inputs.has_check_result(exchange_id))
   }
 
   /// Get the original check obligations for an exchange from its running work
@@ -347,15 +340,11 @@ impl CheckSupervisor {
       .exchange_checks(exchange_id)
       .map(|check| check.run_id.clone())
       .collect();
-    if let Some(pending_inputs) = self.pending_inputs.as_deref() {
-      let active_ids: BTreeSet<_> = result.iter().cloned().collect();
-      result.extend(
-        pending_inputs
-          .finished_check_ids(exchange_id)
-          .into_iter()
-          .filter(|id| !active_ids.contains(id)),
-      );
-    }
+    let active_ids: BTreeSet<_> = result.iter().cloned().collect();
+    result.extend(
+      self.pending_inputs.finished_check_ids(exchange_id).into_iter()
+        .filter(|id| !active_ids.contains(id)),
+    );
     Ok(result)
   }
 
@@ -1051,8 +1040,8 @@ impl CheckSupervisor {
       // Stop holds the same state lock through commit and retirement.
       let owes_result = live_exchange && !cancellation.is_retired();
       let message = check_history::finish(store, run, owes_result)?;
-      if let (Some(message), Some(pending_inputs)) = (message, self.pending_inputs.as_deref()) {
-        pending_inputs.publish(message);
+      if let Some(message) = message {
+        self.pending_inputs.publish(message);
       }
       Ok(())
     })?
@@ -1369,7 +1358,7 @@ impl crate::session::service::Service for CheckSupervisor {
     Self::open(
       resources,
       context.get::<Mutex<SessionTimeline>>()?,
-      Some(context.get::<crate::history::pending_messages::PendingInputs>()?),
+      context.get::<PendingInputs>()?,
       context.events(),
     )
   }

@@ -2,7 +2,6 @@
 
 use {
   crate::session::checks::CheckSupervisor,
-  crate::session::input::SessionInputQueue,
   crate::session::provider::approval::Approvals,
   crate::session::questions::SessionQuestions,
   crate::session::timeline::SessionTimeline,
@@ -12,7 +11,7 @@ use {
   },
   crate::{
     error::{Context, Result},
-    history::pending_messages::{PendingMessage, PendingSource},
+    history::pending_messages::{PendingInputs, PendingMessage, PendingSource},
     plan::PlanExecutionState,
     session::{
       Exchange, Session, TurnCancellationSignal, TurnCancelledError,
@@ -442,7 +441,7 @@ fn attach_pending_inputs(
   permit: Option<&TaskPermit>,
 ) -> Result<()> {
   let mut message_ids = Vec::new();
-  let queue = &session.view.get::<SessionInputQueue>().pending;
+  let queue = session.view.get::<PendingInputs>();
   if let Some(id) = opening_id
     && queue.contains(id)
   {

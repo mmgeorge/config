@@ -4,7 +4,7 @@
 use {
   super::*,
   crate::{
-    history::session_cache::SessionCache,
+    history::{pending_messages::PendingInputs, session_cache::SessionCache},
     session::{
       event::provider_error, input::SessionInputQueue, provider::SessionProvider,
       questions::SessionQuestions, tasks::command::SessionCommand,
@@ -44,7 +44,7 @@ async fn send_next_input(
 ) -> Result<InputDelivery> {
   // A pending reply gets the first chance to claim execution before a recorded
   // approval.
-  let pending = if env.get::<SessionInputQueue>().pending.is_empty() {
+  let pending = if env.get::<PendingInputs>().is_empty() {
     None
   }
   else {

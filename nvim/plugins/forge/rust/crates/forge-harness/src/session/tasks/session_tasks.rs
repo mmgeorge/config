@@ -37,7 +37,7 @@ pub(crate) struct TaskCommitContext<'command> {
 pub(crate) struct SessionTasks {
   session_cache: Arc<SessionCache>,
   /// Command records created with this session.
-  pub(crate) commands: CommandRecords,
+  commands: CommandRecords,
 }
 
 impl SessionTasks {

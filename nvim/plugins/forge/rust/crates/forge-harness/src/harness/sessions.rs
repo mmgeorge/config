@@ -1,5 +1,5 @@
 use {
-  crate::history::session_cache::SessionCache,
+  crate::history::{pending_messages::PendingInputs, session_cache::SessionCache},
   crate::plan::PlanFileStore,
   crate::plan::review_document::PlanReviewStore,
   crate::session::input::SessionInputQueue,
@@ -693,7 +693,7 @@ impl HarnessHost {
         // Stop accepting new input before collecting work already in flight.
         for handle in &sessions {
           handle.begin_shutdown();
-          handle.get::<SessionInputQueue>().pending.retire();
+          handle.get::<PendingInputs>().retire();
           handle.get::<PlanReviewStore>().close_all()?;
           handle.sender.close().await;
         }

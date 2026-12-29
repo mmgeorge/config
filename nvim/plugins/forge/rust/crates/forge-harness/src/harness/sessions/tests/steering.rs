@@ -1,5 +1,6 @@
 use crate::session::timeline::SessionTimeline;
 use {
+  crate::history::pending_messages::PendingInputs,
   crate::session::input::SessionInputQueue,
   crate::session::provider::SessionProvider,
   crate::session::provider::submission::SubmissionStore,
@@ -751,8 +752,7 @@ async fn session_loss_drops_uncommitted_steering() -> Result<()> {
     assert!(history[0].input_node(input.as_str()).is_none());
     assert!(
       reopened
-        .get::<SessionInputQueue>()
-        .pending
+        .get::<PendingInputs>()
         .get(input.as_str())
         .is_none()
     );

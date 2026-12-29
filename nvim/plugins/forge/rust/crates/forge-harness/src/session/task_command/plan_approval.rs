@@ -60,7 +60,6 @@ pub(super) fn committed(
   selection: &PlanExecutionSelection,
   current: Option<&Task>,
   view: &SessionView,
-  commands: &CommandRecords,
 ) -> Result<Option<TaskCommandOutcome>, OperationError> {
   let store = ReadStore::current(&view.data_root)
     .map_err(|error| OperationError::Domain(error.into()))?;
@@ -71,7 +70,7 @@ pub(super) fn committed(
     return Ok(None);
   };
   if &original != command_id
-    && let Some(record) = commands.lookup(&original)
+    && let Some(record) = view.get::<CommandRecords>().lookup(&original)
     && !matches!(record.state, CommandState::Finished { .. })
   {
     return Err(OperationError::StorageUncommitted);

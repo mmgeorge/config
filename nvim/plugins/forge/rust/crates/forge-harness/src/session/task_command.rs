@@ -715,7 +715,6 @@ impl TaskCommandRun {
         selection,
         current.as_ref(),
         &context.view,
-        &context.get::<SessionTasks>().commands,
       )?
     {
       self.stage = TaskStage::Consumed;

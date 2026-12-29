@@ -19,7 +19,7 @@ fn make_runner(workspace: &std::path::Path, data: &std::path::Path) -> Arc<Check
       workspace: workspace.into(),
     },
     Arc::new(Mutex::new(timeline)),
-    None,
+    Arc::default(),
     EventEmitter::new(Arc::new(SessionOutput::new("checks-test").unwrap())),
   )
   .unwrap()

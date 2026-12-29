@@ -1,5 +1,6 @@
 use {
   crate::session::checks::CheckSupervisor,
+  crate::history::pending_messages::PendingInputs,
   crate::session::input::SessionInputQueue,
 };
 use {
@@ -65,7 +66,7 @@ fn enqueue_check_result(
     session_id.to_owned(),
     &crate::session::provider::ProviderInput::kind(TurnKind::CheckResult { result }),
   )?;
-  handle.get::<SessionInputQueue>().pending.publish(message);
+  handle.get::<PendingInputs>().publish(message);
   Ok(())
 }
 
@@ -144,8 +145,7 @@ async fn failed_stop_keeps_the_check_result_for_the_waiting_exchange() -> Result
   assert!(retained.is_waiting());
   assert!(
     handle
-      .get::<SessionInputQueue>()
-      .pending
+      .get::<PendingInputs>()
       .contains(&forge_exchange::checks::result::result_message_id(run)),
     "the failed Stop retired the pending result"
   );
@@ -355,8 +355,7 @@ async fn check_follow_up_finishes_before_the_next_exchange_opens() -> Result<()>
   // before releasing the reply that this case expects to follow the check
   // result.
   while !handle
-    .get::<SessionInputQueue>()
-    .pending
+    .get::<PendingInputs>()
     .finished_check_ids(&original.id)
     .is_empty()
   {
@@ -451,7 +450,7 @@ async fn check_result_waits_for_its_own_exchange() -> Result<()> {
   let handle = &fixture.handle;
   let control = handle.command_lock.clone().acquire_owned().await?;
   submit_check_result(handle, &origin, "deferred")?;
-  let pending_inputs = &handle.get::<SessionInputQueue>().pending;
+  let pending_inputs = handle.get::<PendingInputs>();
   drop(control);
   fixture.release(&barrier).await?;
   let exchanges = fixture.settled_exchanges(2).await?;

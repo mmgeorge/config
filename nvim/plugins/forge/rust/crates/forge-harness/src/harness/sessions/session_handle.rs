@@ -2,11 +2,12 @@
 use {
   super::*,
   crate::{
-    history::session_cache::SessionCache,
+    history::{pending_messages::PendingInputs, session_cache::SessionCache},
     plan::review_document::PlanReviewStore,
     session::{
       SessionContext, SessionOutput,
       command::{CommandRequest, CommandResult, ExecuteCommandError},
+      command_records::CommandRecords,
       input::{InputRoute, InputUpdate, SessionInputQueue},
       provider::SessionProvider,
       provider_slot::ProviderSlot,
@@ -150,15 +151,17 @@ impl SessionHandle {
 
   /// Start the session loop and retain its join handle.
   pub(super) fn start(mut live: Session) -> Arc<Self> {
-    let (sender, queue) = SessionQueue::open(live.tasks.commands.clone(), live.output.clone());
+    let view = live.view();
+    let records = view.get::<CommandRecords>().as_ref().clone();
+    let (sender, queue) = SessionQueue::open(records, live.output.clone());
     live.question_events = Some(sender.question_events());
     let parent_input = live.parent_input.clone();
     if live.is_provisional() {
-      live.view().get::<SessionInputQueue>().begin_provisional();
+      view.get::<SessionInputQueue>().begin_provisional();
     }
     let context = SessionContext::new(live);
     let handle = Arc::new(Self {
-      view: context.view.clone(),
+      view,
       output: context.output.clone(),
       provider_slot: context.provider_slot.clone(),
       command_lock: context.command_lock.clone(),
@@ -247,7 +250,7 @@ impl SessionHandle {
       }
     }
     self.begin_shutdown();
-    self.get::<SessionInputQueue>().pending.retire();
+    self.get::<PendingInputs>().retire();
     if let Err(error) = self.get::<PlanReviewStore>().close_all() {
       retain_shutdown_failure(&mut failure, error);
     }
