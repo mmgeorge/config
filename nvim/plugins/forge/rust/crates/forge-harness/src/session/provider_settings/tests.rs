@@ -202,7 +202,7 @@ async fn settings_change_preserves_ordered_history() -> Result<()> {
   let mut retained = Vec::new();
   async {
     loop {
-      retained.extend(live.binding.events.current().drain()?);
+      retained.extend(live.view.get::<crate::session::provider::SessionProvider>().events.current().drain()?);
       if [&first_identity, &second_identity]
         .iter()
         .all(|expected| retained.iter().any(|event| is_identity(event, expected)))

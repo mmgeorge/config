@@ -1,129 +1,62 @@
 use {
-  super::{Service, ServiceContext, ServiceRegistry},
+  super::ServiceRegistry,
   crate::{
     error::{HarnessError, Result},
-    session::output::SessionOutput,
-  },
-  std::{
-    convert::Infallible,
-    sync::{
-      Arc,
-      atomic::{AtomicUsize, Ordering},
+    history::{pending_messages::PendingInputs, session_cache::SessionCache},
+    session::{
+      command_records::CommandRecords,
+      provider::submission::SubmissionStore,
+      test::{fixture_state, repository},
+      tools::lsp::LspSelection,
     },
   },
+  std::sync::Arc,
 };
 
 #[derive(Debug)]
 struct SeedStock;
 
-impl Service for SeedStock {
-  type Event<'a> = Infallible;
-  type Resources<'a> = &'a AtomicUsize;
-
-  fn install(_: &ServiceContext<'_, Self>, installations: &AtomicUsize) -> Result<Arc<Self>> {
-    installations.fetch_add(1, Ordering::Relaxed);
-    Ok(Arc::new(Self))
-  }
-}
-
-struct GrowingTray;
-
-super::shared_service!(GrowingTray);
-
-#[derive(Debug)]
-struct Nursery {
-  stock: Arc<SeedStock>,
-}
-
-impl Service for Nursery {
-  type Event<'a> = Infallible;
-  type Resources<'a> = ();
-
-  fn install(context: &ServiceContext<'_, Self>, (): ()) -> Result<Arc<Self>> {
-    let stock = context.get::<SeedStock>()?;
-    let _tray = context.get::<GrowingTray>()?;
-    Ok(Arc::new(Self { stock }))
-  }
-}
-
-// Session requests always use the fixed production order. Only the private
-// installation boundary can exercise a missing dependency and retry.
+// The live session API has no registration entry point. This test guards the
+// construction ordering that prevents a duplicate from acquiring resources.
 #[test]
-fn missing_dependency_names_both_types_and_allows_retry() -> Result<()> {
-  let mut registry = registry("terrace")?;
-  let failure = registry.install::<Nursery>(()).expect_err("missing stock");
-  assert!(matches!(
-    failure,
-    HarnessError::Rejected(message)
-      if message.contains("Nursery") && message.contains("SeedStock")
-  ));
-
-  let stock = registry.install::<SeedStock>(&AtomicUsize::new(0))?;
-  registry.install::<GrowingTray>(Arc::new(GrowingTray))?;
-  let nursery = registry.install::<Nursery>(())?;
-  assert!(Arc::ptr_eq(&nursery.stock, &stock));
+fn duplicate_registration_preserves_the_existing_service() -> Result<()> {
+  let mut registry = ServiceRegistry::default();
+  let stock = registry.register(|| Ok(Arc::new(SeedStock)))?;
+  let error = registry.register::<SeedStock>(|| panic!("duplicate constructor ran"));
+  assert!(matches!(error, Err(HarnessError::Rejected(message)) if message.contains("SeedStock")));
+  assert!(Arc::ptr_eq(registry.get::<SeedStock>(), &stock));
   Ok(())
 }
 
-// The runtime exposes no way to install a second service. A duplicate must
-// fail before its installer can perform side effects or replace the first.
+// Opening always constructs a new registry. Only the private registration
+// boundary can retry a failed constructor on the same map.
 #[test]
-fn duplicate_install_does_not_run_or_replace_installed_service() -> Result<()> {
-  let mut registry = registry("orchard")?;
-  let installations = AtomicUsize::new(0);
-  let stock = registry.install::<SeedStock>(&installations)?;
-  assert!(registry.install::<SeedStock>(&installations).is_err());
-  assert_eq!(installations.load(Ordering::Relaxed), 1);
-
-  registry.install::<GrowingTray>(Arc::new(GrowingTray))?;
-  let nursery = registry.install::<Nursery>(())?;
-  assert!(Arc::ptr_eq(&nursery.stock, &stock));
+fn failed_construction_leaves_the_type_available() -> Result<()> {
+  let mut registry = ServiceRegistry::default();
+  let failed = registry.register::<SeedStock>(|| Err(HarnessError::Rejected("stock unavailable".into())));
+  assert!(matches!(failed, Err(HarnessError::Rejected(message)) if message == "stock unavailable"));
+  let stock = registry.register(|| Ok(Arc::new(SeedStock)))?;
+  assert!(Arc::ptr_eq(registry.get::<SeedStock>(), &stock));
   Ok(())
 }
 
-// Sessions share workspace services while retaining their own local state.
-#[test]
-fn only_shared_services_keep_the_same_identity_across_sessions() -> Result<()> {
-  let mut terrace = registry("terrace")?;
-  let mut orchard = registry("orchard")?;
-  let installations = AtomicUsize::new(0);
-  let terrace_stock = terrace.install::<SeedStock>(&installations)?;
-  let orchard_stock = orchard.install::<SeedStock>(&installations)?;
-  let tray = Arc::new(GrowingTray);
-  terrace.install::<GrowingTray>(tray.clone())?;
-  orchard.install::<GrowingTray>(tray.clone())?;
+// Public session methods cannot observe installation identity. A second
+// opening at the same storage root needs the same submission evidence and its
+// own input reservation, command and tool state.
+#[tokio::test]
+async fn opening_shares_submission_evidence_and_isolates_live_state() -> Result<()> {
+  let terrace_root = repository();
+  let orchard_root = repository();
+  let data = tempfile::tempdir()?;
+  let terrace = fixture_state(terrace_root.path(), data.path());
+  let orchard = fixture_state(orchard_root.path(), data.path());
+  let terrace = terrace.view();
+  let orchard = orchard.view();
 
-  let terrace_nursery = terrace.install::<Nursery>(())?;
-  let orchard_nursery = orchard.install::<Nursery>(())?;
-  assert!(Arc::ptr_eq(terrace.get::<GrowingTray>(), &tray));
-  assert!(Arc::ptr_eq(orchard.get::<GrowingTray>(), &tray));
-  assert!(!Arc::ptr_eq(&terrace_stock, &orchard_stock));
-  assert!(Arc::ptr_eq(&terrace_nursery.stock, &terrace_stock));
-  assert!(Arc::ptr_eq(&orchard_nursery.stock, &orchard_stock));
+  assert_ne!(terrace.get::<SessionCache>().session_id(), orchard.get::<SessionCache>().session_id());
+  assert!(Arc::ptr_eq(terrace.get::<SubmissionStore>(), orchard.get::<SubmissionStore>()));
+  assert!(!Arc::ptr_eq(terrace.get::<PendingInputs>(), orchard.get::<PendingInputs>()));
+  assert!(!Arc::ptr_eq(terrace.get::<CommandRecords>(), orchard.get::<CommandRecords>()));
+  assert!(!Arc::ptr_eq(terrace.get::<LspSelection>(), orchard.get::<LspSelection>()));
   Ok(())
-}
-
-// Opening never exposes a partially installed session. Inject a failure after
-// dependency lookup to check that discarding the registry releases ownership.
-#[test]
-fn failed_installation_releases_dependencies_when_registry_drops() -> Result<()> {
-  let witness;
-  {
-    let mut registry = registry("rooftop")?;
-    witness = Arc::downgrade(&registry.install::<SeedStock>(&AtomicUsize::new(0))?);
-    let failure = registry.install::<Nursery>(()).expect_err("missing tray");
-    assert!(matches!(
-      failure,
-      HarnessError::Rejected(message) if message.contains("GrowingTray")
-    ));
-    registry.install::<GrowingTray>(Arc::new(GrowingTray))?;
-    let nursery = registry.install::<Nursery>(())?;
-    assert!(Arc::ptr_eq(&nursery.stock, &witness.upgrade().expect("installed stock")));
-  }
-  assert!(witness.upgrade().is_none());
-  Ok(())
-}
-
-fn registry(session_id: &str) -> Result<ServiceRegistry> {
-  Ok(ServiceRegistry::new(Arc::new(SessionOutput::new(session_id)?)))
 }

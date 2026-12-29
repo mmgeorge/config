@@ -40,7 +40,7 @@ pub(super) async fn start_session_fork(
   let data_root = Path::new(&registry.initialize.data_root);
   let live_source = source
     .as_ref()
-    .and_then(|source| crate::session::fork::live_fork_source(&*source.session.try_lock().ok()?));
+    .and_then(|source| crate::session::fork::live_fork_source(&*source.context.live.try_lock().ok()?));
   let pending = {
     let store = crate::history::writer::HistoryWriter::lease_for(data_root)?;
     crate::session::fork::select_fork(
@@ -76,7 +76,7 @@ pub(super) async fn start_session_fork(
     .await
     .context("fork reservation worker failed")??;
     let handle = SessionHandle::start(live);
-    let child_id = handle.view.session_id().to_owned();
+    let child_id = handle.context.view.session_id().to_owned();
     registry
       .sessions
       .write()
@@ -97,7 +97,7 @@ pub(super) async fn start_session_fork(
       .await
       .context("open forked session")?
   };
-  let child_id = handle.view.session_id().to_owned();
+  let child_id = handle.context.view.session_id().to_owned();
   if native_fork
     && !attached
     && let Err(error) = handle.wait_for_provider(message_sink).await
@@ -111,7 +111,7 @@ pub(super) async fn start_session_fork(
     });
   }
   if let Some(response_id) = response_id {
-    let event_cursor = handle.output.event_cursor();
+    let event_cursor = handle.context.output.event_cursor();
     let snapshot = handle.attachment_snapshot()?;
     attachment::send_attached(
       &handle,

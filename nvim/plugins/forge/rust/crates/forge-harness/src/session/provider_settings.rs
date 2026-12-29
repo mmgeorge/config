@@ -10,11 +10,11 @@ use {
   crate::{
     error::Result,
     session::{
-      Session, SessionInfo, command::ConfigurationError, provider::Provider, timeline::SessionTimeline,
+      Session, SessionInfo, command::ConfigurationError, provider::Provider, timeline::SharedTimeline,
       updates::SessionUpdate,
     },
   },
-  std::sync::{Arc, Mutex},
+  std::sync::Arc,
 };
 pub(crate) use {
   application::retry_patch,
@@ -62,7 +62,7 @@ impl SettingsBaseline {
     Ok(Arc::new(Self {
       _catalog_guard: session.configuration_readers.subscribe(),
       session: session.info.clone(),
-      task: session.tasks.current()?,
+      task: session.view.get::<crate::session::tasks::SessionTasks>().current()?,
       provider: Arc::clone(&session.provider_runtime.provider),
       required_revision,
     }))
@@ -87,7 +87,7 @@ impl SettingsBaseline {
         && current.approval_timeout == expected.approval_timeout
         && current.tool_timeout == expected.tool_timeout
         && crate::task::Task::matches_snapshot(
-          session.tasks.current()?.as_ref(),
+          session.view.get::<crate::session::tasks::SessionTasks>().current()?.as_ref(),
           self.task.as_ref()
         ),
       "session settings changed during provider work"
@@ -126,17 +126,14 @@ pub(crate) fn finish_configuration(
       snapshot.show_token_usage,
       snapshot.show_context_growth,
     );
-    let mut timeline = SessionTimeline::lock_for_display(
-      session.view.get::<Mutex<SessionTimeline>>(),
-      display,
-      None,
-    )?;
-    timeline.set_status_thoughts(
-      session
-        .view
-        .status_thoughts
-        .load(std::sync::atomic::Ordering::Relaxed),
-    )?
+    session.view.get::<SharedTimeline>().with_display(display, None, |timeline| {
+      timeline.set_status_thoughts(
+        session
+          .view
+          .status_thoughts
+          .load(std::sync::atomic::Ordering::Relaxed),
+      )
+    })?
   };
   let mut configuration_updates = vec![
     SessionUpdate::DocumentChanged(thought_patch),

@@ -213,7 +213,8 @@ mod tests {
 
   #[tokio::test]
   async fn adopted_context_requires_the_file_generation_and_both_sources() {
-    let (directory, service, diff, _) = fixture().await;
+    let (directory, service) = fixture().await;
+    let diff = &service.diff;
     let id = DocumentId("adopt-context".into());
     let (snapshot, _) = service
       .open_with_view(id.clone(), directory.path().to_owned(), Default::default())

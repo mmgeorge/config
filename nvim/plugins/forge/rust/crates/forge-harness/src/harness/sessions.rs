@@ -1,5 +1,5 @@
 use {
-  crate::history::{pending_messages::PendingInputs, session_cache::SessionCache},
+  crate::history::pending_messages::PendingInputs,
   crate::plan::PlanFileStore,
   crate::plan::review_document::PlanReviewStore,
   crate::session::input::SessionInputQueue,
@@ -10,13 +10,13 @@ use crate::history::HistoryStore;
 use {
   forge_rpc_macros::commands,
   crate::{
-    error::{Context, Result, ensure},
+    error::{Context, HarnessError, Result, ensure},
     plan::analysis::PlanCacheCounts,
     protocol::{RuntimeMethod, configuration::ConfigurationAction, session::InitializeSession},
     session::{
       InitializeRequest, Session, SessionQueue, SessionUnavailableError, WorkspaceRuntime,
       event::provider_error,
-      timeline::{SessionTimeline, ViewRequest},
+      timeline::{SessionTimeline, SharedTimeline, ViewRequest},
     },
     settings::TextGenerationConfig,
   },
@@ -24,8 +24,9 @@ use {
   forge_diff::engine::DiffEngine,
   forge_git::store::RepositoryStore,
   forge_protocol::{
-    CommandOutput, RequestContext,
+    CommandOutput, CommandTask, RequestContext,
     message::{Request, Response, SessionEvent},
+    method_policy::{MethodPolicy, SessionAccess},
     outbound,
   },
   forge_syntax::syntax::SourceAnalysis,
@@ -85,7 +86,7 @@ impl CommandIdentity {
   fn validate_epoch(&self, handle: &SessionHandle) -> Result<()> {
     if let Some(epoch) = &self.runtime_epoch {
       ensure!(
-        epoch == handle.view.runtime_epoch(),
+        epoch == handle.context.view.runtime_epoch(),
         "command belongs to a previous host lifetime"
       );
     }
@@ -134,9 +135,6 @@ fn mock_session(root: &Path, client_id: &str) -> InitializeRequest {
 
 mod live_reads;
 mod request_queue;
-mod runtime_message;
-pub use runtime_message::RuntimeMessage;
-use runtime_message::{InputRequest, QuestionPayload, QuestionRequest, RuntimeRequest};
 mod session_handle;
 use session_handle::SessionHandle;
 mod session_registry;
@@ -147,7 +145,6 @@ mod delete_session;
 use delete_session::delete_session;
 mod cancellation;
 mod command;
-use command::requested_action;
 /// Repository prompt previews and independent utility generation.
 pub mod commit_message;
 mod compaction;
@@ -173,7 +170,7 @@ mod reconnect;
 mod rollback;
 mod saved_transcript;
 mod utility_provider;
-pub use saved_transcript::SessionHistory;
+use saved_transcript::SessionHistory;
 mod host_requests;
 mod review_thread;
 #[cfg(test)]
@@ -326,10 +323,7 @@ impl HarnessHost {
     handle: &Arc<SessionHandle>,
     timeline: &mut crate::session::timeline::SessionTimeline,
   ) {
-    use crate::session::timeline::{
-      SessionTimeline,
-      syntax::{self, SyntaxSource},
-    };
+    use crate::session::timeline::syntax::{self, SyntaxSource};
 
     let Some((document, token)) = syntax::reserve_queue(timeline)
     else {
@@ -346,27 +340,27 @@ impl HarnessHost {
         return;
       };
       let workspace = PathBuf::from(&handle.get::<SessionProvider>().catalog.read().await.workspace);
-      let session = handle.view.session_id().to_owned();
-      let output = handle.output.clone();
-      let timeline = handle.get::<std::sync::Mutex<SessionTimeline>>().clone();
-      let data_root = handle.view.data_root.clone();
+      let session = handle.context.view.session_id().to_owned();
+      let output = handle.context.output.clone();
+      let timeline = handle.get::<SharedTimeline>().clone();
+      let data_root = handle.context.view.data_root.clone();
       drop(handle);
+      let mut token = Some(token);
       let result: Result<()> = async {
         loop {
-          let source = {
-            let mut state = SessionTimeline::lock(&timeline)?;
-            if !syntax::owns_queue(&state, &token) || weak_handle.strong_count() == 0 {
-              return Ok(());
+          let source = timeline.update(|state| {
+            let Some(queue) = token.as_ref() else { return Ok(None) };
+            if !syntax::owns_queue(state, queue) || weak_handle.strong_count() == 0 {
+              return Ok(None);
             }
-            let Some(source) = SyntaxSource::next(&mut state, &document)?
-            else {
-              // Release before unlocking so a concurrent sync can claim new
-              // work.
-              drop(token);
-              return Ok(());
-            };
-            source
-          };
+            let source = SyntaxSource::next(state, &document)?;
+            if source.is_none() {
+              // Release the queue before a concurrent sync can claim new work.
+              drop(token.take());
+            }
+            Ok(source)
+          })?;
+          let Some(source) = source else { return Ok(()) };
           let analysis = source
             .analyze(
               &engine,
@@ -380,16 +374,20 @@ impl HarnessHost {
               },
             )
             .await?;
-          {
-            let mut state = SessionTimeline::lock(&timeline)?;
-            if !syntax::owns_queue(&state, &token) || weak_handle.strong_count() == 0 {
-              return Ok(());
+          let installed = timeline.update(|state| {
+            let Some(queue) = token.as_ref() else { return Ok(false) };
+            if !syntax::owns_queue(state, queue) || weak_handle.strong_count() == 0 {
+              return Ok(false);
             }
-            source.install(&mut state, analysis)?;
+            source.install(state, analysis)?;
             output.send(crate::session::timeline::TimelineChange::status_changed(
               session.clone(),
               state.revision(),
             ))?;
+            Ok(true)
+          })?;
+          if !installed {
+            return Ok(());
           }
           tokio::task::yield_now().await;
         }
@@ -522,84 +520,60 @@ impl HarnessHost {
   }
 
   /// Reject new service operations after shutdown starts.
-  pub fn ensure_open(&self) -> Result<()> {
+  fn ensure_open(&self) -> Result<()> {
     ensure!(self.accepting.load(Ordering::Acquire), "Harness service is closed");
     Ok(())
   }
 
   /// Reserve a request's place before it can race other requests on the executor.
-  pub fn enqueue_message(
+  pub fn dispatch(
+    self: Arc<Self>,
+    context: RequestContext,
+    method: RuntimeMethod,
+    policy: &'static MethodPolicy,
+    request: Request,
+  ) -> Result<CommandTask<HarnessError>> {
+    let turn = self.requests.enqueue(context.session_id(), policy.ordered);
+    Ok(Box::pin(async move {
+      let turn = match turn {
+        Some(wait) => Some(wait.await),
+        None => None,
+      };
+      self.run_request(context, method, policy.session_access, request, turn).await
+    }))
+  }
+
+  async fn run_request(
     &self,
     context: RequestContext,
     method: RuntimeMethod,
-    request: Request,
-  ) -> Result<RuntimeMessage> {
-    forge_protocol::contract::method_policy(&request.method).context("unknown Forge method")?;
-    let turn = self.requests.enqueue(context.session_id(), &request.method);
-    let request = RuntimeRequest::decode(method, request);
-    Ok(RuntimeMessage { context, request, turn })
-  }
-
-  /// Queue and run an in-process request when the caller owns the response wait.
-  pub fn handle_request<'a>(
-    &'a self,
-    session_id: Option<String>,
-    method: RuntimeMethod,
-    request: Request,
-    sink: &'a outbound::Sender,
-  ) -> impl Future<Output = Result<()>> + 'a {
-    let context = RequestContext::new(request.id, session_id, sink.clone());
-    let message = self.enqueue_message(context, method, request);
-    async move { self.handle_message(message?).await }
-  }
-
-  /// Run an ordered session operation and deliver its reply.
-  pub async fn handle_message(&self, message: RuntimeMessage) -> Result<()> {
-    let RuntimeMessage { context, request, turn } = message;
+    access: SessionAccess,
+    mut request: Request,
+    turn: crate::session::RequestTurn,
+  ) -> Result<()> {
     let (id, session_id, sender) = context.into_parts();
-    let turn = match turn {
-      Some(wait) => Some(wait.await),
-      None => None,
-    };
-    let output = match request {
-      RuntimeRequest::Input(input) => self.handle_input(session_id, input, &sender, turn).await?,
-      RuntimeRequest::Question(QuestionRequest { method, request, payload }) => {
-        return self.handle_active_request(session_id, method, request, payload?, &sender, turn).await;
+    // Explicit null still requires command validation.
+    let saved = request.params.get("_command").is_none();
+    let output = match method {
+      RuntimeMethod::SessionPreview if saved => {
+        Some(self.history(&sender).await?.preview(request.take_params()?).await?)
       },
-      RuntimeRequest::Preview(params) => self.history(&sender).await?.preview(params?).await?,
-      RuntimeRequest::Transcript(params) => {
+      RuntimeMethod::SessionTranscriptGet if saved => {
         let history = self.history(&sender).await?;
         let session = session_id.context("an explicit session_id is required")?;
-        CommandOutput::encode(history.transcript(session, params?).await?)?
+        Some(CommandOutput::encode(history.transcript(session, request.take_params()?).await?)?)
       },
-      RuntimeRequest::Host { method, request } => {
-        return Box::pin(host_requests::handle_host_request(
-          self, session_id, request, &sender, method, turn,
-        )).await;
+      _ if method != RuntimeMethod::SessionStop && access == SessionAccess::Required => {
+        self.handle_active_request(session_id, method, request, &sender, turn).await?
       },
-      RuntimeRequest::Active { method, request } => {
-        return self.handle_active_request(session_id, method, request, None, &sender, turn).await;
-      },
+      _ => Box::pin(host_requests::handle_host_request(
+        self, session_id, request, &sender, method, turn,
+      )).await?,
     };
-    Ok(output.send(id, &sender).await?)
-  }
-
-  async fn handle_input(
-    &self,
-    session_id: Option<String>,
-    input: InputRequest,
-    sink: &outbound::Sender,
-    turn: crate::session::RequestTurn,
-  ) -> Result<CommandOutput> {
-    let (_activity, registry) = self.admit_initialized(sink).await?;
-    let session_id = session_id.context("an explicit session_id is required")?;
-    let handle = registry.open_session(&session_id).await?;
-    ensure!(!handle.input_stopping.load(Ordering::Acquire), SessionUnavailableError::Closing);
-    if let Some(identity) = input.command? {
-      identity.validate_epoch(&handle)?;
+    if let Some(output) = output {
+      output.send(id, &sender).await?;
     }
-    registry.retain_client_sink(sink);
-    handle.input_request(input.input?, sink, turn).await
+    Ok(())
   }
 
   async fn handle_active_request(
@@ -607,10 +581,10 @@ impl HarnessHost {
     session_id: Option<String>,
     method: RuntimeMethod,
     mut request: Request,
-    question: Option<QuestionPayload>,
     sink: &outbound::Sender,
     turn: crate::session::RequestTurn,
-  ) -> Result<()> {
+  ) -> Result<Option<CommandOutput>> {
+    let question = QuestionPayload::decode(method, &mut request)?;
     let (activity, registry) = self.admit_initialized(sink).await?;
     let session_id = session_id.context("an explicit session_id is required")?;
     let handle = registry.open_session(&session_id).await?;
@@ -621,15 +595,21 @@ impl HarnessHost {
         request.supply_operation_id(&identity.id)?;
       }
     }
+    if method == RuntimeMethod::SessionInputApply {
+      registry.retain_client_sink(sink);
+      return handle.input_request(request.take_params()?, sink, turn).await.map(Some);
+    }
     if method == RuntimeMethod::SessionStateGet {
       registry.retain_client_sink(sink);
       drop(turn);
-      return reconnect::respond(&handle, request, sink).await;
+      reconnect::respond(&handle, request, sink).await?;
+      return Ok(None);
     }
-    let id = request.id;
-    let output = Box::pin(self.handle_session(registry, handle, method, request, question, sink, turn)).await?;
+    let operation = command::decode_active(&handle, method, request, question)?;
+    registry.retain_client_sink(sink);
+    let output = handle.execute(operation, &self.syntax, &registry.runtime.lsp, sink, turn).await?;
     drop(activity);
-    Ok(output.send(id, sink).await?)
+    Ok(Some(output))
   }
 
   async fn admit_initialized(
@@ -702,7 +682,7 @@ impl HarnessHost {
           // Cancelling a held fixture before Stop is recorded would produce an
           // interruption with no matching provider invocation.
           if let Some(control) = handle.provider_handle().mock_response_control() {
-            control.cancel_session(handle.view.session_id());
+            control.cancel_session(handle.context.view.session_id());
           }
           let mut startup = handle.provider_startup.lock().await;
           if let Some(pending) = startup.as_mut() {
@@ -740,11 +720,9 @@ impl HarnessHost {
           .context("collect Harness provider runtime")?;
         for handle in sessions {
           handle
-            .get::<std::sync::Mutex<SessionTimeline>>()
-            .lock()
-            .map_err(|_| crate::error::HarnessError::Poisoned("session timeline lock poisoned"))?
-            .close_all()?;
-          handle.session.lock().await.release_lease()?;
+            .get::<SharedTimeline>()
+            .update(SessionTimeline::close_all)?;
+          handle.context.live.lock().await.release_lease()?;
         }
         let trace = registry.runtime.trace();
         tokio::task::spawn_blocking(move || trace.close())
@@ -902,7 +880,7 @@ impl HarnessHost {
     let handle = adopted.expect("session selection produced a handle");
     // Events after this position reach the view, so none can fall between it
     // and the snapshot.
-    let event_cursor = handle.output.event_cursor();
+    let event_cursor = handle.context.output.event_cursor();
     let snapshot = handle.attachment_snapshot()?;
     // Detect serialization failures before registering the session.
     let reply = serde_json::to_value(&snapshot)?;
@@ -939,7 +917,7 @@ impl HarnessHost {
   }
 
   /// Read saved transcript data without opening a live session.
-  pub async fn history(&self, sink: &outbound::Sender) -> Result<SessionHistory<'_>> {
+  async fn history(&self, sink: &outbound::Sender) -> Result<SessionHistory<'_>> {
     let (activity, registry) = self.admit_initialized(sink).await?;
     Ok(SessionHistory {
       runtime: self,
@@ -1024,7 +1002,7 @@ impl HarnessHost {
     let (_session, timeline) = registry
       .transcript(&session_id, Some(&input.document))
       .await?;
-    let action = SessionTimeline::lock(&timeline)?.action(input)?;
+    let action = timeline.update(|timeline| timeline.action(input))?;
     let forge_transcript::action::TranscriptAction::Diff { source, .. } = action
     else {
       crate::error::bail!("transcript target is not a saved diff")
@@ -1055,109 +1033,28 @@ impl HarnessHost {
   ) -> Result<GenerationResponse> {
     admitted.run(self).await
   }
+}
 
-  async fn handle_session(
-    &self,
-    registry: Arc<SessionRegistry>,
-    handle: Arc<SessionHandle>,
-    method: RuntimeMethod,
-    mut request: Request,
-    question: Option<QuestionPayload>,
-    message_sink: &outbound::Sender,
-    mut turn: crate::session::RequestTurn,
-  ) -> Result<CommandOutput> {
-    let view = &handle.view;
-    let session_id = view.session_id().to_owned();
-    let syntax = &self.syntax;
-    // Capture the reviewed digest so a newer revision cannot be accepted by
-    // mistake.
-    let review = if matches!(
-      method,
-      RuntimeMethod::SessionPlanAccept
-        | RuntimeMethod::SessionPlanChangesRequest
-        | RuntimeMethod::SessionPlanCancel
-        | RuntimeMethod::SessionPlanEntityRename
-        | RuntimeMethod::SessionPlanTestDelete
-        | RuntimeMethod::SessionPlanCheckUpdate
-    ) {
-      task_state::CapturedReview::capture(&handle, &request)?
-    }
-    else {
-      None
-    };
-    registry.retain_client_sink(message_sink);
-    if matches!(
-      method,
-      RuntimeMethod::SessionLspAuthorize
-        | RuntimeMethod::SessionLspRespond
-        | RuntimeMethod::SessionLspAnalyze
-    ) {
-      use crate::protocol::lsp::{Accepted, Analyze, Authorize};
-      let lsp = handle.get::<crate::session::tools::lsp::LspService>();
-      return match method {
-        RuntimeMethod::SessionLspAuthorize => {
-          let params = request.take_params::<Authorize>()?;
-          let result = lsp.authorize(&session_id, &params.id, params.paths).await?;
-          Ok(CommandOutput::encode(result)?)
+/// Decode user answers at the protocol boundary. Batch receipts belong to the
+/// whole answer set.
+enum QuestionPayload {
+  Command(crate::session::questions::QuestionCommand),
+  Batch(crate::session::questions::QuestionBatch),
+}
+
+impl QuestionPayload {
+  fn decode(method: RuntimeMethod, request: &mut Request) -> Result<Option<Self>> {
+    match method {
+      RuntimeMethod::SessionQuestionAnswerBatch => Ok(Some(Self::Batch(request.take_params()?))),
+      RuntimeMethod::SessionQuestionAnswer if request.params.get("command").is_some() => {
+        let answer: crate::protocol::question::Answer = request.decode_params()?;
+        if let Some(fields) = request.params.as_object_mut() {
+          fields.retain(|key, _| key == "_command");
         }
-        RuntimeMethod::SessionLspAnalyze => {
-          let params = request.take_params::<Analyze>()?;
-          let result = lsp.analyze(&session_id, &params.id, &params.path, params.source, syntax).await?;
-          Ok(CommandOutput::encode(result)?)
-        }
-        _ => {
-          lsp.respond(&session_id, request.take_params::<crate::protocol::lsp::Respond<Value>>()?)?;
-          Ok(CommandOutput::encode(Accepted { accepted: true })?)
-        }
-      };
+        Ok(Some(Self::Command(answer.command)))
+      },
+      _ => Ok(None),
     }
-    let route = command::classify(method, &request)?;
-    if method == RuntimeMethod::SessionCommandApply {
-      ensure!(route.is_some(), "unsupported session task action");
-    }
-    if route.is_none() && method != RuntimeMethod::SessionQuestionAnswer {
-      drop(turn.take());
-    }
-    ensure!(!handle.input_stopping.load(Ordering::Acquire), SessionUnavailableError::Closing);
-    if method == RuntimeMethod::SessionProviderUsageGet {
-      let provider = handle.provider_handle();
-      let catalog = handle.get::<SessionProvider>().catalog.read().await.clone();
-      let result = provider.usage_read(&catalog).await;
-      ensure!(
-        Arc::ptr_eq(&provider, &handle.provider_handle()),
-        "Provider changed while reading usage"
-      );
-      return Ok(CommandOutput::encode(result?)?);
-    }
-    if method == RuntimeMethod::SessionUsageBillingGet {
-      return usage_breakdown::respond_billing(&handle, session_id, request).await;
-    }
-    if method == RuntimeMethod::SessionProviderContextGet {
-      return context::respond(&handle, request).await;
-    }
-    if method == RuntimeMethod::SessionPlanFreshness {
-      return task_state::respond_plan_freshness(&handle, request.decode_params()?).await;
-    }
-    if handle.get::<SessionInputQueue>().is_provisional() && route.as_ref().is_some_and(command::CommandMessage::is_cancel) {
-      return route.expect("matched cancellation").apply(&handle, review, syntax, message_sink, turn).await;
-    }
-    if method == RuntimeMethod::SessionConfigure && view.get::<SessionCache>().configuration_is_uncertain()
-    {
-      handle.recover_session_events().await?;
-    }
-    handle.attach_input(message_sink)?;
-    if let Some(message) = route {
-      return message.apply(&handle, review, syntax, message_sink, turn).await;
-    }
-    if let Some(question) = question {
-      return respond_question(&handle, question, turn).await;
-    }
-    if method == RuntimeMethod::SessionQuestionAnswer && request.params.get("target").is_some() {
-      return respond_plan_answer(&handle, request, turn).await;
-    }
-    live_reads::handle(
-      &handle, Path::new(&registry.initialize.data_root), method, request,
-    ).await
   }
 }
 
@@ -1214,13 +1111,13 @@ async fn resume_session(
   let handle = registry
     .resolve_reopening(&params.session_id, attachment.is_some())
     .await?;
-  let event_cursor = handle.output.event_cursor();
+  let event_cursor = handle.context.output.event_cursor();
   let snapshot = handle.attachment_snapshot()?;
   attachment::send_attached(&handle, request.id, message_sink, event_cursor, snapshot, attachment).await
 }
 
 async fn lock_session(handle: &SessionHandle) -> Result<MutexGuard<'_, Session>> {
-  tokio::time::timeout(Duration::from_secs(10), handle.session.lock())
+  tokio::time::timeout(Duration::from_secs(10), handle.context.live.lock())
     .await
     .context("Session maintenance did not release the session lock within 10 seconds")
 }

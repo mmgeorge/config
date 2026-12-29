@@ -209,7 +209,7 @@ pub struct StatusDelta {
   #[serde(skip_serializing_if = "Option::is_none")]
   pub head: Option<StatusHead>,
   #[serde(skip_serializing_if = "Option::is_none")]
-  pub context: Option<StatusContext>,
+  pub(crate) context: Option<StatusContext>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

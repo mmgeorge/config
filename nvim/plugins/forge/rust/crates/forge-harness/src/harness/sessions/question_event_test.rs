@@ -1,4 +1,4 @@
-use crate::session::timeline::SessionTimeline;
+use crate::session::timeline::SharedTimeline;
 use {
   crate::session::questions::SessionQuestions,
   crate::session::tasks::SessionTasks,
@@ -17,7 +17,7 @@ pub(super) async fn question_session() -> Result<(tempfile::TempDir, Arc<Session
 /// intake.
 pub(super) async fn fixture() -> Result<(tempfile::TempDir, Arc<SessionHandle>, String)> {
   let (root, handle) = question_session().await?;
-  let session = handle.view.session_id();
+  let session = handle.context.view.session_id();
   let exchange = crate::session::Exchange {
     finalization_error: None,
     collection: None,
@@ -55,21 +55,19 @@ pub(super) async fn fixture() -> Result<(tempfile::TempDir, Arc<SessionHandle>, 
     awaiting_input: false,
     clock: crate::session::ExchangeClock::Paused { elapsed_ms: 0 },
   };
-  let mut store = HistoryStore::open(&handle.view.data_root)?;
+  let mut store = HistoryStore::open(&handle.context.view.data_root)?;
   store.save_exchange_opening(&exchange)?;
   let id = exchange.id.clone();
   handle
-    .get::<std::sync::Mutex<SessionTimeline>>()
-    .lock()
-    .map_err(|_| {
-      crate::error::HarnessError::Rejected("question fixture timeline unavailable".to_owned())
-    })?
-    .update_live_with_questions(
-      Some(&mut Arc::new(exchange)),
-      crate::session::phase::SessionPhase::Idle,
-      false,
-      None,
-    )?;
+    .get::<SharedTimeline>()
+    .update(|timeline| {
+      timeline.update_live_with_questions(
+        Some(&mut Arc::new(exchange)),
+        crate::session::phase::SessionPhase::Idle,
+        false,
+        None,
+      )
+    })?;
   Ok((root, handle, id))
 }
 

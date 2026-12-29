@@ -27,11 +27,7 @@ enum RollbackAction {
 impl RollbackRequest {
   /// Decode the requested preview, thread or recovery target.
   pub(super) fn decode(method: RuntimeMethod, request: &Request) -> Result<Self> {
-    let id = CommandId::new(
-      OperationIdentity::deserialize(&request.params)?
-        .operation_id
-        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
-    )?;
+    let id = rollback_command_id(request)?;
     let target = match method {
       RuntimeMethod::SessionExchangeRollbackPrepare => {
         let input = PrepareRollback::deserialize(&request.params)?;
@@ -53,13 +49,16 @@ impl RollbackRequest {
           RollbackAction::Workspace(input.preview_id)
         }
       },
-      RuntimeMethod::SessionExchangeRecovery => RollbackAction::Recover {
-        preview_id: RollbackTarget::deserialize(&request.params)?.preview_id,
-        undo: requested_action(request) == Some("undo"),
-      },
       _ => unreachable!("only rollback commands use this decoder"),
     };
     Ok(Self { id, target })
+  }
+
+  /// Decode recovery parameters after selecting continue or undo.
+  pub(super) fn recover(request: &Request, undo: bool) -> Result<Self> {
+    let id = rollback_command_id(request)?;
+    let preview_id = RollbackTarget::deserialize(&request.params)?.preview_id;
+    Ok(Self { id, target: RollbackAction::Recover { preview_id, undo } })
   }
 }
 
@@ -72,7 +71,7 @@ pub(super) async fn apply(
 ) -> Result<CommandOutput> {
   let selected = capture_rollback(handle, target).await?;
   let command = Command::Rollback(crate::session::rollback_job::capture_rollback(
-    &*handle.session.lock().await,
+    &*handle.context.live.lock().await,
     &selected,
   )?);
   match handle.execute_command(CommandRequest { id, command }, sender, turn).await {
@@ -87,22 +86,30 @@ pub(super) async fn apply(
   }
 }
 
+fn rollback_command_id(request: &Request) -> Result<CommandId> {
+  Ok(CommandId::new(
+    OperationIdentity::deserialize(&request.params)?
+      .operation_id
+      .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+  )?)
+}
+
 async fn capture_rollback(handle: &SessionHandle, target: RollbackAction) -> Result<RollbackCommand> {
   match target {
     RollbackAction::Prepare(input) => {
       let latest = match input.latest_exchange_id {
         Some(latest) => latest,
-        None => handle.view.latest_rollback_exchange_id()?,
+        None => handle.context.view.latest_rollback_exchange_id()?,
       };
       Ok(RollbackCommand::Prepare(RollbackSelection::new(input.exchange_id, latest)))
     },
     RollbackAction::Workspace(preview_id) => {
-      let token = crate::session::rollback_job::rollback_token(&*handle.session.lock().await, &preview_id)?;
+      let token = crate::session::rollback_job::rollback_token(&*handle.context.live.lock().await, &preview_id)?;
       Ok(RollbackCommand::Apply(token))
     },
     RollbackAction::Conversation(token) => Ok(RollbackCommand::Apply(token)),
     RollbackAction::Recover { preview_id, undo } => {
-      let revision = crate::session::rollback_job::restore_revision(&*handle.session.lock().await)?;
+      let revision = crate::session::rollback_job::restore_revision(&*handle.context.live.lock().await)?;
       if let Some(expected) = preview_id {
         ensure!(expected == revision.preview_id, "restore journal changed");
       }

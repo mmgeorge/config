@@ -77,7 +77,7 @@ pub(crate) fn prepare_permission_configuration(
     provider_session_id: session.info.provider_session_id.clone(),
     expected_access: session.info.access.clone(),
     expected_approval: session.info.approval_mode,
-    expected_task: session.tasks.current()?,
+    expected_task: session.view.get::<crate::session::tasks::SessionTasks>().current()?,
     selected_access,
     selected_approval: approval,
   })
@@ -129,7 +129,7 @@ pub(crate) fn commit_permission_configuration(
   session: &mut Session,
   captured: PermissionConfiguration,
 ) -> Result<PendingUpdates> {
-  let tasks = session.tasks.clone();
+  let tasks = session.view.get::<crate::session::tasks::SessionTasks>().clone();
   tasks.with_task_snapshot(|current| {
     crate::error::ensure!(
       crate::task::Task::matches_snapshot(current.as_ref(), captured.expected_task.as_ref())

@@ -14,7 +14,7 @@ use {
     },
     write_queue::OperationState,
     writer::{
-      DiscardSource, GitWriteAction, GitWriteService, PatchDirection, PatchTarget, WriteOutcome,
+      DiscardSource, GitWriteAction, PatchDirection, PatchTarget, WriteOutcome,
       WriteTargetState,
     },
   },
@@ -103,8 +103,7 @@ impl tracing::field::Visit for RecordedEvent {
   fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
 }
 
-async fn fixture()
--> (tempfile::TempDir, Arc<RepositoryStore>, Arc<RepositoryState>, GitWriteService) {
+async fn fixture() -> (tempfile::TempDir, Arc<RepositoryStore>, Arc<RepositoryState>) {
   let directory = tempfile::tempdir().unwrap();
   init_repository(directory.path());
   set_identity(directory.path());
@@ -117,8 +116,7 @@ async fn fixture()
     .await
     .unwrap()
     .unwrap();
-  let service = GitWriteService::new(Arc::clone(&store));
-  (directory, store, repository, service)
+  (directory, store, repository)
 }
 
 fn path(name: &str) -> RepositoryPath {
@@ -126,28 +124,28 @@ fn path(name: &str) -> RepositoryPath {
 }
 
 async fn run(
-  service: &GitWriteService,
+  store: &Arc<RepositoryStore>,
   repository: &Arc<RepositoryState>,
   action: GitWriteAction,
 ) -> Arc<WriteOutcome> {
-  let intent = service
+  let intent = store
     .reserve_with_preconditions(Arc::clone(repository), action)
     .await
     .unwrap();
-  service.submit(intent).unwrap().finish().await.unwrap()
+  intent.submit().unwrap().finish().await.unwrap()
 }
 
 #[tokio::test]
 async fn commit_captures_index_after_earlier_staging() {
-  let (directory, store, repository, service) = fixture().await;
+  let (directory, store, repository) = fixture().await;
   std::fs::write(directory.path().join("sample.txt"), "staged before commit capture\n").unwrap();
-  let staged = service
+  let staged = store
     .reserve(Arc::clone(&repository), GitWriteAction::Stage {
       path: vec![path("sample.txt")],
     })
     .unwrap();
   let capturing =
-    service.reserve_with_preconditions(Arc::clone(&repository), GitWriteAction::Commit {
+    store.reserve_with_preconditions(Arc::clone(&repository), GitWriteAction::Commit {
       message: "commit after optimistic stage".into(),
     });
   tokio::pin!(capturing);
@@ -156,7 +154,7 @@ async fn commit_captures_index_after_earlier_staging() {
   })
   .await;
   assert!(waiting, "commit captured the index before earlier staging completed");
-  let outcome = service.submit(staged).unwrap().finish().await.unwrap();
+  let outcome = staged.submit().unwrap().finish().await.unwrap();
   assert!(
     outcome
       .target
@@ -164,7 +162,7 @@ async fn commit_captures_index_after_earlier_staging() {
       .all(|target| target.state == WriteTargetState::Completed)
   );
   let intent = capturing.await.unwrap();
-  let committed = service.submit(intent).unwrap().finish().await.unwrap();
+  let committed = intent.submit().unwrap().finish().await.unwrap();
   assert!(
     committed
       .target
@@ -181,7 +179,7 @@ async fn commit_captures_index_after_earlier_staging() {
 
 #[tokio::test]
 async fn unverified_outcome_blocks_writes_until_read_only_reconciliation() {
-  let (directory, store, repository, service) = fixture().await;
+  let (directory, store, repository) = fixture().await;
   let scope = MutationScope::Index(repository.identity.worktree.clone().unwrap());
   let operation = store.writes.admit(vec![scope.clone()]).unwrap();
   store
@@ -193,16 +191,16 @@ async fn unverified_outcome_blocks_writes_until_read_only_reconciliation() {
   store.writes.cancel(operation);
   assert_eq!(store.writes.state(operation), Some(OperationState::Quarantined));
   assert!(
-    service
+    store
       .reserve(Arc::clone(&repository), GitWriteAction::Stage {
         path: vec![path("sample.txt")]
       })
       .is_err()
   );
-  service.reconcile(&repository).await.unwrap();
+  store.reconcile(&repository).await.unwrap();
   assert!(store.writes.quarantined(&[scope]).is_empty());
   std::fs::write(directory.path().join("sample.txt"), "after reconciliation\n").unwrap();
-  let outcome = run(&service, &repository, GitWriteAction::Stage {
+  let outcome = run(&store, &repository, GitWriteAction::Stage {
     path: vec![path("sample.txt")],
   })
   .await;
@@ -219,7 +217,7 @@ async fn unverified_outcome_blocks_writes_until_read_only_reconciliation() {
 /// selected path.
 #[tokio::test]
 async fn large_stage_and_unstage_use_one_command_per_selection() {
-  let (directory, _, repository, service) = fixture().await;
+  let (directory, store, repository) = fixture().await;
   let events = RecordedEvents::install();
   let mut names: Vec<_> = (0..512).map(|id| format!("file-{id}")).collect();
   names.push("[x].txt".into());
@@ -238,7 +236,7 @@ async fn large_stage_and_unstage_use_one_command_per_selection() {
     },
   ] {
     let stage = matches!(action, GitWriteAction::Stage { .. });
-    let outcome = run(&service, &repository, action).await;
+    let outcome = run(&store, &repository, action).await;
     assert_eq!(outcome.target.len(), selected.len());
     assert!(
       outcome
@@ -273,13 +271,13 @@ async fn large_stage_and_unstage_use_one_command_per_selection() {
 /// before `git apply`.
 #[tokio::test]
 async fn staging_one_line_captures_its_preconditions_once() {
-  let (directory, _store, repository, service) = fixture().await;
+  let (directory, store, repository) = fixture().await;
   let events = RecordedEvents::install();
   let (old, new) = ("one\ntwo\nthree\n", "ONE\ntwo\nTHREE\n");
   std::fs::write(directory.path().join("sample.txt"), old).unwrap();
   stage(directory.path(), &["sample.txt"]);
   std::fs::write(directory.path().join("sample.txt"), new).unwrap();
-  let intent = service
+  let intent = store
     .reserve(Arc::clone(&repository), GitWriteAction::Patch {
       direction: PatchDirection::Index {
         before_exists: true,
@@ -289,7 +287,7 @@ async fn staging_one_line_captures_its_preconditions_once() {
     })
     .unwrap();
   let before = events.count("git.process.started");
-  let outcome = service.submit(intent).unwrap().finish().await.unwrap();
+  let outcome = intent.submit().unwrap().finish().await.unwrap();
   assert_eq!(outcome.target[0].state, WriteTargetState::Completed, "{outcome:?}");
   assert_eq!(events.count("git.process.started") - before, 5);
   assert_eq!(events.write_commands(outcome.operation), 1);
@@ -298,17 +296,17 @@ async fn staging_one_line_captures_its_preconditions_once() {
 
 #[tokio::test]
 async fn whole_file_stage_completes_when_index_deletion_follows_source_capture() {
-  let (directory, _, repository, service) = fixture().await;
+  let (directory, store, repository) = fixture().await;
   std::fs::write(directory.path().join("neighbor.txt"), "neighbor\n").unwrap();
   std::fs::remove_file(directory.path().join("sample.txt")).unwrap();
-  let intent = service
+  let intent = store
     .reserve_with_preconditions(Arc::clone(&repository), GitWriteAction::Stage {
       path: vec![path("sample.txt"), path("neighbor.txt")],
     })
     .await
     .unwrap();
   stage(directory.path(), &["sample.txt"]);
-  let outcome = service.submit(intent).unwrap().finish().await.unwrap();
+  let outcome = intent.submit().unwrap().finish().await.unwrap();
   assert!(
     outcome
       .target
@@ -324,9 +322,9 @@ async fn whole_file_stage_completes_when_index_deletion_follows_source_capture()
 
 #[tokio::test]
 async fn untracked_discard_deletes_only_captured_file() {
-  let (directory, _, repository, service) = fixture().await;
+  let (directory, store, repository) = fixture().await;
   std::fs::write(directory.path().join("untracked.txt"), "discard\n").unwrap();
-  let outcome = run(&service, &repository, GitWriteAction::Discard {
+  let outcome = run(&store, &repository, GitWriteAction::Discard {
     source: DiscardSource::Index,
     path: vec![path("untracked.txt")],
   })
@@ -338,12 +336,12 @@ async fn untracked_discard_deletes_only_captured_file() {
 
 #[tokio::test]
 async fn failed_path_group_reconciles_every_target_without_claiming_partial_success() {
-  let (directory, _, repository, service) = fixture().await;
+  let (directory, store, repository) = fixture().await;
   std::fs::write(directory.path().join("sample.txt"), "changed\n").unwrap();
   std::fs::write(directory.path().join(".gitignore"), "ignored.txt\n").unwrap();
   std::fs::write(directory.path().join("ignored.txt"), "ignored\n").unwrap();
   std::fs::write(directory.path().join("last.txt"), "last\n").unwrap();
-  let outcome = run(&service, &repository, GitWriteAction::Stage {
+  let outcome = run(&store, &repository, GitWriteAction::Stage {
     path: vec![path("sample.txt"), path("ignored.txt"), path("last.txt")],
   })
   .await;
@@ -360,10 +358,10 @@ async fn failed_path_group_reconciles_every_target_without_claiming_partial_succ
 
 #[tokio::test]
 async fn commit_captures_message_and_rejects_changed_staged_input() {
-  let (directory, _, repository, service) = fixture().await;
+  let (directory, store, repository) = fixture().await;
   std::fs::write(directory.path().join("sample.txt"), "changed\n").unwrap();
   stage(directory.path(), &["sample.txt"]);
-  let intent = service
+  let intent = store
     .reserve_with_preconditions(Arc::clone(&repository), GitWriteAction::Commit {
       message: "captured message\n\nbody\n".into(),
     })
@@ -371,9 +369,9 @@ async fn commit_captures_message_and_rejects_changed_staged_input() {
     .unwrap();
   std::fs::write(directory.path().join("sample.txt"), "new staged\n").unwrap();
   stage(directory.path(), &["sample.txt"]);
-  let rejected = service.submit(intent).unwrap().finish().await.unwrap();
+  let rejected = intent.submit().unwrap().finish().await.unwrap();
   assert_eq!(rejected.target[0].state, WriteTargetState::Rejected);
-  let completed = run(&service, &repository, GitWriteAction::Commit {
+  let completed = run(&store, &repository, GitWriteAction::Commit {
     message: "captured message\n\nbody\n".into(),
   })
   .await;
@@ -386,10 +384,10 @@ async fn commit_captures_message_and_rejects_changed_staged_input() {
 
 #[tokio::test]
 async fn publish_branch_rejects_head_changed_before_prepare() {
-  let (directory, _, repository, service) = fixture().await;
+  let (directory, store, repository) = fixture().await;
   let captured = head_commit(directory.path()).to_string();
   commit_index(directory.path(), "after generation");
-  let result = service
+  let result = store
     .reserve_with_preconditions(Arc::clone(&repository), GitWriteAction::PublishBranch {
       name: "main".into(),
       expected_head: Some(captured),
@@ -404,10 +402,10 @@ async fn publish_branch_rejects_head_changed_before_prepare() {
 
 #[tokio::test]
 async fn whole_file_stage_accepts_large_sources_and_later_edits() {
-  let (directory, _, repository, service) = fixture().await;
+  let (directory, store, repository) = fixture().await;
   let large = vec![b'x'; 9 * 1024 * 1024];
   std::fs::write(directory.path().join("large.bin"), &large).unwrap();
-  let intent = service
+  let intent = store
     .reserve_with_preconditions(Arc::clone(&repository), GitWriteAction::Batch {
       action: vec![
         GitWriteAction::Stage {
@@ -423,7 +421,7 @@ async fn whole_file_stage_accepts_large_sources_and_later_edits() {
   std::fs::write(directory.path().join("sample.txt"), b"new index\n").unwrap();
   stage(directory.path(), &["sample.txt"]);
   std::fs::write(directory.path().join("sample.txt"), b"execution contents\n").unwrap();
-  let outcome = service.submit(intent).unwrap().finish().await.unwrap();
+  let outcome = intent.submit().unwrap().finish().await.unwrap();
   assert!(
     outcome
       .target
@@ -471,11 +469,11 @@ fn patch_target(old: &str, new: &str, replacement: &str, reverse: bool) -> Patch
 
 #[tokio::test]
 async fn patch_rejects_an_edit_against_the_wrong_side() {
-  let (_directory, _, repository, service) = fixture().await;
+  let (_directory, store, repository) = fixture().await;
   let old = "one\ntwo\nthree\nfour\nfive\n";
   let new = "ONE\ntwo\nthree\nfour\nFIVE\n";
   let target = patch_target(old, new, "ONE\ntwo\nthree\nfour\nfive\n", false);
-  let error = service
+  let error = store
     .reserve_with_preconditions(Arc::clone(&repository), GitWriteAction::Patch {
       direction: PatchDirection::Discard,
       target,
@@ -488,14 +486,14 @@ async fn patch_rejects_an_edit_against_the_wrong_side() {
 
 #[tokio::test]
 async fn scoped_discard_validates_excluded_source_bytes_before_writing() {
-  let (directory, _, repository, service) = fixture().await;
+  let (directory, store, repository) = fixture().await;
   let old = "public_before\nprivate_before\n";
   let new = "public_after\nprivate_after\n";
   std::fs::write(directory.path().join("sample.txt"), old).unwrap();
   stage(directory.path(), &["sample.txt"]);
   std::fs::write(directory.path().join("sample.txt"), new).unwrap();
   let target = patch_target(old, new, "public_before\nprivate_after\n", true);
-  let intent = service
+  let intent = store
     .reserve_with_preconditions(Arc::clone(&repository), GitWriteAction::Patch {
       direction: PatchDirection::Discard,
       target,
@@ -504,7 +502,7 @@ async fn scoped_discard_validates_excluded_source_bytes_before_writing() {
     .unwrap();
   let external = "public_after\nprivate_external\n";
   std::fs::write(directory.path().join("sample.txt"), external).unwrap();
-  let outcome = service.submit(intent).unwrap().finish().await.unwrap();
+  let outcome = intent.submit().unwrap().finish().await.unwrap();
   assert_eq!(outcome.target[0].state, WriteTargetState::Rejected);
   assert_eq!(std::fs::read(directory.path().join("sample.txt")).unwrap(), external.as_bytes());
   assert_eq!(git(directory.path(), &["show", ":sample.txt"]), old.as_bytes());
@@ -521,7 +519,7 @@ async fn directory_replacement_with_symlink_round_trips() {
 }
 
 async fn directory_replacement_round_trip(link: bool) {
-  let (directory, _store, repository, service) = fixture().await;
+  let (directory, store, repository) = fixture().await;
   let root = directory.path();
   set_config(root, "core", "symlinks", "true");
   std::fs::create_dir(root.join("old")).unwrap();
@@ -542,7 +540,7 @@ async fn directory_replacement_round_trip(link: bool) {
   replace();
   let paths = vec![path("old"), path("old/file")];
   assert!(
-    service
+    store
       .reserve_with_preconditions(Arc::clone(&repository), GitWriteAction::Stage {
         path: vec![path("old")],
       })
@@ -550,7 +548,7 @@ async fn directory_replacement_round_trip(link: bool) {
       .is_err()
   );
   assert!(
-    service
+    store
       .reserve_with_preconditions(Arc::clone(&repository), GitWriteAction::Discard {
         path: vec![path("old/file")],
         source: DiscardSource::Index,
@@ -575,7 +573,7 @@ async fn directory_replacement_round_trip(link: bool) {
     },
   ] {
     let stage = matches!(action, GitWriteAction::Stage { .. } | GitWriteAction::StageAll { .. });
-    let outcome = run(&service, &repository, action).await;
+    let outcome = run(&store, &repository, action).await;
     assert!(
       outcome
         .target
@@ -587,7 +585,7 @@ async fn directory_replacement_round_trip(link: bool) {
     if stage {
       for name in ["old", "old/file"] {
         assert!(
-          service
+          store
             .reserve_with_preconditions(Arc::clone(&repository), GitWriteAction::Unstage {
               path: vec![path(name)],
             })
@@ -611,7 +609,7 @@ async fn directory_replacement_round_trip(link: bool) {
   std::fs::rename(root.join("old"), root.join("saved")).unwrap();
   replace();
   git(root, &["add", "--", "old"]);
-  let outcome = run(&service, &repository, GitWriteAction::Discard {
+  let outcome = run(&store, &repository, GitWriteAction::Discard {
     path: paths,
     source: DiscardSource::Head,
   })

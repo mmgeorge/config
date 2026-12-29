@@ -61,13 +61,13 @@ async fn open_provider_thread(
     .get::<SessionProvider>()
     .revision
     .load(Ordering::Acquire);
-  let session_id = session_handle.view.session_id();
+  let session_id = session_handle.context.view.session_id();
   let thread = crate::session::provider::ThreadIdentity::root(session_id);
   provider
     .check_startup_resources(&thread)
     .map_err(|error| ProviderLifecycleError::SessionUnavailable(error.to_string()))?;
   let (request, registry, pending_fork) = {
-    let live = session_handle.session.lock().await;
+    let live = session_handle.context.live.lock().await;
     if !Arc::ptr_eq(&provider, &live.provider_handle()) {
       return Err(ProviderLifecycleError::ProviderChanged);
     }
@@ -122,7 +122,8 @@ async fn open_provider_thread(
     };
     request.provider_session_id = Some(copied.clone());
     session_handle
-      .session
+      .context
+      .live
       .lock()
       .await
       .retain_native_fork_identity(copied)
@@ -179,9 +180,9 @@ pub(super) async fn startup(
     else {
       return;
     };
-    let session_id = handle.view.session_id();
+    let session_id = handle.context.view.session_id();
     let inherited_model_catalog =
-      crate::session::provider_settings::inherited_model_catalog(&*handle.session.lock().await)
+      crate::session::provider_settings::inherited_model_catalog(&*handle.context.live.lock().await)
         .transpose();
     let initialized = open_provider_thread(&handle, provider.clone()).await;
     let mut result = handle.sender.initialize_provider(initialized).await;
@@ -225,9 +226,10 @@ pub(super) async fn startup(
         .provider_startup_error
         .lock()
         .expect("provider startup state poisoned") = Some(error.clone());
-      let session_id = handle.view.session_id();
+      let session_id = handle.context.view.session_id();
       // Keep startup collection independent of a disconnected or saturated UI.
       let reported_error = match handle
+        .context
         .output
         .send(provider_error(session_id, &message, None))
       {

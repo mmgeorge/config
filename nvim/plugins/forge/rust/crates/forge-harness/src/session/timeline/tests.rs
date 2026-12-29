@@ -67,7 +67,6 @@ mod checkpoint_diffs {
     forge_diff_view::view::DiffViewAction::{self, TogglePresentation, ToggleVisibility},
     forge_syntax::syntax::SourceAnalysis,
     forge_transcript::nodes::{NodeAction, NodeRequest},
-    std::sync::Mutex,
   };
 
   // The per-document gate is private. Hold it to reproduce the queued request
@@ -160,7 +159,7 @@ mod checkpoint_diffs {
     document: DocumentId,
     view: ViewId,
     sequence: u64,
-    owner: Arc<Mutex<SessionTimeline>>,
+    owner: Arc<SharedTimeline>,
     diff: Arc<DiffEngine>,
     syntax: Arc<SourceAnalysis>,
     repositories: Arc<forge_git::store::RepositoryStore>,
@@ -210,7 +209,7 @@ mod checkpoint_diffs {
         document,
         view,
         sequence: 0,
-        owner: Arc::new(Mutex::new(owner)),
+        owner: Arc::new(SharedTimeline::new(owner)),
         syntax,
         diff,
         repositories: Arc::new(forge_git::store::RepositoryStore::default()),
@@ -765,14 +764,14 @@ fn child_updates_keep_the_parent_in_place_and_allow_live_selection() -> Result<(
   assert_eq!(exchange_id, "exchange-parent");
 
   // Open the live child without a saved history store.
-  let owner = std::sync::Mutex::new(timeline);
-  SessionTimeline::apply_request(&owner, ViewRequest::SelectAgent {
+  let owner = SharedTimeline::new(timeline);
+  owner.apply_request(ViewRequest::SelectAgent {
     document: document.clone(),
     sequence: 3,
     run_id: Some(session_id),
     exchange_id: Some(exchange_id),
   })?;
-  let mut timeline = owner.into_inner().unwrap();
+  let mut timeline = owner.0.into_inner().unwrap();
   timeline.flush_document()?;
   let child_text = timeline
     .snapshot(&document)?
@@ -852,7 +851,7 @@ fn child_updates_keep_the_parent_in_place_and_allow_live_selection() -> Result<(
     })
   };
   apply_child_event(&mut timeline, &command.scope, &append_output("spruce\n"), 370)?;
-  let owner = std::sync::Mutex::new(timeline);
+  let owner = SharedTimeline::new(timeline);
   for (sequence, kind) in [
     (4, NodeKind::Exchange),
     (5, NodeKind::ToolGroup),
@@ -867,7 +866,7 @@ fn child_updates_keep_the_parent_in_place_and_allow_live_selection() -> Result<(
       .filter_map(|block| block.metadata.node.as_ref())
       .find(|node| node.kind == kind)
       .with_context(|| format!("missing child {kind:?}"))?;
-    SessionTimeline::apply_request(&owner, ViewRequest::Node {
+    owner.apply_request(ViewRequest::Node {
       request: NodeRequest {
         document: document.clone(),
         view: view.clone(),
@@ -880,7 +879,7 @@ fn child_updates_keep_the_parent_in_place_and_allow_live_selection() -> Result<(
       },
     })?;
   }
-  let mut timeline = owner.into_inner().unwrap();
+  let mut timeline = owner.0.into_inner().unwrap();
   timeline.flush_document()?;
   let before_output = timeline.snapshot(&document)?;
   let earlier_turn = before_output
@@ -923,14 +922,14 @@ fn child_updates_keep_the_parent_in_place_and_allow_live_selection() -> Result<(
 
   // Return to Main and finish the child while preserving the targeted summary
   // update.
-  let owner = std::sync::Mutex::new(timeline);
-  SessionTimeline::apply_request(&owner, ViewRequest::SelectAgent {
+  let owner = SharedTimeline::new(timeline);
+  owner.apply_request(ViewRequest::SelectAgent {
     document: document.clone(),
     sequence: 7,
     run_id: None,
     exchange_id: None,
   })?;
-  let mut timeline = owner.into_inner().unwrap();
+  let mut timeline = owner.0.into_inner().unwrap();
   let command_completed = item_action(
     &command,
     ItemEvent::Completed(FinishedItem::CommandExecution(ToolSnapshot {
@@ -1129,7 +1128,7 @@ async fn late_syntax_cannot_decorate_a_reopened_document() -> Result<()> {
   let mut timeline = SessionTimeline::new("session".into());
   timeline.initialize_with_status(vec![entry], None)?;
   timeline.open(document.clone(), view.clone(), WidthProfile::default())?;
-  let timeline = Mutex::new(timeline);
+  let timeline = SharedTimeline::new(timeline);
   let highlight = || {
     syntax::highlight(&timeline, &document, &syntax, None, None, linked_diff::Reader {
       root: directory.path(),

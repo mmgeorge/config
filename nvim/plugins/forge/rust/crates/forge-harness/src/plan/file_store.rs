@@ -63,29 +63,6 @@ pub struct PlanFileStore {
   workspace: PathBuf,
 }
 
-/// A validated and rendered submission, with the working document it replaces.
-pub(crate) struct PreparedPlanSubmission {
-  session_id: String,
-  revision: u32,
-  expected: PlanDocument,
-  document: PlanDocument,
-  rendered: RenderedPlan,
-}
-
-impl crate::session::service::Service for PlanFileStore {
-  type Event<'a> = std::convert::Infallible;
-  type Resources<'a> = (&'a Path, &'a Path, Arc<forge_syntax::syntax::SourceAnalysis>);
-
-  fn install(
-    _: &crate::session::service::ServiceContext<'_, Self>,
-    (root, workspace, syntax): Self::Resources<'_>,
-  ) -> Result<Arc<Self>> {
-    let mut files = Self::new(root, workspace)?;
-    files.analysis = Arc::new(analysis::PlanAnalysisCache::new(Some(syntax)));
-    Ok(Arc::new(files))
-  }
-}
-
 impl PlanFileStore {
   /// Get the data root that owns the plan's workspace preferences.
   pub(crate) fn settings_root(&self) -> &Path {
@@ -122,28 +99,27 @@ impl PlanFileStore {
   pub fn new(root: impl Into<PathBuf>, workspace: impl Into<PathBuf>) -> Result<Self> {
     let root = root.into();
     let lease = forge_history::state::StateLease::open(&root)?;
-    let state_root = forge_history::state::directory(&root);
-    Self::with_state(root, workspace.into(), state_root, lease)
-  }
-
-  /// Use the disposable directory and lease selected by a validated history
-  /// store.
-  pub(crate) fn with_state(
-    root: PathBuf,
-    workspace: PathBuf,
-    state_root: PathBuf,
-    lease: forge_history::state::StateLease,
-  ) -> Result<Self> {
-    let root = dunce::canonicalize(root)?;
+    let state_root = dunce::canonicalize(lease.directory())?;
     Ok(Self {
       analysis: Default::default(),
       objects: forge_checkpoint::ObjectStore::with_lease(lease)?,
-      root,
-      state_root: dunce::canonicalize(state_root)?,
-      workspace,
+      root: dunce::canonicalize(root)?,
+      state_root,
+      workspace: workspace.into(),
       implementation_report_cache: Default::default(),
       review_cache: Default::default(),
     })
+  }
+
+  /// Create a live plan store using the host's source analysis.
+  pub(crate) fn with_syntax(
+    root: &Path,
+    workspace: &Path,
+    syntax: Arc<forge_syntax::syntax::SourceAnalysis>,
+  ) -> Result<Self> {
+    let mut files = Self::new(root, workspace)?;
+    files.analysis = Arc::new(analysis::PlanAnalysisCache::new(Some(syntax)));
+    Ok(files)
   }
 
   /// Share immutable report contents without copying them into durable
@@ -254,10 +230,10 @@ impl PlanFileStore {
     &self,
     session_id: &str,
     revision: u32,
-    expected: PlanDocument,
+    expected: &PlanDocument,
     document: PlanDocument,
-  ) -> Result<PreparedPlanSubmission> {
-    document.require_draft(&expected)?;
+  ) -> Result<PlanRevisionWrite> {
+    document.require_draft(expected)?;
 
     // The workspace and its checks can change after the tool validated the
     // draft.
@@ -269,31 +245,9 @@ impl PlanFileStore {
       crate::HarnessError::PlanChecksChanged
     );
     let rendered = self.render_validated_review(&document)?;
-    Ok(PreparedPlanSubmission {
-      session_id: session_id.into(),
-      revision,
-      expected,
-      document,
-      rendered,
-    })
-  }
-
-  /// Get the files of a submission while its draft and working document are
-  /// still current.
-  pub(crate) fn save_submission(
-    &self,
-    prepared: PreparedPlanSubmission,
-  ) -> Result<PlanRevisionWrite> {
-    let PreparedPlanSubmission {
-      session_id,
-      revision,
-      expected,
-      document,
-      rendered,
-    } = prepared;
     self.prepare_revision(
-      &session_id,
-      &expected,
+      session_id,
+      expected,
       PlanReviewRevision::new(&expected.plan_id, document, rendered)?,
       Some(revision),
     )
@@ -499,52 +453,19 @@ impl PlanFileStore {
     crate::history::ReadStore::current(&self.root)?.load_plan(plan_id)
   }
 
-  /// Get the files that remove planned tests, without changing declarations or
-  /// project files.
-  ///
-  /// Planned tests feed the check preview, so deletion is the check-selection
-  /// edit with only tests removed: it recomputes the preview and persists the
-  /// full render of the result.
-  pub(crate) async fn remove_tests(
-    &self,
-    session_id: &str,
-    plan_id: &str,
-    expected_version: u64,
-    expected_digest: &str,
-    selected: &[PlanTestSelection],
-  ) -> Result<PlanRevisionWrite> {
-    self
-      .update_checks(session_id, plan_id, expected_version, expected_digest, PlanCheckSelection {
-        invocations: None,
-        removed_tests: selected,
-      })
-      .await
-  }
-
   /// Get the files that change the check selection and remove tests, keeping
   /// review comments.
-  pub(crate) async fn update_checks(
+  pub(crate) fn update_checks(
     &self,
     session_id: &str,
-    plan_id: &str,
-    expected_version: u64,
-    expected_digest: &str,
+    original: &PlanDocument,
     selection: PlanCheckSelection<'_>,
   ) -> Result<PlanRevisionWrite> {
     let PlanCheckSelection {
       invocations,
       removed_tests: tests,
     } = selection;
-    let mut document = self.read_working_document(session_id, plan_id)?;
-    crate::error::ensure!(
-      document.version == expected_version,
-      "plan version changed before check selection"
-    );
-    crate::error::ensure!(
-      forge_plan::digest_serialized(&document)? == expected_digest,
-      "plan changed before check selection"
-    );
-    let original = document.clone();
+    let mut document = original.clone();
     let design = &mut document.design;
     if let Some(requests) = invocations {
       let configuration = design
@@ -579,7 +500,7 @@ impl PlanFileStore {
       .version
       .checked_add(1)
       .context("plan version exhausted")?;
-    self.prepare_review_edit(session_id, &original, document)
+    self.prepare_review_edit(session_id, original, document)
   }
 
   /// Read one submitted canonical revision for acceptance or timeline
@@ -590,13 +511,7 @@ impl PlanFileStore {
     plan_id: &str,
     revision: u32,
   ) -> Result<PlanDocument> {
-    let path = self.submitted_document_path(session_id, plan_id, revision);
-    let content = fs::read_to_string(&path)
-      .with_context(|| format!("read submitted plan document {}", path.display()))?;
-    let document: PlanDocument = codec::from_str(&content)
-      .with_context(|| format!("decode submitted plan document {}", path.display()))?;
-    document.validate()?;
-    Ok(document)
+    paths::read_submitted(&self.state_root, session_id, plan_id, revision)
   }
 
   /// Get the path to one immutable submitted plan revision.
@@ -606,19 +521,16 @@ impl PlanFileStore {
     plan_id: &str,
     revision: u32,
   ) -> PathBuf {
-    self
-      .plan_dir(session_id, plan_id)
-      .join("revisions")
-      .join(format!("submitted-{revision:04}.json"))
+    paths::submitted(&self.state_root, session_id, plan_id, revision)
   }
 
   /// Resolve the physical editable path for plan review.
   pub fn working_path(&self, session_id: &str, plan_id: &str) -> PathBuf {
-    self.plan_dir(session_id, plan_id).join("working.md")
+    paths::working(&self.state_root, session_id, plan_id)
   }
 
   pub(crate) fn plan_dir(&self, session_id: &str, plan_id: &str) -> PathBuf {
-    self.state_root.join("plans").join(session_id).join(plan_id)
+    paths::directory(&self.state_root, session_id, plan_id)
   }
 
   pub(crate) fn prepare_entry(
@@ -1095,15 +1007,7 @@ pub(crate) fn remove_unreachable_submitted_revision(
   plan_id: &str,
   revision: u32,
 ) -> Result<()> {
-  for identity in [session_id, plan_id] {
-    let path = Path::new(identity);
-    crate::error::ensure!(
-      !identity.contains(['/', '\\', ':'])
-        && !identity.ends_with(['.', ' '])
-        && matches!(path.components().next(), Some(std::path::Component::Normal(_))),
-      "invalid submitted revision owner"
-    );
-  }
+  paths::validate_owner(session_id, plan_id)?;
   let mut directory = state_root.to_path_buf();
   for component in ["plans", session_id, plan_id, "revisions"] {
     directory.push(component);

@@ -41,12 +41,12 @@ async fn compaction_preserves_capabilities_and_rejects_unconfirmed_evidence() ->
   let resolved_model = live.info.resolved_model.clone();
   let document = DocumentId("live-compaction".into());
   {
-    live.view.get::<std::sync::Mutex<SessionTimeline>>().lock().unwrap().open_with_history(
+    live.view.get::<SharedTimeline>().update(|timeline| timeline.open_with_history(
       &live.store,
       document.clone(),
       ViewId("compaction-view".into()),
       WidthProfile::default(),
-    )?;
+    ))?;
   }
   let writer = crate::history::writer::HistoryWriter::for_root(data.path())?;
   let reader = crate::history::ReadStore::current(data.path())?;
@@ -74,7 +74,7 @@ async fn compaction_preserves_capabilities_and_rejects_unconfirmed_evidence() ->
       output: Ok(completed),
     })?;
     // Rendering must not read SQLite either.
-    live.view.get::<std::sync::Mutex<SessionTimeline>>().lock().unwrap().flush_document()?;
+    live.view.get::<SharedTimeline>().update(|timeline| timeline.flush_document())?;
     Ok(saved)
   })();
   crate::history::test::fixture_connection(&live.store)
@@ -92,7 +92,7 @@ async fn compaction_preserves_capabilities_and_rejects_unconfirmed_evidence() ->
   assert_eq!(live.info.context_usage.as_ref().unwrap().used, 100);
   assert_eq!(measure_successor(&mut live, "after-manual", 100), None);
   {
-    let attached = live.view.get::<std::sync::Mutex<SessionTimeline>>().lock().unwrap().snapshot(&document)?;
+    let attached = live.view.get::<SharedTimeline>().update(|timeline| timeline.snapshot(&document))?;
     let compacted = |snapshot: &forge_buffer::patch::BufferSnapshot| {
       snapshot
         .block

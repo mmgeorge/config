@@ -38,7 +38,7 @@ async fn stop(registry: &SessionRegistry, session_id: &str) -> Result<String> {
   else {
     crate::error::bail!("Harness session is already closing");
   };
-  let runtime_epoch = handle.view.runtime_epoch().to_owned();
+  let runtime_epoch = handle.context.view.runtime_epoch().to_owned();
   sessions
     .stopped_epochs
     .insert(session_id.to_owned(), runtime_epoch.clone());
@@ -58,9 +58,9 @@ async fn stop(registry: &SessionRegistry, session_id: &str) -> Result<String> {
     );
   }
 
-  handle.session.lock().await.release_lease()?;
-  handle.provider_slot.close();
-  handle.command_lock.close();
+  handle.context.live.lock().await.release_lease()?;
+  handle.context.provider_slot.close();
+  handle.context.command_lock.close();
   registry.sessions.write().await.handles.remove(session_id);
   Ok(runtime_epoch)
 }
@@ -105,7 +105,7 @@ pub(super) async fn collect(
   }
   handle.get::<SessionInputQueue>().retire();
 
-  let execution = handle.session.lock().await.provider_threads();
+  let execution = handle.context.live.lock().await.provider_threads();
   if let Err(error) = execution
     .forget(&crate::session::provider::SessionId::from(session_id))
     .await

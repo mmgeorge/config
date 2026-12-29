@@ -238,10 +238,7 @@ pub(super) async fn change_file_view(
   change: FileViewChange,
 ) -> Result<ReviewFileDiff> {
   let owner = reviews.owner(id)?;
-  let pool = reviews
-    .analysis
-    .clone()
-    .context("review analysis service is unavailable")?;
+  let pool = reviews.syntax.pool();
   reviews
     .jobs
     .run(async move {
@@ -278,14 +275,8 @@ pub(super) async fn read_file(
   directory: PathBuf,
   path: String,
 ) -> Result<ReviewFileDiff> {
-  let diff = reviews
-    .diff
-    .clone()
-    .context("review diff service is unavailable")?;
-  let syntax = reviews
-    .syntax
-    .clone()
-    .context("review syntax service is unavailable")?;
+  let diff = reviews.diff.clone();
+  let syntax = reviews.syntax.clone();
   let (identity, source) = {
     let mut document = owner.document.lock().expect("review document poisoned");
     ensure!(
@@ -380,10 +371,7 @@ pub(super) async fn read_file(
         syntax_diagnostic: None,
         more: false,
       };
-      let navigation = owner
-        .workspace
-        .as_ref()
-        .map(|_| FileNavigation::from_paths(path.clone(), path.clone()));
+      let navigation = Some(FileNavigation::from_paths(path.clone(), path.clone()));
       analyze_with_patch(
         &diff,
         &syntax,
@@ -417,10 +405,7 @@ pub(super) async fn read_file(
         .is_some_and(|view| view.options() != options)
       {
         file = prepare_file_view(
-          service
-            .analysis
-            .clone()
-            .context("review analysis unavailable")?,
+          service.syntax.pool(),
           file,
           FileViewChange::Options(options),
         )

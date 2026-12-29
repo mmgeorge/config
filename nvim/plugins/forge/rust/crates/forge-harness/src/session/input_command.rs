@@ -172,10 +172,7 @@ pub(super) fn apply_input(
   prepared: &AttachmentAvailability,
   view: &SessionView,
 ) -> Result<InputUpdate, InputCommandError> {
-  let mut operation = view
-    .get::<SessionInputQueue>()
-    .command_input(&run.command.request)
-    .map_err(InputCommandError::Domain)?;
+  let mut operation = crate::session::input::InputOperation::from_request(&run.command.request);
   prepared.apply_to(&mut operation.action);
   if let InputAction::Submit { message } = &mut operation.action
     && matches!(message.kind, InputKind::Clarification { .. })

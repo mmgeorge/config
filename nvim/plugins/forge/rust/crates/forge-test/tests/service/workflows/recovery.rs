@@ -504,15 +504,12 @@ async fn losing_the_fork_reply_still_finishes_the_native_copy() -> Result<()> {
   }
   .into_request(2)?;
   assert!(
-    test
-      .client
-      .service
-      .handle_request(
-        Some(test.session.clone()),
-        forge_harness::protocol::RuntimeMethod::decode(&request.method)?,
-        request,
-        &sink
-      )
+    forge_test::client::dispatch_request(
+      &test.client.service,
+      Some(&test.session),
+      request,
+      &sink,
+    )?
       .await
       .is_err()
   );

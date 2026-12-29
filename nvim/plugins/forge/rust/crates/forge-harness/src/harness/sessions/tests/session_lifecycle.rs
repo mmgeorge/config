@@ -22,7 +22,7 @@ async fn shutdown_rejects_late_model_discovery() -> crate::error::Result<()> {
   let handle = registry.resolve(registry.initial_session_id()).await?;
 
   let catalog =
-    crate::session::provider_settings::inherited_model_catalog(&*handle.session.lock().await)?
+    crate::session::provider_settings::inherited_model_catalog(&*handle.context.live.lock().await)?
       .expect("the opening session still needs its model list");
   service.shutdown(Duration::from_secs(5)).await?;
   handle.resolve_inherited_model_settings(Ok(catalog));

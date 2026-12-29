@@ -5,9 +5,10 @@ mod stop;
 
 use {
   super::{
-    InputAction, InputDraft, InputId, InputKind, InputKindExt, InputMatch, InputMessage,
-    InputOperation, InputRejectedError, InputRoute, InputSnapshot, InputStatus, InputUpdate,
-    STOP_DRAFT_RESTORED, mutation::QueueMutation, stop_draft_prefix,
+    InputAction, InputDraft, InputId, InputKind, InputMatch, InputMessage,
+    InputOperation, InputQueuePolicy, InputRejectedError, InputRoute, InputSnapshot, InputStatus,
+    InputUpdate, PendingInput, STOP_DRAFT_RESTORED, mutation::QueueMutation, select_pending_input,
+    stop_draft_prefix,
   },
   crate::{
     error::{Context, Result, ensure},
@@ -53,7 +54,7 @@ pub(crate) struct SessionInputQueue {
   workspace: std::path::PathBuf,
   state: Mutex<InputState>,
   writer: crate::history::writer::HistoryWriter,
-  commands: CommandRecords,
+  commands: Arc<CommandRecords>,
   session_id: String,
   inline_discussion: bool,
   pub(super) pending: Arc<PendingInputs>,
@@ -73,7 +74,7 @@ impl SessionInputQueue {
     inline_discussion: bool,
     submissions: &Arc<crate::session::provider::submission::SubmissionStore>,
     workspace: &std::path::Path,
-    commands: CommandRecords,
+    commands: Arc<CommandRecords>,
     pending: Arc<PendingInputs>,
   ) -> Result<Self> {
     let changed = pending.changed().clone();
@@ -88,7 +89,7 @@ impl SessionInputQueue {
       snapshot,
       operation: HashMap::new(),
       provisional_stops: HashMap::new(),
-      retired: false,
+      lifecycle: InputLifecycle::Open,
     };
     Ok(Self {
       workspace: workspace.to_owned(),
@@ -126,7 +127,7 @@ impl SessionInputQueue {
   pub(crate) fn can_deliver(&self) -> bool {
     self.deliver.load(Ordering::Acquire)
       && !self.is_provisional()
-      && self.lock().is_ok_and(|state| !state.retired)
+      && self.lock().is_ok_and(|state| state.lifecycle == InputLifecycle::Open)
   }
 
   pub(crate) fn is_provisional(&self) -> bool {
@@ -139,7 +140,7 @@ impl SessionInputQueue {
     if !self.is_provisional() {
       return Ok(());
     }
-    ensure!(!state.retired, "input recipient is offline");
+    ensure!(state.lifecycle == InputLifecycle::Open, "input recipient is offline");
     let mut snapshot = state.snapshot.clone();
     // Recover the original composer draft from the live operation, even if the
     // user edited the queued copy while the provider opened.
@@ -198,7 +199,7 @@ impl SessionInputQueue {
     if !self.is_provisional() {
       return Ok(None);
     }
-    ensure!(!state.retired, "input recipient is offline");
+    ensure!(state.lifecycle == InputLifecycle::Open, "input recipient is offline");
     let admits = admits();
     let restore = request.input == CancelledInputPolicy::RestoreIfUnconsumed;
     let active = admits && !state.snapshot.suspended && !state.snapshot.messages.is_empty();
@@ -238,11 +239,10 @@ impl SessionInputQueue {
 
   /// Prevent new admission while the owner collects work it already admitted.
   pub(crate) fn close_admission(&self) {
-    self
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .retired = true;
+    let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if state.lifecycle == InputLifecycle::Open {
+      state.lifecycle = InputLifecycle::Closing;
+    }
     self.changed.notify_one();
   }
 
@@ -252,12 +252,14 @@ impl SessionInputQueue {
       .state
       .lock()
       .unwrap_or_else(std::sync::PoisonError::into_inner);
-    state.retired = true;
+    if state.lifecycle == InputLifecycle::Retired {
+      return;
+    }
+    state.lifecycle = InputLifecycle::Retired;
     state.snapshot.messages.clear();
     state.submitted.clear();
     state.operation.clear();
     state.provisional_stops.clear();
-    drop(state);
     self.pending.retire();
   }
 
@@ -294,11 +296,6 @@ impl SessionInputQueue {
     Ok(self.lock()?.snapshot.pause_revision)
   }
 
-  /// Copy the admitted action once and resolve the expected pause revision.
-  pub(crate) fn command_input(&self, request: &CommandRequest) -> Result<InputOperation> {
-    Ok(self.lock()?.command_input(request))
-  }
-
   fn lock(&self) -> Result<std::sync::MutexGuard<'_, InputState>> {
     self
       .state
@@ -309,6 +306,36 @@ impl SessionInputQueue {
   pub(crate) fn snapshot(&self) -> Result<InputSnapshot> {
     let state = self.lock()?;
     Ok(state.snapshot.clone())
+  }
+
+  /// Select the next draft and copy only that revision.
+  pub(in crate::session) fn select(
+    &self,
+    policy: InputQueuePolicy,
+  ) -> Result<PendingInput<InputMessage>> {
+    let state = self.lock()?;
+    Ok(match select_pending_input(&state.snapshot, policy) {
+      PendingInput::Ready(message) => PendingInput::Ready(message.clone()),
+      PendingInput::Waiting => PendingInput::Waiting,
+      PendingInput::WaitExecution => PendingInput::WaitExecution,
+      PendingInput::Empty => PendingInput::Empty,
+    })
+  }
+
+  /// Copy the matching revision and read the pause state under one lock.
+  pub(in crate::session) fn message(
+    &self,
+    id: &InputId,
+    revision: u64,
+  ) -> Result<(Option<InputMessage>, bool)> {
+    let state = self.lock()?;
+    let message = state
+      .snapshot
+      .messages
+      .iter()
+      .find(|message| &message.id == id && message.revision == revision)
+      .cloned();
+    Ok((message, state.snapshot.suspended))
   }
 
   /// Copy the selected sending input while its claim or receipt still matches.
@@ -394,8 +421,8 @@ impl SessionInputQueue {
     input: &InputId,
   ) -> Result<u64> {
     let mut state = self.lock()?;
-    ensure!(!state.retired, "input recipient is offline");
-    let operation = state.command_input(request);
+    ensure!(state.lifecycle == InputLifecycle::Open, "input recipient is offline");
+    let operation = InputOperation::from_request(request);
     let revision = state.snapshot.revision;
     let receipt = InputUpdate {
       operation_id: Some(operation.id.clone()),
@@ -430,7 +457,7 @@ impl SessionInputQueue {
     if !self.is_provisional() {
       return Ok(ProvisionalInput::Live);
     }
-    Ok(ProvisionalInput::Draft(state.command_input(request)))
+    Ok(ProvisionalInput::Draft(InputOperation::from_request(request)))
   }
 
   /// Apply a scanned draft before promotion. Recheck identity after the scan so
@@ -469,7 +496,7 @@ impl SessionInputQueue {
     mut retained: std::sync::MutexGuard<'_, InputState>,
   ) -> Result<InputUpdate> {
     ensure!(!operation.id.is_empty(), "input operation identity is required");
-    ensure!(!retained.retired, "input recipient is offline");
+    ensure!(retained.lifecycle == InputLifecycle::Open, "input recipient is offline");
     if let Some(record) = retained.operation.get(&operation.id) {
       if !record.matches(
         &operation.action,
@@ -487,7 +514,7 @@ impl SessionInputQueue {
     // Validate the complete edit before changing any message in the queue.
     let channel_valid = !matches!(
         &operation.action,
-        InputAction::Submit { message } if matches!(message.kind, InputKind::CheckResult { .. })
+        InputAction::Submit { message } if !matches!(message.kind, InputKind::User)
     );
     let submitted = operation.action.submitted_id();
     let validation = if !channel_valid {
@@ -596,11 +623,6 @@ impl SessionInputQueue {
         Self::editable(snapshot, id, *revision)?;
       },
     }
-    if let Some(id) = operation.action.submitted_id()
-      && snapshot.messages.iter().any(|entry| &entry.id == id)
-    {
-      return Err(InputRejectedError::AlreadyQueued);
-    }
     Ok(())
   }
 
@@ -660,7 +682,6 @@ impl SessionInputQueue {
         message.revision = 1;
         message.queue();
         let resume = message.can_steer
-          && !matches!(message.kind, InputKind::CheckResult { .. })
           && (pause_revision == mutation.snapshot().pause_revision
             || after_pause.is_some()
               && after_pause == mutation.snapshot().pause_operation_id.as_deref());
@@ -972,7 +993,6 @@ impl SessionInputQueue {
     let mut retained = self.lock()?;
     let mut mutation = QueueMutation::new(&mut retained.snapshot);
     let mut update = InputUpdate::default();
-    stop::retire_task_inputs(&mut mutation, &mut update, &self.submissions)?;
     if discard_queued {
       stop::discard_queued(&mut mutation, &mut update, true);
     }
@@ -1133,7 +1153,7 @@ impl SessionInputQueue {
   ) -> Result<Option<InputClaim>> {
     let mut retained = self.lock()?;
     let snapshot = &retained.snapshot;
-    if retained.retired || self.is_provisional() {
+    if retained.lifecycle != InputLifecycle::Open || self.is_provisional() {
       return Ok(None);
     }
     let Some(index) = snapshot
@@ -1144,7 +1164,8 @@ impl SessionInputQueue {
       return Ok(None);
     };
     let message = &snapshot.messages[index];
-    if (snapshot.suspended && !message.kind.runs_while_queue_paused())
+    if snapshot.suspended
+      || message.is_stop_return()
       || message.revision != revision
       || message.reservation().is_some()
       || message.status() != InputStatus::Queued
@@ -1156,32 +1177,7 @@ impl SessionInputQueue {
     }
     else {
       snapshot.messages[..index].iter().any(|previous| {
-        let input_precedes_task =
-          matches!(previous.kind, InputKind::TaskEntry { .. } | InputKind::TaskFollowUp { .. })
-            && (message.is_direct_prompt()
-              || previous.error().is_some() && message.kind.is_composer_input()
-              || matches!(
-                message.kind,
-                InputKind::Question { .. } | InputKind::Clarification { .. }
-              ));
-        let user_precedes_result = matches!(previous.kind, InputKind::CheckResult { .. })
-          && (message.kind.is_composer_input()
-            || matches!(
-              message.kind,
-              InputKind::Question { .. } | InputKind::Clarification { .. }
-            ));
-        let previous_is_paused = snapshot.suspended && !previous.kind.runs_while_queue_paused();
-        let task_precedes_follow_up =
-          matches!(message.kind, InputKind::TaskEntry { .. } | InputKind::TaskFollowUp { .. })
-            && previous.kind.is_composer_input()
-            && (!previous.can_steer
-              || previous.error().is_some()
-              || previous.reservation().is_some());
-        !(input_precedes_task
-          || user_precedes_result
-          || previous_is_paused
-          || task_precedes_follow_up
-          || previous.is_stop_return()
+        !(previous.is_stop_return()
           || matches!(previous.status(), InputStatus::Sending | InputStatus::Accepted))
       })
     };
@@ -1328,26 +1324,12 @@ impl SessionInputQueue {
   }
 }
 
-impl crate::session::service::DefaultService for PendingInputs {}
-
-impl crate::session::service::Service for SessionInputQueue {
-  type Event<'a> = &'a InputUpdate;
-  type Resources<'a> = &'a crate::session::SessionInfo;
-
-  fn install(
-    context: &crate::session::service::ServiceContext<'_, Self>,
-    session: &crate::session::SessionInfo,
-  ) -> Result<Arc<Self>> {
-    Ok(Arc::new(Self::open(
-      context.get::<crate::history::writer::HistoryWriter>()?.as_ref().clone(),
-      &session.id,
-      session.purpose == crate::session::SessionPurpose::InlineDiscussion,
-      &context.get::<crate::session::provider::submission::SubmissionStore>()?,
-      std::path::Path::new(&session.workspace),
-      context.get::<CommandRecords>()?.as_ref().clone(),
-      context.get::<PendingInputs>()?,
-    )?))
-  }
+#[derive(Default, PartialEq, Eq)]
+enum InputLifecycle {
+  #[default]
+  Open,
+  Closing,
+  Retired,
 }
 
 #[derive(Default)]
@@ -1356,7 +1338,7 @@ struct InputState {
   submitted: std::collections::HashSet<InputId>,
   operation: HashMap<String, InputRecord>,
   provisional_stops: HashMap<String, (crate::session::command::CancelExchangeRequest, bool)>,
-  retired: bool,
+  lifecycle: InputLifecycle,
 }
 
 impl InputState {
@@ -1381,24 +1363,6 @@ impl InputState {
     Ok(Some(record.update.replay(&self.snapshot)))
   }
 
-  fn command_input(&self, request: &CommandRequest) -> InputOperation {
-    let Command::Input {
-      action,
-      expected_revision,
-    } = &request.command
-    else {
-      unreachable!("only input commands mutate the input queue")
-    };
-    InputOperation {
-      id: request.id.as_str().to_owned(),
-      action: action.clone(),
-      pause_revision: expected_revision.revision,
-      after_pause: expected_revision
-        .after
-        .as_ref()
-        .map(|id| id.as_str().to_owned()),
-    }
-  }
 }
 
 struct InputRecord {

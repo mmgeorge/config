@@ -8,12 +8,12 @@ use {
       agents::Agent,
       checks::{CheckRun, CheckState},
       questions::{self, QuestionSnapshot},
-      timeline::{events, planning},
+      timeline::{SharedTimeline, events, planning},
     },
   },
   std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::Arc,
   },
 };
 
@@ -23,7 +23,7 @@ pub(in crate::session) fn load_exchanges(
   store: &HistoryStore,
   session_id: &str,
   retained: &[String],
-  timeline: &Mutex<SessionTimeline>,
+  timeline: &SharedTimeline,
   questions: &QuestionSnapshot,
 ) -> Result<Vec<Exchange>> {
   let mut exchanges = Vec::new();
@@ -158,14 +158,11 @@ fn attach_agents(
 
 fn load_exchange(
   store: &HistoryStore,
-  timeline: &Mutex<SessionTimeline>,
+  timeline: &SharedTimeline,
   id: &str,
 ) -> Result<Option<Exchange>> {
-  {
-    let timeline = SessionTimeline::lock(timeline)?;
-    if let Some(exchange) = current_exchange(&timeline, id) {
-      return Ok(Some(exchange.clone()));
-    }
+  if let Some(exchange) = timeline.read(|timeline| current_exchange(timeline, id).cloned())? {
+    return Ok(Some(exchange));
   }
   store.load_exchange(id)
 }

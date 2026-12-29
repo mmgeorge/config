@@ -6,10 +6,11 @@ use {
     protocol::input::{ActiveState, GetInput, GetState},
   },
   forge_harness::{
-    error::{Context, Result},
+    error::{Context, HarnessError, Result},
     harness::sessions::HarnessHost,
     history::HistoryStore,
     protocol::{
+      RuntimeMethod,
       input::{ApplyInput, CancelReceipt, CancelTurn, InputSnapshot},
       session::{InitializeSession, SessionSnapshot},
     },
@@ -20,7 +21,7 @@ use {
     },
   },
   forge_protocol::{
-    HostRequest, RpcRequest,
+    CommandTask, HostRequest, RequestContext, RpcRequest,
     message::{Request, Response},
     outbound,
   },
@@ -52,6 +53,20 @@ pub async fn initialize_services(
   initialize: InitializeRequest,
 ) -> Result<Response> {
   initialize_once(host, initialize, true).await
+}
+
+/// Reserve an embedded request so the caller can run it alongside other work.
+pub fn dispatch_request(
+  host: &Arc<HarnessHost>,
+  session: Option<&str>,
+  request: Request,
+  sink: &outbound::Sender,
+) -> Result<CommandTask<HarnessError>> {
+  let method = RuntimeMethod::decode(&request.method)?;
+  let policy = forge_protocol::contract::method_policy(&request.method)
+    .context("unknown Forge method")?;
+  let context = RequestContext::new(request.id, session.map(str::to_owned), sink.clone());
+  host.clone().dispatch(context, method, policy, request)
 }
 
 async fn initialize_once(
@@ -128,17 +143,9 @@ impl Client {
   async fn send_request(&mut self, session: Option<&str>, request: Request) -> Result<u64> {
     let id = request.id;
     self.next_id += 1;
-    let method = request.method.clone();
-    self
-      .service
-      .handle_request(
-        session.map(str::to_owned),
-        forge_harness::protocol::RuntimeMethod::decode(&request.method)?,
-        request,
-        &self.sink,
-      )
+    dispatch_request(&self.service, session, request, &self.sink)?
       .await
-      .with_context(|| format!("send {method}"))?;
+      .with_context(|| format!("send request {id}"))?;
     Ok(id)
   }
 

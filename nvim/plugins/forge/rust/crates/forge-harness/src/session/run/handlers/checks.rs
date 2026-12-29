@@ -55,7 +55,7 @@ pub(in crate::session::run) async fn send_pending_check_result(
   let Some(message) = pending_check_result(
     pending,
     env.get::<SubmissionStore>(),
-    &env.session_id,
+    env.session_id(),
     &exchange_id,
     active_scope.as_ref(),
     |id| runner.inputs.steering.keys().any(|input| input.as_str() == id),
@@ -170,7 +170,7 @@ pub(in crate::session::run) fn finish_check(
   step: u64,
   wake: Option<crate::session::checks::tool_runs::CheckRunResult>,
 ) {
-  let SessionContext { session_id, .. } = env;
+  let session_id = env.session_id();
   let Some(result) = wake
   else {
     return;

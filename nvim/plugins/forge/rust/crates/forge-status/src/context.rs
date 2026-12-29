@@ -38,13 +38,9 @@ fn read_issues(source: Option<&[u8]>) -> Result<Vec<u64>> {
   Ok(issues)
 }
 
-pub(crate) struct StatusContextService {
-  repository: Arc<RepositoryStore>,
-}
-
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ContextCommit {
-  pub oid: String,
+pub(crate) struct ContextCommit {
+  pub(crate) oid: String,
   pub(crate) reference: String,
   pub(crate) subject: String,
 }
@@ -52,38 +48,38 @@ pub struct ContextCommit {
 /// Status reference with its complete navigation target and aligned display
 /// text.
 #[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct StatusReference {
+pub(crate) struct StatusReference {
   /// Full object identity for commit actions.
-  pub oid: String,
+  pub(crate) oid: String,
   /// Highlighted summary shared with pull request headers.
-  pub summary: Vec<TextChunk>,
+  pub(crate) summary: Vec<TextChunk>,
 }
 
 /// Worktree-local merge state for the Status About preview.
 #[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct MergeContext {
+pub(crate) struct MergeContext {
   /// Private worktree message file used to seed a local draft without running
   /// Git.
-  pub message_path: PathBuf,
+  pub(crate) message_path: PathBuf,
   /// First non-comment message line, absent when Git has no draft subject.
   #[serde(skip_serializing_if = "Option::is_none")]
-  pub subject: Option<String>,
+  pub(crate) subject: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct StatusContext {
+pub(crate) struct StatusContext {
   pub(crate) workspace: PathBuf,
   /// Pending merge in this worktree, independent of unresolved index entries.
   #[serde(skip_serializing_if = "Option::is_none")]
-  pub merge: Option<MergeContext>,
-  pub head: Option<StatusReference>,
+  pub(crate) merge: Option<MergeContext>,
+  pub(crate) head: Option<StatusReference>,
   pub(crate) branch: Option<String>,
-  pub upstream: Option<StatusReference>,
+  pub(crate) upstream: Option<StatusReference>,
   pub(crate) push: Option<StatusReference>,
-  pub recent: Vec<ContextCommit>,
-  pub issues: Vec<u64>,
+  pub(crate) recent: Vec<ContextCommit>,
+  pub(crate) issues: Vec<u64>,
   #[serde(skip)]
-  pub config_source: Option<Vec<u8>>,
+  pub(crate) config_source: Option<Vec<u8>>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -95,66 +91,59 @@ pub enum ContextAction {
   Issues { text: String },
 }
 
-impl StatusContextService {
-  pub(crate) fn new(repository: Arc<RepositoryStore>) -> Self {
-    Self { repository }
-  }
+/// Collect the current Status context for a repository generation.
+pub(crate) async fn collect_repository(
+  store: &RepositoryStore,
+  repository: Arc<forge_git::repository::RepositoryState>,
+) -> Result<StatusContext> {
+  let workspace = repository
+    .identity
+    .worktree_root
+    .clone()
+    .context("Status requires a worktree root")?;
+  let generation = repository.generation();
+  let result = store
+    .read(Arc::clone(&repository), move |local, cancellation| {
+      Ok(collect_native(&local, &workspace, &cancellation))
+    })
+    .await?
+    .value?;
+  ensure!(
+    repository.generation() == generation,
+    "Status context was superseded by a repository change"
+  );
+  Ok(result)
+}
 
-  pub(crate) async fn collect_repository(
-    &self,
-    repository: Arc<forge_git::repository::RepositoryState>,
-  ) -> Result<StatusContext> {
-    let workspace = repository
-      .identity
-      .worktree_root
-      .clone()
-      .context("Status requires a worktree root")?;
-    let generation = repository.generation();
-    let result = self
-      .repository
-      .read(Arc::clone(&repository), move |local, cancellation| {
-        Ok(collect_native(&local, &workspace, &cancellation))
-      })
-      .await?
-      .value?;
-    ensure!(
-      repository.generation() == generation,
-      "Status context was superseded by a repository change"
-    );
-    Ok(result)
-  }
-
-  pub(crate) async fn commit_message(&self, workspace: PathBuf, oid: String) -> Result<String> {
-    ensure!(
-      (oid.len() == 40 || oid.len() == 64) && oid.bytes().all(|byte| byte.is_ascii_hexdigit()),
-      "commit message requires an exact object identity"
-    );
-    let repository = self
-      .repository
-      .open(workspace)
-      .await?
-      .context("commit message requires a Git repository")?;
-    self
-      .repository
-      .read(repository, move |local, cancellation| {
-        cancellation.check()?;
-        let oid = gix::ObjectId::from_hex(oid.as_bytes())?;
-        let commit = local.find_object(oid)?.try_into_commit()?;
-        cancellation.check()?;
-        Ok(
-          String::from_utf8_lossy(commit.message_raw()?.as_ref())
-            .trim_end_matches(['\r', '\n'])
-            .to_owned(),
-        )
-      })
-      .await
-      .map(|result| result.value)
-      .map_err(Into::into)
-  }
+/// Read the message of an exact commit object in this workspace.
+pub(crate) async fn commit_message(store: &RepositoryStore, workspace: PathBuf, oid: String) -> Result<String> {
+  ensure!(
+    (oid.len() == 40 || oid.len() == 64) && oid.bytes().all(|byte| byte.is_ascii_hexdigit()),
+    "commit message requires an exact object identity"
+  );
+  let repository = store
+    .open(workspace)
+    .await?
+    .context("commit message requires a Git repository")?;
+  store
+    .read(repository, move |local, cancellation| {
+      cancellation.check()?;
+      let oid = gix::ObjectId::from_hex(oid.as_bytes())?;
+      let commit = local.find_object(oid)?.try_into_commit()?;
+      cancellation.check()?;
+      Ok(
+        String::from_utf8_lossy(commit.message_raw()?.as_ref())
+          .trim_end_matches(['\r', '\n'])
+          .to_owned(),
+      )
+    })
+    .await
+    .map(|result| result.value)
+    .map_err(Into::into)
 }
 
 impl StatusContext {
-  pub fn issues_replacement(&self, text: &str) -> Result<Vec<u8>> {
+  pub(crate) fn issues_replacement(&self, text: &str) -> Result<Vec<u8>> {
     let mut numbers = Vec::new();
     for token in text
       .split(|character: char| !character.is_ascii_digit())
@@ -188,7 +177,7 @@ impl StatusContext {
     Ok(document.to_string().into_bytes())
   }
 
-  pub fn action(&self, target: &TargetId) -> Option<ContextAction> {
+  pub(crate) fn action(&self, target: &TargetId) -> Option<ContextAction> {
     match target.0.as_str() {
       "status:context:head" => self.head.as_ref().map(|commit| ContextAction::Commit {
         oid: commit.oid.clone(),

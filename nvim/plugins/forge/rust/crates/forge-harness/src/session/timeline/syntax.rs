@@ -1,6 +1,6 @@
 //! Capture, analyze and install syntax for the current transcript.
 use {
-  super::{Records, SessionTimeline, linked_diff},
+  super::{Records, SessionTimeline, SharedTimeline, linked_diff},
   crate::error::Result,
   forge_buffer::{
     block::{BlockMetadata, BufferBlock},
@@ -13,7 +13,7 @@ use {
   std::{
     collections::HashMap,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::{Duration, Instant},
   },
 };
@@ -21,27 +21,25 @@ use {
 /// Analyze a manual request without holding the timeline lock across provider
 /// or file access.
 pub(crate) async fn highlight(
-  timeline: &Mutex<SessionTimeline>,
+  timeline: &SharedTimeline,
   document: &DocumentId,
   engine: &Arc<SourceAnalysis>,
   workspace: Option<&Path>,
   convert: Option<&crate::markdown_math::MarkdownMath>,
   reader: linked_diff::Reader<'_>,
 ) -> Result<()> {
-  let (source, lifetime) = {
-    let mut timeline = SessionTimeline::lock(timeline)?;
-    let Some(source) = SyntaxSource::next(&mut timeline, document)?
-    else {
-      return Ok(());
-    };
-    (source, Arc::clone(&timeline.document_lifetime))
-  };
+  let captured = timeline.update(|timeline| {
+    Ok(SyntaxSource::next(timeline, document)?
+      .map(|source| (source, Arc::clone(&timeline.document_lifetime))))
+  })?;
+  let Some((source, lifetime)) = captured else { return Ok(()) };
   let analysis = source.analyze(engine, workspace, convert, reader).await?;
-  let mut timeline = SessionTimeline::lock(timeline)?;
-  if Arc::ptr_eq(&lifetime, &timeline.document_lifetime) {
-    source.install(&mut timeline, analysis)?;
-  }
-  Ok(())
+  timeline.update(|timeline| {
+    if Arc::ptr_eq(&lifetime, &timeline.document_lifetime) {
+      source.install(timeline, analysis)?;
+    }
+    Ok(())
+  })
 }
 
 /// Markdown waiting for syntax, with the exchange whose changes its links can

@@ -18,10 +18,10 @@ use {
 };
 
 /// Select the saved read before acquiring a history snapshot.
-pub(crate) fn saved_request(method: RuntimeMethod, request: &Request) -> Result<SavedRequest> {
+pub(super) fn saved_request(method: RuntimeMethod, request: &Request) -> Result<Option<SavedRequest>> {
   let session = match method {
     RuntimeMethod::SessionPromptHistoryRecall => {
-      return Ok(SavedRequest::Prompt(request.decode_params()?));
+      return Ok(Some(SavedRequest::Prompt(request.decode_params()?)));
     },
     RuntimeMethod::SessionExchangeList => {
       crate::error::ensure!(request.params.is_object(), "expected an empty parameter object");
@@ -68,24 +68,9 @@ pub(crate) fn saved_request(method: RuntimeMethod, request: &Request) -> Result<
     },
     RuntimeMethod::SessionPlanList => SessionRead::Plans,
     RuntimeMethod::SessionUsageTokensGet => SessionRead::Tokens,
-    _ => crate::error::bail!("request is not a saved read"),
+    _ => return Ok(None),
   };
-  Ok(SavedRequest::Session(session))
-}
-
-/// Identify the RPCs whose results come from committed session history.
-pub(crate) fn handles(method: RuntimeMethod) -> bool {
-  matches!(
-    method,
-    RuntimeMethod::SessionExchangeList
-      | RuntimeMethod::SessionForkTurnList
-      | RuntimeMethod::SessionExchangeAnswerGet
-      | RuntimeMethod::ThreadExchangeList
-      | RuntimeMethod::SessionPromptHistoryRecall
-      | RuntimeMethod::SessionPlanGet
-      | RuntimeMethod::SessionPlanList
-      | RuntimeMethod::SessionUsageTokensGet
-  )
+  Ok(Some(SavedRequest::Session(session)))
 }
 
 pub(crate) enum SavedRequest {

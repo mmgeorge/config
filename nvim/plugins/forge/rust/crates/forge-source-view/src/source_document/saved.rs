@@ -142,20 +142,16 @@ pub(super) async fn open(
       original,
       diagnostic,
     } => {
-      let mut output = service.adopt_version(
-        id.clone(),
+      return service.adopt_version(
+        id,
         title,
         original,
         Some(format!("{diagnostic:#}")),
         "diff",
         admission,
-      )?;
-      service.get(&id)?.lock().await.saved_diagnostic = Some(format!("{diagnostic:#}"));
-      output.diff_view = Some(DiffViewOptions::default());
-      return Ok(output);
+      );
     },
   };
-  admission.check()?;
   let more = prepared.model.more();
   let options = prepared.model.options();
   let document = SourceDocument {
@@ -180,24 +176,7 @@ pub(super) async fn open(
     input: Default::default(),
     _admission: admission,
   };
-  let output = SourceOpen {
-    diff_view: document.diff_view.as_ref().map(|view| view.committed()),
-    snapshot: document.buffer.snapshot(),
-    state: document.state.clone(),
-    more,
-    title,
-    object,
-    revision: "diff".into(),
-    syntax_diagnostic: None,
-  };
-  let mut documents = service.document.lock().expect("source document lock");
-  ensure!(
-    !service.closed.load(Ordering::Acquire),
-    "source document service closed during open"
-  );
-  ensure!(!documents.contains_key(&id), "source document identity is already open");
-  documents.insert(id, Arc::new(tokio::sync::Mutex::new(document)));
-  Ok(output)
+  service.publish(id, document, title, object, "diff".into(), None)
 }
 
 pub(super) async fn saved_input(

@@ -13,19 +13,27 @@ use {
     width::WidthProfile,
   },
   forge_github::{
+    error::GithubError,
     issue_store::IssueStore,
     model::GithubRepositoryId,
     recovery::{
       RecoveryOperation, RecoveryPhase, RecoveryRecord, RecoveryResource, RecoveryResourceKind,
     },
-    remote::{GithubRemote, IssueDetailRequest},
+    remote::{
+      ChoiceField, ConversationHead, GithubClient, GithubRemote, IssueDetailRequest, ProjectChange,
+      ProjectChangeResult, UploadedImage, projects::Projects,
+    },
     review_mutation::{ReviewMutation, ReviewMutationRequest},
-    service::GithubService,
+    service::{GithubService, ProjectEdit, ProjectEditMode, ProjectEditOutcome},
+    sync::{SyncOutcome, SyncProgress, SyncRequest},
   },
-  serde::Serialize,
+  forge_protocol::{RequestContext, contract::RequestEventName, message::RequestEvent},
+  forge_rpc_macros::commands,
+  serde::{Deserialize, Serialize},
   std::{
     collections::{HashMap, HashSet},
     future::Future,
+    path::PathBuf,
     sync::{
       Arc, Mutex, Weak,
       atomic::{AtomicBool, Ordering},
@@ -34,9 +42,123 @@ use {
   tokio::sync::oneshot,
 };
 
+/// Reply to one operation of the issue document method.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum IssueDocumentResult {
+  ConversationHead(ConversationHead),
+  UploadedImage(UploadedImage),
+  Projects(Projects),
+  ProjectChange(ProjectChangeResult),
+  Choices(Vec<String>),
+  Open(IssueOpen),
+  Snapshot(BufferSnapshot),
+  Save(IssueSave),
+  Reply(IssueReply),
+  Refresh(IssueUpdate),
+  View(Option<BufferPatch>),
+  Browser(IssueBrowserRequest),
+  Close { collected: bool },
+}
+
+/// Request one issue document or related remote operation.
+#[derive(Deserialize)]
+#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
+enum IssueRequest {
+  ConversationHead {
+    repository: GithubRepositoryId,
+    number: u64,
+  },
+  UploadImage {
+    repository: GithubRepositoryId,
+    path: PathBuf,
+    digest: String,
+  },
+  Projects {
+    repository: GithubRepositoryId,
+    number: u64,
+  },
+  ProjectChange {
+    repository: GithubRepositoryId,
+    change: ProjectChange,
+    number: Option<u64>,
+    baseline: Option<forge_github::remote::projects::FieldValue>,
+    #[serde(default)]
+    mode: ProjectEditMode,
+  },
+  Choices {
+    repository: GithubRepositoryId,
+    field: ChoiceField,
+  },
+  Open {
+    document: DocumentId,
+    database: PathBuf,
+    repository: GithubRepositoryId,
+    number: u64,
+  },
+  Preview {
+    document: DocumentId,
+    database: PathBuf,
+    repository: GithubRepositoryId,
+    number: u64,
+    summary: Option<Box<forge_github::model::IssueDetail>>,
+    width: WidthProfile,
+  },
+  Snapshot {
+    document: DocumentId,
+  },
+  Save {
+    document: DocumentId,
+    region: Option<RegionId>,
+    #[serde(default)]
+    capture: Vec<RegionEdit>,
+  },
+  Reply {
+    document: DocumentId,
+    comment_id: Option<u64>,
+    body: String,
+    operation_id: String,
+  },
+  Refresh {
+    document: DocumentId,
+  },
+  View {
+    document: DocumentId,
+    view: ViewId,
+    width: WidthProfile,
+  },
+  CloseView {
+    document: DocumentId,
+    view: ViewId,
+  },
+  Act {
+    input: DocumentInput,
+  },
+  Resolve {
+    document: DocumentId,
+    operation_id: String,
+    resolution: forge_github::review_mutation::RecoveryResolution,
+  },
+  Close {
+    document: DocumentId,
+  },
+}
+
+/// Remote synchronization request and its local destination.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IssueSyncRequest {
+  database: PathBuf,
+  request: SyncRequest,
+  #[serde(default)]
+  progress: bool,
+}
+
+/// Own issue documents and their work through a shared GitHub remote.
 #[derive(Clone)]
-pub struct IssueDocumentService {
+pub struct IssueDocumentService<R = Arc<GithubClient>> {
   github: GithubService,
+  remote: R,
   analysis: Arc<forge_syntax::workers::AnalysisPool>,
   budget: EditBudget,
   admission: Arc<DocumentAdmissionStore>,
@@ -52,7 +174,6 @@ struct IssueServiceState {
 struct IssueOwner {
   admission: Arc<DocumentAdmission>,
   document: tokio::sync::Mutex<IssueDocument>,
-  remote: Arc<dyn GithubRemote>,
   resource: RecoveryResource,
   store: IssueStore,
   recovery: Mutex<Option<RecoveryRecord>>,
@@ -148,14 +269,17 @@ pub struct IssueUpdate {
   pub(crate) fresh_required: bool,
 }
 
-impl IssueDocumentService {
+impl<T: GithubRemote + 'static> IssueDocumentService<Arc<T>> {
+  /// Create an issue document service bound to shared storage and a remote.
   pub fn new(
     github: GithubService,
+    remote: Arc<T>,
     budget: EditBudget,
     analysis: Arc<forge_syntax::workers::AnalysisPool>,
   ) -> Self {
     Self {
       github,
+      remote,
       analysis,
       budget,
       admission: Arc::default(),
@@ -170,7 +294,6 @@ impl IssueDocumentService {
     store: IssueStore,
     repository: GithubRepositoryId,
     number: u64,
-    remote: Arc<dyn GithubRemote>,
   ) -> Result<IssueOpen> {
     ensure!(number > 0 && number <= i32::MAX as u64, "invalid issue number");
     let admission = Arc::new(self.admission.admit(id.clone())?);
@@ -195,7 +318,7 @@ impl IssueDocumentService {
           None => {
             service
               .github
-              .fetch_detail(remote.clone(), store.clone(), IssueDetailRequest {
+              .fetch_detail(service.remote.clone(), store.clone(), IssueDetailRequest {
                 repository: repository.clone(),
                 number,
               })
@@ -266,7 +389,6 @@ impl IssueDocumentService {
         let owner = Arc::new(IssueOwner {
           admission,
           document: tokio::sync::Mutex::new(document),
-          remote,
           resource,
           store,
           recovery: Mutex::new(recovery),
@@ -566,13 +688,13 @@ impl IssueDocumentService {
     mutation: ReviewMutation,
   ) -> Result<IssueReply> {
     let submitted = async {
-      let actor = owner
+      let actor = self
         .remote
         .read_actor(owner.resource.repository.clone())
         .await?;
       self
         .github
-        .review_mutation(owner.remote.clone(), ReviewMutationRequest {
+        .review_mutation(self.remote.clone(), ReviewMutationRequest {
           parent_node_id: Some(node_id),
           resource: owner.resource.clone(),
           operation_id: operation.to_owned(),
@@ -622,7 +744,7 @@ impl IssueDocumentService {
       .run_owned(id, move |service, owner| async move {
         let detail = service
           .github
-          .fetch_detail(owner.remote.clone(), owner.store.clone(), IssueDetailRequest {
+          .fetch_detail(service.remote.clone(), owner.store.clone(), IssueDetailRequest {
             repository: owner.resource.repository.clone(),
             number: owner.resource.number,
           })
@@ -712,7 +834,7 @@ impl IssueDocumentService {
               service
                 .github
                 .recovery_resolve(
-                  owner.remote.clone(),
+                  service.remote.clone(),
                   owner.resource.clone(),
                   operation_id.clone(),
                   decision.clone(),
@@ -898,7 +1020,7 @@ impl IssueDocumentService {
     self.render_view(&owner, capture).await
   }
 
-  pub async fn close_view(&self, id: &DocumentId, view: &ViewId) -> Result<Option<BufferPatch>> {
+  async fn close_view(&self, id: &DocumentId, view: &ViewId) -> Result<Option<BufferPatch>> {
     let owner = self.get(id)?;
     let _layout = owner.layout.lock().await;
     let capture = {
@@ -938,6 +1060,136 @@ impl IssueDocumentService {
     view::adopt_view(&mut document, capture, rows)
   }
 }
+#[commands]
+impl IssueDocumentService {
+  #[command("github.issue.document")]
+  async fn document(&self, request: IssueRequest) -> Result<IssueDocumentResult> {
+    let github = &self.github;
+    let remote = &self.remote;
+    let result = match request {
+      IssueRequest::ConversationHead { repository, number } => {
+        let head = remote
+          .conversation_head(&repository, number)
+          .await
+          .map_err(GithubError::from)?;
+        IssueDocumentResult::ConversationHead(head)
+      },
+      IssueRequest::UploadImage { repository, path, digest } => {
+        let image = remote
+          .upload_image(&repository, path, digest)
+          .await
+          .map_err(GithubError::from)?;
+        IssueDocumentResult::UploadedImage(image)
+      },
+      IssueRequest::Projects { repository, number } => {
+        IssueDocumentResult::Projects(github.projects(remote.clone(), repository, number).await?)
+      },
+      IssueRequest::ProjectChange { repository, number, baseline, mode, change } => {
+        let edit = ProjectEdit { change, baseline, mode };
+        IssueDocumentResult::ProjectChange(self.project_change(repository, number, edit).await?)
+      },
+      IssueRequest::Choices { repository, field } => {
+        let choices = remote
+          .header_choices(&repository, field)
+          .await
+          .map_err(GithubError::from)?;
+        IssueDocumentResult::Choices(choices)
+      },
+      IssueRequest::Open { document, database, repository, number } => {
+        let store = issue_store(database, &repository)?;
+        IssueDocumentResult::Open(self.open(document, store, repository, number).await?)
+      },
+      IssueRequest::Preview { document, database, repository, number, summary, width } => {
+        let store = issue_store(database, &repository)?;
+        let detail = IssueDetailRequest { repository, number };
+        IssueDocumentResult::Snapshot(
+          self.preview(document, store, detail, summary.map(|item| *item), width).await?,
+        )
+      },
+      IssueRequest::Snapshot { document } => {
+        IssueDocumentResult::Open(self.snapshot(&document).await?)
+      },
+      IssueRequest::Save { document, capture, region } => {
+        IssueDocumentResult::Save(match region {
+          Some(region) => self.save_field(&document, region, capture).await?,
+          None => self.save(&document, capture).await?,
+        })
+      },
+      IssueRequest::Reply { document, comment_id, body, operation_id } => {
+        IssueDocumentResult::Reply(self.comment(&document, comment_id, body, operation_id).await?)
+      },
+      IssueRequest::Refresh { document } => {
+        IssueDocumentResult::Refresh(self.refresh(&document).await?)
+      },
+      IssueRequest::View { document, view, width } => {
+        IssueDocumentResult::View(self.view(&document, view, width).await?)
+      },
+      IssueRequest::CloseView { document, view } => {
+        IssueDocumentResult::View(self.close_view(&document, &view).await?)
+      },
+      IssueRequest::Act { input } => IssueDocumentResult::Browser(self.act(input).await?),
+      IssueRequest::Resolve { document, operation_id, resolution } => {
+        IssueDocumentResult::Save(self.resolve(&document, operation_id, resolution).await?)
+      },
+      IssueRequest::Close { document } => IssueDocumentResult::Close {
+        collected: self.close_collected(&document).await,
+      },
+    };
+    Ok(result)
+  }
+
+  #[command("github.issue.sync")]
+  async fn sync(&self, params: IssueSyncRequest, context: &RequestContext) -> Result<SyncOutcome> {
+    let store = issue_store(params.database, &params.request.repository)?;
+    let remote = self.remote.clone();
+    if !params.progress {
+      return Ok(self.github.sync(remote, store, params.request, None).await?);
+    }
+    let (sender, mut progress) = tokio::sync::watch::channel(SyncProgress::default());
+    let sync = self.github.sync(remote, store, params.request, Some(sender));
+    tokio::pin!(sync);
+    loop {
+      tokio::select! {
+        biased;
+        result = &mut sync => return Ok(result?),
+        changed = progress.changed() => {
+          if changed.is_err() {
+            return Ok(sync.await?);
+          }
+          let update = progress.borrow_and_update().clone();
+          let event = RequestEvent::new(context.id(), RequestEventName::GithubIssueSyncProgress, update)
+            .map_err(GithubViewError::ProgressEncode)?;
+          context.sender().send_progress(event).map_err(GithubViewError::ProgressSend)?;
+        }
+      }
+    }
+  }
+
+  async fn project_change(
+    &self,
+    repository: GithubRepositoryId,
+    number: Option<u64>,
+    edit: ProjectEdit,
+  ) -> Result<ProjectChangeResult> {
+    let mode = edit.mode;
+    match self.github.project_edit(self.remote.clone(), repository, number, edit).await {
+      Ok(ProjectEditOutcome::Applied { item_id }) => Ok(ProjectChangeResult { item_id }),
+      Ok(ProjectEditOutcome::Unchanged) => Err(GithubViewError::ProjectChangeUnchanged),
+      Ok(ProjectEditOutcome::Conflict) => Err(GithubViewError::ProjectChangeConflict),
+      Err(error) if mode == ProjectEditMode::Apply && error.is_not_started() => {
+        Err(GithubViewError::ProjectChangeNotStarted(Box::new(error)))
+      },
+      Err(error) => Err(error.into()),
+    }
+  }
+}
+
+/// Construct the editor's issue cache with the same lock deadline for previews
+/// and synchronization.
+fn issue_store(database: PathBuf, repository: &GithubRepositoryId) -> Result<IssueStore> {
+  Ok(IssueStore::new(database, &repository.repository_name(), IssueStore::DEFAULT_LOCK_TIMEOUT)?)
+}
+
 fn terminal_outcome(phase: &RecoveryPhase) -> Option<SaveOutcome> {
   match phase {
     RecoveryPhase::Confirmed { .. } | RecoveryPhase::UserLinked { .. } => {

@@ -4,12 +4,12 @@ use {
     error::Result,
     history::HistoryStore,
     session::{
-      Exchange, ExchangeState, PlanRecord, SessionTimeline, checks::CheckSupervisor,
+      Exchange, ExchangeState, PlanRecord, timeline::SharedTimeline, checks::CheckSupervisor,
       phase::SessionPhase, questions::QuestionRecord,
     },
     task::{Task, TaskStatus},
   },
-  std::sync::{Arc, Mutex},
+  std::sync::Arc,
 };
 
 /// Phase and facts needed to resolve status while an exchange is between turns.
@@ -23,16 +23,15 @@ pub(in crate::session) struct ExchangeStatus {
 impl ExchangeStatus {
   /// Read the newest unfinished exchange in the live timeline.
   pub(in crate::session) fn live(
-    timeline: &Mutex<SessionTimeline>,
+    timeline: &SharedTimeline,
     plan: Option<&PlanRecord>,
   ) -> Result<Self> {
-    let timeline = SessionTimeline::lock(timeline)?;
-    Ok(Self::of(plan, timeline.unfinished_exchange().map(Arc::as_ref)))
+    timeline.read(|timeline| Self::of(plan, timeline.unfinished_exchange().map(Arc::as_ref)))
   }
 
   /// Read the status root from the live timeline, or from its saved record.
   pub(in crate::session) fn root(
-    timeline: &Mutex<SessionTimeline>,
+    timeline: &SharedTimeline,
     store: &HistoryStore,
     plan: Option<&PlanRecord>,
     root: Option<&str>,
@@ -42,11 +41,11 @@ impl ExchangeStatus {
       return Ok(Self::of(plan, None));
     };
     // Release the lock before reading history so provider updates can continue.
-    let live = SessionTimeline::lock(timeline)?;
-    if let Some(exchange) = current_exchange(&live, id) {
-      return Ok(Self::of(plan, Some(exchange)));
+    if let Some(status) = timeline.read(|timeline| {
+      current_exchange(timeline, id).map(|exchange| Self::of(plan, Some(exchange)))
+    })? {
+      return Ok(status);
     }
-    drop(live);
     let saved = store.load_exchange_metadata(id)?;
     Self::retained(timeline, plan, saved.as_slice())
   }
@@ -54,7 +53,7 @@ impl ExchangeStatus {
   /// Prefer a captured exchange that is running, then finalizing, then the
   /// newest one.
   pub(in crate::session) fn retained(
-    timeline: &Mutex<SessionTimeline>,
+    timeline: &SharedTimeline,
     plan: Option<&PlanRecord>,
     exchanges: &[Exchange],
   ) -> Result<Self> {
@@ -62,14 +61,15 @@ impl ExchangeStatus {
     else {
       return Ok(Self::of(plan, None));
     };
-    let timeline = SessionTimeline::lock(timeline)?;
-    // Use the live clock only when its record still has the same state.
-    let clocked = timeline
-      .live_exchange(&captured.id)
-      .map(Arc::as_ref)
-      .filter(|live| live.state() == captured.state())
-      .unwrap_or(captured);
-    Ok(Self::sample(plan, Some(clocked), Some(captured)))
+    timeline.read(|timeline| {
+      // Use the live clock only when its record still has the same state.
+      let clocked = timeline
+        .live_exchange(&captured.id)
+        .map(Arc::as_ref)
+        .filter(|live| live.state() == captured.state())
+        .unwrap_or(captured);
+      Self::sample(plan, Some(clocked), Some(captured))
+    })
   }
 
   /// Read the exchange as supplied.

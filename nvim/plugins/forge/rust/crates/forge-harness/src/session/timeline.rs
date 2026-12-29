@@ -66,6 +66,187 @@ use {
   records::{EntryEdits, Records, live_exchange},
 };
 
+/// Coordinate synchronous access to a live or saved session timeline.
+pub(crate) struct SharedTimeline(Mutex<SessionTimeline>);
+
+impl SharedTimeline {
+  /// Share the timeline under one owner.
+  pub(crate) fn new(timeline: SessionTimeline) -> Self {
+    Self(Mutex::new(timeline))
+  }
+
+  /// Read a timeline without retaining its lock.
+  pub(crate) fn read<T>(&self, read: impl FnOnce(&SessionTimeline) -> T) -> Result<T> {
+    Ok(read(&*self.lock()?))
+  }
+
+  /// Apply a synchronous update and release the lock before returning.
+  pub(crate) fn update<T>(&self, update: impl FnOnce(&mut SessionTimeline) -> Result<T>) -> Result<T> {
+    update(&mut *self.lock()?)
+  }
+
+  /// Open an attachment after loading its initial page outside the lock.
+  pub(crate) fn with_open<T>(
+    &self,
+    root: &std::path::Path,
+    width: WidthProfile,
+    open: impl FnOnce(&mut SessionTimeline, WidthProfile, Option<LoadedWindow>) -> Result<T>,
+  ) -> Result<T> {
+    let (mut timeline, loaded) = self.lock_for_open(root, &width)?;
+    open(&mut timeline, width, loaded)
+  }
+
+  /// Load a viewport without holding the lock through storage reads. The
+  /// caller's admission check runs before every attempt.
+  pub(crate) fn with_attachment<T>(
+    &self,
+    width: WidthProfile,
+    viewport_rows: Option<usize>,
+    check: impl Fn() -> Result<()>,
+    mut read: impl FnMut(SavedWindow) -> Result<LoadedWindow>,
+    open: impl FnOnce(&mut SessionTimeline, WidthProfile, Option<LoadedWindow>) -> Result<T>,
+  ) -> Result<T> {
+    let mut prepared = None;
+    loop {
+      check()?;
+      let mut timeline = self.lock()?;
+      if let Some(window) = timeline.history_to_load(&width, viewport_rows, prepared.as_ref()) {
+        drop(timeline);
+        prepared = Some(read(window)?);
+        continue;
+      }
+      return open(&mut timeline, width, prepared);
+    }
+  }
+
+  /// Load the next page and complete the operation under the final lock.
+  pub(crate) fn with_older<T>(
+    &self,
+    document: &DocumentId,
+    update: impl FnOnce(&mut SessionTimeline) -> Result<T>,
+  ) -> Result<T> {
+    update(&mut *self.lock_for_older(document)?)
+  }
+
+  /// Refresh saved rows for a display change before updating the timeline.
+  pub(crate) fn with_display<T>(
+    &self,
+    display: HeadingDisplay,
+    refresh: Option<&DocumentId>,
+    update: impl FnOnce(&mut SessionTimeline) -> Result<T>,
+  ) -> Result<T> {
+    update(&mut *self.lock_for_display(display, refresh)?)
+  }
+
+  /// Apply an editor request, including on-demand history reads.
+  pub(crate) fn apply_request(&self, request: ViewRequest) -> Result<ViewReply> {
+    let mut timeline = match &request {
+      ViewRequest::HistoryBefore { document, .. } => self.lock_for_older(document)?,
+      _ => self.lock()?,
+    };
+    if !matches!(&request, ViewRequest::Sync { .. } | ViewRequest::Close { .. }) {
+      timeline.flush_document()?;
+    }
+    document::apply(self, timeline, request)
+  }
+
+  /// Load saved rows outside the lock. Retain it through input reconciliation
+  /// and installation.
+  fn lock_for_open<'a>(
+    &'a self,
+    root: &std::path::Path,
+    width: &WidthProfile,
+  ) -> Result<(MutexGuard<'a, SessionTimeline>, Option<LoadedWindow>)> {
+    let mut timeline = self.lock()?;
+    // A separate open can follow committed work since the initial attachment.
+    timeline.empty_history = None;
+    let mut loaded = None;
+    while let Some(window) = timeline.history_to_load(width, None, loaded.as_ref()) {
+      drop(timeline);
+      loaded = Some({
+        let reader = crate::history::ReadStore::current(root)?;
+        window.read(&reader)?
+      });
+      timeline = self.lock()?;
+    }
+    Ok((timeline, loaded))
+  }
+
+  /// Prepend the next page if this view still needs the same cursor.
+  fn lock_for_older<'a>(
+    &'a self,
+    document: &DocumentId,
+  ) -> Result<MutexGuard<'a, SessionTimeline>> {
+    let mut timeline = self.lock()?;
+    timeline.flush_document()?;
+    pages::load_older(self, timeline, document)
+  }
+
+  /// Apply display settings and refresh a read-only document in one saved read.
+  fn lock_for_display<'a>(
+    &'a self,
+    enabled: HeadingDisplay,
+    refresh: Option<&DocumentId>,
+  ) -> Result<MutexGuard<'a, SessionTimeline>> {
+    let mut timeline = self.lock()?;
+    if let Some(document) = refresh {
+      timeline.document(document)?;
+    }
+    if timeline.heading_display == enabled && refresh.is_none() {
+      return Ok(timeline);
+    }
+    if timeline
+      .open
+      .as_ref()
+      .and_then(Transcript::scoped_saved_history)
+      .is_some()
+    {
+      let (current, mut page) = pages::reload_history(self, timeline, Some(enabled))?;
+      timeline = current;
+      if let SessionTimeline {
+        records,
+        open: Some(open),
+        ..
+      } = &mut *timeline
+        && open.selected_child.is_none()
+      {
+        exclude_live_exchanges(records, &mut page);
+        open.refresh_history(page, records.recent_response_exchanges())?;
+      }
+    }
+    if timeline.heading_display != enabled {
+      let now_ms = timeline.clock.now_ms();
+      let SessionTimeline {
+        records,
+        todos,
+        open,
+        ..
+      } = &mut *timeline;
+      if let Some(open) = open {
+        reflow(open, records, todos, now_ms, enabled)?;
+      }
+      timeline.heading_display = enabled;
+    }
+    Ok(timeline)
+  }
+
+  fn lock_document<'a>(
+    &'a self,
+    lifetime: &Arc<tokio::sync::Mutex<()>>,
+  ) -> Result<MutexGuard<'a, SessionTimeline>> {
+    let timeline = self.lock()?;
+    ensure!(
+      Arc::ptr_eq(lifetime, &timeline.document_lifetime) && timeline.open.is_some(),
+      "transcript document lifetime changed"
+    );
+    Ok(timeline)
+  }
+
+  fn lock(&self) -> Result<MutexGuard<'_, SessionTimeline>> {
+    self.0.lock().map_err(|_| crate::HarnessError::Poisoned("session timeline lock poisoned"))
+  }
+}
+
 pub struct SessionTimeline {
   records: Records,
   open: Option<Transcript>,
@@ -952,12 +1133,6 @@ impl SessionTimeline {
     Ok(self.render(edits))
   }
 
-  pub(crate) fn lock(timeline_lock: &Mutex<Self>) -> Result<MutexGuard<'_, Self>> {
-    timeline_lock
-      .lock()
-      .map_err(|_| crate::HarnessError::Poisoned("session timeline lock poisoned"))
-  }
-
   /// Skip lineage lookup after startup validates that this conversation has no
   /// parent.
   pub(crate) fn mark_root_history(&mut self) {
@@ -977,38 +1152,6 @@ impl SessionTimeline {
 
   pub(crate) fn commit_fork_lineage(&mut self) {
     self.provisional_fork_lineage = None;
-  }
-
-  /// Load saved rows outside the lock. Retain it through input reconciliation
-  /// and installation.
-  pub(crate) fn lock_for_open<'a>(
-    timeline_lock: &'a Mutex<Self>,
-    root: &std::path::Path,
-    width: &WidthProfile,
-  ) -> Result<(MutexGuard<'a, Self>, Option<LoadedWindow>)> {
-    let mut timeline = Self::lock(timeline_lock)?;
-    // A separate open can follow committed work since the initial attachment.
-    timeline.empty_history = None;
-    let mut loaded = None;
-    while let Some(window) = timeline.history_to_load(width, None, loaded.as_ref()) {
-      drop(timeline);
-      loaded = Some({
-        let reader = crate::history::ReadStore::current(root)?;
-        window.read(&reader)?
-      });
-      timeline = Self::lock(timeline_lock)?;
-    }
-    Ok((timeline, loaded))
-  }
-
-  /// Prepend the next page if this view still needs the same cursor.
-  pub(crate) fn lock_for_older<'a>(
-    timeline_lock: &'a Mutex<Self>,
-    document: &DocumentId,
-  ) -> Result<MutexGuard<'a, Self>> {
-    let mut timeline = Self::lock(timeline_lock)?;
-    timeline.flush_document()?;
-    pages::load_older(timeline_lock, timeline, document)
   }
 
   /// Open the local collapsed transcript when the supplied store owns saved
@@ -1092,68 +1235,6 @@ impl SessionTimeline {
       crate::error::bail!("saved history was not prepared")
     };
     self.open_transcript(document, view, width, saved, page_rows.unwrap_or(0))
-  }
-
-  /// Apply display settings and refresh a read-only document in one saved read.
-  pub(crate) fn lock_for_display<'a>(
-    timeline_lock: &'a Mutex<Self>,
-    enabled: HeadingDisplay,
-    refresh: Option<&DocumentId>,
-  ) -> Result<MutexGuard<'a, Self>> {
-    let mut timeline = Self::lock(timeline_lock)?;
-    if let Some(document) = refresh {
-      timeline.document(document)?;
-    }
-    if timeline.heading_display == enabled && refresh.is_none() {
-      return Ok(timeline);
-    }
-    if timeline
-      .open
-      .as_ref()
-      .and_then(Transcript::scoped_saved_history)
-      .is_some()
-    {
-      let (current, mut page) = pages::reload_history(timeline_lock, timeline, Some(enabled))?;
-      timeline = current;
-      if let Self {
-        records,
-        open: Some(open),
-        ..
-      } = &mut *timeline
-        && open.selected_child.is_none()
-      {
-        exclude_live_exchanges(records, &mut page);
-        open.refresh_history(page, records.recent_response_exchanges())?;
-      }
-    }
-    if timeline.heading_display != enabled {
-      let now_ms = timeline.clock.now_ms();
-      let Self {
-        records,
-        todos,
-        open,
-        ..
-      } = &mut *timeline;
-      if let Some(open) = open {
-        reflow(open, records, todos, now_ms, enabled)?;
-      }
-      timeline.heading_display = enabled;
-    }
-    Ok(timeline)
-  }
-
-  pub(crate) fn apply_request(
-    timeline_lock: &std::sync::Mutex<Self>,
-    request: ViewRequest,
-  ) -> Result<ViewReply> {
-    let mut guard = match &request {
-      ViewRequest::HistoryBefore { document, .. } => Self::lock_for_older(timeline_lock, document)?,
-      _ => Self::lock(timeline_lock)?,
-    };
-    if !matches!(&request, ViewRequest::Sync { .. } | ViewRequest::Close { .. }) {
-      guard.flush_document()?;
-    }
-    document::apply(timeline_lock, guard, request)
   }
 
   pub(crate) fn action(&mut self, input: DocumentInput) -> Result<TranscriptAction> {
@@ -1407,18 +1488,6 @@ impl SessionTimeline {
     }
   }
 
-  fn lock_document<'a>(
-    timeline_lock: &'a Mutex<Self>,
-    lifetime: &Arc<tokio::sync::Mutex<()>>,
-  ) -> Result<MutexGuard<'a, Self>> {
-    let timeline = Self::lock(timeline_lock)?;
-    ensure!(
-      Arc::ptr_eq(lifetime, &timeline.document_lifetime) && timeline.open.is_some(),
-      "transcript document lifetime changed"
-    );
-    Ok(timeline)
-  }
-
   fn open_transcript(
     &mut self,
     document: DocumentId,
@@ -1491,18 +1560,6 @@ impl SessionTimeline {
   }
 }
 
-impl crate::session::service::Service for Mutex<SessionTimeline> {
-  type Event<'a> = std::convert::Infallible;
-  type Resources<'a> = (&'a str, Arc<dyn crate::clock::Clock>);
-
-  fn install(
-    _: &crate::session::service::ServiceContext<'_, Self>,
-    (session_id, clock): Self::Resources<'_>,
-  ) -> Result<Arc<Self>> {
-    Ok(Arc::new(Mutex::new(SessionTimeline::with_clock(session_id.into(), clock))))
-  }
-}
-
 struct SteeringAvailability {
   exchange: forge_provider_api::ExchangeId,
   candidates: Vec<crate::session::command::InputId>,
@@ -1536,3 +1593,18 @@ impl StatusState {
 
 #[cfg(test)]
 mod tests;
+
+
+#[cfg(test)]
+pub(crate) mod test_support {
+  use super::{SessionTimeline, SharedTimeline};
+
+  /// Observe whether a history read released its timeline without blocking the
+  /// same read in the SQLite authorizer.
+  pub(crate) fn try_read<T>(
+    timeline: &SharedTimeline,
+    read: impl FnOnce(&SessionTimeline) -> T,
+  ) -> Option<T> {
+    timeline.0.try_lock().ok().map(|timeline| read(&timeline))
+  }
+}

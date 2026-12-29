@@ -70,7 +70,7 @@ use {
     clock::{Clock as _, SystemClock},
     error::{Context, Result, ensure},
     plan::{
-      PlanExecutionRecord, PlanFileStore, PlanLifecycleRecord, PlanRecord,
+      PlanExecutionRecord, PlanLifecycleRecord, PlanRecord,
       implementation_report::{ImplementationReport, ReportStore},
     },
     session_info::{HarnessPreference, SessionInfo},
@@ -125,6 +125,7 @@ pub struct HistoryStore {
   session_caches: std::sync::Arc<session_cache::SessionCacheRegistry>,
   session_leases: std::collections::HashMap<String, std::sync::Arc<SessionLease>>,
   data_root: std::path::PathBuf,
+  plan_roots: plan::PlanRoots,
   pub objects: objects::ObjectStore,
   /// Exchange evidence held in memory until settlement commits.
   pending_settlements: std::collections::HashMap<String, PendingSettlement>,
@@ -191,13 +192,19 @@ impl HistoryStore {
   }
 
   fn from_history(data_root: &Path, connection: database::HistoryConnection) -> Result<Self> {
+    let state_root = fs::canonicalize(state::directory(data_root))?;
+    let plan_roots = plan::PlanRoots {
+      settings: dunce::canonicalize(data_root)?,
+      state: dunce::simplified(&state_root).to_owned(),
+    };
     Ok(Self {
       connection,
       writer: Default::default(),
-      session_caches: session_cache::registry(&state::directory(data_root))?,
+      session_caches: session_cache::registry(state_root)?,
       session_leases: Default::default(),
       exchange_origin: None,
       data_root: data_root.to_owned(),
+      plan_roots,
       objects: crate::history::objects::open(data_root)?,
       pending_settlements: Default::default(),
     })
@@ -806,14 +813,12 @@ impl HistoryStore {
 
   /// Load a plan by stable Harness identifier.
   pub fn load_plan(&self, id: &str) -> Result<Option<PlanRecord>> {
-    let files = self.plan_files()?;
-    self.read_snapshot(|| plan::read_plan(&self.connection, &files, id))
+    self.read_snapshot(|| plan::read_plan(&self.connection, &self.plan_roots, id))
   }
 
   /// Load every plan artifact for one session in creation order.
   pub fn list_plan(&self, session_id: &str) -> Result<Vec<PlanRecord>> {
-    let files = self.plan_files()?;
-    self.read_snapshot(|| plan::list_plans(&self.connection, &files, session_id))
+    self.read_snapshot(|| plan::list_plans(&self.connection, &self.plan_roots, session_id))
   }
 
   /// Load plan lifecycle events in their insertion order.
@@ -827,26 +832,14 @@ impl HistoryStore {
     execution_record::list(&self.connection, session_id).map_err(crate::HarnessError::from)
   }
 
-  /// Keep plan files under the same disposable directory as this history
-  /// handle.
-  fn plan_files(&self) -> Result<PlanFileStore> {
-    PlanFileStore::with_state(
-      self.data_root.clone(),
-      std::path::PathBuf::new(),
-      state::directory(&self.data_root),
-      state::StateLease::open(&self.data_root)?,
-    )
-  }
-
   #[cfg(any(test, feature = "test-fixtures"))]
   /// Seed a plan without a task transition and refresh the session cache after
   /// commit.
   pub fn save_plan(&mut self, record: &PlanRecord) -> Result<()> {
-    let files = self.plan_files()?;
     let transaction = self
       .connection
       .transaction_with_behavior(TransactionBehavior::Immediate)?;
-    plan::write_plan(&transaction, &files, record, &[])?;
+    plan::write_plan(&transaction, &self.plan_roots, record, &[])?;
     transaction.commit()?;
     self.refresh_session_cache(&record.session_id)
   }
@@ -882,7 +875,7 @@ pub(crate) mod test {
     headings: &[&str],
   ) -> Result<Vec<forge_buffer::block::BufferBlock>> {
     use {
-      crate::session::timeline::{SessionTimeline, ViewRequest},
+      crate::session::timeline::{SessionTimeline, SharedTimeline, ViewRequest},
       forge_buffer::identity::{DocumentId, ViewId},
       forge_transcript::nodes::{NodeAction, NodeRequest},
     };
@@ -894,7 +887,7 @@ pub(crate) mod test {
     let opened =
       timeline.open_with_history(store, document.clone(), view.clone(), width.clone())?;
     let mut blocks = opened.transcript.block;
-    let timeline = std::sync::Mutex::new(timeline);
+    let timeline = SharedTimeline::new(timeline);
     let mut next = 0;
     for (sequence, heading) in (1..).zip(headings) {
       let (position, node) = blocks
@@ -917,10 +910,11 @@ pub(crate) mod test {
         rows: 200,
         width: width.clone(),
       };
-      SessionTimeline::apply_request(&timeline, ViewRequest::Node { request })?;
-      let mut timeline = SessionTimeline::lock(&timeline)?;
-      timeline.flush_document()?;
-      blocks = timeline.snapshot(&document)?.block;
+      timeline.apply_request(ViewRequest::Node { request })?;
+      blocks = timeline.update(|timeline| {
+        timeline.flush_document()?;
+        Ok(timeline.snapshot(&document)?.block)
+      })?;
     }
     Ok(blocks)
   }

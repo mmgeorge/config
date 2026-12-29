@@ -3,7 +3,6 @@ use {
   super::*,
   crate::{history::saved_timeline, session::agents::Agent},
   forge_transcript::history::entry::HistoryView,
-  std::sync::{Mutex, MutexGuard},
 };
 
 /// Parameters that affect a saved page. Live entries are merged only at
@@ -73,7 +72,7 @@ impl SavedWindow {
 
 /// Read older history outside the lock and install it only at the same cursor.
 pub(super) fn load_older<'a>(
-  timeline_lock: &'a Mutex<SessionTimeline>,
+  timeline_lock: &'a SharedTimeline,
   mut timeline: MutexGuard<'a, SessionTimeline>,
   document: &DocumentId,
 ) -> Result<MutexGuard<'a, SessionTimeline>> {
@@ -89,7 +88,7 @@ pub(super) fn load_older<'a>(
       let reader = crate::history::ReadStore::current(&root)?;
       window.read(&reader)?
     };
-    timeline = SessionTimeline::lock_document(timeline_lock, &lifetime)?;
+    timeline = timeline_lock.lock_document(&lifetime)?;
     let Some(current) = older_window(&timeline, document)?
     else {
       break;
@@ -120,7 +119,7 @@ fn older_window(timeline: &SessionTimeline, document: &DocumentId) -> Result<Opt
 /// Read the loaded part of Main, including its open folds, without holding up
 /// live updates.
 pub(super) fn reload_history<'a>(
-  timeline_lock: &'a Mutex<SessionTimeline>,
+  timeline_lock: &'a SharedTimeline,
   mut timeline: MutexGuard<'a, SessionTimeline>,
   display: Option<HeadingDisplay>,
 ) -> Result<(MutexGuard<'a, SessionTimeline>, DocumentPage)> {
@@ -150,7 +149,7 @@ pub(super) fn reload_history<'a>(
         &checks,
       )?
     };
-    timeline = SessionTimeline::lock_document(timeline_lock, &lifetime)?;
+    timeline = timeline_lock.lock_document(&lifetime)?;
     let open = timeline.open.as_ref().context("transcript is not open")?;
     let history = open.history.as_ref().context("saved history is not open")?;
     if timeline.history_revision == window.revision
@@ -167,7 +166,7 @@ pub(super) fn reload_history<'a>(
 /// Read a saved node outside the timeline lock and recheck the requested
 /// revision.
 pub(super) fn update_node<'a>(
-  timeline_lock: &'a Mutex<SessionTimeline>,
+  timeline_lock: &'a SharedTimeline,
   mut timeline: MutexGuard<'a, SessionTimeline>,
   request: forge_transcript::nodes::NodeRequest,
 ) -> Result<()> {
@@ -197,7 +196,7 @@ pub(super) fn update_node<'a>(
       &request,
       &checks,
     );
-    timeline = SessionTimeline::lock_document(timeline_lock, &lifetime)?;
+    timeline = timeline_lock.lock_document(&lifetime)?;
     timeline.flush_document()?;
     let open = timeline.document(&request.document)?;
     if !open.admit_node(&request)? {
@@ -219,7 +218,7 @@ pub(super) fn update_node<'a>(
 /// Switch between the root and a child unless a newer selection overtakes the
 /// read.
 pub(super) fn select_agent<'a>(
-  timeline_lock: &'a Mutex<SessionTimeline>,
+  timeline_lock: &'a SharedTimeline,
   mut timeline: MutexGuard<'a, SessionTimeline>,
   document: DocumentId,
   sequence: u64,
@@ -264,7 +263,7 @@ pub(super) fn select_agent<'a>(
       let agent = crate::history::ReadStore::current(&root)?
         .load_child(&session_id, &child.key, &child.parent_id)
         .and_then(|rows| Agent::from_saved(rows, &child.key, &child.parent_id));
-      timeline = SessionTimeline::lock_document(timeline_lock, &lifetime)?;
+      timeline = timeline_lock.lock_document(&lifetime)?;
       if !timeline.document(&document)?.selection_is_newer(sequence) {
         return Ok(());
       }

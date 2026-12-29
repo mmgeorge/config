@@ -4,7 +4,7 @@ use {
     error::Result,
     metadata::RepositoryUsers,
     model::{GithubRepositoryId, IssueDetail},
-    pull_request::{PullRequestState, PullRequestTarget},
+    pull_request::PullRequestTarget,
     remote::{GithubRemote, IssueDetailRequest, IssuePage, IssuePageRequest, RemoteError},
     service::GithubService,
   },
@@ -21,13 +21,6 @@ struct Remote {
 }
 
 impl GithubRemote for Remote {
-  fn read_pull_request(
-    &self,
-    _: PullRequestTarget,
-  ) -> Pin<Box<dyn Future<Output = Result<PullRequestState, RemoteError>> + Send + '_>> {
-    panic!("unexpected PR state read")
-  }
-
   fn read_repository_users(
     &self,
     _: GithubRepositoryId,

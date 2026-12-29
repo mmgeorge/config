@@ -53,8 +53,7 @@ async fn direct_document_changes_share_the_idle_session_batch() -> Result<()> {
   tokio::time::pause();
   let started = tokio::time::Instant::now();
   for revision in [4, 5] {
-    handle
-      .output
+    handle.context.output
       .send(TimelineChange::status_changed(session.to_owned(), revision))?;
     if revision == 4 {
       tokio::time::advance(Duration::from_millis(40)).await;
@@ -178,14 +177,13 @@ async fn context_inspection_server_catalog_requires_sampled_binding()
       }
     }
   });
-  let provider = host_fixture_provider(&handle.view.data_root, native);
-  handle
-    .session
+  let provider = host_fixture_provider(&handle.context.view.data_root, native);
+  handle.context.live
     .lock()
     .await
     .set_provider_for_test(provider.clone());
   let request = crate::session::provider_request::provider_request(
-    &*handle.session.lock().await,
+    &*handle.context.live.lock().await,
     crate::session::provider::ProviderInput::from_user_text(""),
     crate::session::provider::PromptMode::Chat,
   )?;

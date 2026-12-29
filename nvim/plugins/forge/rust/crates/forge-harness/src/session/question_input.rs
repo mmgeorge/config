@@ -2,7 +2,7 @@
 
 use {
   super::{
-    SessionTimeline, SessionView, context::SessionContext,
+    SharedTimeline, SessionView, context::SessionContext,
     questions::{QuestionEvent, SessionQuestions},
     tasks::SessionTasks,
   },
@@ -15,7 +15,6 @@ use {
     },
   },
   forge_exchange::input::InputId,
-  std::sync::Mutex,
   tokio::time::Instant,
 };
 
@@ -95,9 +94,8 @@ impl QuestionInputs {
     if self.sent_question_revision != Some(revision) {
       services.get::<SessionInputQueue>().changed.notify_one();
       services
-        .view
-        .events::<SessionQuestions>()
-        .emit(QuestionEvent::Changed(snapshot))?;
+        .output
+        .questions_changed(QuestionEvent::Changed(snapshot))?;
       self.sent_question_revision = Some(revision);
     }
     Ok(())
@@ -112,8 +110,9 @@ pub(super) fn pending_reply(
 ) -> crate::error::Result<Option<InputMessage>> {
   let pending = services.get::<PendingInputs>();
   let questions = services.get::<SessionQuestions>();
-  for message in pending.snapshot() {
+  for message in pending.question_replies() {
     let PendingSource::Question(QuestionSource {
+      operation_id: _,
       exchange_ids: _,
       task_id,
       message_kind,
@@ -220,30 +219,22 @@ pub(super) fn can_send_pending(
 /// before acknowledging a committed question change. The caller may still hold
 /// the session lock while waiting for that acknowledgement.
 pub(super) fn refresh_question_rows(view: &SessionView) -> crate::error::Result<()> {
-  let timeline = view.get::<Mutex<SessionTimeline>>();
-  let exchange_id = {
-    let timeline = timeline.lock().map_err(|_| {
-      crate::error::HarnessError::Rejected("session timeline lock poisoned".to_owned())
-    })?;
-    let Some(exchange) = timeline.unfinished_exchange()
+  let timeline = view.get::<SharedTimeline>();
+  let Some(exchange_id) = timeline.read(|timeline| {
+    timeline.unfinished_exchange().map(|exchange| exchange.id.clone())
+  })? else { return Ok(()) };
+  let questions = view.get::<SessionQuestions>().exchange_questions(&exchange_id)?;
+  timeline.update(|timeline| {
+    let Some(exchange) = timeline
+      .unfinished_exchange()
+      .filter(|exchange| exchange.id == exchange_id)
     else {
       return Ok(());
     };
-    exchange.id.clone()
-  };
-  let questions = view.get::<SessionQuestions>().exchange_questions(&exchange_id)?;
-  let mut timeline = timeline.lock().map_err(|_| {
-    crate::error::HarnessError::Rejected("session timeline lock poisoned".to_owned())
-  })?;
-  let Some(exchange) = timeline
-    .unfinished_exchange()
-    .filter(|exchange| exchange.id == exchange_id)
-  else {
-    return Ok(());
-  };
-  let Some(rows) = crate::session::questions::QuestionRows::for_exchange(exchange, &questions)?
-  else {
-    return Ok(());
-  };
-  timeline.update_question_rows(&exchange_id, rows)
+    let Some(rows) = crate::session::questions::QuestionRows::for_exchange(exchange, &questions)?
+    else {
+      return Ok(());
+    };
+    timeline.update_question_rows(&exchange_id, rows)
+  })
 }

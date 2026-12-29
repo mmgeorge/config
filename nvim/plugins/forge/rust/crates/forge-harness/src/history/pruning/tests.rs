@@ -79,7 +79,7 @@ fn deletion_reclaims_only_unreachable_submitted_revision_files_after_retry() -> 
 
   let root = tempfile::tempdir()?;
   let mut store = crate::history::HistoryStore::open(root.path())?;
-  let files = store.plan_files()?;
+  let files = crate::plan::PlanFileStore::new(root.path(), root.path())?;
   session(&store.connection, "source", None)?;
   session(&store.connection, "sibling", None)?;
   let transaction = store.connection.transaction()?;
@@ -152,7 +152,7 @@ fn deletion_reclaims_only_unreachable_submitted_revision_files_after_retry() -> 
     .removed_objects
     .expect("unowned fixture");
   let reopened = HistoryStore::open(root.path())?;
-  let files = reopened.plan_files()?;
+  let files = crate::plan::PlanFileStore::new(root.path(), root.path())?;
   for path in [clipped_json, clipped_rendered, clipped_navigation] {
     assert!(!path.exists(), "{} was not reclaimed", path.display());
   }

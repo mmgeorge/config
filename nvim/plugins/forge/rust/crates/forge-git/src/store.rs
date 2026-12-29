@@ -4,10 +4,16 @@ use {
   crate::{
     error::{Context, Result, ensure},
     identity::{GitStorageId, RepositoryIdentity, WorktreeId, discover_repository},
+    mutation::{MutationScope, OperationId},
     read_pool::{BlockingReadPool, ReadCancellation},
     repository::{RepositoryRead, RepositoryState},
-    rpc::{CacheStatus, InitializeGit, RevisionPage, RevisionRequest},
+    rpc::{
+      CacheStatus, InitializeGit, RevisionPage, RevisionRequest,
+      write::{WriteRequest, WriteResult, receipt, send_progress},
+    },
+    writer::{GitWriteAction, GitWriteIntent},
   },
+  forge_protocol::RequestContext,
   std::{
     collections::HashMap,
     path::PathBuf,
@@ -63,6 +69,85 @@ impl Default for RepositoryStore {
 
 #[commands]
 impl RepositoryStore {
+  #[command("repository.write")]
+  async fn write(
+    self: &Arc<Self>,
+    params: WriteRequest,
+    context: &RequestContext,
+  ) -> Result<WriteResult> {
+    match params {
+      WriteRequest::Run { workspace, action } => {
+        self.run_write(workspace, action.into(), context).await
+      },
+      WriteRequest::Cancel { operation_id } => {
+        self.writes.cancel(OperationId::from_value(operation_id)?);
+        Ok(WriteResult::Cancelled { cancellation_requested: true })
+      },
+    }
+  }
+
+  async fn run_write(
+    self: &Arc<Self>,
+    workspace: PathBuf,
+    action: GitWriteAction,
+    context: &RequestContext,
+  ) -> Result<WriteResult> {
+    let repository = self
+      .open(workspace)
+      .await?
+      .context("workspace is not a Git repository")?;
+    let mut intent = self.reserve_with_preconditions(repository, action).await?;
+    let operation_id = intent.operation().value();
+    let request_id = context.id();
+    let sink = context.sender().clone();
+    let runtime = tokio::runtime::Handle::current();
+    intent.set_progress(Arc::new(move |progress| {
+      runtime.block_on(send_progress(&sink, request_id, operation_id, progress))
+    }));
+    let outcome = intent.submit()?.finish().await?;
+    Ok(WriteResult::Completed(receipt(&outcome)))
+  }
+
+  /// Reserve queue order without disk access and allow the caller to attach
+  /// source checks.
+  pub fn reserve(
+    self: &Arc<Self>,
+    repository: Arc<RepositoryState>,
+    action: GitWriteAction,
+  ) -> Result<GitWriteIntent> {
+    GitWriteIntent::reserve(self, repository, action)
+  }
+
+  /// Reserve a queue position and capture sources once preceding writes settle.
+  /// Submission revalidates these original sources.
+  pub async fn reserve_with_preconditions(
+    self: &Arc<Self>,
+    repository: Arc<RepositoryState>,
+    action: GitWriteAction,
+  ) -> Result<GitWriteIntent> {
+    self.reserve(repository, action)?.capture_preconditions().await
+  }
+
+  /// Refresh quarantined index and worktree scopes before admitting new writes.
+  pub async fn reconcile(&self, repository: &Arc<RepositoryState>) -> Result<()> {
+    let Some(worktree) = &repository.identity.worktree
+    else {
+      return Ok(());
+    };
+    let scope = vec![
+      MutationScope::Index(worktree.clone()),
+      MutationScope::WorktreeFiles(worktree.clone()),
+    ];
+    let operation = self.writes.quarantined(&scope);
+    if operation.is_empty() {
+      return Ok(());
+    }
+    repository.invalidate()?;
+    repository.status_paths(self).await?;
+    self.writes.reconciled(&operation);
+    Ok(())
+  }
+
   /// Cached repositories and their cached line counts, without refreshing
   /// recency.
   pub fn cache_counts(&self) -> (usize, usize) {

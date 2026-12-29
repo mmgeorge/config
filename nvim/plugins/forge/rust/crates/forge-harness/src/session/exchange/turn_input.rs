@@ -3,14 +3,13 @@
 use {
   crate::session::input::SessionInputQueue,
   crate::session::questions::SessionQuestions,
-  crate::session::timeline::SessionTimeline,
+  crate::session::timeline::SharedTimeline,
   super::*,
   crate::session::provider::{
     ThreadIdentity,
     submission::{SubmissionRecord, SubmissionStatus},
   },
   forge_provider_api::{QuestionReply, SubmissionId, forge::TurnKind},
-  std::sync::Mutex,
 };
 
 /// Record the new or resumed exchange before sending the next turn.
@@ -49,12 +48,12 @@ pub(super) fn admit_exchange(
         && admission.plan_event_id.is_none() =>
     {
       let status = session.view.exchange_status(Some(&exchange))?;
-      let timeline = session.view.get::<Mutex<SessionTimeline>>();
-      SessionTimeline::lock(timeline)?.admit_root_exchange(
+      let timeline = session.view.get::<SharedTimeline>();
+      timeline.update(|timeline| timeline.admit_root_exchange(
         Arc::clone(&exchange),
         &status,
         session.view.status_thoughts.load(Ordering::Relaxed),
-      )?
+      ))?
     },
     (None, Some(previous)) => {
       let restarted = input
@@ -270,8 +269,8 @@ fn apply_turn_input(
   restarted: Vec<String>,
 ) -> Result<TimelineChange> {
   let status = session.view.exchange_status(Some(exchange))?;
-  let patch = SessionTimeline::lock(session.view.get::<Mutex<SessionTimeline>>())?
-    .append_turn_input(previous, exchange, restarted, &status)?;
+  let patch = session.view.get::<SharedTimeline>()
+    .update(|timeline| timeline.append_turn_input(previous, exchange, restarted, &status))?;
   match patch {
     Some(patch) => Ok(patch),
     None => super::timeline_updates::update_shared_exchange(session, exchange),

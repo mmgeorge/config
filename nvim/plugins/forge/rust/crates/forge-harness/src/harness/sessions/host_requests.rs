@@ -86,22 +86,24 @@ pub(super) async fn handle_host_request(
   message_sink: &outbound::Sender,
   method: RuntimeMethod,
   turn: crate::session::RequestTurn,
-) -> Result<()> {
+) -> Result<Option<CommandOutput>> {
   let (activity, registry) = runtime.admit_initialized(message_sink).await?;
   ensure!(request.take_command::<CommandIdentity>()?.is_none(), "command requires a local session");
   // Opening a session must queue its snapshot before releasing live events.
   match method {
     RuntimeMethod::SessionNew => {
       validate_session(&registry, session_id.as_deref())?;
-      return create_session(registry, session_id, request, message_sink).await;
+      create_session(registry, session_id, request, message_sink).await?;
+      return Ok(None);
     }
     RuntimeMethod::SessionResume | RuntimeMethod::SessionFork => {
       registry.retain_client_sink(message_sink);
       let session_id = session_id.context("an explicit session_id is required")?;
       if method == RuntimeMethod::SessionResume {
-        return resume_session(registry, request, message_sink).await;
+        resume_session(registry, request, message_sink).await?;
+        return Ok(None);
       }
-      return start_session_fork(
+      start_session_fork(
         registry,
         session_id,
         request.decode_params::<Option<ForkSession>>()?.unwrap_or_default(),
@@ -109,14 +111,14 @@ pub(super) async fn handle_host_request(
         attachment::requested(&request)?,
         crate::session::ForkTarget::Session,
         message_sink,
-      ).await;
+      ).await?;
+      return Ok(None);
     }
     _ => {}
   }
-  let id = request.id;
   let output = shared_request(runtime, registry, session_id, request, message_sink, method, turn).await?;
   drop(activity);
-  Ok(output.send(id, message_sink).await?)
+  Ok(Some(output))
 }
 
 async fn shared_request(
@@ -160,27 +162,26 @@ async fn shared_request(
     let id = session_id.as_deref().context("discussion status requires a fork ID")?;
     let handle = registry.get(id).await;
     let status = match handle {
-      Some(handle) => handle.view.inline_thread_status(&params.width)?,
+      Some(handle) => handle.context.view.inline_thread_status(&params.width)?,
       None => None,
     };
     return Ok(CommandOutput::encode(status)?);
   }
-  if saved::handles(method) {
-    let active = if method == RuntimeMethod::ThreadExchangeList
-      && let Some(id) = session_id.as_deref()
-      && let Some(handle) = registry.get(id).await
-    {
-      handle.view.live_thread_exchange()?
-    }
-    else {
-      None
-    };
+  let active = if method == RuntimeMethod::ThreadExchangeList
+    && let Some(id) = session_id.as_deref()
+    && let Some(handle) = registry.get(id).await
+  {
+    handle.context.view.live_thread_exchange()?
+  }
+  else {
+    None
+  };
+  if let Some(params) = saved::saved_request(method, &request)? {
     let root = PathBuf::from(&registry.initialize.data_root);
     let workspace = match registry.runtime.workspace_kind() {
       crate::workspace::WorkspaceKind::Git(path)
       | crate::workspace::WorkspaceKind::Untracked(path) => path.clone(),
     };
-    let params = saved::saved_request(method, &request)?;
     let providers = registry.runtime.providers;
     let result = tokio::task::spawn_blocking(move || {
       saved::read(
@@ -829,7 +830,7 @@ async fn profiles(
     }
   }
   let parent_model = if needs_models && let Some(handle) = &handle {
-    let session = handle.view.snapshot()?.session;
+    let session = handle.context.view.snapshot()?.session;
     Some(session.resolved_model.unwrap_or(session.model))
   }
   else {
@@ -1001,7 +1002,7 @@ async fn require_idle_source(
   else {
     return Ok(None);
   };
-  let permit = handle.provider_slot.try_acquire().map_err(|_| {
+  let permit = handle.context.provider_slot.try_acquire().map_err(|_| {
     crate::error::HarnessError::Rejected(
       "cannot fork to another provider while the chat is working; wait for it to finish or stop it"
         .to_string(),
@@ -1116,14 +1117,14 @@ async fn create_session(
   .context("new session initialization worker failed")??;
   drop(idle);
   let handle = SessionHandle::start(live);
-  let session_id = handle.view.session_id().to_owned();
+  let session_id = handle.context.view.session_id().to_owned();
   registry
     .sessions
     .write()
     .await
     .handles
     .insert(session_id, handle.clone());
-  let event_cursor = handle.output.event_cursor();
+  let event_cursor = handle.context.output.event_cursor();
   let snapshot = handle.attachment_snapshot()?;
   attachment::send_attached(&handle, request.id, message_sink, event_cursor, snapshot, attachment)
     .await?;

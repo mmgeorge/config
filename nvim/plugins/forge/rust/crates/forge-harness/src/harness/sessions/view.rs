@@ -65,7 +65,7 @@ pub(super) async fn render_view(
   session: &Arc<SessionHandle>,
   request: ViewRequest,
 ) -> Result<SessionViewReply> {
-  let session_view = &session.view;
+  let session_view = &session.context.view;
   let reviews = session.get::<PlanReviewStore>();
   match &request {
     ViewRequest::PlanOpen {
@@ -169,7 +169,7 @@ pub(super) async fn render_view(
     },
     _ => {},
   }
-  let timeline = session.get::<std::sync::Mutex<SessionTimeline>>();
+  let timeline = session.get::<SharedTimeline>();
   render_transcript(host, registry, Some(session), timeline, request).await
 }
 
@@ -179,7 +179,7 @@ pub(super) async fn render_transcript(
   host: &HarnessHost,
   registry: &SessionRegistry,
   session: Option<&Arc<SessionHandle>>,
-  timeline: &std::sync::Mutex<SessionTimeline>,
+  timeline: &SharedTimeline,
   request: ViewRequest,
 ) -> Result<SessionViewReply> {
   let data_root = Path::new(&registry.initialize.data_root);
@@ -206,7 +206,7 @@ pub(super) async fn render_transcript(
       return Ok(SessionViewReply::Empty {});
     },
     ViewRequest::ToolExport { document } => {
-      let path = SessionTimeline::lock(timeline)?.export_tool(&document)?;
+      let path = timeline.update(|timeline| timeline.export_tool(&document))?;
       return Ok(SessionViewReply::Export { path });
     },
     ViewRequest::Open {
@@ -214,16 +214,17 @@ pub(super) async fn render_transcript(
       view,
       width,
     } => {
-      let (mut timeline, loaded) = SessionTimeline::lock_for_open(timeline, data_root, &width)?;
-      if let Some(session) = session {
-        attachment::sync_pending_input(session, &mut timeline)?;
-      }
-      let mut opened = timeline.open_prepared_attachment(document, view, width, None, loaded)?;
-      if let Some(session) = session.filter(|_| opened.state.syntax_pending) {
-        host.schedule_syntax(session, &mut timeline);
-        opened.state.syntax_pending = false;
-      }
-      ViewReply::Open(Box::new(opened))
+      timeline.with_open(data_root, width, |timeline, width, loaded| {
+        if let Some(session) = session {
+          attachment::sync_pending_input(session, timeline)?;
+        }
+        let mut opened = timeline.open_prepared_attachment(document, view, width, None, loaded)?;
+        if let Some(session) = session.filter(|_| opened.state.syntax_pending) {
+          host.schedule_syntax(session, timeline);
+          opened.state.syntax_pending = false;
+        }
+        Ok(ViewReply::Open(Box::new(opened)))
+      })?
     },
     ViewRequest::Sync {
       ref document,
@@ -233,21 +234,23 @@ pub(super) async fn render_transcript(
       ref document,
       revision,
     } => {
-      let mut timeline = match request {
-        ViewRequest::HistoryBefore { .. } => SessionTimeline::lock_for_older(timeline, document)?,
-        _ => SessionTimeline::lock(timeline)?,
+      let sync = |timeline: &mut SessionTimeline| {
+        if let Some(session) = session {
+          attachment::sync_pending_input(session, timeline)?;
+        }
+        let mut sync = timeline.sync(document, revision)?;
+        if let Some(session) = session.filter(|_| sync.state.syntax_pending) {
+          host.schedule_syntax(session, timeline);
+          sync.state.syntax_pending = false;
+        }
+        Ok(ViewReply::Sync(Box::new(sync)))
       };
-      if let Some(session) = session {
-        attachment::sync_pending_input(session, &mut timeline)?;
+      match request {
+        ViewRequest::HistoryBefore { .. } => timeline.with_older(document, sync)?,
+        _ => timeline.update(sync)?,
       }
-      let mut sync = timeline.sync(document, revision)?;
-      if let Some(session) = session.filter(|_| sync.state.syntax_pending) {
-        host.schedule_syntax(session, &mut timeline);
-        sync.state.syntax_pending = false;
-      }
-      ViewReply::Sync(Box::new(sync))
     },
-    request => SessionTimeline::apply_request(timeline, request)?,
+    request => timeline.apply_request(request)?,
   };
   Ok(SessionViewReply::Transcript(result))
 }
@@ -260,8 +263,8 @@ pub(super) async fn generate_session_name(
   mut generation: TextGenerationConfig,
   opening_exchange_id: Option<String>,
 ) -> Result<String> {
-  let data_root = session.view.data_root.clone();
-  let session_id = session.view.session_id().to_owned();
+  let data_root = session.context.view.data_root.clone();
+  let session_id = session.context.view.session_id().to_owned();
   let outline = tokio::task::spawn_blocking(move || {
     let store = crate::history::ReadStore::current(&data_root)?;
     match opening_exchange_id {
@@ -301,10 +304,10 @@ pub(super) async fn generate_recap(
   model: String,
 ) -> Result<String> {
   let history = {
-    let store = crate::history::ReadStore::current(&session.view.data_root)?;
+    let store = crate::history::ReadStore::current(&session.context.view.data_root)?;
     crate::session::provider::text_generation::indexed_recap(
       &store,
-      session.view.session_id(),
+      session.context.view.session_id(),
     )?
   };
   let workspace = session
@@ -321,7 +324,7 @@ pub(super) async fn generate_recap(
     model,
     reasoning_effort: None,
     service_tier: Default::default(),
-    data_root: session.view.data_root.clone(),
+    data_root: session.context.view.data_root.clone(),
   };
   host
     .utility_providers

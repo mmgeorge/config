@@ -2,7 +2,7 @@ use {
   super::{OpenStatus, body, body_location, captured, file, fixture, input},
   forge_buffer::{identity::DocumentId, patch::BufferSnapshot},
   forge_git::test_support::{git, stage, stage_and_commit},
-  forge_status::{
+  crate::{
     StatusAction, StatusInput, StatusLocation, StatusSection, StatusSelection, StatusService,
     StatusSnapshot,
   },

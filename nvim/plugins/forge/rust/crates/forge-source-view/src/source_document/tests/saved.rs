@@ -10,7 +10,7 @@ use {
     store::RepositoryStore,
     test_support::{init_repository, stage_and_commit},
   },
-  forge_source_view::{error::Result, source_document::SourceDocumentService},
+  crate::{error::Result, source_document::SourceDocumentService},
   forge_syntax::{source::SourceVersion, syntax::SourceAnalysis},
   std::sync::Arc,
 };
@@ -115,7 +115,7 @@ async fn before_after_strikes_only_the_replaced_value_and_recombines() -> Result
   let mut split = control(&frame, 1, "toggle_replacement");
   split.block = row.id.clone();
   service.demand(split).await?;
-  let separate = service.snapshot(&id).await?;
+  let separate = service.snapshot_state(&id).await?.snapshot;
   let original = separate
     .block
     .iter()
@@ -124,7 +124,7 @@ async fn before_after_strikes_only_the_replaced_value_and_recombines() -> Result
   let mut combine = control(&separate, 2, "toggle_replacement");
   combine.block = original.metadata.replacement_target.clone().unwrap();
   service.demand(combine).await?;
-  assert_eq!(service.snapshot(&id).await?.block, frame.block);
+  assert_eq!(service.snapshot_state(&id).await?.snapshot.block, frame.block);
   Ok(())
 }
 
@@ -178,7 +178,7 @@ async fn before_after_discovers_and_opens_nested_pairs_independently() -> Result
   let mut expand = control(&opened.snapshot, 1, "source_expand");
   expand.block = headings[1].id.clone();
   service.demand(expand).await?;
-  let snapshot = service.snapshot(&id).await?;
+  let snapshot = service.snapshot_state(&id).await?.snapshot;
   assert!(
     snapshot
       .block
@@ -263,7 +263,7 @@ async fn saved_gaps_reject_replayed_or_retired_requests() -> Result<()> {
   };
   let first = select(&initial, 1, "down", 36);
   assert!(service.demand(first.clone()).await?.patch.is_some());
-  let next = service.snapshot(&id).await?;
+  let next = service.snapshot_state(&id).await?.snapshot;
   assert!(next.block.iter().any(|block| {
     block.metadata.source_lines.iter().any(|line| {
       line.path == "file.txt" && line.line == 2 && block.text.row(line.row) == Some("row 1")
@@ -275,9 +275,9 @@ async fn saved_gaps_reject_replayed_or_retired_requests() -> Result<()> {
   stale.revision = next.revision;
   stale.sequence = InputSequence(2);
   assert!(service.demand(stale).await.is_err());
-  assert_eq!(service.snapshot(&id).await?.block, next.block);
+  assert_eq!(service.snapshot_state(&id).await?.snapshot.block, next.block);
   service.demand(select(&next, 3, "up", 26)).await?;
-  let frame = service.snapshot(&id).await?;
+  let frame = service.snapshot_state(&id).await?.snapshot;
   let last = select(&frame, 4, "down", 16);
   assert!(service.close(&id));
   assert!(service.demand(last).await.is_err());
@@ -314,18 +314,18 @@ async fn saved_diff_controls_preserve_unclassified_patch_and_independent_options
   let (service, diff, syntax) = saved_documents();
   let id = DocumentId("saved-control".into());
   let text = "--- a/source.rs\n+++ b/source.rs\n@@ -20 +20 @@\n-before();\n+after();\n";
-  let opened = service.open_diff_text(id.clone(), "Saved diff".into(), text.as_bytes().to_vec())?;
+  let opened = service.open_literal(id.clone(), "Saved diff".into(), text.as_bytes().to_vec(), "diff")?;
   assert_eq!(opened.diff_view.unwrap().presentation, DiffPresentation::Full);
   assert_eq!(opened.diff_view.unwrap().visibility, DiffVisibility::All);
   #[derive(serde::Serialize)]
   struct SavedControls {
-    initial: forge_source_view::source_document::SourceOpen,
+    initial: super::super::SourceOpen,
     transition: Vec<ControlChange>,
   }
   #[derive(serde::Serialize)]
   struct ControlChange {
     action: &'static str,
-    reply: forge_source_view::source_document::SourceDocumentUpdate,
+    reply: super::super::SourceDocumentUpdate,
     expected: BufferSnapshot,
   }
   let mut transition: Vec<ControlChange> = Vec::new();
@@ -354,7 +354,7 @@ async fn saved_diff_controls_preserve_unclassified_patch_and_independent_options
     if let Some(patch) = &update.patch {
       patch.validate()?;
     }
-    let frame = service.snapshot(&id).await?;
+    let frame = service.snapshot_state(&id).await?.snapshot;
     let raw = frame
       .block
       .iter()
@@ -397,11 +397,58 @@ async fn saved_diff_controls_preserve_unclassified_patch_and_independent_options
 }
 
 #[tokio::test]
+async fn saved_patch_fallback_retains_raw_rows_and_its_diagnostic() -> Result<()> {
+  use forge_diff::saved_source::SavedDiffSource;
+  let (service, ..) = saved_documents();
+  let id = DocumentId("parcel-comparison".into());
+  let raw = "--- a/parcel.txt\n+++ b/parcel.txt\n@@ -1,3 +1,3 @@\n-sent\n+received\n";
+  let opened = service.open_saved_diff(id.clone(), "Parcel".into(), SavedDiffSource {
+    text: Arc::new(raw.into()),
+    file: Vec::new(),
+    diagnostic: None,
+  }).await?;
+  assert!(service.open_text(id.clone(), "Replacement".into(), b"other parcel".to_vec()).is_err());
+  assert_eq!(service.snapshot_state(&id).await?.snapshot, opened.snapshot);
+  let update = service.demand(control(&opened.snapshot, 1, "toggle_presentation")).await?;
+  assert!(update.diff_view.is_some());
+  let current = service.snapshot_state(&id).await?.snapshot;
+  let mut rows = current.block.iter().flat_map(|block| block.text.wire_rows());
+  assert_eq!(rows.next(), Some("Unclassified source changes: truncated saved patch hunk"));
+  assert_eq!(rows.collect::<Vec<_>>(), raw.lines().collect::<Vec<_>>());
+  Ok(())
+}
+
+#[tokio::test]
+async fn close_during_saved_open_cancels_publication() -> Result<()> {
+  use forge_diff::saved_source::SavedDiffSource;
+  let (service, ..) = saved_documents();
+  let id = DocumentId("basket-comparison".into());
+  let source = SavedDiffSource {
+    text: Arc::new("--- a/basket.txt\n+++ b/basket.txt\n@@ -1 +1 @@\n-pear\n+plum\n".into()),
+    file: Vec::new(),
+    diagnostic: None,
+  };
+  let opening = service.open_saved_diff(id.clone(), "Basket".into(), source);
+  tokio::pin!(opening);
+  // Poll admission before the spawned preparation task can run.
+  tokio::select! {
+    biased;
+    _ = &mut opening => panic!("saved source published before preparation"),
+    () = std::future::ready(()) => assert!(service.close(&id)),
+  }
+  let diagnostic = opening.await.unwrap_err();
+  assert!(diagnostic.to_string().contains("document closed before adoption"));
+  assert!(service.snapshot_state(&id).await.is_err());
+  service.open_text(id, "Basket label".into(), b"New basket".to_vec())?;
+  Ok(())
+}
+
+#[tokio::test]
 async fn empty_diff_can_change_visibility_without_starting_analysis() -> Result<()> {
   use forge_diff::DiffVisibility;
   let (service, diff, syntax) = saved_documents();
   let empty =
-    service.open_diff_text(DocumentId("empty-control".into()), "Empty diff".into(), Vec::new())?;
+    service.open_literal(DocumentId("empty-control".into()), "Empty diff".into(), Vec::new(), "diff")?;
   assert_eq!(empty.snapshot.block[0].text.row(0), Some("No changed files"));
   let empty_control = service
     .demand(control(&empty.snapshot, 1, "toggle_visibility"))
@@ -426,7 +473,7 @@ async fn plain_text_rejects_diff_controls_without_mutating_the_snapshot() -> Res
       .await
       .is_err()
   );
-  assert_eq!(service.snapshot(&plain.snapshot.document).await?, plain.snapshot);
+  assert_eq!(service.snapshot_state(&plain.snapshot.document).await?.snapshot, plain.snapshot);
   assert_eq!(syntax.usage().active_jobs, 0);
   assert_eq!(diff.usage().pool.admitted_jobs, 0);
   Ok(())

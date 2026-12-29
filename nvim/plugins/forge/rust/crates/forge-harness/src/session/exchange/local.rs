@@ -52,8 +52,8 @@ pub(in crate::session) async fn run_local_input(
   let mut jobs = ExchangeJobs::new(updates, None);
   jobs.can_advance = true;
   let mut forwarded = Vec::new();
-  if session.binding.events.current().is_closed() {
-    let previous = session.binding.events.current();
+  if session.view.get::<crate::session::provider::SessionProvider>().events.current().is_closed() {
+    let previous = session.view.get::<crate::session::provider::SessionProvider>().events.current();
     while !previous.ready_for_replacement()? {
       match crate::session::provider_events::drain_session_events(session) {
         Ok(events) => forwarded.extend(events),
@@ -79,7 +79,7 @@ pub(in crate::session) async fn run_local_input(
     let events = registry
       .replace(&crate::session::provider::SessionId::from(session.info.id.as_str()))
       .await?;
-    session.binding.events.replace(events);
+    session.view.get::<crate::session::provider::SessionProvider>().events.replace(events);
     session.view.get::<SessionCache>().clear_configuration_uncertainty();
     crate::session::provider_events::clear_effective_capabilities(session)?;
   }

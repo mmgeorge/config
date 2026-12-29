@@ -1,12 +1,6 @@
-//! Status events shared by snapshots and the subscription stream.
+//! Delivery timing for the Status subscription stream.
 
 use {forge_buffer::identity::DocumentRevision, serde::Serialize};
-
-#[derive(Serialize)]
-pub(crate) struct Resync {
-  #[serde(skip_serializing_if = "Vec::is_empty")]
-  pub(crate) diagnostic: Vec<String>,
-}
 
 #[derive(Serialize)]
 pub(crate) struct StatusSendTiming {

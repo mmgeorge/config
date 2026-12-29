@@ -68,14 +68,14 @@ async fn send_submission(
   mutation: ReviewMutation,
 ) -> (&'static str, Option<String>) {
   let sent = async {
-    let actor = owner
+    let actor = reviews
       .remote
       .read_actor(target.repository.clone())
       .await
       .map_err(|error| GithubError::from(error).not_started())?;
     reviews
       .github
-      .review_mutation(owner.remote.clone(), ReviewMutationRequest {
+      .review_mutation(reviews.remote.clone(), ReviewMutationRequest {
         parent_node_id: Some(target.node_id.clone()),
         resource: pull_request_resource(&target),
         operation_id,
@@ -133,7 +133,7 @@ pub(super) async fn recover_batched_submission(
     .await?
     .filter(|record| record.capture.operation_id == operation_id);
   if let Some(record) = record {
-    let posted = resolve_submission(&service, &owner, &record, posted).await?;
+    let posted = resolve_submission(&service, &record, posted).await?;
     settle_submission(&service, &owner, record, posted).await?;
   }
   else {
@@ -155,7 +155,6 @@ pub(super) async fn recover_batched_submission(
 /// review.
 async fn resolve_submission(
   reviews: &ReviewService,
-  owner: &RetainedReview,
   record: &RecoveryRecord,
   posted: bool,
 ) -> Result<bool> {
@@ -171,7 +170,7 @@ async fn resolve_submission(
   reviews
     .github
     .recovery_resolve(
-      owner.remote.clone(),
+      reviews.remote.clone(),
       record.resource.clone(),
       record.capture.operation_id.clone(),
       resolution,

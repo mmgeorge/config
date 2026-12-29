@@ -82,9 +82,7 @@ fn resume_approved_plan(runner: &mut SessionLoop, services: &SessionContext) -> 
         && message.status() == crate::session::input::InputStatus::Queued
         && message.reservation().is_none()
     });
-  if prompt_queued
-    || crate::session::input::questions_block_task_work(&input, view.get::<SessionQuestions>())?
-  {
+  if prompt_queued || view.get::<SessionQuestions>().blocks_task_work()? {
     return Ok(false);
   }
   let command = crate::session::command::TaskCommand::from_session_action(

@@ -429,7 +429,7 @@ pub(in crate::session) fn stage_turn(
     Some(submission) => submission,
     None => {
       session
-        .submission_store
+        .view.get::<crate::session::provider::submission::SubmissionStore>()
         .prepare(&crate::session::provider_request::provider_request(
           session,
           input.clone(),

@@ -22,7 +22,8 @@ pub(super) async fn handle_event(
   env: &SessionContext,
   step: u64,
 ) {
-  let SessionContext { live, session_id: session, .. } = env;
+  let session = env.session_id();
+  let live = &env.live;
   match event {
     SessionEvent::Question(request) => handle_question_request(runner, request, env, step),
     SessionEvent::CommandStorageFailed(reason) => {
@@ -128,7 +129,8 @@ pub(super) async fn apply_provider_events(
   env: &SessionContext,
   ready: Result<()>,
 ) {
-  let SessionContext { live, session_id, .. } = env;
+  let session_id = env.session_id();
+  let live = &env.live;
   let queue = env.get::<SessionProvider>().events.current();
   let mut live = live.lock().await;
   let applied = ready
@@ -159,7 +161,7 @@ fn handle_question_request(
   env: &SessionContext,
   step: u64,
 ) {
-  let session = &env.session_id;
+  let session = env.session_id();
   match request {
     QuestionRequest::AnswerPlan { answer, reply } => {
       if runner.queue.commands.storage_unavailable() {
@@ -222,7 +224,7 @@ fn answer_plan_question(
   request: &PlanQuestionAnswerRequest,
 ) -> std::result::Result<PlanAnswerReceipt, QuestionEventError> {
   let view = &env.view;
-  let session_id = &env.session_id;
+  let session_id = env.session_id();
   let mut store =
     crate::history::writer::HistoryWriter::lease_for(&view.data_root).map_err(|error| {
       QuestionEventError::PlanAnswer(PlanQuestionAnswerError::State(error.into()))
@@ -238,9 +240,8 @@ fn answer_plan_question(
       )
       .map_err(QuestionEventError::PlanAnswer)
     })?;
-  env.view
-    .events::<SessionQuestions>()
-    .emit(QuestionEvent::Answered { operation_id: request.operation_id(), receipt: &result })
+  env.output
+    .questions_changed(QuestionEvent::Answered { operation_id: request.operation_id(), receipt: &result })
     .map_err(QuestionEventError::State)?;
   drop(store);
   questions.inputs.request();

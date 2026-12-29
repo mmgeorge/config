@@ -2,9 +2,9 @@
 
 use crate::{
   session::questions::SessionQuestions,
-  session::timeline::SessionTimeline,
+  session::timeline::SharedTimeline,
 };
-use {super::*, std::sync::Mutex};
+use super::*;
 
 pub(super) fn start_input(
   input_request: &mut InputRequest,
@@ -217,21 +217,22 @@ fn update_questions(
     })
     .map(|question| question.id.as_str().to_owned())
     .collect::<std::collections::BTreeSet<_>>();
-  let mut timeline = SessionTimeline::lock(session.view.get::<Mutex<SessionTimeline>>())?;
-  let rows_changed = exchange.update(&mut timeline, |record| {
-    if !record.set_question_waits(&awaited, session.clock.now_ms()) {
+  let patch = session.view.get::<SharedTimeline>().update(|timeline| {
+    let rows_changed = exchange.update(timeline, |record| {
+      if !record.set_question_waits(&awaited, session.clock.now_ms()) {
+        return Ok(None);
+      }
+      let rows = crate::session::questions::QuestionRows::for_exchange(record, &questions)?;
+      Ok(Some(rows.is_some_and(|rows| rows.apply(record))))
+    })?;
+    let Some(rows_changed) = rows_changed
+    else {
       return Ok(None);
-    }
-    let rows = crate::session::questions::QuestionRows::for_exchange(record, &questions)?;
-    Ok(Some(rows.is_some_and(|rows| rows.apply(record))))
+    };
+    let status = session.view.exchange_status(Some(exchange.record()))?;
+    timeline.update_question_wait(exchange.record(), rows_changed, &status).map(Some)
   })?;
-  let Some(rows_changed) = rows_changed
-  else {
-    return Ok(ExchangeAction::Wait);
-  };
-  let status = session.view.exchange_status(Some(exchange.record()))?;
-  let patch = timeline.update_question_wait(exchange.record(), rows_changed, &status)?;
-  drop(timeline);
+  let Some(patch) = patch else { return Ok(ExchangeAction::Wait) };
   let updates = crate::session::provider_events::content_updates(session, exchange, patch, None)?;
   let updates = crate::session::pending_updates::pending_updates(session, updates)?;
   running.turn.events.set_sending(true);
@@ -250,7 +251,7 @@ fn apply_events(
   while let Some(queued) = running.turn.events.pop() {
     if todos::apply_change(
       &session.provider_runtime.provider,
-      session.view.get::<Mutex<SessionTimeline>>(),
+      session.view.get::<SharedTimeline>(),
       active.record(),
       &running.turn,
       &mut running.todos,

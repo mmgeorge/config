@@ -42,11 +42,12 @@ pub(super) fn cancel_pending_work(
   target: Option<&crate::session::provider::ExchangeId>,
 ) -> Result<(Option<Arc<Exchange>>, Vec<OutputUpdate>)> {
   let mut events = super::provider_events::drain_session_events(session)?;
-  if let Some(task) = session.tasks.current()?
+  if let Some(task) = session.view.get::<crate::session::tasks::SessionTasks>().current()?
     && interrupt_pauses(task.status())
   {
     session
-      .tasks
+      .view
+      .get::<crate::session::tasks::SessionTasks>()
       .pause(&mut session.store, &task.revision, session.clock.now_ms())?;
     add_task_pause_events(session, &mut events)?;
   }
@@ -112,7 +113,7 @@ pub(super) fn stop_exchange(
   }
   let selected = session.exchange.as_ref().and_then(|active| active.shared());
   let unrecorded_provider_work = request.is_some_and(|request| {
-    request.needs_checkpoint(selected.map(Arc::as_ref), session.view.get::<std::sync::Mutex<SessionTimeline>>())
+    request.needs_checkpoint(selected.map(Arc::as_ref), session.view.get::<SharedTimeline>())
   });
   let exchange_to_stop = match selected {
     Some(exchange) => Some(exchange.as_ref().clone()),
@@ -258,9 +259,9 @@ pub(super) fn drain_stopped_events(
       } = native.as_ref()
       && let Some(checkpoint) = completed.result().checkpoint_id()
       && let Some(address) = event.turn()
-      && SessionTimeline::lock(session.view.get::<std::sync::Mutex<SessionTimeline>>())?
-        .exchange(exchange_id)
-        .is_some_and(|exchange| exchange.has_turn(&address))
+      && session.view.get::<SharedTimeline>().read(|timeline| {
+        timeline.exchange(exchange_id).is_some_and(|exchange| exchange.has_turn(&address))
+      })?
     {
       boundary = Some((address.scope.turn_id, checkpoint.clone()));
       continue;
@@ -281,11 +282,13 @@ pub(super) fn drain_stopped_events(
 
 pub(super) fn hide_exchange(session: &Session, exchange: &Exchange) -> Result<TimelineChange> {
   let status = session.view.exchange_status(None)?;
-  let patch = SessionTimeline::lock(session.view.get::<std::sync::Mutex<SessionTimeline>>())?.hide_exchange(
-    exchange,
-    status,
-    session.view.status_thoughts.load(Ordering::Relaxed),
-  )?;
+  let patch = session.view.get::<SharedTimeline>().update(|timeline| {
+    timeline.hide_exchange(
+      exchange,
+      status,
+      session.view.status_thoughts.load(Ordering::Relaxed),
+    )
+  })?;
   session
     .view
     .get::<SessionCache>()
@@ -301,7 +304,7 @@ pub(super) fn commit_task_pause(
   task: &crate::task::Task,
   events: &mut Vec<OutputUpdate>,
 ) -> Result<crate::session::command::TaskCommandOutcome> {
-  let checkpoint = session.tasks.save_local_change(
+  let checkpoint = session.view.get::<crate::session::tasks::SessionTasks>().save_local_change(
     &mut session.store,
     crate::session::tasks::TaskCommitContext {
       id,
@@ -347,27 +350,28 @@ pub(super) fn cancellation_outcome(
       exchange: target.clone(),
     });
   }
-  let timeline = SessionTimeline::lock(session.view.get::<std::sync::Mutex<SessionTimeline>>())?;
-  let exchange = timeline
-    .exchange(target.as_str())
-    .context("cancelled exchange is missing from the session")?;
-  if exchange.state() == ExchangeState::Cancelled {
-    return Ok(CancellationOutcome::Cancelled {
-      exchange: target.clone(),
-    });
-  }
-  crate::error::ensure!(
-    exchange.is_finished(),
-    "cancellation has not settled its selected exchange"
-  );
-  Ok(CancellationOutcome::NoWork)
+  session.view.get::<SharedTimeline>().update(|timeline| {
+    let exchange = timeline
+      .exchange(target.as_str())
+      .context("cancelled exchange is missing from the session")?;
+    if exchange.state() == ExchangeState::Cancelled {
+      return Ok(CancellationOutcome::Cancelled {
+        exchange: target.clone(),
+      });
+    }
+    crate::error::ensure!(
+      exchange.is_finished(),
+      "cancellation has not settled its selected exchange"
+    );
+    Ok(CancellationOutcome::NoWork)
+  })
 }
 
 /// Get whether a collected exchange remains finalizing with no task left to
 /// resume it.
 pub(super) fn closing_exchange_without_task(session: &Session) -> Result<bool> {
   Ok(
-    session.tasks.current()?.is_none()
+    session.view.get::<crate::session::tasks::SessionTasks>().current()?.is_none()
       && super::exchange::open_exchange::current_exchange(session)?
         .is_some_and(|exchange| exchange.state() == ExchangeState::Finalizing),
   )
@@ -402,7 +406,7 @@ fn update_collection_status(
 /// Close the waiting exchange when a task is cleared. A paused task can still
 /// resume it.
 pub(super) fn close_exchange_after_task_change(session: &mut Session) -> Result<Vec<OutputUpdate>> {
-  if session.tasks.current()?.is_some() {
+  if session.view.get::<crate::session::tasks::SessionTasks>().current()?.is_some() {
     return clear_collection_status(session);
   }
   let Some(exchange) = super::exchange::open_exchange::current_exchange(session)?
@@ -585,7 +589,7 @@ pub(super) fn report_lost_questions(
   session: &mut Session,
   lost: &[QuestionRecord],
 ) -> Result<Vec<String>> {
-  let Some(task) = session.tasks.current()?
+  let Some(task) = session.view.get::<crate::session::tasks::SessionTasks>().current()?
   else {
     return Ok(Vec::new());
   };
@@ -599,15 +603,16 @@ pub(super) fn report_lost_questions(
       placement.clone()
     }
     else {
-      let timeline = SessionTimeline::lock(session.view.get::<std::sync::Mutex<SessionTimeline>>())?;
-      let placement = timeline
-        .exchange(&question.exchange_id)
-        .map(TimelinePlacement::exchange)
-        .unwrap_or_else(|| TimelinePlacement::Exchange {
-          session_id: session.info.id.clone(),
-          exchange_id: question.exchange_id.clone(),
-          node_count: 0,
-        });
+      let placement = session.view.get::<SharedTimeline>().read(|timeline| {
+        timeline
+          .exchange(&question.exchange_id)
+          .map(TimelinePlacement::exchange)
+          .unwrap_or_else(|| TimelinePlacement::Exchange {
+            session_id: session.info.id.clone(),
+            exchange_id: question.exchange_id.clone(),
+            node_count: 0,
+          })
+      })?;
       placements.insert(question.exchange_id.as_str(), placement.clone());
       placement
     };

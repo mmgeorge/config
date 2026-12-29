@@ -8,10 +8,9 @@ use {
       pending_messages::PendingInputs, session::repository as session_history,
       session_cache::SessionCache,
     },
-    session::{ExchangeChange, checks::CheckSupervisor},
+    session::{ExchangeChange, checks::CheckSupervisor, timeline::SharedTimeline},
   },
   forge_provider_api::TurnEvent,
-  std::sync::Mutex,
 };
 
 pub(super) mod accepted_input;
@@ -173,7 +172,7 @@ pub(super) fn apply_exchange_content(
     }
   }
   let previous_source_count = interaction.source_node_count();
-  let timeline_lock = Arc::clone(session.view.get::<Mutex<SessionTimeline>>());
+  let timeline = Arc::clone(session.view.get::<SharedTimeline>());
   let context = exchange_event_context(
     session,
     interaction,
@@ -182,46 +181,31 @@ pub(super) fn apply_exchange_content(
     pending_message_ids,
     active.access_label,
   )?;
-  let mut timeline = SessionTimeline::lock(&timeline_lock)?;
-  let change = match turn.as_ref() {
-    Some(turn) => {
-      active.update(&mut timeline, |record| context.apply(record, turn, &provider_event))?
-    },
-    None => ExchangeChange::Unchanged,
-  };
-  super::edits::record_edit(session, active.record(), &change);
-  let update = update_turn_status(active, &provider_event)
-    .or_else(|| SessionUpdate::from_provider_event(&provider_event));
-  if matches!(change, ExchangeChange::Unchanged) {
-    return Ok(update.into_iter().collect());
-  }
-  if active.can_restore_prompt
-    && matches!(&provider_event, HarnessEvent::Native { event, .. }
-            if matches!(event.as_ref(), ProviderEvent::Item { .. }))
-  {
-    // Only a user message from this turn accounts for its input.
-    active.can_restore_prompt = match &change {
-      ExchangeChange::Message(message) => message
-        .message(active.record())
-        .is_some_and(|message| message.kind() == forge_exchange::turn::MessageKind::User),
-      ExchangeChange::Tool(_) => false,
-      _ => true,
+  let (publication, update, tool_lifecycle) = timeline.update(|timeline| {
+    let change = match turn.as_ref() {
+      Some(turn) => {
+        active.update(timeline, |record| context.apply(record, turn, &provider_event))?
+      },
+      None => ExchangeChange::Unchanged,
     };
+    let tool_lifecycle = match &change {
+      ExchangeChange::Tool(ToolEdit::Lifecycle(edit)) => Some((edit.call.clone(), edit.lifecycle)),
+      _ => None,
+    };
+    let update = update_turn_status(active, &provider_event)
+      .or_else(|| SessionUpdate::from_provider_event(&provider_event));
+    let publication = publish_exchange_content(timeline, active, &provider_event, change);
+    Ok((publication, update, tool_lifecycle))
+  })?;
+  if let Some((call, lifecycle)) = tool_lifecycle {
+    super::edits::record_edit(session, active.record(), &call, lifecycle);
   }
-  let interaction = active.record();
-  // An editor that opens between a tool append and its patch would see the
-  // bytes twice.
-  let streaming = match &change {
-    ExchangeChange::Message(message) => !message.inputs_changed(),
-    ExchangeChange::Tool(_) | ExchangeChange::Usage { .. } => true,
-    _ => false,
+  let change = match publication? {
+    ExchangePublication::Unchanged => return Ok(update.into_iter().collect()),
+    ExchangePublication::Streamed(patch) => return content_updates(session, active, patch, update),
+    ExchangePublication::Refresh(change) => change,
   };
-  if streaming {
-    let patch = timeline.update(interaction, change, None)?;
-    drop(timeline);
-    return content_updates(session, active, patch, update);
-  }
-  drop(timeline);
+  let interaction = active.record();
 
   if matches!(change, ExchangeChange::Started { .. }) {
     session
@@ -243,13 +227,55 @@ pub(super) fn apply_exchange_content(
     else {
       Some(session.view.exchange_status(Some(interaction))?)
     };
-    SessionTimeline::lock(&timeline_lock)?.update(interaction, change, phase.as_ref())?
+    timeline.update(|timeline| timeline.update(interaction, change, phase.as_ref()))?
   };
   let mut updates = content_updates(session, active, patch, update)?;
   if let Some(update) = runtime_update {
     updates.insert(0, update);
   }
   Ok(updates)
+}
+
+enum ExchangePublication {
+  Unchanged,
+  Streamed(Option<TimelineChange>),
+  Refresh(ExchangeChange),
+}
+
+fn publish_exchange_content(
+  timeline: &mut SessionTimeline,
+  active: &mut ActiveExchange,
+  provider_event: &HarnessEvent,
+  change: ExchangeChange,
+) -> Result<ExchangePublication> {
+  if matches!(change, ExchangeChange::Unchanged) {
+    return Ok(ExchangePublication::Unchanged);
+  }
+  if active.can_restore_prompt
+    && matches!(provider_event, HarnessEvent::Native { event, .. }
+            if matches!(event.as_ref(), ProviderEvent::Item { .. }))
+  {
+    // Only a user message from this turn accounts for its input.
+    active.can_restore_prompt = match &change {
+      ExchangeChange::Message(message) => message
+        .message(active.record())
+        .is_some_and(|message| message.kind() == forge_exchange::turn::MessageKind::User),
+      ExchangeChange::Tool(_) => false,
+      _ => true,
+    };
+  }
+  // An editor that opens between a tool append and its patch would see the
+  // bytes twice.
+  let streaming = match &change {
+    ExchangeChange::Message(message) => !message.inputs_changed(),
+    ExchangeChange::Tool(_) | ExchangeChange::Usage { .. } => true,
+    _ => false,
+  };
+  if streaming {
+    let patch = timeline.update(active.record(), change, None)?;
+    return Ok(ExchangePublication::Streamed(patch));
+  }
+  Ok(ExchangePublication::Refresh(change))
 }
 
 fn update_turn_model(
@@ -359,7 +385,7 @@ pub(super) fn exchange_event_context<'a>(
         if matches!(event.as_ref(), ProviderEvent::Turn { event: TurnEvent::Started(_), .. }))
   {
     receipt
-      .map(|id| session.submission_store.submission(id.as_str()))
+      .map(|id| session.view.get::<crate::session::provider::submission::SubmissionStore>().submission(id.as_str()))
       .transpose()?
   }
   else {
@@ -368,7 +394,7 @@ pub(super) fn exchange_event_context<'a>(
   Ok(ExchangeEventContext {
     terminal_policy: terminal_policy(session, provider_event),
     store: &mut session.store,
-    submissions: &session.submission_store,
+    submissions: session.view.get::<crate::session::provider::submission::SubmissionStore>(),
     submission,
     pending: session.view.get::<PendingInputs>(),
     pending_message_ids,
@@ -616,7 +642,7 @@ fn apply_negotiated_capabilities(
       == crate::session::provider::NativeBindingStatus::Active
   {
     apply_effective_capabilities(session, manifest.clone())?;
-    session.name.update_provider_thread(
+    session.view.get::<crate::session::name::SessionName>().update_provider_thread(
       &session.info.id,
       Some((&session.provider_runtime.provider, binding_id)),
     );
@@ -712,9 +738,8 @@ fn apply_provider_retry(
   address: &forge_provider_api::TurnAddress,
   event: &provider::RetryEvent,
 ) -> Result<Vec<SessionUpdate>> {
-  let timeline = session.view.get::<Mutex<SessionTimeline>>();
-  let changed =
-    active.update(&mut *SessionTimeline::lock(timeline)?, |exchange| {
+  let changed = session.view.get::<SharedTimeline>().update(|timeline| {
+    active.update(timeline, |exchange| {
       if exchange.state() != ExchangeState::Running || !exchange.has_turn(address) {
         return Ok(false);
       }
@@ -731,7 +756,8 @@ fn apply_provider_retry(
         exchange.provider_retry = retry.cloned();
       }
       Ok(changed || elapsed != exchange.metrics.elapsed_ms)
-    })?;
+    })
+  })?;
   if !changed {
     return Ok(Vec::new());
   }
@@ -757,24 +783,27 @@ fn update_approval(
     return Ok(Vec::new());
   }
 
-  let mut timeline = SessionTimeline::lock(session.view.get::<Mutex<SessionTimeline>>())?;
-  let activity_changed = interaction.update(&mut timeline, |exchange| {
-    let previous = (exchange.clock, exchange.metrics.awaiting_approval());
-    if !exchange.record_approval(scope, update, session.clock.now_ms())? {
+  let Some(patch) = session.view.get::<SharedTimeline>().update(|timeline| {
+    let activity_changed = interaction.update(timeline, |exchange| {
+      let previous = (exchange.clock, exchange.metrics.awaiting_approval());
+      if !exchange.record_approval(scope, update, session.clock.now_ms())? {
+        return Ok(None);
+      }
+      let activity_changed = previous != (exchange.clock, exchange.metrics.awaiting_approval());
+      Ok(Some(activity_changed))
+    })?;
+    let Some(activity_changed) = activity_changed
+    else {
       return Ok(None);
-    }
-    let activity_changed = previous != (exchange.clock, exchange.metrics.awaiting_approval());
-    Ok(Some(activity_changed))
-  })?;
-  let Some(activity_changed) = activity_changed
+    };
+    let exchange = interaction.record();
+    let status = session.view.exchange_status(Some(exchange))?;
+    let patch = timeline.update_approval(exchange, update, activity_changed, &status)?;
+    Ok(Some(patch))
+  })?
   else {
     return Ok(Vec::new());
   };
-
-  let exchange = interaction.record();
-  let status = session.view.exchange_status(Some(exchange))?;
-  let patch = timeline.update_approval(exchange, update, activity_changed, &status)?;
-  drop(timeline);
   let patch = match patch {
     Some(patch) => patch,
     None => super::exchange::timeline_updates::reconcile_timeline(session)?,
@@ -791,7 +820,7 @@ fn update_approval(
 
 /// Drain pending provider events in order when no turn is processing them.
 pub(super) fn drain_session_events(session: &mut Session) -> Result<Vec<OutputUpdate>> {
-  let queue = session.binding.events.current();
+  let queue = session.view.get::<crate::session::provider::SessionProvider>().events.current();
   // The active turn drains its own events and leaves any remainder for the
   // session.
   if queue.call_claimed() {

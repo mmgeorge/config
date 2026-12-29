@@ -176,11 +176,7 @@ pub(super) async fn act(
       }
     },
     ReviewTarget::WorkspaceFile { path } => {
-      let workspace = owner
-        .workspace
-        .as_ref()
-        .context("review working-file target requires a captured workspace")?;
-      let path = workspace_file_path(workspace, &path)?;
+      let path = workspace_file_path(&owner.workspace, &path)?;
       action_result.command =
         Some(ReviewEditorCommand::new(input, ReviewEditorOperation::OpenFile { path }));
     },

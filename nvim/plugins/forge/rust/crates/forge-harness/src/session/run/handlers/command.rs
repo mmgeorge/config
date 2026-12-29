@@ -26,7 +26,8 @@ pub(in crate::session::run) async fn handle(
   input_status: &TurnStatus,
   wake: CommandEvent,
 ) -> WakeEnd {
-  let SessionContext { live, session_id, .. } = env;
+  let session_id = env.session_id();
+  let live = &env.live;
   match wake {
     CommandEvent::Input(prepared) => {
       let run = match runner.command.as_mut() {
@@ -171,7 +172,7 @@ pub(in crate::session::run) async fn handle(
             });
             match suspension {
               Ok(Some(update)) => {
-                if let Err(error) = env.view.events::<SessionInputQueue>().emit(&update) {
+                if let Err(error) = env.output.input_changed(&update) {
                   tracing::warn!(session_id, step, %error, "could not send input queue change");
                 }
               },
@@ -294,7 +295,8 @@ async fn apply_turn_command(
   turn: &TurnStatus,
   event: TurnCommandEvent,
 ) -> WakeEnd {
-  let SessionContext { live, session_id, .. } = env;
+  let session_id = env.session_id();
+  let live = &env.live;
   let Some(ActiveCommand::Turn(mut run)) = runner.command.take()
   else {
     unreachable!("the event belongs to the active command")
@@ -350,7 +352,7 @@ fn finish_turn_command(
   run: TurnCommandRun,
   result: Result<CommandOutcome, CommandError>,
 ) {
-  let SessionContext { session_id, .. } = env;
+  let session_id = env.session_id();
   if matches!(&result, Ok(outcome) if outcome.configuration_resume_failed()) {
     runner.cleanup.failed_restart = Some(FailedRestart {
       command: run.command.request.id.clone(),
@@ -400,7 +402,7 @@ async fn join_steering(
   }
   let commands = &mut runner.queue.commands;
   if commands.next_command().is_some_and(Command::is_prompt)
-    && let Some(input) = commands.start(None, &env.session_id, step)
+    && let Some(input) = commands.start(None, env.session_id(), step)
   {
     let workspace = env.get::<SessionInputQueue>().workspace();
     run.handoff_input = Some(InputCommandRun::start(input, workspace));
@@ -418,7 +420,7 @@ fn fail_turn_command(
   run: TurnCommandRun,
   error: OperationError,
 ) {
-  let SessionContext { session_id, .. } = env;
+  let session_id = env.session_id();
   let id = run.command.request.id.clone();
   match error {
     OperationError::Validation(error) => {
@@ -497,7 +499,7 @@ pub(in crate::session::run) fn finish_stopped(
   queued: crate::session::command_queue::QueuedCommand,
   failure: OperationError,
 ) {
-  let SessionContext { session_id, .. } = env;
+  let session_id = env.session_id();
   let operation = queued.request.command.name();
   match failure.into_stopped_command(operation) {
     crate::session::error::StoppedCommand::Failed(failure) => {

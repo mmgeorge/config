@@ -70,8 +70,8 @@ pub(super) async fn send_attached<S: serde::Serialize>(
     return Ok(());
   }
   let sink = sink.clone();
-  let session = handle.view.session_id().to_owned();
-  let runtime_epoch = handle.view.runtime_epoch().to_owned();
+  let session = handle.context.view.session_id().to_owned();
+  let runtime_epoch = handle.context.view.runtime_epoch().to_owned();
   // The startup watch closes with the session. Never reopen it on behalf of
   // this view.
   tokio::spawn(async move {
@@ -105,48 +105,40 @@ fn open_attachment(
   request: Attachment,
   event_cursor: crate::protocol::input::EventCursor<uuid::Uuid>,
 ) -> Result<Baseline> {
-  let view = &handle.view;
-  let mut prepared = None;
-  // Ordinary streaming is merged at installation. Only saved-history changes
-  // require another read. Confirm the session is open before each attempt.
-  loop {
-    ensure!(!handle.input_stopping.load(Ordering::Acquire), "session is closing");
-    let mut timeline = view
-      .get::<std::sync::Mutex<SessionTimeline>>()
-      .lock()
-      .map_err(|_| crate::HarnessError::Poisoned("session timeline lock poisoned"))?;
-    if let Some(capture) =
-      timeline.history_to_load(&request.width, request.viewport_rows, prepared.as_ref())
-    {
-      drop(timeline);
-      let history = crate::history::ReadStore::current(&view.data_root)?;
-      prepared = Some(capture.read(&history)?);
-      continue;
-    }
-    let input = sync_pending_input(handle, &mut timeline)?;
-    let document = timeline.open_prepared_attachment(
-      request.document_id,
-      request.view_id,
-      request.width,
-      request.viewport_rows,
-      prepared,
-    )?;
-    drop(timeline);
-    return Ok(Baseline {
-      request_id: request.request_id,
-      event_cursor,
-      input,
-      document,
-      execution_ready: false,
-    });
-  }
+  let view = &handle.context.view;
+  view.get::<SharedTimeline>().with_attachment(
+    request.width,
+    request.viewport_rows,
+    || {
+      ensure!(!handle.input_stopping.load(Ordering::Acquire), "session is closing");
+      Ok(())
+    },
+    |window| window.read(&*crate::history::ReadStore::current(&view.data_root)?),
+    |timeline, width, prepared| {
+      let input = sync_pending_input(handle, timeline)?;
+      let document = timeline.open_prepared_attachment(
+        request.document_id,
+        request.view_id,
+        width,
+        request.viewport_rows,
+        prepared,
+      )?;
+      Ok(Baseline {
+        request_id: request.request_id,
+        event_cursor,
+        input,
+        document,
+        execution_ready: false,
+      })
+    },
+  )
 }
 
 /// Call under the document lock so a concurrent sync cannot overwrite newer
 /// queue state.
 pub(super) fn sync_pending_input(
   handle: &SessionHandle,
-  timeline: &mut crate::session::timeline::SessionTimeline,
+  timeline: &mut SessionTimeline,
 ) -> Result<crate::session::input::InputSnapshot> {
   let admitted = handle.sender.admitted_prompts()?;
   let input = handle.get::<SessionInputQueue>().snapshot()?;

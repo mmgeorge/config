@@ -10,9 +10,10 @@ use {
       command::InputId,
       input::{InputAction, InputMessage, InputOperation, InputRoute, SessionInputQueue},
       provider::{ThreadScope, test_support::host_fixture_provider},
+      timeline::SharedTimeline,
     },
   },
-  std::sync::{Arc, Mutex, atomic::Ordering},
+  std::sync::{Arc, atomic::Ordering},
 };
 
 struct BoundarySteeringProvider {
@@ -241,7 +242,7 @@ async fn settled_steering_receipt_preserves_the_successors_status() -> Result<()
     input_id,
     ProviderInput::from_user_text(text),
   )?;
-  let receipt = state.submission_store.prepare_input(
+  let receipt = state.view.get::<crate::session::provider::submission::SubmissionStore>().prepare_input(
     &state.provider_session_settings()?,
     input,
     Some(input_id.into()),
@@ -280,15 +281,14 @@ async fn settled_steering_receipt_preserves_the_successors_status() -> Result<()
   let published =
     crate::session::exchange::timeline_updates::update_live_exchange(&state, successor)?;
   assert!(matches!(published.status(), Some(SessionPhase::Working { .. })));
-  let revision = {
-    let timeline = SessionTimeline::lock(state.view.get::<Mutex<SessionTimeline>>())?;
+  let revision = state.view.get::<SharedTimeline>().read(|timeline| {
     assert!(
       timeline
         .exchange(&original_id)
         .is_some_and(|exchange| exchange.is_finished())
     );
     timeline.revision()
-  };
+  })?;
 
   let events = crate::session::provider_events::apply_session_event(
     &mut state,
@@ -301,7 +301,7 @@ async fn settled_steering_receipt_preserves_the_successors_status() -> Result<()
   )?;
   assert!(*receipt.input_appended().borrow());
   assert!(events.is_empty());
-  assert_eq!(SessionTimeline::lock(state.view.get::<Mutex<SessionTimeline>>())?.revision(), revision);
+  assert_eq!(state.view.get::<SharedTimeline>().read(SessionTimeline::revision)?, revision);
   let saved = state
     .store
     .load_exchange(&original_id)?
@@ -340,7 +340,7 @@ async fn goal_change_steering_expires_with_the_original_turn() -> Result<()> {
   )?;
   for accepted in [false, true] {
     let submission = live
-      .submission_store
+      .view.get::<crate::session::provider::submission::SubmissionStore>()
       .prepare_input_request(&request, SubmissionPolicy::Transient(InputId::fresh()))?;
     let send = target.steer(submission.clone(), text.into());
     tokio::pin!(send);
@@ -407,7 +407,7 @@ async fn cancelled_terminal_releases_undispatched_steering_before_retention() ->
   )?;
   let submission =
     live
-      .submission_store
+      .view.get::<crate::session::provider::submission::SubmissionStore>()
       .prepare_input(&catalog, input, Some("cancelled-followup".into()))?;
   let mut running = tokio::spawn(async move {
     let result = crate::session::exchange::local::run_interaction(

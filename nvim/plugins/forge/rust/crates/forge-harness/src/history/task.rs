@@ -227,7 +227,7 @@ pub(super) fn write_task<'exchange, Staged, Output>(
     })
     .and_then(|_| super::writer::HistoryWriter::started(&store.data_root))
     .and_then(|writer| writer.pending(session_id));
-  let artifacts = store.plan_files()?;
+  let roots = &store.plan_roots;
   let mut committed_plans = Vec::new();
   ensure!(
     records
@@ -309,7 +309,7 @@ pub(super) fn write_task<'exchange, Staged, Output>(
     )?;
   }
   if let Some(selection) = &records.source_plan {
-    let source = super::plan::read_plan(&transaction, &artifacts, selection.id().as_str())?
+    let source = super::plan::read_plan(&transaction, roots, selection.id().as_str())?
       .ok_or(crate::task_selection::TaskCommandError::PlanMissing)?;
     selection.validate(&source)?;
     if let Some(questions) = &records.answered_questions {
@@ -329,9 +329,9 @@ pub(super) fn write_task<'exchange, Staged, Output>(
       .collect::<Vec<_>>();
     let saved = match runtime.active_plan().filter(|plan| plan.id == record.id) {
       Some(predecessor) => {
-        super::plan::write_prepared_plan(&transaction, &artifacts, record, &lifecycle, predecessor)?
+        super::plan::write_prepared_plan(&transaction, roots, record, &lifecycle, predecessor)?
       },
-      None => super::plan::write_plan(&transaction, &artifacts, record, &lifecycle)?,
+      None => super::plan::write_plan(&transaction, roots, record, &lifecycle)?,
     };
     if let Some(task) = &mut active
       && matches!(&task.workflow, WorkflowSnapshot::Plan { plan } if plan.artifact.id == saved.id)
@@ -359,7 +359,7 @@ pub(super) fn write_task<'exchange, Staged, Output>(
     ensure!(event.session_id == session_id, "plan lifecycle belongs to another session");
     super::plan::append_plan_lifecycle(
       &transaction,
-      &artifacts,
+      roots,
       event,
       plan_record(&event.plan_id),
     )?;
@@ -371,7 +371,7 @@ pub(super) fn write_task<'exchange, Staged, Output>(
     );
     super::plan::append_plan_submission(
       &transaction,
-      &artifacts,
+      roots,
       submission,
       plan_record(&submission.lifecycle.plan_id),
     )?;
@@ -400,7 +400,7 @@ pub(super) fn write_task<'exchange, Staged, Output>(
       .context("amendment has no execution in this task commit")?;
     super::plan::append_plan_amendment(
       &transaction,
-      &artifacts,
+      roots,
       record,
       amendment,
       plan_record(&record.plan_id),
@@ -439,7 +439,7 @@ pub(super) fn write_task<'exchange, Staged, Output>(
         Some(previous)
       }
       else {
-        let plan = super::plan::read_plan(&transaction, &artifacts, id)?
+        let plan = super::plan::read_plan(&transaction, roots, id)?
           .filter(|plan| plan.session_id == session_id)
           .context("active task has no owned plan")?;
         Some(std::sync::Arc::new(plan))
@@ -527,7 +527,6 @@ pub(super) fn write_task<'exchange, Staged, Output>(
   if let Some(exchange) = records.exchange.as_deref() {
     super::session_cache::update_exchange_cache(store, exchange)?;
   }
-  cache.retire_task_question_gates(&retired_questions)?;
   cache.update_task(
     active,
     super::session_cache::CommittedPlans {
@@ -538,6 +537,7 @@ pub(super) fn write_task<'exchange, Staged, Output>(
     task_payload,
     &records.event,
     terminal,
+    &retired_questions,
   )?;
   Ok(Some(publish(output)))
 }
@@ -676,6 +676,44 @@ mod tests {
         .context("resumed goal was lost")?;
     assert_eq!(resumed.id, recovered.id);
     assert_eq!(resumed.status(), crate::task::TaskStatus::Running);
+    assert!(!store.plan_roots.state.join("plans").exists());
+    Ok(())
+  }
+
+  /// Reject a callback captured before task removal even if the same task is
+  /// installed again with the same revision. Provider callbacks cannot arrange
+  /// that exact sequence through task commands.
+  #[test]
+  fn task_removal_retires_callback_generation() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut store = HistoryStore::open(root.path())?;
+    let session = super::super::test::session("catalog", "workspace");
+    store.save_session(&session)?;
+    store.lock_session(&session.id, "owner")?;
+    let cache = store.session_cache(&session.id)?;
+    let goal = Task::goal("Catalog the seeds.".into(), TurnBudget::default(), 1);
+    store.commit_task_change(&session.id, None, 1, |active| {
+      *active = Some(goal.clone());
+      Ok(())
+    })?;
+    let (previous, _) = cache.callback_snapshot()?;
+    store.commit_task_change(&session.id, Some(&goal.revision), 2, |active| {
+      *active = None;
+      Ok(())
+    })?;
+    let (removed, _) = cache.callback_snapshot()?;
+    store.commit_task_change(&session.id, None, 3, |active| {
+      *active = Some(goal.clone());
+      Ok(())
+    })?;
+    let (current, _) = cache.callback_snapshot()?;
+    assert!(previous < removed && removed < current);
+    let permit = goal.permit();
+    assert!(matches!(
+      cache.with_task_callback(previous, Some(&permit), || Ok(())).unwrap_err().kind(),
+      crate::HarnessError::StaleTaskError(_)
+    ));
+    cache.with_task_callback(current, Some(&permit), || Ok(()))?;
     Ok(())
   }
 }

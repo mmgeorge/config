@@ -6,7 +6,7 @@ use {
     session::{
       ApprovalMode, Session, SessionInfo, preference_for_session,
       provider::{ProviderError, ThreadIdentity, ThreadSettings, approval::Approvals},
-      tools::lsp::LspService,
+      tools::lsp::LspSelection,
     },
     settings::{ProviderPreferences, SettingScope, SettingsStore},
   },
@@ -28,7 +28,7 @@ pub(crate) fn save_settings(
   );
   let previous_approval = session.info.approval_mode;
   let write = validated.provider_write.take();
-  let tasks = Arc::clone(&session.tasks);
+  let tasks = Arc::clone(session.view.get::<crate::session::tasks::SessionTasks>());
   let committed =
     tasks.with_task_snapshot(|_| commit_settings(session, &mut validated, write.as_ref()));
   match write {
@@ -127,8 +127,8 @@ fn apply_saved_settings(
       .store(settings.subagent_tools.unwrap_or(true), Ordering::Relaxed);
     session
       .view
-      .get::<LspService>()
-      .set_enabled(&session.info.id, settings.lsp_tools.unwrap_or(true));
+      .get::<LspSelection>()
+      .set_enabled(settings.lsp_tools.unwrap_or(true));
   }
   if let Some(enabled) = validated.params.status_thoughts {
     session

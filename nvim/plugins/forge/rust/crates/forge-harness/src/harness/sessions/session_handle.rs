@@ -2,22 +2,19 @@
 use {
   super::*,
   crate::{
-    history::{pending_messages::PendingInputs, session_cache::SessionCache},
+    history::session_cache::SessionCache,
     plan::review_document::PlanReviewStore,
     session::{
-      SessionContext, SessionOutput,
+      SessionContext,
       command::{CommandRequest, CommandResult, ExecuteCommandError},
       command_records::CommandRecords,
       input::{InputRoute, InputUpdate, SessionInputQueue},
       provider::SessionProvider,
-      provider_slot::ProviderSlot,
       questions::SessionQuestions,
-      timeline::SessionTimeline,
-      view::SessionView,
+      timeline::SharedTimeline,
     },
   },
   forge_protocol::CommandOutput,
-  tokio::sync::{Semaphore, watch},
 };
 
 /// Bound the time spent stopping workers after a session fails.
@@ -25,18 +22,8 @@ const FAILED_SESSION_STOP_BOUND: Duration = Duration::from_secs(10);
 
 /// The host side of one running session.
 pub(super) struct SessionHandle {
-  /// Shared state for queries that can run while the session loop is busy.
-  pub(super) view: Arc<SessionView>,
-  /// Output connection and event cursor for this session.
-  pub(super) output: Arc<SessionOutput>,
-  /// Permit retained while using the provider.
-  pub(super) provider_slot: Arc<ProviderSlot>,
-  /// Permit retained while running an exclusive command.
-  pub(super) command_lock: Arc<Semaphore>,
-  /// Signal that a failed shutdown requires an explicit retry.
-  shutdown_failure: watch::Sender<Option<String>>,
-  #[cfg(test)]
-  pub(super) cancellation: Arc<crate::session::TurnCancellation>,
+  /// Session state shared with the loop.
+  pub(super) context: Arc<SessionContext>,
   pub(super) provider_startup: Mutex<Option<provider_lifecycle::ProviderStartup>>,
   pub(super) provider_startup_error:
     std::sync::Mutex<Option<crate::session::provider_lifecycle::ProviderLifecycleError>>,
@@ -47,19 +34,104 @@ pub(super) struct SessionHandle {
   /// Serialize shutdown of this handle with deletion and other stop requests.
   pub(super) stop_request: Mutex<()>,
   pub(super) parent_input: crate::session::provider::SteeringLane,
-  pub(super) session: Arc<Mutex<Session>>,
   pub(super) sender: crate::session::SessionSender,
   pub(super) session_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl SessionHandle {
+  /// Execute an admitted operation and collect its reply for the host to send.
+  pub(super) async fn execute(
+    self: &Arc<Self>,
+    operation: command::ActiveOperation,
+    syntax: &Arc<SourceAnalysis>,
+    lsp: &crate::session::tools::lsp::LspService,
+    sink: &outbound::Sender,
+    mut turn: crate::session::RequestTurn,
+  ) -> Result<CommandOutput> {
+    use command::ActiveOperation::*;
+    use crate::protocol::lsp::{Accepted, Analyze, Authorize, Respond};
+    if !matches!(&operation, Command { .. } | Question(_) | PlanAnswer(_) | UnsupportedAnswer) {
+      drop(turn.take());
+    }
+    ensure!(!self.input_stopping.load(Ordering::Acquire), SessionUnavailableError::Closing);
+    let session = self.context.view.session_id();
+    match operation {
+      Command { message, review, recover_configuration } => {
+        self.execute_runtime_command(message, review, recover_configuration, syntax, sink, turn).await
+      },
+      Question(question) => {
+        self.attach_input(sink)?;
+        respond_question(self, question, turn).await
+      },
+      PlanAnswer(request) => {
+        self.attach_input(sink)?;
+        respond_plan_answer(self, request, turn).await
+      },
+      UnsupportedAnswer => {
+        self.attach_input(sink)?;
+        crate::error::bail!("unsupported session operation session.active.question.answer")
+      },
+      Live(read) => {
+        self.attach_input(sink)?;
+        read.execute(self).await
+      },
+      Usage => self.provider_usage().await,
+      Billing(request) => usage_breakdown::respond_billing(self, session.to_owned(), request).await,
+      ProviderContext(request) => context::respond(self, request).await,
+      PlanFreshness(request) => task_state::respond_plan_freshness(self, request.decode_params()?).await,
+      LspAuthorize(mut request) => {
+        let Authorize { id, paths } = request.take_params()?;
+        Ok(CommandOutput::encode(lsp.authorize(session, &id, paths).await?)?)
+      },
+      LspAnalyze(mut request) => {
+        let Analyze { id, path, source } = request.take_params()?;
+        Ok(CommandOutput::encode(lsp.analyze(session, &id, &path, source, syntax).await?)?)
+      },
+      LspRespond(mut request) => {
+        lsp.respond(session, request.take_params::<Respond<Value>>()?)?;
+        Ok(CommandOutput::encode(Accepted { accepted: true })?)
+      },
+    }
+  }
+
+  async fn execute_runtime_command(
+    self: &Arc<Self>,
+    message: command::CommandMessage,
+    review: Option<task_state::CapturedReview>,
+    recover_configuration: bool,
+    syntax: &Arc<SourceAnalysis>,
+    sink: &outbound::Sender,
+    turn: crate::session::RequestTurn,
+  ) -> Result<CommandOutput> {
+    if self.get::<SessionInputQueue>().is_provisional() && message.is_cancel() {
+      return message.apply(self, review, syntax, sink, turn).await;
+    }
+    if recover_configuration && self.get::<SessionCache>().configuration_is_uncertain() {
+      self.recover_session_events().await?;
+      ensure!(!self.input_stopping.load(Ordering::Acquire), SessionUnavailableError::Closing);
+    }
+    self.attach_input(sink)?;
+    message.apply(self, review, syntax, sink, turn).await
+  }
+
+  async fn provider_usage(&self) -> Result<CommandOutput> {
+    let provider = self.provider_handle();
+    let catalog = self.get::<SessionProvider>().catalog.read().await.clone();
+    let result = provider.usage_read(&catalog).await;
+    ensure!(
+      Arc::ptr_eq(&provider, &self.provider_handle()),
+      "Provider changed while reading usage"
+    );
+    Ok(CommandOutput::encode(result?)?)
+  }
+
   /// Borrow an installed service shared with the session loop.
-  pub(super) fn get<T: crate::session::service::Service>(&self) -> &Arc<T> {
-    self.view.get::<T>()
+  pub(super) fn get<T: Send + Sync + 'static>(&self) -> &Arc<T> {
+    self.context.get::<T>()
   }
 
   pub(super) async fn drain_provider(&self) -> Result<()> {
-    let release = self.session.lock().await.drain_provider();
+    let release = self.context.live.lock().await.drain_provider();
     release.await
   }
 
@@ -137,49 +209,44 @@ impl SessionHandle {
   /// Get the transcript attachment snapshot without waiting for the active
   /// turn.
   pub(super) fn attachment_snapshot(&self) -> Result<crate::session::LiveSessionSnapshot> {
-    match self.session.try_lock() {
+    match self.context.live.try_lock() {
       Ok(live) => live.live_snapshot(),
-      Err(_) => self.view.snapshot(),
+      Err(_) => self.context.view.snapshot(),
     }
   }
 
   /// Connect session output before a direct operation can send editor events.
   pub(super) fn attach_editor(&self, messages: &outbound::Sender) -> Result<()> {
-    self.output.attach(messages.clone())?;
+    self.context.output.attach(messages.clone())?;
     Ok(())
   }
 
   /// Start the session loop and retain its join handle.
   pub(super) fn start(mut live: Session) -> Arc<Self> {
     let view = live.view();
-    let records = view.get::<CommandRecords>().as_ref().clone();
+    let records = view.get::<CommandRecords>().clone();
     let (sender, queue) = SessionQueue::open(records, live.output.clone());
     live.question_events = Some(sender.question_events());
+    let (update_sink, updates) = crate::session::updates::channel();
+    live.session_updates = Some(update_sink);
     let parent_input = live.parent_input.clone();
     if live.is_provisional() {
       view.get::<SessionInputQueue>().begin_provisional();
     }
-    let context = SessionContext::new(live);
+    let context = Arc::new(SessionContext::new(live));
     let handle = Arc::new(Self {
-      view,
-      output: context.output.clone(),
-      provider_slot: context.provider_slot.clone(),
-      command_lock: context.command_lock.clone(),
-      shutdown_failure: context.shutdown_failure.clone(),
-      #[cfg(test)]
-      cancellation: context.cancellation.clone(),
+      context: context.clone(),
       provider_startup: Mutex::new(None),
       provider_startup_error: std::sync::Mutex::new(None),
       inherited_model_resolution: std::sync::Mutex::new(None),
       input_stopping: AtomicBool::new(false),
       stop_request: Mutex::new(()),
       parent_input,
-      session: context.live.clone(),
       sender,
       session_task: Mutex::new(None),
     });
     let reopen = provider_lifecycle::reopen_thread(Arc::downgrade(&handle));
-    let task = crate::session::run::start(queue, context, reopen);
+    let task = crate::session::run::start(queue, context, updates, reopen);
     *handle
       .session_task
       .try_lock()
@@ -190,6 +257,7 @@ impl SessionHandle {
   /// Check whether the failed session loop refuses new work.
   pub(super) fn has_failed(&self) -> bool {
     self
+      .context
       .view
       .activity
       .read()
@@ -224,7 +292,7 @@ impl SessionHandle {
   /// over a lease this client holds once the old session state drops its
   /// runtime lock.
   pub(super) async fn stop_failed_session(&self, reported_startup_failure: bool) -> Result<()> {
-    let session_id = self.view.session_id().to_owned();
+    let session_id = self.context.view.session_id().to_owned();
     let mut failure = None;
     if let Some(mut startup) = self.provider_startup.lock().await.take() {
       match tokio::time::timeout(FAILED_SESSION_STOP_BOUND, &mut startup.task).await {
@@ -250,7 +318,7 @@ impl SessionHandle {
       }
     }
     self.begin_shutdown();
-    self.get::<PendingInputs>().retire();
+    self.get::<SessionInputQueue>().retire();
     if let Err(error) = self.get::<PlanReviewStore>().close_all() {
       retain_shutdown_failure(&mut failure, error);
     }
@@ -266,9 +334,8 @@ impl SessionHandle {
         );
       }
     }
-    self.get::<SessionInputQueue>().retire();
     let session_id = crate::session::provider::SessionId::from(session_id.as_str());
-    let registry = self.session.lock().await.provider_threads();
+    let registry = self.context.live.lock().await.provider_threads();
     if let Err(primary) = registry.forget(&session_id).await {
       match registry.recover_failed_close(&session_id, &primary).await {
         Ok(()) => {
@@ -284,11 +351,11 @@ impl SessionHandle {
       retain_shutdown_failure(&mut failure, error);
     }
     self.drain_provider().await?;
-    if let Err(error) = self.session.lock().await.release_lease() {
+    if let Err(error) = self.context.live.lock().await.release_lease() {
       retain_shutdown_failure(&mut failure, error);
     }
-    self.provider_slot.close();
-    self.command_lock.close();
+    self.context.provider_slot.close();
+    self.context.command_lock.close();
     match failure {
       Some(error) => Err(error),
       None => Ok(()),
@@ -298,10 +365,8 @@ impl SessionHandle {
   /// Close the transcript still attached to the session.
   pub(super) fn close_transcript(&self) -> Result<()> {
     self
-      .get::<std::sync::Mutex<SessionTimeline>>()
-      .lock()
-      .map_err(|_| crate::error::HarnessError::Poisoned("session timeline lock poisoned"))?
-      .close_all()
+      .get::<SharedTimeline>()
+      .update(|timeline| timeline.close_all())
   }
 
   /// Close the session queue and wait for the session loop to finish retained
@@ -309,7 +374,7 @@ impl SessionHandle {
   pub(super) async fn finish_session_task(&self) -> Result<()> {
     let mut task = self.session_task.lock().await;
     if let Some(pending) = task.as_mut() {
-      let mut failures = self.shutdown_failure.subscribe();
+      let mut failures = self.context.shutdown_failure.subscribe();
       self.sender.close().await;
       tokio::select! {
           result = &mut *pending => {
@@ -328,7 +393,7 @@ impl SessionHandle {
   /// Wait for the session to recover its provider event stream before
   /// attaching.
   pub(super) async fn recover_session_events(self: &Arc<Self>) -> Result<()> {
-    let session_view = &self.view;
+    let session_view = &self.context.view;
     let selected = self.get::<SessionProvider>().events.current();
     if !selected.is_closed() && !session_view.get::<SessionCache>().configuration_is_uncertain() {
       return Ok(());
@@ -346,7 +411,7 @@ impl SessionHandle {
     self: &Arc<Self>,
     message_sink: &outbound::Sender,
   ) -> Result<()> {
-    let session_view = &self.view;
+    let session_view = &self.context.view;
     let selected = self.get::<SessionProvider>().events.current();
     if !selected.is_closed() && !session_view.get::<SessionCache>().configuration_is_uncertain() {
       return Ok(());
@@ -375,7 +440,7 @@ impl SessionHandle {
       return Err(ExecuteCommandError::SessionClosed);
     }
     if let Err(error) = self.attach_editor(sink) {
-      tracing::warn!(session_id = self.view.session_id(), %error, "could not attach editor output");
+      tracing::warn!(session_id = self.context.view.session_id(), %error, "could not attach editor output");
     }
     self.sender.execute_ordered(request, sink.clone(), turn).await
   }
@@ -386,7 +451,7 @@ impl SessionHandle {
     &self,
     provider: &crate::session::provider::Provider,
   ) -> Result<()> {
-    let thread = crate::session::provider::ThreadIdentity::root(self.view.session_id());
+    let thread = crate::session::provider::ThreadIdentity::root(self.context.view.session_id());
     self
       .get::<SessionInputQueue>()
       .commit_provisional(|| provider.check_startup_resources(&thread))
@@ -396,12 +461,13 @@ impl SessionHandle {
   /// recorded.
   pub(super) fn automatic_prompt_status_route(&self) -> Result<Option<InputRoute>> {
     let activity = self
+      .context
       .view
       .activity
       .read()
       .map_err(|_| crate::error::HarnessError::Poisoned("session activity lock poisoned"))?
       .clone();
-    if activity.operation_id.is_some() && self.view.native_steer_supported()? {
+    if activity.operation_id.is_some() && self.context.view.native_steer_supported()? {
       Ok(Some(InputRoute::Steering))
     }
     else if activity.phase != crate::session::ActivityPhase::Idle
@@ -504,7 +570,7 @@ impl SessionHandle {
       }),
       "targeted input requires an established session"
     );
-    let session = self.view.session_id();
+    let session = self.context.view.session_id();
     let warnings =
       crate::session::prepare_provisional_input(&mut operation, queue.workspace(), session).await?;
     let update = match queue.apply_provisional(command, operation)? {
@@ -514,10 +580,10 @@ impl SessionHandle {
     };
     if update.error.is_none() || update.error_code == Some(InputRejectedError::MissingContent) {
       for event in warnings {
-        self.output.send(event)?;
+        self.context.output.send(event)?;
       }
     }
-    self.view.events::<SessionInputQueue>().emit(&update)?;
+    self.context.output.input_changed(&update)?;
     Ok(Some(update))
   }
 
@@ -574,7 +640,7 @@ impl SessionHandle {
       else {
         return;
       };
-      let session_id = started_handle.view.session_id().to_owned();
+      let session_id = started_handle.context.view.session_id().to_owned();
       // Discovery must not keep a closed session's handle alive.
       drop(started_handle);
       let result = match catalog {
@@ -590,7 +656,7 @@ impl SessionHandle {
         Err(_) => return,
       };
       let applied =
-        crate::session::provider_settings::apply_startup_catalog(&handle.session, catalog).await;
+        crate::session::provider_settings::apply_startup_catalog(&handle.context.live, catalog).await;
       let event = match applied {
         Ok(Some(event)) => event,
         Ok(None) => return,
@@ -604,14 +670,14 @@ impl SessionHandle {
         )
         .into(),
       };
-      let _ = handle.output.send(event);
+      let _ = handle.context.output.send(event);
     }));
   }
 
   /// Start the provider and let the session record its native thread ID.
   pub(super) async fn start_provider(self: &Arc<Self>, sink: &outbound::Sender) {
     if let Err(error) = self.attach_editor(sink) {
-      tracing::warn!(%error, session_id = self.view.session_id(), "could not attach editor output");
+      tracing::warn!(%error, session_id = self.context.view.session_id(), "could not attach editor output");
       return;
     }
     let _ = provider_lifecycle::startup(self).await;

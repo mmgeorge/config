@@ -252,7 +252,7 @@ pub(super) async fn respond_billing(
   let provider = handle.provider_handle();
   let catalog = handle.get::<SessionProvider>().catalog.read().await.clone();
   let binding = provider.query_context(&catalog).await?;
-  let data_root = handle.view.data_root.clone();
+  let data_root = handle.context.view.data_root.clone();
   let mut usage = tokio::task::spawn_blocking(move || -> Result<Breakdown> {
     let history = ReadStore::current(&data_root)?;
     history.read_snapshot(|| {

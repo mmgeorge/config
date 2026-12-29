@@ -2,9 +2,11 @@
 
 Status displays changes across three versions of a checkout. Staged changes compare HEAD with the index. Unstaged changes compare the index with the worktree. A single file can appear in both sections, so its path alone cannot identify the edit a user selected.
 
-`forge-status` owns the document, selections and pending mutations. The connection forwards status updates, and opening a Status document or worktree comparison starts its worktree watcher. [Status routing](../../rust/crates/forge-host/src/services/status_requests.rs) The [Git backend](git-repositories.md) owns repository access and writes. Neovim owns the reader's position and local input.
+`forge-status` owns documents, selections and pending mutations. It resolves document and context requests, and the host forwards document updates to Neovim. Status uses the shared Git repository store for reads and writes. Neovim owns the reader's position and local input. [Status requests](../../rust/crates/forge-status/src/rpc.rs) · [Git repositories](git-repositories.md)
 
 ## Status documents
+
+Opening a live Status document builds the initial snapshot, registers its worktree watcher, and encodes the snapshot before sending request progress and the final reply. Watcher failures and missed subscription updates request resynchronization so the editor can recover the current document.
 
 Neovim groups queued heading updates into one redraw. It checks each revision in order and rebuilds membership only for sections that changed. A body page ends the batch so it applies to the file generation that requested it.
 
@@ -25,7 +27,7 @@ Lua maps surviving content to preserve the cursor, selection and viewport. Text 
 
 ## Mutations
 
-A selection identifies a file generation, body revision and block position. The host resolves that position against the current body and verifies the target and its owner. This permits paging within a generation while rejecting a stale block or a target that now belongs to another row.
+A selection identifies a file generation, body revision and block position. Status resolves that position against the current body and verifies the target and its owner. This permits paging within a generation while rejecting a stale block or a target that now belongs to another row.
 
 The write preconditions depend on what the reader selected.
 
@@ -35,13 +37,13 @@ The write preconditions depend on what the reader selected.
 
 Stage, unstage and discard resolve a Visual selection to changed lines with the same rule. Staging and unstaging also move the other half of a collapsed extraction. Discard leaves it alone because the confirmation counts only the selected lines.
 
-The worktree journal orders pending writes. Status can display a predicted index while a write is pending. Reconciliation checks the actual outcome before reusing the prediction for subsequent work.
+The worktree journal orders pending writes. Status can display a predicted index while a write is pending. Reconciliation checks the actual outcome before reusing the prediction for subsequent work. Status returns the shared Git write receipt and reconciles discard against the original document and revision. A commit refresh failure has its own diagnostic because Git may have completed the write successfully.
 
 ## Mutation admission
 
 The repository store coordinates writes by the resources they can change. An index belongs to one worktree. Shared references belong to the underlying Git storage. An operation waits for earlier operations with overlapping scopes, including those waiting on another resource.
 
-Cancellation requests that a running operation stop. Its scopes remain held until the process owner can confirm termination. If the writer may still be active, the coordinator quarantines those scopes to prevent conflicting writes.
+Cancellation requests that a running operation stop. The repository store keeps its scopes reserved while the worker collects Git and reads back affected paths. If the worker cannot complete that read, the store quarantines those scopes. Status reconciles quarantined index and worktree scopes by refreshing the repository state before retrying a mutation.
 
 ## Status during concurrent edits
 
@@ -73,6 +75,10 @@ After confirmation, both pickers check live pane directories before closing a wo
 
 In panes configured for the native mux, Neovim sends a random request identifier through the terminal. The WezTerm handler reads and consumes a private request file scoped to the sending pane before taking action. It returns the result by rename so Neovim never reads a partial response. Focus moves on spawn, but Neovim keeps the launch pending until the destination acknowledges startup or the request fails. A failed launch can leave the new pane focused.
 
+## Source documents
+
+Status resolves commit-message and About requests to text. The host opens that text in the shared source document registry, where later editor actions address it by document ID. The same registry serves repository source and saved session diffs. It prepares the document and its view settings, then checks admission, closure and duplicate identity under the registry lock before publishing. A saved diff whose structured comparison falls back to raw text carries its diagnostic from the first publication. [Host composition](../../rust/crates/forge-host/src/services/status_requests.rs) · [Source documents](../../rust/crates/forge-source-view/src/source_document.rs)
+
 ## Diff questions
 
-A discussion captures the selected source when its composer opens. Each submission records the receiving Harness session and input, then links the admitted exchange. Replies occupy their submission slots even when they arrive out of order. Refreshing the display can move the card while its original source context stays fixed.
+A discussion captures the selected source when its composer opens. Status resolves the displayed file generation and side, then the host saves those exact bytes through the history object store. When the display changes, the host reads the saved object and Status maps its original ranges to the current source. Each submission records the receiving Harness session and input, then links the admitted exchange. Replies occupy their submission slots even when they arrive out of order. [Discussion objects](../../rust/crates/forge-host/src/services/status_requests/status_anchor.rs)

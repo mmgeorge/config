@@ -19,7 +19,7 @@ use {
         PreparedRollbackToken, RestoreRevision, RollbackCommand, RollbackError, RollbackOutcome,
         RollbackSelection, require_workspace_checkpoints, rewind_target,
       },
-      timeline::SessionTimeline,
+      timeline::SharedTimeline,
     },
     workspace::WorkspaceKind,
   },
@@ -724,8 +724,9 @@ pub(super) fn rolled_back_events(
     .first()
     .context("rollback requires an exchange")?;
   let mut events = vec![SessionUpdate::InteractionRolledBack { id: first.clone() }];
-  let removed = SessionTimeline::lock(session.view.get::<std::sync::Mutex<SessionTimeline>>())?
-    .refresh_saved_exchanges(&session.store, exchange_ids.iter().map(String::as_str))?;
+  let removed = session.view.get::<SharedTimeline>().update(|timeline| {
+    timeline.refresh_saved_exchanges(&session.store, exchange_ids.iter().map(String::as_str))
+  })?;
   let added = super::exchange::timeline_updates::reconcile_timeline(session)?;
   let changes = [removed, added]
     .into_iter()

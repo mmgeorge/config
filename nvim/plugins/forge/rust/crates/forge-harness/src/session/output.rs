@@ -1,7 +1,6 @@
 //! Retain and send ordered session events through the attached connection.
 
 mod document;
-mod events;
 mod questions;
 
 use {
@@ -10,11 +9,15 @@ use {
     questions::QuestionEvents,
   },
   super::{
+    checks::CheckEvent,
+    event::ProviderDiagnostic,
+    input::InputUpdate,
+    questions::QuestionEvent,
     timeline::{SessionTimeline, TimelineChange},
     updates::{OutputUpdate, RefreshKey, SessionUpdate},
   },
   crate::protocol::input::EventCursor,
-  forge_protocol::{message::SessionEvent, outbound},
+  forge_protocol::{contract::SessionEventName, message::SessionEvent, outbound},
   futures_util::future::BoxFuture,
   std::{
     collections::{BTreeMap, VecDeque},
@@ -87,6 +90,54 @@ impl SessionOutput {
       changed: Notify::new(),
       retention_failed: AtomicBool::new(false),
     })
+  }
+
+  /// Admit a check change as one ordered group.
+  pub(in crate::session) fn checks_changed(&self, change: CheckEvent) -> crate::error::Result<()> {
+    let events = change
+      .into_updates()
+      .map(|update| update.output_update(&self.session))
+      .collect::<std::result::Result<Vec<_>, _>>()?;
+    self.send_batch(events)?;
+    Ok(())
+  }
+
+  /// Admit an input queue change for delivery.
+  pub(crate) fn input_changed(&self, update: &InputUpdate) -> crate::error::Result<()> {
+    self.send(update.event(&self.session)?)?;
+    Ok(())
+  }
+
+  /// Admit a question change with its revision or operation identity.
+  pub(in crate::session) fn questions_changed(
+    &self,
+    change: QuestionEvent<'_>,
+  ) -> crate::error::Result<()> {
+    let (key, event) = match change {
+      QuestionEvent::Changed(snapshot) => (
+        QuestionEventKey::Questions(snapshot.revision),
+        SessionEvent::new(self.session.clone(), SessionEventName::QuestionsChanged, snapshot)?,
+      ),
+      QuestionEvent::Answered { operation_id, receipt } => (
+        QuestionEventKey::PlanQuestionAnswer(operation_id.to_owned()),
+        receipt.notification(&self.session)?,
+      ),
+    };
+    self.send_question(key, event)?;
+    Ok(())
+  }
+
+  /// Admit a provider diagnostic for delivery.
+  pub(in crate::session) fn provider_diagnostic(
+    &self,
+    diagnostic: &ProviderDiagnostic<'_>,
+  ) -> crate::error::Result<()> {
+    self.send(SessionEvent::new(
+      self.session.clone(),
+      SessionEventName::ProviderEvent,
+      diagnostic,
+    )?)?;
+    Ok(())
   }
 
   /// Get the session ID for event producers.

@@ -32,8 +32,8 @@ session-storage = { max-threads = 2 }
 [[profile.default.overrides]]
 platform = 'cfg(windows)'
 filter = """(package(=forge-git) & binary(=writer) & test(directory_replacement_with_)) | \
-    (package(=forge-status) & binary(=status) & (test(=mixed_lfs_section_unstages_and_stages_whole_files) | \
-        test(=displayed_group_selects_the_same_edits_from_each_row)))"""
+    (package(=forge-status) & (test(=service::tests::mixed_lfs_section_unstages_and_stages_whole_files) | \
+        test(=service::tests::displayed_group_selects_the_same_edits_from_each_row)))"""
 threads-required = "num-test-threads"
 
 # The fifth implementation turn exercises the real no-progress threshold. Each turn
@@ -85,14 +85,14 @@ slow-timeout = { period = "10s", terminate-after = 1 }
 # Status writer suite: status actions stage, unstage and discard through Git, and these tests
 # check the result against real `git diff --cached` and `git show`.
 [[profile.default.overrides]]
-filter = "package(=forge-status) & (test(/^tests::/) | binary(=status))"
+filter = "package(=forge-status) & test(/^(service::)?tests::/)"
 slow-timeout = { period = "10s", terminate-after = 1 }
 
 # Spelling model suites: these tests decide corrections with the bundled model, built from the
 # 82,765-word unigram and 243,342-pair bigram dictionaries. Nextest runs every test in its own
 # process, so the shared `OnceLock` cannot reuse the model, and every test builds it again.
 [[profile.default.overrides]]
-filter = "package(=forge-spelling) & (binary(=correction) | test(/^service::tests::/))"
+filter = "package(=forge-spelling) & test(/^service::(correction|tests)::/)"
 slow-timeout = { period = "10s", terminate-after = 1 }
 
 # Checkpoint suite: capture runs `git status` and `git ls-files` each time, about 170 ms per

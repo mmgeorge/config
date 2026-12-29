@@ -4,21 +4,21 @@
 use {
   super::{
     *,
-    approvals::store::PermissionStore,
     checks::{CheckSupervisor, CheckSupervisorContext},
     command_records::CommandRecords,
     input::SessionInputQueue,
     output::SessionOutput,
     provider::submission::SubmissionStore,
     questions::SessionQuestions,
-    service::{Service, ServiceContext, ServiceRegistry},
+    service::ServiceRegistry,
     tasks::SessionTasks,
-    tools::lsp::LspService,
+    timeline::SharedTimeline,
+    tools::lsp::LspSelection,
   },
   crate::{
     history::{
       SessionMetadata, pending_messages::PendingInputs,
-      session::repository as session_history, session_cache::SessionCache, writer::HistoryWriter,
+      session::repository as session_history, writer::HistoryWriter,
     },
     plan::review_document::PlanReviewStore,
   },
@@ -294,11 +294,14 @@ pub(super) fn open_with_clock(
       .context("provider cannot enforce read-only discussion access")?;
   }
   let output = Arc::new(SessionOutput::new(&session.id)?);
-  let mut registry = ServiceRegistry::new(output.clone());
-  registry.install::<RwLock<PermissionStore>>(runtime.permission_store.clone())?;
-  let approvals = registry.install::<Approvals>(&session)?;
+  let mut registry = ServiceRegistry::default();
+  let approvals = registry.register(|| {
+    let approvals = Approvals::new(runtime.permission_store.clone());
+    approvals.configure_timeout(&session.id, session.approval_timeout)?;
+    Ok(Arc::new(approvals))
+  })?;
   store.lock_session(&session.id, &request.client_id)?;
-  let submission_store = registry.install::<SubmissionStore>(&data_root)?;
+  let submission_store = registry.register(|| SubmissionStore::open(&data_root))?;
   let provisional = interactive && created_session;
   if moved {
     session_history::resume_workspace(
@@ -379,39 +382,83 @@ pub(super) fn open_with_clock(
     )
   };
   approvals.apply_write_scope(&session.id, session.access.write_access);
-  let lsp = registry.install::<LspService>(runtime.lsp.clone())?;
-  lsp.set_enabled(&session.id, shared.desired.lsp_tools.unwrap_or(true));
-  let timeline =
-    registry.install::<std::sync::Mutex<SessionTimeline>>((&session.id, Arc::clone(&clock)))?;
+  registry.register(|| Ok(LspSelection::new(shared.desired.lsp_tools.unwrap_or(true))))?;
+  let timeline = registry.register(|| {
+    Ok(Arc::new(SharedTimeline::new(SessionTimeline::with_clock(
+      session.id.clone(),
+      Arc::clone(&clock),
+    ))))
+  })?;
   if let Some(lineage) = native_fork
     .as_ref()
     .and_then(|fork| fork.pending.record.lineage(fork.pending.notice.clone()))
   {
-    SessionTimeline::lock(&timeline)?.stage_fork_lineage(lineage);
+    timeline.update(|timeline| {
+      timeline.stage_fork_lineage(lineage);
+      Ok(())
+    })?;
   }
   let heading_display = shared.desired.heading_display();
-  registry.install::<CommandRecords>(())?;
-  let history_writer = registry.install::<HistoryWriter>(&data_root)?;
-  let pending = registry.install::<PendingInputs>(())?;
-  registry.install::<SessionInputQueue>(&session)?;
-  registry.install::<CheckSupervisor>(CheckSupervisorContext {
-    executor: runtime.check_commands.clone(),
-    session_id: session.id.clone(),
-    data_root: data_root.clone(),
-    workspace: PathBuf::from(&session.workspace),
+  let workspace = Path::new(&session.workspace);
+  let commands = registry.register::<CommandRecords>(|| Ok(Arc::default()))?;
+  let history_writer = registry.register(|| Ok(Arc::new(HistoryWriter::for_root(&data_root)?)))?;
+  let pending = registry.register::<PendingInputs>(|| Ok(Arc::default()))?;
+  registry.register(|| {
+    Ok(Arc::new(SessionInputQueue::open(
+      history_writer.as_ref().clone(),
+      &session.id,
+      session.purpose == crate::session::SessionPurpose::InlineDiscussion,
+      &submission_store,
+      workspace,
+      commands.clone(),
+      pending.clone(),
+    )?))
   })?;
-  registry.install::<PlanFileStore>((
-    &data_root,
-    Path::new(&session.workspace),
-    runtime.syntax.clone(),
-  ))?;
-  registry.install::<SessionQuestions>((&session, question_revision))?;
+  registry.register(|| {
+    CheckSupervisor::open(
+      CheckSupervisorContext {
+        executor: runtime.check_commands.clone(),
+        session_id: session.id.clone(),
+        data_root: data_root.clone(),
+        workspace: workspace.to_path_buf(),
+      },
+      timeline.clone(),
+      pending.clone(),
+      output.clone(),
+    )
+  })?;
+  registry.register(|| {
+    Ok(Arc::new(PlanFileStore::with_syntax(&data_root, workspace, runtime.syntax.clone())?))
+  })?;
+  registry.register(|| {
+    Ok(Arc::new(SessionQuestions::open_session(
+      &session.id,
+      workspace,
+      Some(question_revision),
+      history_writer.as_ref().clone(),
+      pending.clone(),
+    )?))
+  })?;
   history_writer.attach_pending(&session.id, &pending)?;
-  let name = registry.install::<name::SessionName>((&store, &session, &request.client_id))?;
-  let binding = registry.install::<provider::SessionProvider>((&provider_runtime, &session))?;
-  registry.install::<SessionCache>((&store, &session.id, created_session))?;
-  registry.install::<PlanReviewStore>(())?;
-  let tasks = registry.install::<SessionTasks>(())?;
+  registry.register(|| {
+    let metadata = crate::history::session_lease::session_metadata_writer(
+      &store,
+      &session.id,
+      &request.client_id,
+    )?;
+    Ok(Arc::new(name::SessionName::new(metadata)))
+  })?;
+  registry.register(|| {
+    Ok(Arc::new(provider::SessionProvider::new(&provider_runtime, &session, output.clone())?))
+  })?;
+  let cache = registry.register(|| {
+    if created_session {
+      return store.new_session_cache(&session.id);
+    }
+    store.session_cache(&session.id)
+  })?;
+  registry.register::<PlanReviewStore>(|| Ok(Arc::default()))?;
+  registry.register(|| Ok(Arc::new(SessionTasks::new(cache, commands)?)))?;
   let view = Arc::new(SessionView {
     services: registry,
     activity: RwLock::new(Default::default()),
@@ -470,14 +517,10 @@ pub(super) fn open_with_clock(
     },
     question_model: None,
     question_events: None,
-    tasks,
     output,
-    submission_store,
     context_growth: Default::default(),
     compactions: Default::default(),
     view,
-    name,
-    binding,
     checkpoint: match &workspace_kind {
       WorkspaceKind::Git(workspace) if session.git_checkpoints_enabled() => {
         Some(GitCheckpoint::new(workspace))
@@ -528,46 +571,17 @@ pub(super) fn open_with_clock(
       (snapshot.entries, Some(snapshot.status))
     };
   {
-    let mut timeline =
-      SessionTimeline::lock_for_display(&timeline, heading_display, None)?;
-    if root_history {
-      timeline.mark_root_history();
-    }
-    if created_session && root_history {
-      timeline.stage_empty_history(live.view.data_root.clone());
-    }
-    if timeline.revision() == 0 {
-      timeline.initialize_with_status(initial_timeline, initial_status)?;
-    }
-    else {
-      timeline.reconcile(initial_timeline, initial_status)?;
-    }
+    timeline.with_display(heading_display, None, |timeline| {
+      if root_history {
+        timeline.mark_root_history();
+      }
+      if created_session && root_history {
+        timeline.stage_empty_history(live.view.data_root.clone());
+      }
+      timeline.initialize_with_status(initial_timeline, initial_status)
+    })?;
   }
   Ok(live)
-}
-
-impl Service for HistoryWriter {
-  type Event<'a> = std::convert::Infallible;
-  type Resources<'a> = &'a Path;
-
-  fn install(_: &ServiceContext<'_, Self>, root: &Path) -> Result<Arc<Self>> {
-    Ok(Arc::new(Self::for_root(root)?))
-  }
-}
-
-impl Service for SessionCache {
-  type Event<'a> = std::convert::Infallible;
-  type Resources<'a> = (&'a HistoryStore, &'a str, bool);
-
-  fn install(
-    _: &ServiceContext<'_, Self>,
-    (store, session_id, created_session): Self::Resources<'_>,
-  ) -> Result<Arc<Self>> {
-    if created_session {
-      return store.new_session_cache(session_id);
-    }
-    store.session_cache(session_id)
-  }
 }
 
 /// Change the request to match a discussion or fork, which always creates its

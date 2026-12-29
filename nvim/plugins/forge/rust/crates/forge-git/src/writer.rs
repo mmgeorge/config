@@ -258,7 +258,8 @@ struct IntentReservation {
   submitted: bool,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, serde::Deserialize, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum WriteTargetState {
   Completed,
   Rejected,
@@ -304,163 +305,6 @@ pub struct GitWriteTicket {
   collected: bool,
 }
 
-/// Shares the repository store's Git write queue with checkpoint and other Git
-/// producers.
-pub struct GitWriteService {
-  pub(crate) store: Arc<RepositoryStore>,
-}
-
-impl GitWriteService {
-  pub async fn reconcile(&self, repository: &Arc<RepositoryState>) -> Result<()> {
-    let Some(worktree) = &repository.identity.worktree
-    else {
-      return Ok(());
-    };
-    let scope = vec![
-      MutationScope::Index(worktree.clone()),
-      MutationScope::WorktreeFiles(worktree.clone()),
-    ];
-    let operation = self.store.writes.quarantined(&scope);
-    if operation.is_empty() {
-      return Ok(());
-    }
-    repository.invalidate()?;
-    repository.status_paths(&self.store).await?;
-    self.store.writes.reconciled(&operation);
-    Ok(())
-  }
-
-  pub fn new(store: Arc<RepositoryStore>) -> Self {
-    Self { store }
-  }
-
-  /// Reserve queue order without disk access and allow the caller to attach
-  /// source checks.
-  pub fn reserve(
-    &self,
-    repository: Arc<RepositoryState>,
-    action: GitWriteAction,
-  ) -> Result<GitWriteIntent> {
-    let reservation = self.reserve_intent(&repository, &action)?;
-    Ok(GitWriteIntent::new(reservation, repository, action))
-  }
-
-  /// Reserve a queue position and capture sources once preceding writes settle.
-  /// Submission revalidates these original sources.
-  pub async fn reserve_with_preconditions(
-    &self,
-    repository: Arc<RepositoryState>,
-    action: GitWriteAction,
-  ) -> Result<GitWriteIntent> {
-    let reservation = self.reserve_intent(&repository, &action)?;
-    let operation = reservation.operation;
-    let worker = Arc::clone(&repository);
-    let waiting = Instant::now();
-    self.store.writes.wait_ready(operation).await?;
-    record_stage(operation, "capture_wait", waiting);
-    let (action, precondition) = self
-      .store
-      .read(Arc::clone(&repository), move |mut local, cancellation| {
-        let started = Instant::now();
-        let mut check = || {
-          cancellation.check()?;
-          ensure!(
-            started.elapsed() < Duration::from_secs(30),
-            "capturing sources for the Git write exceeded 30 seconds"
-          );
-          Ok(())
-        };
-        let precondition = WritePrecondition::capture(&mut local, &worker, &action, &mut check)?;
-        record_stage(operation, "capture", started);
-        Ok((action, precondition))
-      })
-      .await?
-      .value;
-    let mut intent = GitWriteIntent::new(reservation, repository, action);
-    intent.precondition = Some(precondition);
-    Ok(intent)
-  }
-
-  /// Start a worker that keeps the reservation until the child process is
-  /// reaped.
-  pub fn submit(&self, mut intent: GitWriteIntent) -> Result<GitWriteTicket> {
-    ensure!(
-      Arc::ptr_eq(&self.store, intent.store()),
-      "intent belongs to another writer store"
-    );
-    let runtime = tokio::runtime::Handle::try_current().context("writer requires Tokio runtime")?;
-    let operation = intent.reservation.operation;
-    let (sender, outcome) = oneshot::channel();
-    intent.reservation.submitted = true;
-    runtime.spawn(async move {
-      let waiting = Instant::now();
-      let started = match intent.store().writes.wait_start(operation) {
-        Ok(waiter) => waiter.await,
-        Err(error) => Err(error),
-      };
-      record_stage(operation, "execution_wait", waiting);
-      let outcome = match started {
-        Ok(guard) => {
-          match tokio::task::spawn_blocking(move || {
-            crate::command::blocking_worker(|| execute(intent, guard))
-          })
-          .await
-          .map_err(crate::GitError::from)
-          .and_then(|result| result)
-          {
-            Ok(outcome) => outcome,
-            Err(error) => {
-              let mut outcome = WriteOutcome {
-                operation,
-                target: vec![TargetOutcome {
-                  path: None,
-                  state: WriteTargetState::OutcomeUnknown,
-                  exit_code: None,
-                  diagnostic: Some(format!("Git worker failed: {error}")),
-                }],
-                affected: Vec::new(),
-                settled: None,
-                settlement_diagnostic: None,
-                failures: Vec::new(),
-              };
-              outcome.failures.push(Arc::new(error));
-              outcome
-            },
-          }
-        },
-        Err(error) => {
-          let mut outcome = intent.failure(WriteTargetState::NotStarted, error.to_string());
-          outcome.failures.push(Arc::new(error));
-          outcome
-        },
-      };
-      let _ = sender.send(Arc::new(outcome));
-    });
-    Ok(GitWriteTicket {
-      operation,
-      store: Arc::clone(&self.store),
-      outcome,
-      collected: false,
-    })
-  }
-
-  fn reserve_intent(
-    &self,
-    repository: &RepositoryState,
-    action: &GitWriteAction,
-  ) -> Result<IntentReservation> {
-    action.validate()?;
-    let operation = self.store.writes.admit(action.scopes(repository)?)?;
-    tracing::info!(target: "forge::record", event_name = "git.write.admitted",
-            operation_id = operation.value(), count = action.path_slice().len());
-    Ok(IntentReservation {
-      store: Arc::clone(&self.store),
-      operation,
-      submitted: false,
-    })
-  }
-}
-
 impl GitWriteTicket {
   pub async fn finish(mut self) -> Result<Arc<WriteOutcome>> {
     let result = (&mut self.outcome)
@@ -488,12 +332,37 @@ impl Drop for IntentReservation {
 }
 
 impl GitWriteIntent {
-  fn new(
-    reservation: IntentReservation,
+  /// Start a worker that holds the reservation through Git execution and
+  /// settlement. Dropping its ticket requests cancellation.
+  pub fn submit(mut self) -> Result<GitWriteTicket> {
+    let runtime = tokio::runtime::Handle::try_current().context("writer requires Tokio runtime")?;
+    let operation = self.reservation.operation;
+    let store = Arc::clone(self.store());
+    let (sender, outcome) = oneshot::channel();
+    self.reservation.submitted = true;
+    runtime.spawn(async move {
+      let outcome = run_intent(self).await;
+      let _ = sender.send(Arc::new(outcome));
+    });
+    Ok(GitWriteTicket { operation, store, outcome, collected: false })
+  }
+
+  /// Validate and admit the action before preparing the intent.
+  pub(crate) fn reserve(
+    store: &Arc<RepositoryStore>,
     repository: Arc<RepositoryState>,
     action: GitWriteAction,
-  ) -> Self {
-    Self {
+  ) -> Result<Self> {
+    action.validate()?;
+    let operation = store.writes.admit(action.scopes(&repository)?)?;
+    tracing::info!(target: "forge::record", event_name = "git.write.admitted",
+            operation_id = operation.value(), count = action.path_slice().len());
+    let reservation = IntentReservation {
+      store: Arc::clone(store),
+      operation,
+      submitted: false,
+    };
+    Ok(Self {
       repository,
       action,
       precondition: None,
@@ -501,7 +370,37 @@ impl GitWriteIntent {
       reservation,
       progress: None,
       settlement: None,
-    }
+    })
+  }
+
+  /// Capture sources once preceding writes settle.
+  pub(crate) async fn capture_preconditions(self) -> Result<Self> {
+    let operation = self.reservation.operation;
+    let worker = Arc::clone(&self.repository);
+    let waiting = Instant::now();
+    self.store().writes.wait_ready(operation).await?;
+    record_stage(operation, "capture_wait", waiting);
+    let action = self.action;
+    let (action, precondition) = self
+      .reservation
+      .store
+      .read(Arc::clone(&self.repository), move |mut local, cancellation| {
+        let started = Instant::now();
+        let mut check = || {
+          cancellation.check()?;
+          ensure!(
+            started.elapsed() < Duration::from_secs(30),
+            "capturing sources for the Git write exceeded 30 seconds"
+          );
+          Ok(())
+        };
+        let precondition = WritePrecondition::capture(&mut local, &worker, &action, &mut check)?;
+        record_stage(operation, "capture", started);
+        Ok((action, precondition))
+      })
+      .await?
+      .value;
+    Ok(Self { action, precondition: Some(precondition), ..self })
   }
 
   fn store(&self) -> &Arc<RepositoryStore> {
@@ -616,6 +515,49 @@ impl GitWriteIntent {
       settlement_diagnostic: None,
       failures: Vec::new(),
     }
+  }
+}
+
+async fn run_intent(intent: GitWriteIntent) -> WriteOutcome {
+  let operation = intent.reservation.operation;
+  let waiting = Instant::now();
+  let started = match intent.store().writes.wait_start(operation) {
+    Ok(waiter) => waiter.await,
+    Err(error) => Err(error),
+  };
+  record_stage(operation, "execution_wait", waiting);
+  match started {
+    Ok(guard) => match tokio::task::spawn_blocking(move || {
+      crate::command::blocking_worker(|| execute(intent, guard))
+    })
+    .await
+    .map_err(crate::GitError::from)
+    .and_then(|result| result)
+    {
+      Ok(outcome) => outcome,
+      Err(error) => worker_failure(operation, error),
+    },
+    Err(error) => {
+      let mut outcome = intent.failure(WriteTargetState::NotStarted, error.to_string());
+      outcome.failures.push(Arc::new(error));
+      outcome
+    },
+  }
+}
+
+fn worker_failure(operation: OperationId, error: crate::GitError) -> WriteOutcome {
+  WriteOutcome {
+    operation,
+    target: vec![TargetOutcome {
+      path: None,
+      state: WriteTargetState::OutcomeUnknown,
+      exit_code: None,
+      diagnostic: Some(format!("Git worker failed: {error}")),
+    }],
+    affected: Vec::new(),
+    settled: None,
+    settlement_diagnostic: None,
+    failures: vec![Arc::new(error)],
   }
 }
 

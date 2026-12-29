@@ -10,7 +10,6 @@ use {
     notification::{
       GithubNotificationRemote, NotificationChange, NotificationPage, NotificationReadRequest,
     },
-    pull_request::{PullRequestState, PullRequestTarget},
     remote::{ChoiceField, ConversationHead, RemoteActor},
     review_api::{ReviewPage, ReviewReadRequest},
     review_mutation::{ReviewMutation, ReviewMutationOutcome, ReviewMutationRequest},
@@ -593,14 +592,6 @@ impl GithubRemote for GithubClient {
   ) -> Pin<Box<dyn Future<Output = std::result::Result<super::RemoteActor, RemoteError>> + Send + '_>>
   {
     Box::pin(actor::read_actor_at(self, repository))
-  }
-
-  fn read_pull_request(
-    &self,
-    target: PullRequestTarget,
-  ) -> Pin<Box<dyn Future<Output = std::result::Result<PullRequestState, RemoteError>> + Send + '_>>
-  {
-    Box::pin(pull_request::read_pr(self, target))
   }
 
   fn read_repository_users(

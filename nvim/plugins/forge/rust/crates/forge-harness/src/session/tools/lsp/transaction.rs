@@ -669,20 +669,27 @@ fn reconcile(before: &BTreeMap<String, Node>, after: &BTreeMap<String, Node>) ->
 mod tests {
   use {
     super::*,
-    crate::session::tools::lsp::{LspLease, LspService},
+    crate::session::tools::lsp::{LspLease, LspSelection, LspService},
     std::sync::Arc,
   };
 
   /// Create a live scope with no editor dependency.
   fn fixture(root: &Path) -> (Arc<LspScope>, LspLease) {
-    let service = Arc::new(LspService::default());
-    service.set_enabled("test", true);
+    live_scope(root, &Arc::new(LspService::default()), LspSelection::new(true))
+  }
+
+  fn live_scope(
+    root: &Path,
+    service: &Arc<LspService>,
+    selection: Arc<LspSelection>,
+  ) -> (Arc<LspScope>, LspLease) {
     let compiled =
       Arc::new(crate::session::approvals::matcher::CompiledPermissionDocument::compile(
         crate::session::approvals::document::default_permission_document(),
         root,
       ));
     service.scope(
+      selection,
       "test".into(),
       "turn".into(),
       root.join("harness-state"),
@@ -691,6 +698,47 @@ mod tests {
       tokio::sync::watch::channel(false).1,
       None,
     )
+  }
+
+  #[tokio::test]
+  async fn disabling_tools_cancels_a_pending_query_without_closing_the_workspace() {
+    use forge_provider_api::host_tools::{ToolCall, ToolCallId};
+    let root = tempfile::tempdir().unwrap();
+    let service = Arc::new(LspService::default());
+    let (sender, mut events) = forge_protocol::outbound::channel();
+    service.attach(sender);
+    let selection = LspSelection::new(true);
+    let (scope, _lease) = live_scope(root.path(), &service, selection.clone());
+    let (other, _other_lease) = live_scope(root.path(), &service, LspSelection::new(true));
+    let call = ToolCall::new(
+      ToolCallId::new("garden-report").unwrap(),
+      forge_tools::lsp::DIAGNOSTICS,
+      serde_json::json!({ "workspace": { "path": root.path(), "language": "rust" } }),
+    ).unwrap();
+    let request = forge_tools::ToolRequest::from(call).decode_lsp().unwrap();
+    let query = scope.query(request);
+    tokio::pin!(query);
+    tokio::select! {
+      result = &mut query => panic!("query ended before reaching the client: {result:?}"),
+      event = events.recv() => assert!(event.is_some()),
+    }
+    selection.set_enabled(false);
+    assert!(query.await.unwrap_err().to_string().contains("disabled"));
+    other.access.check().unwrap();
+  }
+
+  #[test]
+  fn reopening_a_session_cannot_restore_an_earlier_mutation_scope() {
+    let root = tempfile::tempdir().unwrap();
+    let service = Arc::new(LspService::default());
+    let original = LspSelection::new(true);
+    let (old, _old_lease) = live_scope(root.path(), &service, original.clone());
+    old.access.check().unwrap();
+    original.revoke();
+    original.set_enabled(true);
+    let (new, _new_lease) = live_scope(root.path(), &service, LspSelection::new(true));
+    assert!(old.access.check().is_err());
+    new.access.check().unwrap();
   }
 
   fn edit(path: &str, before: &str, after: &str) -> Operation {

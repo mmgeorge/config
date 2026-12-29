@@ -15,10 +15,10 @@ use {
 /// Capture the working plan and its nonempty annotations for submission.
 pub(super) fn submission(
   document: &mut ReadOnlyPlanReview,
-  input: DocumentInput,
+  input: &DocumentInput,
 ) -> Result<ReviewSubmission> {
   document.source.require_working()?;
-  document.validate_input(&input)?;
+  document.validate_input(input)?;
   Ok(ReviewSubmission {
     plan_id: document.source.document.plan_id.to_string(),
     digest: forge_plan::digest_serialized(&document.source.document)?,

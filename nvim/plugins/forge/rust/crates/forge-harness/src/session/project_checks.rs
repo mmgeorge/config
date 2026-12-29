@@ -5,28 +5,28 @@ use super::*;
 /// Report whether an ordinary follow-up continues unfinished check setup from
 /// the last exchange.
 pub(super) fn continued_check_setup(session: &Session) -> Result<bool> {
-  if session.tasks.current()?.is_some() {
+  if session.view.get::<crate::session::tasks::SessionTasks>().current()?.is_some() {
     return Ok(false);
   }
   let active = super::exchange::open_exchange::current_exchange(session)?;
-  let timeline = SessionTimeline::lock(session.view.get::<std::sync::Mutex<SessionTimeline>>())?;
-  let previous = active.as_deref().or_else(|| timeline.latest_exchange());
-  let opened_at_ms = match previous {
-    Some(exchange)
-      if !exchange.cancellation_requested
-        && exchange.state() != ExchangeState::Cancelled
-        && exchange.disposition() == crate::session::HistoryDisposition::Current =>
-    {
-      exchange.check_setup.then_some(exchange.created_at_ms)
-    },
-    Some(_) => None,
-    None => session.cold_check_setup,
-  };
+  let opened_at_ms = session.view.get::<SharedTimeline>().read(|timeline| {
+    let previous = active.as_deref().or_else(|| timeline.latest_exchange());
+    match previous {
+      Some(exchange)
+        if !exchange.cancellation_requested
+          && exchange.state() != ExchangeState::Cancelled
+          && exchange.disposition() == crate::session::HistoryDisposition::Current =>
+      {
+        exchange.check_setup.then_some(exchange.created_at_ms)
+      },
+      Some(_) => None,
+      None => session.cold_check_setup,
+    }
+  })?;
   let Some(opened_at_ms) = opened_at_ms
   else {
     return Ok(false);
   };
-  drop(timeline);
   let published = session
     .view
     .get::<CheckSupervisor>()
@@ -35,7 +35,7 @@ pub(super) fn continued_check_setup(session: &Session) -> Result<bool> {
 }
 
 pub(super) fn plan_is_configuring_checks(session: &Session) -> Result<bool> {
-  Ok(session.tasks.current()?.is_some_and(|task| {
+  Ok(session.view.get::<crate::session::tasks::SessionTasks>().current()?.is_some_and(|task| {
     matches!(&task.workflow, crate::task::WorkflowSnapshot::Plan { plan }
             if plan.artifact.state == PlanState::ConfiguringChecks)
   }))
@@ -47,7 +47,7 @@ pub(super) fn advance_configured_plan_now(
   session: &mut Session,
   owning_turn: Option<crate::task::TaskTurnId>,
 ) -> Result<bool> {
-  let Some(task) = session.tasks.current()?
+  let Some(task) = session.view.get::<crate::session::tasks::SessionTasks>().current()?
   else {
     return Ok(false);
   };
@@ -80,17 +80,18 @@ pub(super) fn advance_configured_plan_now(
     Some(turn_id) => turn_id,
     None => {
       let active = super::exchange::open_exchange::current_exchange(session)?;
-      let timeline = SessionTimeline::lock(session.view.get::<std::sync::Mutex<SessionTimeline>>())?;
-      active
-        .as_deref()
-        .or_else(|| timeline.latest_exchange())
-        .map(|exchange| crate::task::TaskTurnId {
-          exchange_ordinal: exchange.ordinal,
-          turn_ordinal: exchange.turn.len(),
-        })
-        .or_else(|| task.turn.as_ref().map(|turn| turn.id.clone()))
-        .or_else(|| task.last_recorded_turn.clone())
-        .context("check setup exchange is missing")?
+      session.view.get::<SharedTimeline>().read(|timeline| {
+        active
+          .as_deref()
+          .or_else(|| timeline.latest_exchange())
+          .map(|exchange| crate::task::TaskTurnId {
+            exchange_ordinal: exchange.ordinal,
+            turn_ordinal: exchange.turn.len(),
+          })
+          .or_else(|| task.turn.as_ref().map(|turn| turn.id.clone()))
+          .or_else(|| task.last_recorded_turn.clone())
+          .context("check setup exchange is missing")
+      })??
     },
   };
   let mut plan = plan.artifact.clone();
@@ -115,17 +116,18 @@ pub(super) fn advance_configured_plan_now(
   // The plan task section names the request; the step only says that setup
   // finished.
   let instruction = PlanPrompt::checks_saved(&snapshot.digest);
-  session.tasks.apply(
+  session.view.get::<crate::session::tasks::SessionTasks>().apply(
     &mut session.store,
     &task.permit(),
     crate::task::TaskEvent::PlanArtifactUpdated(Box::new(plan)),
     now_ms,
   )?;
   let task = session
-    .tasks
+    .view
+    .get::<crate::session::tasks::SessionTasks>()
     .current()?
     .context("pending plan task is missing")?;
-  session.tasks.reserve_follow_up(
+  session.view.get::<crate::session::tasks::SessionTasks>().reserve_follow_up(
     &mut session.store,
     &task.permit(),
     turn_id,

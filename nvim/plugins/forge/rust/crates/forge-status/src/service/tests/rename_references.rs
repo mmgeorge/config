@@ -3,7 +3,7 @@ use {
   forge_buffer::{block::BufferBlock, identity::DocumentId, patch::BufferSnapshot},
   forge_diff_view::view::DiffViewOptions,
   forge_git::test_support::{git, stage_and_commit},
-  forge_status::{StatusAction, StatusSelection, StatusService, StatusSnapshot},
+  crate::{StatusAction, StatusSelection, StatusService, StatusSnapshot},
   std::fs,
   tempfile::TempDir,
 };
@@ -19,7 +19,7 @@ async fn toggling_references_repaints_the_loaded_file_both_ways() {
   assert_eq!(reference(&initial).metadata.gutter[0].chunk[4].text, " ");
   for (sequence, hide) in [(2, false), (3, true)] {
     let command = input(&snapshot, "order.ts", sequence, "toggle_rename_references");
-    let [update]: [forge_status::StatusUpdate; 1] = service
+    let [update]: [crate::StatusUpdate; 1] = service
       .change_diff_views(command, Vec::new())
       .await
       .unwrap()

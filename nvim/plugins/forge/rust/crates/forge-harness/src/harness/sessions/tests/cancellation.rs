@@ -26,6 +26,7 @@ async fn stop_revokes_task_creation_while_control_is_held() -> Result<()> {
   let fixture = InputSession::start("stop-waiting-task").await?;
   let gate = fixture
     .handle
+    .context
     .command_lock
     .clone()
     .acquire_owned()
@@ -93,7 +94,7 @@ async fn stop_matches_only_the_selected_idle_session_or_terminal_operation() -> 
   use crate::session::command::StopTarget;
 
   let fixture = InputSession::start("stop-target").await?;
-  let view = &fixture.handle.view;
+  let view = &fixture.handle.context.view;
   let epoch = view.runtime_epoch().to_owned();
   let previous = view
     .activity
@@ -152,7 +153,7 @@ fn write_scope_command(operation_id: &str) -> Result<crate::session::command::Co
 async fn write_scope_leaves_old_policy_on_commit_failure() -> Result<()> {
   let fixture = InputSession::start("write-scope-commit-failure").await?;
   {
-    let live = fixture.handle.session.lock().await;
+    let live = fixture.handle.context.live.lock().await;
     crate::session::test::fixture_connection(&live).execute_batch(
       "CREATE TEMP TRIGGER reject_write_scope
              BEFORE UPDATE OF settings ON session
@@ -191,6 +192,7 @@ async fn write_scope_leaves_old_policy_on_commit_failure() -> Result<()> {
   assert_eq!(
     fixture
       .handle
+      .context
       .view
       .snapshot()?
       .session

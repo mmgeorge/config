@@ -1,10 +1,9 @@
-//! Select queued input from committed question and send state without acquiring
-//! transport resources.
+//! Select editable drafts and validate direct input without acquiring transport resources.
 
 use crate::{
   history::{pending_messages::PendingInputs, session_cache::SessionCache},
   session::{
-    input::{InputKind, InputKindExt, InputMessage, InputSnapshot, InputStatus},
+    input::{InputKind, InputMessage, InputSnapshot, InputStatus},
     questions::SessionQuestions,
   },
 };
@@ -28,16 +27,16 @@ pub(crate) enum InputQueuePolicy {
 }
 
 /// Describe the next queued input and the gates that can hold it.
-pub enum PendingInput<'a> {
+pub enum PendingInput<T> {
   /// No unfinished queued input remains; task or check results may be
   /// considered separately.
   Empty,
-  /// An in-flight send, reservation, or required question blocks this queue.
+  /// A pause, failed draft, or reservation blocks this queue.
   Waiting,
   /// Queued drafts must wait for execution to become available.
   WaitExecution,
   /// The session may revalidate and claim this queued revision.
-  Ready(&'a InputMessage),
+  Ready(T),
 }
 /// Use the same conditions to display the next turn and to start it.
 #[derive(Clone, Copy)]
@@ -81,13 +80,7 @@ pub(in crate::session) fn can_send(
       ..
     } => {
       if direct && !pending {
-        return Ok(
-          view
-            .get::<SessionQuestions>()
-            .pending_replies()?
-            .iter()
-            .any(|reply| reply.id == message.id.as_str()),
-        );
+        return view.get::<SessionQuestions>().has_pending_reply(message.id.as_str());
       }
       if pending && inputs.awaits_tool_confirmation(message.id.as_str()) {
         return Ok(false);
@@ -164,104 +157,44 @@ pub(in crate::session) fn can_send(
   }
 }
 
-/// Keep automatic task work behind required questions and committed answers
-/// still waiting to send.
-pub(crate) fn questions_block_task_work(
-  input: &InputSnapshot,
-  questions: &SessionQuestions,
-) -> Result<bool, ScheduleError> {
-  Ok(
-    questions.snapshot().required_pending()
-      || questions
-        .replies_block_work()
-        .map_err(ScheduleError::Queue)?
-      || input.messages.iter().any(|message| {
-        matches!(message.kind, InputKind::Question { .. })
-          && message.status() != InputStatus::Accepted
-      }),
-  )
-}
-
 /// Select one candidate for queue status and owner intake using the same
 /// priority rules.
-pub(crate) fn select_pending_input<'a>(
-  input: &'a InputSnapshot,
-  questions: &SessionQuestions,
+pub(crate) fn select_pending_input(
+  input: &InputSnapshot,
   policy: InputQueuePolicy,
-) -> Result<PendingInput<'a>, ScheduleError> {
+) -> PendingInput<&InputMessage> {
+  if input.suspended {
+    return PendingInput::Waiting;
+  }
+  let eligible = |message: &InputMessage| {
+    message.status() == InputStatus::Queued && message.reservation().is_none()
+  };
   if matches!(policy, InputQueuePolicy::AllowSteering) {
     return match input.select_steering() {
-      Some(index) => Ok(PendingInput::Ready(&input.messages[index])),
-      None if input.suspended => Ok(PendingInput::Waiting),
+      Some(index) => PendingInput::Ready(&input.messages[index]),
       None
         if input.messages.iter().any(|message| {
           !matches!(message.status(), InputStatus::Sending | InputStatus::Accepted)
         }) =>
       {
-        Ok(PendingInput::WaitExecution)
+        PendingInput::WaitExecution
       },
-      None => Ok(PendingInput::Empty),
+      None => PendingInput::Empty,
     };
   }
-  let questions_block_work = questions_block_task_work(input, questions)?;
   let mut pending = input.messages.iter().filter(|message| {
     !message.is_stop_return()
       && !matches!(message.status(), InputStatus::Sending | InputStatus::Accepted)
-      && (!input.suspended || message.kind.runs_while_queue_paused())
   });
-  // Open direct input and question work before a task successor. Follow-ups
-  // wait for it.
-  let Some(mut message) = pending.clone().min_by_key(|message| {
-    let queued = message.status() == InputStatus::Queued && message.reservation().is_none();
-    if message.is_direct_prompt() && queued
-      || matches!(message.kind, InputKind::Clarification { .. } | InputKind::Question { .. })
-    {
-      0
-    }
-    else if queued
-      && matches!(message.kind, InputKind::TaskEntry { .. } | InputKind::TaskFollowUp { .. })
-    {
-      1
-    }
-    else if message.kind.is_composer_input() {
-      2
-    }
-    else {
-      3
-    }
-  })
-  else {
-    return Ok(if input.suspended {
-      PendingInput::Waiting
-    }
-    else {
-      PendingInput::Empty
-    });
-  };
-  if questions_block_work
-    && matches!(
-      message.kind,
-      InputKind::TaskEntry { .. } | InputKind::TaskFollowUp { .. } | InputKind::CheckResult { .. }
-    )
+  match pending
+    .clone()
+    .find(|message| message.is_direct_prompt() && eligible(message))
+    .or_else(|| pending.next())
   {
-    let Some(next) = pending.find(|message| {
-      !matches!(
-        message.kind,
-        InputKind::TaskEntry { .. }
-          | InputKind::TaskFollowUp { .. }
-          | InputKind::CheckResult { .. }
-      )
-    })
-    else {
-      return Ok(PendingInput::Waiting);
-    };
-    message = next;
+    Some(message) if eligible(message) => PendingInput::Ready(message),
+    Some(_) => PendingInput::Waiting,
+    None => PendingInput::Empty,
   }
-
-  if message.status() != InputStatus::Queued || message.reservation().is_some() {
-    return Ok(PendingInput::Waiting);
-  }
-  Ok(PendingInput::Ready(message))
 }
 /// Report whether a user turn is about to start with no further user action.
 ///
@@ -271,32 +204,30 @@ pub(crate) fn select_pending_input<'a>(
 /// offer next when `gates` admit it. Queued compaction has its own activity and
 /// starts no user turn.
 pub(crate) fn successor_turn_pending(
-  input: InputSnapshot,
-  questions: &SessionQuestions,
+  input: &InputSnapshot,
   gates: InputReadiness,
-) -> Result<bool, ScheduleError> {
+) -> bool {
   let claimed = input.messages.iter().any(|message| {
     matches!(message.kind, InputKind::User)
       && message.status() == InputStatus::Sending
       && message.route() == Some(crate::session::input::InputRoute::Turn)
   });
   if claimed {
-    return Ok(true);
+    return true;
   }
   let PendingInput::Ready(selection) = select_pending_input(
-    &input,
-    questions,
+    input,
     if gates.checks_running {
       InputQueuePolicy::AllowSteering
     }
     else {
       InputQueuePolicy::Ordered
     },
-  )?
+  )
   else {
-    return Ok(false);
+    return false;
   };
-  Ok(matches!(selection.kind, InputKind::User) && gates.can_start_turn(selection))
+  matches!(selection.kind, InputKind::User) && gates.can_start_turn(selection)
 }
 
 /// Report the task work the owner will start next from committed task
@@ -308,7 +239,6 @@ pub(crate) fn successor_turn_pending(
 /// paused while the task continues.
 pub(crate) fn task_successor_pending(
   task: Option<&crate::task::Task>,
-  input: &InputSnapshot,
   questions: &SessionQuestions,
   gates: InputReadiness,
   source_complete: impl FnOnce(&crate::task::TaskTurnId) -> crate::error::Result<bool>,
@@ -318,7 +248,9 @@ pub(crate) fn task_successor_pending(
   else {
     return Ok(false);
   };
-  if gates.has_approval || questions_block_task_work(input, questions)? || gates.checks_running {
+  if gates.has_approval || gates.checks_running
+    || questions.blocks_task_work().map_err(ScheduleError::Queue)?
+  {
     return Ok(false);
   }
   if task.pending_entry().is_some() {

@@ -6,16 +6,15 @@ use {
     error::{Context, Result},
     session::{
       ActiveExchange, Exchange, ExchangeState, Session, edits,
-      timeline::{SessionTimeline, TimelineChange},
+      timeline::{SessionTimeline, SharedTimeline, TimelineChange},
     },
   },
-  std::sync::{Arc, Mutex},
+  std::sync::Arc,
 };
 
 /// Prefer the exchange waiting for input over a newer queued opening.
 pub(in crate::session) fn current_exchange(session: &Session) -> Result<Option<Arc<Exchange>>> {
-  let timeline = SessionTimeline::lock(session.view.get::<Mutex<SessionTimeline>>())?;
-  Ok(selected_exchange(session, &timeline).cloned())
+  session.view.get::<SharedTimeline>().read(|timeline| selected_exchange(session, timeline).cloned())
 }
 
 fn selected_exchange<'a>(
@@ -44,20 +43,20 @@ pub(in crate::session) fn waiting_exchange(session: &Session) -> Result<Option<A
 }
 
 pub(crate) fn live_exchange(session: &Session, id: &str) -> Result<Option<Arc<Exchange>>> {
-  Ok(
-    SessionTimeline::lock(session.view.get::<Mutex<SessionTimeline>>())?
+  session.view.get::<SharedTimeline>().read(|timeline| {
+    timeline
       .live_exchange(id)
       .filter(|exchange| exchange.session_id == session.info.id)
-      .cloned(),
-  )
+      .cloned()
+  })
 }
 
 pub(super) fn finalizing_exchange(session: &Session) -> Result<Option<Arc<Exchange>>> {
-  Ok(
-    SessionTimeline::lock(session.view.get::<Mutex<SessionTimeline>>())?
+  session.view.get::<SharedTimeline>().read(|timeline| {
+    timeline
       .finalizing_exchange()
-      .cloned(),
-  )
+      .cloned()
+  })
 }
 
 /// Include completed records so late acknowledgements can't reopen a stopped
@@ -66,7 +65,7 @@ pub(in crate::session) fn timeline_exchange(
   session: &Session,
   id: &str,
 ) -> Result<Option<Arc<Exchange>>> {
-  Ok(SessionTimeline::lock(session.view.get::<Mutex<SessionTimeline>>())?.shared_exchange(id))
+  session.view.get::<SharedTimeline>().read(|timeline| timeline.shared_exchange(id))
 }
 
 pub(in crate::session) fn waiting_for_checks(
@@ -102,19 +101,20 @@ pub(in crate::session) fn can_resume_exchange(
   session: &Session,
   target: &crate::session::provider::ExchangeId,
 ) -> Result<bool> {
-  let timeline = SessionTimeline::lock(session.view.get::<Mutex<SessionTimeline>>())?;
-  let Some(selected) = timeline
-    .live_exchange(target.as_str())
-    .filter(|exchange| exchange.session_id == session.info.id)
-  else {
-    return Ok(false);
-  };
-  crate::error::ensure!(
-    selected_exchange(session, &timeline).is_some_and(|current| current.id == selected.id)
-      && timeline.can_resume(&selected.id),
-    "waiting exchange changed before applying settings"
-  );
-  Ok(true)
+  session.view.get::<SharedTimeline>().read(|timeline| -> Result<bool> {
+    let Some(selected) = timeline
+      .live_exchange(target.as_str())
+      .filter(|exchange| exchange.session_id == session.info.id)
+    else {
+      return Ok(false);
+    };
+    crate::error::ensure!(
+      selected_exchange(session, timeline).is_some_and(|current| current.id == selected.id)
+        && timeline.can_resume(&selected.id),
+      "waiting exchange changed before applying settings"
+    );
+    Ok(true)
+  })?
 }
 
 /// Get the current exchange that still owns an undelivered check result.
@@ -123,9 +123,8 @@ pub(in crate::session) fn exchange_awaiting_checks(
 ) -> Result<Option<crate::session::provider::ExchangeId>> {
   let exchange_id = match waiting_exchange_id(session) {
     Some(id) => Some(id.to_owned()),
-    None => SessionTimeline::lock(session.view.get::<Mutex<SessionTimeline>>())?
-      .running_root_exchange_id()
-      .map(str::to_owned),
+    None => session.view.get::<SharedTimeline>()
+      .read(|timeline| timeline.running_root_exchange_id().map(str::to_owned))?,
   };
   let Some(exchange_id) = exchange_id
   else {
@@ -192,7 +191,8 @@ pub(in crate::session) fn new_active_exchange(
   exchange: &Exchange,
 ) -> Result<ActiveExchange> {
   let permit = session
-    .tasks
+    .view
+    .get::<crate::session::tasks::SessionTasks>()
     .current()?
     .filter(|task| task.entry_accepted())
     .map(|task| task.permit());

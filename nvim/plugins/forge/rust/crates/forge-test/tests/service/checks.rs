@@ -380,7 +380,25 @@ async fn duplicate_checks_replace_running_and_queued_requests() -> Result<()> {
   let final_result = next_check_result(&mut turns, &third).await?;
   assert_eq!(final_result.state, CheckResultState::Passed);
   test.settled(&prompt).await?;
+  assert_saved_check_starts(&test, [(&first, 1), (&second, 0), (&third, 1)])?;
   test.shutdown().await
+}
+
+fn assert_saved_check_starts(test: &SessionFixture, expected: [(&StartedReply, usize); 3]) -> Result<()> {
+  let data = test.state.path().join("data");
+  let connection = forge_history::database::HistoryConnection::read_only(&data)?;
+  let objects = forge_history::objects::open(&data)?;
+  let history = forge_history::check::runtime::history(&connection, &objects, &test.session)?;
+  for (started, start_count) in expected {
+    let run = history.iter().find(|run| run.id == started.run_id).context("missing saved run")?;
+    assert_eq!(
+      run.lifecycle.iter().filter(|event| matches!(event.kind, forge_exchange::checks::CheckEventKind::Started)).count(),
+      start_count,
+      "check run {}",
+      started.run_id,
+    );
+  }
+  Ok(())
 }
 
 /// Read a check result from its continuation before allowing the exchange to

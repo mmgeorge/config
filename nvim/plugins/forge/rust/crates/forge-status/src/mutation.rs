@@ -234,7 +234,7 @@ pub(crate) async fn finish_open(
   mut document: StatusDocument,
   lifetime: DocumentLifetime,
 ) -> Result<crate::StatusSnapshot> {
-  service.writer.reconcile(&document.repository).await?;
+  service.store.reconcile(&document.repository).await?;
   let mutations = if document.comparison.is_none() {
     Some(service.mutation.lock(&document.repository).await?)
   }
@@ -771,7 +771,7 @@ pub(crate) async fn admit_mutation(
   else {
     action
   };
-  let mut intent = service.writer.reserve(Arc::clone(&repository), action)?;
+  let mut intent = service.store.reserve(Arc::clone(&repository), action)?;
   intent.validate_source_snapshots(
     &head,
     target
@@ -1345,10 +1345,10 @@ pub(crate) async fn commit(
     .map(|p| StatusOperationTicket(p.outcome_sender.subscribe()))
     .collect();
   let intent = service
-    .writer
+    .store
     .reserve(Arc::clone(&repository), GitWriteAction::Commit { message })?;
   let operation = intent.operation();
-  let ticket = service.writer.submit(intent)?;
+  let ticket = intent.submit()?;
   let (sender, receiver) = watch::channel(None);
   state.commit_receivers.insert(operation, receiver.clone());
   drop(state);
@@ -1422,7 +1422,7 @@ async fn drain_mutations(service: &StatusService, mutations: Arc<AsyncMutex<Work
       };
       (intent, pending.operation, pending.target.clone(), pending.started)
     };
-    let outcome = match service.writer.submit(intent) {
+    let outcome = match intent.submit() {
       Ok(ticket) => match ticket.finish().await {
         Ok(outcome) => outcome,
         Err(error) => rejected(operation, &targets, "Git write failed", error),

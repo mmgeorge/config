@@ -3,7 +3,6 @@ use {
     comment::{CommentState, CommentTarget},
     metadata::RepositoryUsers,
     model::{ClosedIssue, GithubRepositoryId, IssueDetail, IssueRecord, SyncScope},
-    pull_request::{PullRequestState, PullRequestTarget},
     review_api::{ReviewPage, ReviewReadRequest},
     review_mutation::{ReviewMutation, ReviewMutationOutcome, ReviewMutationRequest},
   },
@@ -192,14 +191,7 @@ pub trait GithubRemote: Send + Sync {
     })
   }
 
-  /// Read the validated identity, lifecycle, title and raw body of a pull
-  /// request.
-  fn read_pull_request(
-    &self,
-    target: PullRequestTarget,
-  ) -> Pin<Box<dyn Future<Output = Result<PullRequestState, RemoteError>> + Send + '_>>;
-
-  /// Merges repository user sources while retaining diagnostics from partially
+  /// Merge repository user sources while retaining diagnostics from partially
   /// failed reads.
   fn read_repository_users(
     &self,

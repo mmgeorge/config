@@ -420,7 +420,10 @@ impl ProviderRecovery {
       RecoveryEvent::Replaced(replacement) => {
         let Replacement { lease, queue } = replacement?;
         if !Arc::ptr_eq(&lease.provider, &live.provider_handle())
-          || !Arc::ptr_eq(&lease.queue, &live.binding.events.current())
+          || !Arc::ptr_eq(
+            &lease.queue,
+            &live.view.get::<crate::session::provider::SessionProvider>().events.current(),
+          )
         {
           return Err(ProviderLifecycleError::ProviderChanged);
         }
@@ -434,13 +437,13 @@ impl ProviderRecovery {
           let queue = live
             .replace_invalidated_instance()
             .map_err(|error| ProviderLifecycleError::SessionUnavailable(error.to_string()))?;
-          live.binding.replace(live.provider_handle());
+          live.view.get::<crate::session::provider::SessionProvider>().replace(live.provider_handle());
           queue
         }
         else {
           queue
         };
-        live.binding.events.replace(queue);
+        live.view.get::<crate::session::provider::SessionProvider>().events.replace(queue);
         let provider = live.provider_handle();
         // Publish the new queue under retirement; release guards before
         // initialization observes it.

@@ -15,7 +15,8 @@ use {
     },
     review_api::{
       Branch, BranchRepository, ChangedFile, CommitDetails, CommitRecord, CommitSignature,
-      Overview, RequestedReviewers, RequestedTeam, RequestedUser, ReviewRecord,
+      Overview, RequestedReviewers, RequestedTeam, RequestedUser, ReviewPage, ReviewRecord,
+      ReviewSection,
     },
     review_mutation::ReviewMutationOutcome,
     service::GithubService,
@@ -139,7 +140,7 @@ struct WalkthroughEntry {
 struct TestRemote {
   header: Mutex<Option<HeaderValues>>,
   header_writes: Mutex<Vec<HeaderEdit>>,
-  section_barrier: Mutex<Option<Arc<tokio::sync::Barrier>>>,
+  section_reads: AtomicUsize,
   section_page: Mutex<std::collections::VecDeque<forge_github::review_api::ReviewPage>>,
   recovery: tempfile::TempDir,
   state: Mutex<PullRequestState>,
@@ -190,13 +191,6 @@ impl GithubRemote for TestRemote {
         node_id: "ACTOR_test".into(),
       })
     })
-  }
-
-  fn read_pull_request(
-    &self,
-    _: PullRequestTarget,
-  ) -> Pin<Box<dyn Future<Output = Result<PullRequestState, RemoteError>> + Send + '_>> {
-    Box::pin(async { Ok(self.state.lock().unwrap().clone()) })
   }
 
   fn read_repository_users(
@@ -258,10 +252,7 @@ impl GithubRemote for TestRemote {
     Box<dyn Future<Output = Result<forge_github::review_api::ReviewPage, RemoteError>> + Send + '_>,
   > {
     Box::pin(async move {
-      let barrier = self.section_barrier.lock().unwrap().clone();
-      if let Some(barrier) = barrier {
-        barrier.wait().await;
-      }
+      self.section_reads.fetch_add(1, Ordering::AcqRel);
       if matches!(request.view, forge_github::review_api::ReviewSection::EditableFields) {
         return Ok(forge_github::review_api::ReviewPage {
           records: vec![ReviewRecord::EditableFields(
@@ -272,27 +263,53 @@ impl GithubRemote for TestRemote {
         });
       }
       let mut pages = self.section_page.lock().unwrap();
-      let index = pages
-        .iter()
-        .position(|page| {
-          page
-            .records
-            .first()
-            .is_some_and(|record| match request.view {
-              forge_github::review_api::ReviewSection::Overview => {
-                matches!(record, ReviewRecord::Overview(_))
-              },
-              forge_github::review_api::ReviewSection::RequestedReviewers => {
-                matches!(record, ReviewRecord::RequestedReviewers(_))
-              },
-              _ => false,
-            })
-        })
-        .unwrap_or(0);
-      pages.remove(index).ok_or(RemoteError {
-        source: None,
-        kind: RemoteFailureKind::InvalidResponse,
-        message: "no queued section page".into(),
+      let matches_section = |record: &ReviewRecord| {
+        matches!(
+          (&request.view, record),
+          (ReviewSection::Overview, ReviewRecord::Overview(_))
+            | (ReviewSection::RequestedReviewers, ReviewRecord::RequestedReviewers(_))
+            | (ReviewSection::Files, ReviewRecord::File(_))
+            | (ReviewSection::Commits, ReviewRecord::Commit(_))
+            | (ReviewSection::Checks, ReviewRecord::Check(_))
+            | (ReviewSection::Conversation, ReviewRecord::Comment(_))
+        )
+      };
+      if let Some(index) = pages.iter().position(|page| {
+        page.records.first().map_or(matches!(request.view, ReviewSection::Checks), matches_section)
+      }) {
+        return Ok(pages.remove(index).unwrap());
+      }
+      drop(pages);
+      let record = match request.view {
+        ReviewSection::Overview => {
+          let state = self.state.lock().unwrap();
+          let mut record = overview(
+            state.title.as_deref().unwrap(),
+            &"a".repeat(40),
+            &"b".repeat(40),
+            None,
+            Some("open"),
+            Some("https://github.com/owner/repo/pull/7"),
+          );
+          if let ReviewRecord::Overview(overview) = &mut record {
+            overview.body = state.body.clone();
+          }
+          record
+        },
+        ReviewSection::RequestedReviewers => ReviewRecord::RequestedReviewers(RequestedReviewers {
+          users: vec![],
+          teams: vec![],
+        }),
+        _ => return Err(RemoteError {
+          source: None,
+          kind: RemoteFailureKind::InvalidResponse,
+          message: "no queued section page".into(),
+        }),
+      };
+      Ok(ReviewPage {
+        records: vec![record],
+        next_cursor: None,
+        complete: true,
       })
     })
   }
@@ -479,12 +496,14 @@ impl GithubRemote for TestRemote {
 }
 
 fn remote() -> Arc<TestRemote> {
+  let recovery = tempfile::tempdir().unwrap();
+  forge_git::test_support::init_repository(recovery.path());
   Arc::new(TestRemote {
     header: Mutex::new(None),
     header_writes: Mutex::new(Vec::new()),
-    section_barrier: Mutex::new(None),
+    section_reads: AtomicUsize::new(0),
     section_page: Mutex::new(std::collections::VecDeque::new()),
-    recovery: tempfile::tempdir().unwrap(),
+    recovery,
     comment: Mutex::new(Some(comment_state())),
     comment_writes: AtomicUsize::new(0),
     submission: Mutex::new(Vec::new()),
@@ -522,19 +541,86 @@ fn commit_file(root: &std::path::Path, path: &str, contents: &[u8], message: &st
   forge_git::test_support::stage_and_commit(root, &[path], message).to_string()
 }
 
+async fn open_review(
+  service: &ReviewService,
+  directory: &std::path::Path,
+) -> forge_github_view::error::Result<forge_github_view::review::ReviewSnapshot> {
+  let target = target();
+  service.open(directory.to_path_buf(), target.repository, target.number, None).await
+}
+
+#[tokio::test]
+async fn supplied_and_fetched_review_open_publish_the_same_header() {
+  let remote = remote_with_header();
+  let service = analysis_service(&remote);
+  let directory = remote.recovery.path().to_path_buf();
+  let target = target();
+  let supplied = serde_json::from_value(serde_json::json!({
+    "id": target.node_id,
+    "number": target.number,
+    "title": "Initial title",
+    "body": "Initial body",
+    "state": "open",
+    "baseRefOid": "a".repeat(40),
+    "headRefOid": "b".repeat(40),
+    "url": "https://github.com/owner/repo/pull/7",
+    "reviewRequests": [],
+  })).unwrap();
+
+  for (initial, expected_reads) in [(Some(supplied), 0), (None, 3)] {
+    let opened = service
+      .open(directory.clone(), target.repository.clone(), target.number, initial)
+      .await
+      .unwrap();
+    assert!(!service.header(&opened.document, directory.clone()).await.unwrap());
+    assert_eq!(remote.section_reads.load(Ordering::Acquire), expected_reads);
+    let frame = review_frame(&service, &opened.document).await;
+    for (region, expected) in [("title", "Initial title"), ("body", "Initial body")] {
+      let field = frame.field.iter().find(|field| field.region.0 == region).unwrap();
+      assert_eq!(field.baseline, expected);
+    }
+    service.close_document(&opened.document).unwrap();
+  }
+}
+
+#[tokio::test]
+async fn rejected_file_page_keeps_the_prior_page_and_cursor() {
+  use forge_github_view::service::ReviewSectionKind::Files;
+
+  let remote = remote();
+  let service = analysis_service(&remote);
+  let directory = remote.recovery.path().to_path_buf();
+  let opened = open_review(&service, &directory).await.unwrap();
+  let cursor = Some("files-2".to_owned());
+  let first = changed_file("catalog.rs", &"c".repeat(40), None, None, None);
+  let second = changed_file("shelf.rs", &"d".repeat(40), None, None, None);
+  remote.section_page.lock().unwrap().extend([
+    ReviewPage { records: vec![first.clone()], next_cursor: cursor.clone(), complete: false },
+    ReviewPage { records: vec![first], next_cursor: None, complete: true },
+    ReviewPage { records: vec![second], next_cursor: None, complete: true },
+  ]);
+  let read = |cursor| service.read_section(&opened.document, directory.clone(), Files, cursor);
+  read(None).await.unwrap();
+  assert!(read(cursor.clone()).await.unwrap_err().to_string().contains("duplicate identities"));
+  read(cursor).await.unwrap();
+
+  let frame = review_frame(&service, &opened.document).await;
+  for path in ["catalog.rs", "shelf.rs"] {
+    assert!(frame.snapshot.block.iter().any(|block| {
+      block.text.wire_rows().iter().any(|row| row.contains(path))
+    }));
+  }
+}
+
 async fn open_sections(
   service: &ReviewService,
   remote: &Arc<TestRemote>,
   sections: &[forge_github_view::service::ReviewSectionKind],
 ) -> DocumentId {
-  let document = service
-    .open_pr(remote.clone(), target())
-    .await
-    .unwrap()
-    .document;
+  let document = open_review(service, remote.recovery.path()).await.unwrap().document;
   for &section in sections {
     service
-      .read_section(&document, remote.recovery.path().to_path_buf(), remote.clone(), section, None)
+      .read_section(&document, remote.recovery.path().to_path_buf(), section, None)
       .await
       .unwrap();
   }
@@ -556,19 +642,22 @@ async fn review_frame(
     .unwrap()
 }
 
-fn analysis_service(remote: &TestRemote) -> ReviewService {
-  let syntax = forge_syntax::syntax::SourceAnalysis::new(std::sync::Arc::new(
-    forge_syntax::workers::AnalysisPool::new(forge_syntax::workers::PoolLimits {
-      workers: 2,
-      jobs: 2,
-    }),
-  ));
+fn analysis_service(remote: &Arc<TestRemote>) -> ReviewService {
+  use forge_syntax::workers::{AnalysisPool, PoolLimits};
+  service_with_pool(remote, Arc::new(AnalysisPool::new(PoolLimits { workers: 2, jobs: 2 })))
+}
+
+fn service_with_pool(
+  remote: &Arc<TestRemote>,
+  pool: Arc<forge_syntax::workers::AnalysisPool>,
+) -> ReviewService {
+  let syntax = forge_syntax::syntax::SourceAnalysis::new(pool);
   let diff = forge_diff::engine::DiffEngine::new(
     std::sync::Arc::new(forge_diff::cache::AnalysisStore::new(Default::default())),
     syntax.clone(),
     syntax.pool(),
   );
-  ReviewService::with_engines(github(remote), Arc::default(), diff, syntax)
+  ReviewService::new(github(remote), remote.clone(), Arc::default(), diff, syntax)
 }
 
 /// Serve a pull request that extracts one function in `source.rs`.
@@ -576,7 +665,6 @@ fn extracted_function_remote() -> Arc<TestRemote> {
   use forge_github::review_api::ReviewPage;
   let remote = remote();
   let directory = remote.recovery.path().to_path_buf();
-  forge_git::test_support::init_repository(&directory);
   let base = commit_file(
     &directory,
     "source.rs",
@@ -665,7 +753,7 @@ async fn opening_a_file_reports_why_its_code_is_not_highlighted() {
     syntax.clone(),
     syntax.pool(),
   );
-  let service = ReviewService::with_engines(github(&remote), Arc::default(), diff, syntax.clone());
+  let service = ReviewService::new(github(&remote), remote.clone(), Arc::default(), diff, syntax.clone());
   let document = open_files(&service, &remote).await;
   let frame = review_frame(&service, &document).await;
   let view = ViewId("review".into());
@@ -829,8 +917,8 @@ async fn pr_description_keeps_syntax_highlights_without_rendered_mode_marks() {
     syntax.clone(),
     syntax.pool(),
   );
-  let service = ReviewService::with_engines(github(&remote), Arc::default(), diff, syntax);
-  let opened = service.open_pr(remote.clone(), target()).await.unwrap();
+  let service = ReviewService::new(github(&remote), remote.clone(), Arc::default(), diff, syntax);
+  let opened = open_review(&service, remote.recovery.path()).await.unwrap();
   let frame = service
     .materialize(&opened.document, Default::default())
     .await
@@ -938,7 +1026,6 @@ async fn expanding_review_context_keeps_comment_addresses_and_does_not_write() {
   };
   let remote = remote();
   let directory = remote.recovery.path().to_path_buf();
-  forge_git::test_support::init_repository(&directory);
   let middle = (0..42)
     .map(|line| format!("line {line}\n"))
     .collect::<String>();
@@ -1057,7 +1144,6 @@ async fn file_diff_controls_share_visibility_and_preserve_lazy_source_actions() 
   };
   let remote = remote_with_header();
   let directory = remote.recovery.path().to_path_buf();
-  forge_git::test_support::init_repository(&directory);
   let base = commit_file(
     &directory,
     "source.rs",
@@ -1207,7 +1293,6 @@ async fn notes_review()
   use {forge_github::review_api::ReviewPage, forge_github_view::service::ReviewSectionKind};
   let remote = remote();
   let directory = remote.recovery.path().to_path_buf();
-  forge_git::test_support::init_repository(&directory);
   let notes = |prefix| {
     (0..180)
       .map(|row| format!("{prefix} {row}\n"))
@@ -1251,7 +1336,7 @@ async fn notes_review()
     syntax.clone(),
     syntax.pool(),
   );
-  let service = ReviewService::with_engines(github(&remote), Arc::default(), diff.clone(), syntax);
+  let service = ReviewService::new(github(&remote), remote.clone(), Arc::default(), diff.clone(), syntax);
   let document = open_sections(&service, &remote, &[
     ReviewSectionKind::Overview,
     ReviewSectionKind::Files,
@@ -1431,8 +1516,8 @@ async fn materialized_analysis_rejects_text_changed_while_queued() {
     workers: 1,
     jobs: 2,
   }));
-  let service = ReviewService::with_analysis(github(&remote), pool.clone());
-  let opened = service.open_pr(remote.clone(), target()).await.unwrap();
+  let service = service_with_pool(&remote, pool.clone());
+  let opened = open_review(&service, remote.recovery.path()).await.unwrap();
   let (release, held) = std::sync::mpsc::channel();
   let blocker = pool
     .reserve(WorkPriority::Foreground, WorkBudget::new(None))
@@ -1494,8 +1579,8 @@ fn target() -> PullRequestTarget {
 #[tokio::test]
 async fn rejected_local_text_survives_document_and_service_replacement() {
   let remote = remote();
-  let first = ReviewService::new(github(&remote));
-  let original = first.open_pr(remote.clone(), target()).await.unwrap();
+  let first = analysis_service(&remote);
+  let original = open_review(&first, remote.recovery.path()).await.unwrap();
   let edit = |region: &str, sequence, text: &str| RegionEdit {
     document: original.document.clone(),
     region: RegionId(region.into()),
@@ -1522,10 +1607,10 @@ async fn rejected_local_text_survives_document_and_service_replacement() {
   remote.reject.store(false, Ordering::Release);
   first.close_document(&original.document).unwrap();
   first.shutdown(Duration::from_secs(1)).await.unwrap();
-  let replacement = ReviewService::new(github(&remote));
+  let replacement = analysis_service(&remote);
   remote.state.lock().unwrap().title = Some("Fresh remote title".into());
   remote.state.lock().unwrap().body = Some("External body".into());
-  let reopened = replacement.open_pr(remote.clone(), target()).await.unwrap();
+  let reopened = open_review(&replacement, remote.recovery.path()).await.unwrap();
   let body = reopened
     .field
     .iter()
@@ -1554,8 +1639,8 @@ async fn rejected_local_text_survives_document_and_service_replacement() {
 #[tokio::test]
 async fn uncertain_pr_capture_survives_restart_and_settles_without_reposting() {
   let remote = remote_with_header();
-  let first = ReviewService::new(github(&remote));
-  let opened = first.open_pr(remote.clone(), target()).await.unwrap();
+  let first = analysis_service(&remote);
+  let opened = open_review(&first, remote.recovery.path()).await.unwrap();
   let captured = field_capture(&first, &opened.document, "body", "captured body");
   remote.uncertain.store(true, Ordering::Release);
   let _ = first
@@ -1583,8 +1668,8 @@ async fn uncertain_pr_capture_survives_restart_and_settles_without_reposting() {
     .await
     .unwrap();
   first.close_document(&opened.document).unwrap();
-  let replacement = ReviewService::new(github(&remote));
-  let reopened = replacement.open_pr(remote.clone(), target()).await.unwrap();
+  let replacement = analysis_service(&remote);
+  let reopened = open_review(&replacement, remote.recovery.path()).await.unwrap();
   assert!(reopened.uncertain);
   let body = reopened
     .field
@@ -1609,8 +1694,8 @@ async fn uncertain_pr_capture_survives_restart_and_settles_without_reposting() {
   assert!(body.dirty);
   assert_eq!(body.sequence, EditSequence(200));
   replacement.close_document(&reopened.document).unwrap();
-  let third = ReviewService::new(github(&remote));
-  let reopened = third.open_pr(remote.clone(), target()).await.unwrap();
+  let third = analysis_service(&remote);
+  let reopened = open_review(&third, remote.recovery.path()).await.unwrap();
   assert!(!reopened.uncertain);
   assert_eq!(
     reopened
@@ -1662,8 +1747,8 @@ async fn entered(remote: &TestRemote) {
 #[tokio::test]
 async fn held_save_rejects_concurrent_edits_and_batches_dirty_fields() {
   let remote = remote();
-  let service = ReviewService::new(github(&remote));
-  let initial = service.open_pr(remote.clone(), target()).await.unwrap();
+  let service = analysis_service(&remote);
+  let initial = open_review(&service, remote.recovery.path()).await.unwrap();
   assert!(
     service
       .save_capture(&initial.document, vec![], None)
@@ -1936,9 +2021,8 @@ async fn loading_a_conversation_comment_does_not_add_a_second_body() {
 async fn confirmed_comment_deletion_is_clean() {
   use forge_github_view::{comments::CommentSaveAction, review::ReviewCommentCommand};
   let remote = remote();
-  let service = ReviewService::new(github(&remote));
-  let document = service
-    .open_pr(remote.clone(), target())
+  let service = analysis_service(&remote);
+  let document = open_review(&service, remote.recovery.path())
     .await
     .unwrap()
     .document;
@@ -1961,9 +2045,8 @@ async fn confirmed_comment_deletion_is_clean() {
 async fn comment_refresh_conflict_keeps_the_local_edit_and_blocks_its_save() {
   use forge_github_view::{comments::CommentSaveAction, review::ReviewCommentCommand};
   let remote = remote();
-  let service = ReviewService::new(github(&remote));
-  let document = service
-    .open_pr(remote.clone(), target())
+  let service = analysis_service(&remote);
+  let document = open_review(&service, remote.recovery.path())
     .await
     .unwrap()
     .document;
@@ -1999,10 +2082,9 @@ async fn immutable_file_analysis_uses_merge_base_and_fork_head_sources() {
   let remote = remote();
   let directory = remote.recovery.path().to_path_buf();
   use forge_git::test_support::{
-    create_branch, init_repository, reset_index_to_head, resolve_revision, set_head_branch,
+    create_branch, reset_index_to_head, resolve_revision, set_head_branch,
     stage_and_commit,
   };
-  init_repository(&directory);
   commit_file(&directory, "src/old.rs", b"fn old() {}\n", "ancestor");
   create_branch(&directory, "topic");
   let base = commit_file(&directory, "base.txt", b"base only\n", "base");
@@ -2051,7 +2133,7 @@ async fn immutable_file_analysis_uses_merge_base_and_fork_head_sources() {
     syntax.pool(),
   );
   let service =
-    ReviewService::with_engines(github(&remote), Arc::default(), diff.clone(), syntax.clone());
+    ReviewService::new(github(&remote), remote.clone(), Arc::default(), diff.clone(), syntax.clone());
   let document = open_files(&service, &remote).await;
   let frame = review_frame(&service, &document).await;
   for (kind, object) in [("commit", &head), ("blob", &blob)] {
@@ -2118,7 +2200,7 @@ async fn immutable_file_analysis_uses_merge_base_and_fork_head_sources() {
     complete: true,
   });
   service
-    .read_section(&document, directory, remote, ReviewSectionKind::Overview, None)
+    .read_section(&document, directory, ReviewSectionKind::Overview, None)
     .await
     .unwrap();
   let refreshed = review_frame(&service, &document).await;
@@ -2180,8 +2262,8 @@ async fn stored_review_summary_survives_issue_and_field_writes() {
     .review_draft_write(resource.clone(), draft.clone())
     .await
     .unwrap();
-  let service = ReviewService::new(github(&remote));
-  let restored = service.open_pr(remote.clone(), target()).await.unwrap();
+  let service = analysis_service(&remote);
+  let restored = open_review(&service, remote.recovery.path()).await.unwrap();
   let resumed = service.begin_batched(&restored.document).await.unwrap();
   assert_eq!(resumed.draft.summary, "Keep this finding");
   assert_eq!(
@@ -2267,7 +2349,7 @@ async fn stored_review_summary_survives_issue_and_field_writes() {
     .review_draft_write(resource.clone(), progress_patch)
     .await
     .unwrap();
-  let reopened = service.open_pr(remote.clone(), target()).await.unwrap();
+  let reopened = open_review(&service, remote.recovery.path()).await.unwrap();
   service.show_overview(&reopened.document).await.unwrap();
   change(&service, &reopened.document, "title", "Second title").await;
   service.close_document(&reopened.document).unwrap();
@@ -2286,7 +2368,7 @@ async fn stored_review_summary_survives_issue_and_field_writes() {
     .path()
     .join("forge/github/github.com/repos/owner/repo/reviews/7/review.json");
   serde_json::to_writer(std::fs::File::create(path).unwrap(), &invalid).unwrap();
-  let error = service.open_pr(remote, target()).await.unwrap_err();
+  let error = open_review(&service, remote.recovery.path()).await.unwrap_err();
   assert!(
     error
       .to_string()
@@ -2309,16 +2391,8 @@ fn draft_anchor(revision: char, line: u64) -> forge_github_view::comments::Comme
 async fn review_at_head(
   remote: &Arc<TestRemote>,
 ) -> (ReviewService, DocumentId, forge_github_view::review::ReviewDraftState) {
-  use forge_syntax::workers::{AnalysisPool, PoolLimits};
-  let service = ReviewService::with_analysis(
-    github(remote),
-    Arc::new(AnalysisPool::new(PoolLimits {
-      workers: 1,
-      jobs: 8,
-    })),
-  );
-  let document = service
-    .open_pr(remote.clone(), target())
+  let service = analysis_service(remote);
+  let document = open_review(&service, remote.recovery.path())
     .await
     .unwrap()
     .document;
@@ -2346,8 +2420,7 @@ fn remote_with_header() -> Arc<TestRemote> {
 async fn editable_header() -> (Arc<TestRemote>, ReviewService, DocumentId) {
   let remote = remote_with_header();
   let service = analysis_service(&remote);
-  let document = service
-    .open_pr(remote.clone(), target())
+  let document = open_review(&service, remote.recovery.path())
     .await
     .unwrap()
     .document;
@@ -2418,7 +2491,7 @@ async fn pr_description_displays_logical_lines_without_rewriting_source() {
   let source = "alpha\r\n\r\nbeta\nend\rhere\r\n";
   remote.state.lock().unwrap().body = Some(source.into());
   let service = analysis_service(&remote);
-  let opened = service.open_pr(remote.clone(), target()).await.unwrap();
+  let opened = open_review(&service, remote.recovery.path()).await.unwrap();
   let frame = review_frame(&service, &opened.document).await;
   let body = frame
     .snapshot
@@ -2596,7 +2669,7 @@ async fn whole_document_save_refuses_a_title_changed_on_github_and_keeps_the_dra
   assert!(!service.snapshot(&document).unwrap().uncertain);
   service.close_document(&document).unwrap();
   let replacement = analysis_service(&remote);
-  let restored = replacement.open_pr(remote.clone(), target()).await.unwrap();
+  let restored = open_review(&replacement, remote.recovery.path()).await.unwrap();
   let title = restored
     .field
     .iter()
@@ -2623,7 +2696,7 @@ async fn uncertain_pr_metadata_reconciles_after_reopen_without_reposting() {
   );
   service.close_document(&document).unwrap();
   let replacement = analysis_service(&remote);
-  let restored = replacement.open_pr(remote.clone(), target()).await.unwrap();
+  let restored = open_review(&replacement, remote.recovery.path()).await.unwrap();
   {
     let mut header = remote.header.lock().unwrap();
     let remote_header = header.as_mut().unwrap();
@@ -2642,27 +2715,10 @@ async fn uncertain_pr_metadata_reconciles_after_reopen_without_reposting() {
 }
 
 async fn read_head(service: &ReviewService, document: &DocumentId, remote: &Arc<TestRemote>) {
-  remote
-    .section_page
-    .lock()
-    .unwrap()
-    .push_back(forge_github::review_api::ReviewPage {
-      records: vec![overview(
-        "Initial title",
-        &"a".repeat(40),
-        &"b".repeat(40),
-        None,
-        Some("open"),
-        Some("https://github.com/owner/repo/pull/7"),
-      )],
-      next_cursor: None,
-      complete: true,
-    });
   service
     .read_section(
       document,
       remote.recovery.path().into(),
-      remote.clone(),
       forge_github_view::service::ReviewSectionKind::Overview,
       None,
     )
@@ -3173,15 +3229,7 @@ async fn batched_review_submits_the_restored_draft() {
 /// Opens an editable reviewer field through the same section boundary used by
 /// the PR header.
 async fn reviewer_document(remote: &Arc<TestRemote>) -> (ReviewService, DocumentId) {
-  use forge_syntax::workers::{AnalysisPool, PoolLimits};
-  let service = ReviewService::with_analysis(
-    github(remote),
-    Arc::new(AnalysisPool::new(PoolLimits {
-      workers: 1,
-      jobs: 8,
-    })),
-  );
-  let opened = service.open_pr(remote.clone(), target()).await.unwrap();
+  let service = analysis_service(remote);
   remote
     .section_page
     .lock()
@@ -3198,11 +3246,11 @@ async fn reviewer_document(remote: &Arc<TestRemote>) -> (ReviewService, Document
       next_cursor: None,
       complete: true,
     });
+  let opened = open_review(&service, remote.recovery.path()).await.unwrap();
   service
     .read_section(
       &opened.document,
       remote.recovery.path().into(),
-      remote.clone(),
       forge_github_view::service::ReviewSectionKind::RequestedReviewers,
       None,
     )
@@ -3281,8 +3329,8 @@ async fn reviewer_save_preserves_teams_and_restores_a_later_draft() {
   assert_eq!(field.baseline, "@carol @owner/core");
   assert_eq!(field.text, "@dave @owner/core");
   service.close_document(&document).unwrap();
-  let replacement = ReviewService::new(github(&remote));
-  let restored = replacement.open_pr(remote.clone(), target()).await.unwrap();
+  let replacement = analysis_service(&remote);
+  let restored = open_review(&replacement, remote.recovery.path()).await.unwrap();
   let field = restored
     .field
     .iter()
@@ -3314,9 +3362,8 @@ async fn commit_diff_controls_isolate_immutable_sources_and_preserve_them_on_ref
   };
   let directory = remote.recovery.path().to_path_buf();
   use forge_git::test_support::{
-    create_branch, init_repository, reset_index_to_head, resolve_revision, set_head_branch,
+    create_branch, reset_index_to_head, resolve_revision, set_head_branch,
   };
-  init_repository(&directory);
   commit_file(&directory, "source.rs", &source("previous", "old_private"), "ancestor");
   create_branch(&directory, "base");
   create_branch(&directory, "pr");
@@ -3377,7 +3424,7 @@ async fn commit_diff_controls_isolate_immutable_sources_and_preserve_them_on_ref
     syntax.pool(),
   );
   let service =
-    ReviewService::with_engines(github(&remote), Arc::default(), diff.clone(), syntax.clone());
+    ReviewService::new(github(&remote), remote.clone(), Arc::default(), diff.clone(), syntax.clone());
   let document = open_sections(&service, &remote, &[
     ReviewSectionKind::Overview,
     ReviewSectionKind::Files,
@@ -3662,7 +3709,6 @@ fn walkthrough_files(blob: &str) -> forge_github::review_api::ReviewPage {
 async fn walkthrough_review() -> WalkthroughReview {
   let remote = remote();
   let directory = remote.recovery.path().to_path_buf();
-  forge_git::test_support::init_repository(&directory);
   let base = commit_file(
         &directory,
         "source.rs",

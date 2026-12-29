@@ -1,6 +1,6 @@
 //! Decode cancellation requests and await the session's result.
 
-use crate::session::timeline::SessionTimeline;
+use crate::session::timeline::SharedTimeline;
 use crate::session::input::SessionInputQueue;
 use {
   super::*,
@@ -113,7 +113,7 @@ pub(super) async fn stop(
   if let Some((stopped, input)) =
     handle
       .get::<SessionInputQueue>()
-      .stop_provisional(id.as_str(), &stop, || handle.view.matches_stop(&stop.target, None))?
+      .stop_provisional(id.as_str(), &stop, || handle.context.view.matches_stop(&stop.target, None))?
   {
     let outcome = CommandOutcome::Cancelled(if stopped {
       CancellationOutcome::Stopped
@@ -124,7 +124,7 @@ pub(super) async fn stop(
     // Provisional Stop leaves no command row. The queue revision and receipt ID
     // still prevent a retry from cancelling later input.
     if stopped {
-      handle.view.events::<SessionInputQueue>().emit(&crate::session::input::InputUpdate {
+      handle.context.output.input_changed(&crate::session::input::InputUpdate {
         operation_id: Some(id.as_str().to_owned()),
         revision: input.revision,
         pause_revision: input.pause_revision,
@@ -246,11 +246,7 @@ pub(super) fn capture_steering_interrupt(
   };
   let admitted = handle.sender.admitted_prompts()?;
   let queue = handle.get::<SessionInputQueue>().snapshot()?;
-  let steering = {
-    let timeline = handle
-      .get::<std::sync::Mutex<SessionTimeline>>()
-      .lock()
-      .map_err(|_| crate::error::HarnessError::Poisoned("session timeline lock poisoned"))?;
+  let steering = handle.get::<SharedTimeline>().read(|timeline| {
     crate::session::input::interrupt_candidates(
       Some(exchange_id),
       timeline
@@ -258,8 +254,8 @@ pub(super) fn capture_steering_interrupt(
         .map(AsRef::as_ref),
       &queue,
       &admitted,
-    )?
-  };
+    )
+  })??;
   Ok((!steering.is_empty()).then_some(CancelExchangeRequest {
     input: CancelledInputPolicy::Retain,
     target: StopTarget::Unspecified,

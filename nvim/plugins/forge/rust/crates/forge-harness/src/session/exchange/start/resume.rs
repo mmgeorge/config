@@ -62,7 +62,7 @@ fn resumed_prompt(
     "the selected Harness exchange is awaiting a user decision"
   );
   let mode = session.task_prompt_mode()?;
-  opening.input.planning = match session.tasks.current()? {
+  opening.input.planning = match session.view.get::<crate::session::tasks::SessionTasks>().current()? {
     Some(task) => super::task::planning_context(session, &task, mode)?,
     None if matches!(mode, PromptMode::Plan | PromptMode::PlanDiscussion) => {
       crate::error::bail!("planning requires an active task")

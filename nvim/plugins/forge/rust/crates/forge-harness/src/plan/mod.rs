@@ -45,6 +45,7 @@ pub(crate) use record::fixture_plan;
 pub(crate) use record::{ArtifactSummary, PlanGeneration, PlanReview};
 
 mod file_store;
+pub(crate) mod paths;
 pub(crate) use file_store::{
   PlanAuthoringScope, PlanCheckSelection, PlanFileWrite, PlanRevisionWrite, WorkspaceDesign,
   capture_store, comparison, implementation_report, remove_session_plan_files,

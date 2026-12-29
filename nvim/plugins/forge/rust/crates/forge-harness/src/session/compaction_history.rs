@@ -269,13 +269,15 @@ fn update_standalone_compaction(
     return Ok(None);
   };
   let snapshot = session.live_snapshot()?;
-  let patch = SessionTimeline::lock(session.view.get::<std::sync::Mutex<SessionTimeline>>())?.update_compaction(
-    *row_id,
-    *display_at_ms,
-    &active.compaction,
-    snapshot.status.clone(),
-    session.view.status_thoughts.load(Ordering::Relaxed),
-  )?;
+  let patch = session.view.get::<SharedTimeline>().update(|timeline| {
+    timeline.update_compaction(
+      *row_id,
+      *display_at_ms,
+      &active.compaction,
+      snapshot.status.clone(),
+      session.view.status_thoughts.load(Ordering::Relaxed),
+    )
+  })?;
   Ok(Some((snapshot, patch)))
 }
 
@@ -403,13 +405,14 @@ pub(super) fn apply_running_compaction(
     && let SavedCompaction::Exchange(edit) = &saved
     && edit.exchange_id != interaction.id
   {
-    let patch = SessionTimeline::lock(session.view.get::<std::sync::Mutex<SessionTimeline>>())?
-      .update_retained_exchange_compaction(
-        (&interaction.id, ExchangeState::Running),
-        edit,
-        None,
-        session.view.status_thoughts.load(Ordering::Relaxed),
-      )?;
+    let patch = session.view.get::<SharedTimeline>().update(|timeline| {
+        timeline.update_retained_exchange_compaction(
+          (&interaction.id, ExchangeState::Running),
+          edit,
+          None,
+          session.view.status_thoughts.load(Ordering::Relaxed),
+        )
+      })?;
     if let Some(patch) = patch {
       return Ok(Some(patch));
     }
@@ -452,14 +455,15 @@ fn record_root_compaction(
     now_ms,
     origin,
   )?;
-  let mut timeline = SessionTimeline::lock(session.view.get::<std::sync::Mutex<SessionTimeline>>())?;
-  active.update(&mut timeline, |exchange| {
-    let (_, changed) = exchange
-      .update_compaction(&retained.node)
-      .context("committed compaction lost its live source row")?;
-    let before = exchange.context_endpoints();
-    target.update_context(exchange, &mut session.context_growth, compaction);
-    Ok(changed || before != exchange.context_endpoints())
+  session.view.get::<SharedTimeline>().update(|timeline| {
+    active.update(timeline, |exchange| {
+      let (_, changed) = exchange
+        .update_compaction(&retained.node)
+        .context("committed compaction lost its live source row")?;
+      let before = exchange.context_endpoints();
+      target.update_context(exchange, &mut session.context_growth, compaction);
+      Ok(changed || before != exchange.context_endpoints())
+    })
   })
 }
 
@@ -494,13 +498,14 @@ fn update_restart_compaction(
   clear_collection: bool,
 ) -> Result<TimelineChange> {
   {
-    let mut timeline = SessionTimeline::lock(session.view.get::<std::sync::Mutex<SessionTimeline>>())?;
-    active.update(&mut timeline, |exchange| {
-      exchange.record_compaction(compaction, session.clock.now_ms());
-      if clear_collection {
-        exchange.collection = None;
-      }
-      Ok(())
+    session.view.get::<SharedTimeline>().update(|timeline| {
+      active.update(timeline, |exchange| {
+        exchange.record_compaction(compaction, session.clock.now_ms());
+        if clear_collection {
+          exchange.collection = None;
+        }
+        Ok(())
+      })
     })?;
   }
   super::exchange::timeline_updates::refresh_live_exchange(session, active)
@@ -794,11 +799,13 @@ fn render_standalone_compaction(
   if let Some((_, patch)) = update_standalone_compaction(session, thread_id, operation_id)? {
     return Ok(patch);
   }
-  let document = SessionTimeline::lock(session.view.get::<std::sync::Mutex<SessionTimeline>>())?.refresh_saved_compaction(
-    &session.store,
-    thread_id,
-    operation_id,
-  )?;
+  let document = session.view.get::<SharedTimeline>().update(|timeline| {
+    timeline.refresh_saved_compaction(
+      &session.store,
+      thread_id,
+      operation_id,
+    )
+  })?;
   let status = super::exchange::timeline_updates::reconcile_timeline(session)?;
   Ok(if status.is_empty() { document } else { status })
 }
@@ -825,12 +832,14 @@ fn update_idle_compaction(
   else {
     None
   };
-  SessionTimeline::lock(session.view.get::<std::sync::Mutex<SessionTimeline>>())?.update_retained_exchange_compaction(
-    (&root, state),
-    edit,
-    settled_phase,
-    session.view.status_thoughts.load(Ordering::Relaxed),
-  )
+  session.view.get::<SharedTimeline>().update(|timeline| {
+    timeline.update_retained_exchange_compaction(
+      (&root, state),
+      edit,
+      settled_phase,
+      session.view.status_thoughts.load(Ordering::Relaxed),
+    )
+  })
 }
 
 /// One provider update and the invocation or turn that reported it.

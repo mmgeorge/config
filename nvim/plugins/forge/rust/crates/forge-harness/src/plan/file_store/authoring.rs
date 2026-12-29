@@ -548,23 +548,20 @@ mod tests {
       .validated_with_preferences(temporary.path(), Some(files.settings_root()))
       .await?;
     document.design = validated.into_design();
-    let prepared = files.prepare_submission("session", 1, original.clone(), document.clone())?;
-    let submitted = files.save_submission(prepared)?;
+    let submitted = files.prepare_submission("session", 1, &original, document.clone())?;
     submitted.files.write()?;
-    let checksum = submitted.digest;
     assert_eq!(files.authoring_progress("session", &document)?, (true, false));
     fs::write(directory.join("docs/overview.md"), overview)?;
     fs::write(directory.join("docs/tests.md"), tests)?;
     files.authoring_require_current("session", &document)?;
     assert_eq!(files.authoring_progress("session", &document)?, (false, false));
-    let edit = files
-      .remove_tests("session", &plan_id, document.version, &checksum, &[
-        super::super::PlanTestSelection {
-          file: "tests.rs".into(),
-          name: "checks_state".into(),
-        },
-      ])
-      .await?;
+    let edit = files.update_checks("session", &document, crate::plan::PlanCheckSelection {
+      invocations: None,
+      removed_tests: &[super::super::PlanTestSelection {
+        file: "tests.rs".into(),
+        name: "checks_state".into(),
+      }],
+    })?;
     assert_eq!(
       fs::read_to_string(directory.join("docs/tests.md"))?,
       tests,

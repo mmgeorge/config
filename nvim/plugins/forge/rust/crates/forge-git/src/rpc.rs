@@ -1,5 +1,8 @@
 //! Request and response types for the repository store.
 
+/// Editor-allowed Git writes and their progress and receipts.
+pub mod write;
+
 use {
   forge_protocol::RpcRequest,
   serde::{Deserialize, Serialize},

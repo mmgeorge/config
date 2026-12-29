@@ -7,14 +7,14 @@ use {
 };
 
 pub(crate) mod comment;
-pub mod commit;
+pub(crate) mod commit;
 /// Host-owned local review drafts and their revision.
 pub(crate) mod draft;
 pub(crate) mod file;
 pub(crate) mod restore;
 pub(crate) mod reviewer;
-pub mod section;
-pub mod walkthrough;
+pub(crate) mod section;
+pub(crate) mod walkthrough;
 use {
   crate::comments::CommentStore,
   forge_buffer::{
@@ -45,7 +45,7 @@ pub(crate) const METADATA: [&str; 5] = ["status", "assignees", "labels", "milest
 
 /// Pair each canonical region with its remote display text for refresh and
 /// reconciliation.
-pub fn header_rows(values: forge_github::header::HeaderValues) -> [(&'static str, String); 7] {
+pub(crate) fn header_rows(values: forge_github::header::HeaderValues) -> [(&'static str, String); 7] {
   [
     ("title", values.title),
     ("body", values.body),
@@ -80,7 +80,7 @@ pub enum ReviewVerdict {
 }
 
 impl ReviewVerdict {
-  pub fn event(self) -> ReviewEvent {
+  fn event(self) -> ReviewEvent {
     match self {
       Self::Approve => ReviewEvent::Approve,
       Self::RequestChanges => ReviewEvent::RequestChanges,

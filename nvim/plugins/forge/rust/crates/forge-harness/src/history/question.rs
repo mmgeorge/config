@@ -7,7 +7,6 @@ use {
   crate::{
     clock::{Clock as _, SystemClock},
     error::{Context, Result},
-    plan::PlanFileStore,
     plan_answer::{
       AnswerPlanQuestion, PlanAnswerReceipt, PlanQuestionAnswerError, PlanQuestionAnswerRequest,
     },
@@ -44,7 +43,7 @@ pub(crate) fn edit_questions<'a>(
 /// one transaction.
 fn answer_plan(
   connection: &Connection,
-  files: &PlanFileStore,
+  roots: &super::plan::PlanRoots,
   session_id: &str,
   request: &PlanQuestionAnswerRequest,
   prepare: &PreparePlanAnswer<'_>,
@@ -83,7 +82,7 @@ fn answer_plan(
     .optional()?
     .flatten();
   let mut task: Option<Task> = current.as_deref().map(serde_json::from_str).transpose()?;
-  let mut plan = super::plan::read_plan(connection, files, &target.id)
+  let mut plan = super::plan::read_plan(connection, roots, &target.id)
     .map_err(PlanQuestionAnswerError::State)?
     .filter(|plan| plan.session_id == session_id)
     .ok_or(PlanQuestionAnswerError::TargetMissing)?;
@@ -103,7 +102,7 @@ fn answer_plan(
   request.apply_to(elicitation)?;
   let now = SystemClock.now_ms();
   let result = PlanAnswerReceipt::new(request, elicitation.clone())?;
-  let plan = super::plan::write_plan(connection, files, &plan, &[])
+  let plan = super::plan::write_plan(connection, roots, &plan, &[])
     .map_err(PlanQuestionAnswerError::State)?;
   if let Some(task) = task.as_mut().filter(|_| attached) {
     task
@@ -211,14 +210,10 @@ fn commit_question_answer_locked(
   let transaction = store
     .connection
     .transaction_with_behavior(TransactionBehavior::Immediate)?;
-  {
-    let files = PlanFileStore::new(&store.data_root, std::path::PathBuf::new())
-      .map_err(PlanQuestionAnswerError::State)?;
-    let result = answer_plan(&transaction, &files, session_id, request, prepare)?;
-    transaction.commit()?;
-    store
-      .refresh_session_cache(session_id)
-      .map_err(PlanQuestionAnswerError::State)?;
-    Ok(result)
-  }
+  let result = answer_plan(&transaction, &store.plan_roots, session_id, request, prepare)?;
+  transaction.commit()?;
+  store
+    .refresh_session_cache(session_id)
+    .map_err(PlanQuestionAnswerError::State)?;
+  Ok(result)
 }

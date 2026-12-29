@@ -55,11 +55,11 @@ pub(super) async fn restore(
   // Keep this document from admitting another input while its confirmed
   // selection settles.
   let intent = service
-    .writer
+    .store
     .reserve_with_preconditions(Arc::clone(&document.repository), action)
     .await?;
   document._admission.check()?;
-  let outcome = service.writer.submit(intent)?.finish().await?;
+  let outcome = intent.submit()?.finish().await?;
   if let Some(target) = outcome
     .target
     .iter()

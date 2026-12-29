@@ -10,7 +10,7 @@ use {
   std::{
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, RwLock},
+    sync::Arc,
   },
 };
 
@@ -28,8 +28,6 @@ pub struct PermissionStore {
   source: String,
   compiled: Arc<CompiledPermissionDocument>,
 }
-
-crate::session::service::shared_service!(RwLock<PermissionStore>);
 
 impl PermissionStore {
   /// Open the TOML policy, creating the default policy if the file is missing.

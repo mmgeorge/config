@@ -2,7 +2,7 @@
 
 use crate::history::session_cache::SessionCache;
 use crate::session::input::SessionInputQueue;
-use crate::session::timeline::SessionTimeline;
+use crate::session::timeline::SharedTimeline;
 use {
   super::{
     command::{
@@ -938,35 +938,30 @@ impl TaskCommandRun {
     let intent = self.intent().clone();
     let view = view.clone();
     let now_ms = now_ms()?;
-    let job = match intent {
-      TaskCommand::EditPlan(request) => tokio::spawn(async move {
-        let change = view
+    let job = tokio::task::spawn_blocking(move || {
+      let change = match &intent {
+        TaskCommand::EditPlan(request) => view
           .plans()
-          .prepare_plan_edit(&request, current.as_ref(), now_ms)
-          .await
-          .map_err(rejected)?;
-        Ok(TaskWrite::Review {
-          prior,
-          change: Box::new(change),
-        })
-      }),
-      intent => tokio::task::spawn_blocking(move || {
-        if let Some(source) = intent.plan_source() {
-          let store = crate::history::ReadStore::current(&view.data_root)
-            .map_err(|error| OperationError::Domain(error.into()))?;
-          crate::history::plan::validate_plan_source(&store, view.session_id(), &source)
-            .map_err(rejected)?;
-        }
-        let change = view
-          .plans()
-          .prepare_plan_review(&intent, current.as_ref(), now_ms)
-          .map_err(|error| rejected(TaskCommandError::rejected_with_cause(&error)))?;
-        Ok(TaskWrite::Review {
-          prior,
-          change: Box::new(change),
-        })
-      }),
-    };
+          .prepare_plan_edit(request, current.as_ref(), now_ms)
+          .map_err(rejected)?,
+        intent => {
+          if let Some(source) = intent.plan_source() {
+            let store = crate::history::ReadStore::current(&view.data_root)
+              .map_err(|error| OperationError::Domain(error.into()))?;
+            crate::history::plan::validate_plan_source(&store, view.session_id(), source)
+              .map_err(rejected)?;
+          }
+          view
+            .plans()
+            .prepare_plan_review(intent, current.as_ref(), now_ms)
+            .map_err(|error| rejected(TaskCommandError::rejected_with_cause(&error)))?
+        },
+      };
+      Ok(TaskWrite::Review {
+        prior,
+        change: Box::new(change),
+      })
+    });
     self.stage = TaskStage::Building(TaskJob::new(job));
     Ok(())
   }
@@ -979,7 +974,7 @@ impl TaskCommandRun {
     prior: Option<TaskPermit>,
     session: &Session,
   ) -> Result<(), OperationError> {
-    let current = current_task(&session.tasks, prior.as_ref())?;
+    let current = current_task(session.view.get::<SessionTasks>(), prior.as_ref())?;
     let view = session.view();
     let budget = session.goal_max_turns;
     let now_ms = now_ms()?;
@@ -1016,7 +1011,7 @@ impl TaskCommandRun {
     prior: Option<TaskPermit>,
     session: &Session,
   ) -> Result<(), OperationError> {
-    current_task(&session.tasks, prior.as_ref())?;
+    current_task(session.view.get::<SessionTasks>(), prior.as_ref())?;
     let now_ms = now_ms()?;
     let budget = session.goal_max_turns;
     let view = session.view();
@@ -1224,12 +1219,8 @@ pub(super) fn refresh_task_notices(
   let updated = (|| -> crate::error::Result<()> {
     let store = crate::history::ReadStore::current(&view.data_root)?;
     let patch = view
-      .get::<std::sync::Mutex<SessionTimeline>>()
-      .lock()
-      .map_err(|_| {
-        crate::error::HarnessError::Rejected("session timeline lock poisoned".to_owned())
-      })?
-      .refresh_settled_task_notice_exchanges(&store, &exchange_ids)?;
+      .get::<SharedTimeline>()
+      .update(|timeline| timeline.refresh_settled_task_notice_exchanges(&store, &exchange_ids))?;
     if let Some(event) = patch.into_update() {
       output.send(event)?;
     }

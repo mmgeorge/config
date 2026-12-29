@@ -275,7 +275,7 @@ impl ViewRequest {
 
 /// Apply a request to the current document, releasing the lock for saved reads.
 pub(super) fn apply<'a>(
-  timeline_lock: &'a Mutex<SessionTimeline>,
+  timeline_lock: &'a SharedTimeline,
   mut guard: MutexGuard<'a, SessionTimeline>,
   request: ViewRequest,
 ) -> Result<ViewReply> {

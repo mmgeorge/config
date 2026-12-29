@@ -6,6 +6,7 @@ use {
     message::DocumentEvent,
     outbound,
   },
+  forge_status::rpc::Resync,
   std::{io::Write, path::Path, sync::Arc, time::Instant},
   tokio_util::task::AbortOnDropHandle,
 };
@@ -56,7 +57,7 @@ async fn forward_status_updates(
             .send(DocumentEvent::new(
               update.document.0.clone(),
               DocumentEventName::StatusResync,
-              crate::rpc::status::Resync {
+              Resync {
                 diagnostic: vec![format!("Status update requires recovery: {error:#}")],
               },
             )?)
@@ -70,7 +71,7 @@ async fn forward_status_updates(
           .send(DocumentEvent::new(
             String::new(),
             DocumentEventName::StatusResync,
-            crate::rpc::status::Resync {
+            Resync {
               diagnostic: Vec::new(),
             },
           )?)
@@ -182,10 +183,14 @@ impl WriteReceipt {
 #[cfg(test)]
 mod tests {
   use {
-    crate::services::{ServiceConfig, Services},
+    crate::services::{ServiceConfig, Services, status_requests},
     forge_buffer::identity::{DocumentId, InputSequence, ViewId},
     forge_git::test_support::init_repository,
-    forge_status::{StatusAction, StatusInput, StatusLocation},
+    forge_protocol::RequestContext,
+    forge_status::{
+      StatusInput, StatusLocation,
+      rpc::{StatusDocumentReply, StatusRequest},
+    },
   };
 
   #[tokio::test]
@@ -199,10 +204,21 @@ mod tests {
       ..Default::default()
     }).unwrap();
     let document = DocumentId("harvest".into());
-    let (view, _) = services.status
-      .open_with_view(document.clone(), root.path().to_owned(), Default::default())
-      .await
-      .unwrap();
+    let (sink, _receiver) = forge_protocol::outbound::channel();
+    let context = RequestContext::new(1, None, sink);
+    let status = &services.status;
+    status_requests::document(status, StatusRequest::Open {
+      document: document.clone(),
+      workspace: root.path().to_owned(),
+      diff_view: Default::default(),
+    }, &context).await.unwrap();
+    let status_requests::StatusDocumentReply::Status(StatusDocumentReply::Snapshot(view)) =
+      status_requests::document(status, StatusRequest::Snapshot { document: document.clone() }, &context)
+        .await
+        .unwrap()
+    else {
+      panic!("expected Status snapshot");
+    };
     let input = StatusInput {
       document,
       revision: view.revision,
@@ -211,9 +227,16 @@ mod tests {
       action: "stage".into(),
       location: StatusLocation::File { id: view.file[0].id },
     };
-    let StatusAction::Accepted(accepted, _) = services.status.act(input, None).await.unwrap() else {
+    let mut updates = status.subscribe_updates();
+    let status_requests::StatusDocumentReply::Status(StatusDocumentReply::Accepted(_)) =
+      status_requests::document(status, StatusRequest::Input { input, selection: None }, &context)
+        .await
+        .unwrap()
+    else {
       panic!("stage was not accepted");
     };
+    let accepted = updates.recv().await.unwrap();
+    assert_eq!(accepted.phase, "accepted");
 
     services.shutdown().await.unwrap();
     let receipt: serde_json::Value = serde_json::from_slice(&std::fs::read(log.path()).unwrap()).unwrap();

@@ -1,4 +1,4 @@
-use crate::session::timeline::SessionTimeline;
+use crate::session::timeline::SharedTimeline;
 use {
   crate::session::checks::CheckSupervisor,
   crate::session::input::SessionInputQueue,
@@ -13,8 +13,64 @@ use {
     },
   },
   forge_protocol::outbound,
+  futures_util::FutureExt,
   tokio::sync::Notify,
 };
+
+// Host requests cannot cancel the loop itself. Abort the real task on the
+// current-thread runtime before yielding, so the loop has never been polled.
+#[tokio::test]
+async fn abort_before_poll_releases_output_with_a_live_handle() -> Result<()> {
+  let root = tempfile::tempdir()?;
+  let live = crate::session::test::initialize(mock_session(root.path(), "orchard"))?;
+  let handle = SessionHandle::start(live);
+  let (sender, mut receiver) = outbound::channel();
+  handle.attach_editor(&sender)?;
+  drop(sender);
+
+  abort_session_loop(&handle).await;
+
+  assert!(matches!(receiver.recv().now_or_never(), Some(None)));
+  let (replacement, _receiver) = outbound::channel();
+  assert!(handle.attach_editor(&replacement).is_err());
+  Ok(())
+}
+
+// A complete connection buffer keeps the loop's send pending until abort.
+#[tokio::test]
+async fn abort_during_send_releases_output_with_a_live_handle() -> Result<()> {
+  let (_root, handle) = super::question_event_test::question_session().await?;
+  let (sender, mut receiver) = outbound::channel();
+  let session = handle.context.view.session_id();
+  let event = provider_error(session, "Irrigation scheduled", None);
+  for _ in 0..forge_protocol::MAX_PENDING_FRAMES {
+    assert!(sender.try_send(event.clone()).is_ok());
+  }
+  handle.attach_editor(&sender)?;
+  drop(sender);
+  let output = &handle.context.output;
+  output.send(event)?;
+  tokio::time::timeout(Duration::from_secs(1), async {
+    while output.event_cursor().sequence == 0 {
+      tokio::task::yield_now().await;
+    }
+  })
+  .await?;
+
+  abort_session_loop(&handle).await;
+
+  for _ in 0..forge_protocol::MAX_PENDING_FRAMES {
+    assert!(receiver.try_recv().is_ok());
+  }
+  assert!(matches!(receiver.recv().now_or_never(), Some(None)));
+  Ok(())
+}
+
+async fn abort_session_loop(handle: &SessionHandle) {
+  let task = handle.session_task.try_lock().unwrap().take().expect("session loop");
+  task.abort();
+  assert!(task.await.expect_err("loop should be cancelled").is_cancelled());
+}
 
 fn provider_descriptor() -> forge_provider_api::ProviderDescriptor {
   forge_provider_api::ProviderDescriptor {
@@ -67,8 +123,8 @@ async fn open_root_binding(
   }
   .await;
   handle.attach_input(message_sink)?;
-  let store = HistoryStore::read_only(&handle.view.data_root)?;
-  let session = handle.view.session_id();
+  let store = HistoryStore::read_only(&handle.context.view.data_root)?;
+  let session = handle.context.view.session_id();
   let prior_exchange_count = store.list_exchange(session)?.len();
   handle
     .input_request(
@@ -82,7 +138,7 @@ async fn open_root_binding(
   async {
     loop {
       let settled = {
-        let live = handle.session.lock().await;
+        let live = handle.context.live.lock().await;
         let snapshot = live.snapshot()?;
         let exchanges = store.list_exchange(session)?;
         matches!(snapshot.status, SessionPhase::Idle)
@@ -135,8 +191,8 @@ async fn provider_events_do_not_wait_for_session_state() -> Result<()> {
   let (message_sink, mut output) = forge_protocol::outbound::channel();
   handle.attach_editor(&message_sink)?;
   open_root_binding(&handle, &provider, &thread, &message_sink).await?;
-  let state_guard = handle.session.lock().await;
-  let exchange = HistoryStore::read_only(&handle.view.data_root)?
+  let state_guard = handle.context.live.lock().await;
+  let exchange = HistoryStore::read_only(&handle.context.view.data_root)?
     .latest_exchange(&session_id)?
     .context("settled exchange missing")?;
   let turn = exchange
@@ -245,7 +301,7 @@ async fn provider_events_do_not_wait_for_session_state() -> Result<()> {
     Ok::<_, crate::error::HarnessError>(())
   }
   .await?;
-  let store = HistoryStore::read_only(&handle.view.data_root)?;
+  let store = HistoryStore::read_only(&handle.context.view.data_root)?;
   let thread_id = thread.thread_id();
   let persisted = crate::history::compaction::load_session(
     &store,
@@ -419,14 +475,16 @@ async fn shutdown_drains_background_terminal_evidence_before_releasing_lease() -
       // Native completion does not close the exchange while a certified
       // terminal lives.
       if let Some(scope) = scope {
-        let live = handle.get::<std::sync::Mutex<SessionTimeline>>().lock().unwrap();
-        if let Some(exchange) = live.live_exchange(scope.exchange_id.as_str())
-          && exchange
-            .turn
-            .iter()
-            .any(|turn| turn.completed_at_ms().is_some())
-        {
-          assert_eq!(exchange.state(), crate::session::ExchangeState::Running);
+        let completed = handle.get::<SharedTimeline>().read(|timeline| {
+          timeline.live_exchange(scope.exchange_id.as_str()).is_some_and(|exchange| {
+            if !exchange.turn.iter().any(|turn| turn.completed_at_ms().is_some()) {
+              return false;
+            }
+            assert_eq!(exchange.state(), crate::session::ExchangeState::Running);
+            true
+          })
+        })?;
+        if completed {
           break Ok::<_, crate::error::HarnessError>(scope.exchange_id.as_str().to_owned());
         }
       }
@@ -446,18 +504,18 @@ async fn shutdown_drains_background_terminal_evidence_before_releasing_lease() -
   );
   let released = tokio::time::timeout(
     std::time::Duration::from_secs(2),
-    handle.provider_slot.acquire(),
+    handle.context.provider_slot.acquire(),
   )
   .await
   .context("native Stop did not release its exchange")??;
   drop(released);
-  let state_guard = handle.session.lock().await;
+  let state_guard = handle.context.live.lock().await;
   let closing_session = handle.clone();
   let thread_session = crate::session::provider::SessionId::from(session_id.as_str());
   let shutdown = tokio::spawn(async move {
     execution.retire_for_shutdown(&thread_session).await?;
     closing_session.finish_session_task().await?;
-    closing_session.session.lock().await.release_lease()?;
+    closing_session.context.live.lock().await.release_lease()?;
     Ok::<_, crate::error::HarnessError>(())
   });
   while !handle.get::<SessionProvider>().events.current().has_pending()? {
@@ -631,13 +689,10 @@ impl BackgroundTerminalFixture {
   ) -> Result<Arc<crate::session::Exchange>> {
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
       loop {
-        {
-          let timeline = self.handle.get::<std::sync::Mutex<SessionTimeline>>().lock().unwrap();
-          if let Some(exchange) = timeline.live_exchange(scope.exchange_id.as_str())
-            && ready(exchange)
-          {
-            return Ok(exchange.clone());
-          }
+        if let Some(exchange) = self.handle.get::<SharedTimeline>().read(|timeline| {
+          timeline.live_exchange(scope.exchange_id.as_str()).filter(|exchange| ready(exchange)).cloned()
+        })? {
+          return Ok(exchange);
         }
         tokio::task::yield_now().await;
       }
@@ -655,7 +710,7 @@ impl BackgroundTerminalFixture {
     expected: &str,
     ready: impl Fn(&crate::session::Exchange) -> bool,
   ) -> Result<crate::session::Exchange> {
-    let store = HistoryStore::read_only(&self.handle.view.data_root)?;
+    let store = HistoryStore::read_only(&self.handle.context.view.data_root)?;
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
       loop {
         if let Some(exchange) = store.load_exchange(scope.exchange_id.as_str())?
@@ -738,15 +793,15 @@ impl BackgroundTerminalFixture {
     }
 
     {
-      let live = self.handle.session.lock().await;
+      let live = self.handle.context.live.lock().await;
       install(crate::session::test::fixture_connection(&live))?;
     }
     let writer =
-      crate::history::writer::HistoryWriter::for_root(&self.handle.view.data_root)?;
+      crate::history::writer::HistoryWriter::for_root(&self.handle.context.view.data_root)?;
     let connection = writer.connection()?;
     install(&connection)?;
     drop(connection);
-    let reader = crate::history::ReadStore::current(&self.handle.view.data_root)?;
+    let reader = crate::history::ReadStore::current(&self.handle.context.view.data_root)?;
     install(crate::history::test::fixture_connection(&reader))?;
     Ok(())
   }
@@ -796,19 +851,19 @@ async fn background_terminals_keep_their_exchange_open() -> Result<()> {
 
   let execution = tokio::time::timeout(
     std::time::Duration::from_secs(2),
-    fixture.handle.provider_slot.acquire(),
+    fixture.handle.context.provider_slot.acquire(),
   )
   .await
   .context("the completed native turn did not release pending check results")??;
   assert_eq!(
     crate::session::exchange::open_exchange::waiting_exchange_id(
-      &*fixture.handle.session.lock().await
+      &*fixture.handle.context.live.lock().await
     ),
     Some(first.exchange_id.as_str()),
   );
   finish_check()?;
   let writer =
-    crate::history::writer::HistoryWriter::for_root(&fixture.handle.view.data_root)?;
+    crate::history::writer::HistoryWriter::for_root(&fixture.handle.context.view.data_root)?;
   let pending = writer
     .pending(first.thread().session_id().as_str())
     .context("check recipient")?;

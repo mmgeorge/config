@@ -427,12 +427,12 @@ async fn steering_interrupt_during_collection(replacement_start: ReplacementStar
     forge_protocol::RpcRequest,
     forge_test::protocol::input::GetInput,
   };
-  let first = service.handle_request(
-    Some(session.to_owned()),
-    forge_harness::protocol::RuntimeMethod::SessionInputApply,
+  let first = forge_test::client::dispatch_request(
+    &service,
+    Some(session),
     ApplyInput::submit("before interrupt", "before interrupt")?.into_request(45)?,
     &sink,
-  );
+  )?;
   let mut controls = Client::new(&service);
   let interrupt = async {
     loop {

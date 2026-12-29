@@ -15,15 +15,16 @@ use {
     identity::{DocumentId, ViewId},
     patch::BufferPatch,
   },
+  forge_git::{
+    rpc::write::{WriteAction, WriteProgress, WriteRequest, WriteResult},
+    writer::WriteTargetState,
+  },
   forge_harness::{
     protocol::input::ApplyInput,
     session::{provider::mock_response::MockResponseCommand, timeline::ViewRequest},
   },
-  forge_host::{
-    WriteAction, WriteRequest,
-    rpc::{HandshakeResponse, RevisionRequest},
-  },
-  forge_protocol::{message::Response, outbound},
+  forge_host::rpc::{HandshakeResponse, RevisionRequest},
+  forge_protocol::{contract::RequestEventName, message::Response, outbound},
   forge_provider_api::{
     InspectableArguments, ItemId, ReasoningKind, ToolDescriptor, ToolOutcome,
     testing::{
@@ -516,7 +517,7 @@ async fn commit_with_editor(
   root: &std::path::Path,
   editor: &str,
   amend: bool,
-) {
+) -> u64 {
   let run = WriteRequest::Run {
     workspace: root.into(),
     action: WriteAction::CommitEditor {
@@ -525,38 +526,25 @@ async fn commit_with_editor(
     },
   };
   let response = host.request(id, None, run).await;
-  #[derive(Deserialize)]
-  struct Commit {
-    success: bool,
-    target: Vec<Outcome>,
-  }
-  #[derive(Deserialize)]
-  struct Outcome {
-    #[serde(rename = "completion")]
-    state: String,
-  }
-  let commit: Commit = result(&response);
+  let WriteResult::Completed(commit) = result(&response)
+  else {
+    panic!("expected commit receipt: {response:?}");
+  };
   assert!(commit.success, "{response:?}");
-  assert_eq!(commit.target[0].state, "completed");
+  assert_eq!(commit.target[0].completion, WriteTargetState::Completed);
+  commit.operation_id
 }
 
-fn has_commit_progress(event: &outbound::Message) -> bool {
-  #[derive(Deserialize)]
-  struct Progress {
-    stream: String,
-    #[serde(rename = "sequence")]
-    _sequence: u64,
-    bytes: String,
-  }
+fn has_commit_progress(event: &outbound::Message, request: u64, operation: u64) -> bool {
   let outbound::Message::RequestEvent(event) = event
   else {
     return false;
   };
-  if event.request_id != 2 || event.event != "repository.write.progress" {
+  if event.request_id != request || event.event != RequestEventName::RepositoryWriteProgress.as_str() {
     return false;
   }
-  let progress = event.decode_payload::<Progress>().unwrap();
-  matches!(progress.stream.as_str(), "stdout" | "stderr")
+  let progress = event.decode_payload::<WriteProgress>().unwrap();
+  progress.operation_id == operation
     && STANDARD
       .decode(progress.bytes)
       .is_ok_and(|decoded| !decoded.is_empty())
@@ -575,7 +563,7 @@ async fn commit_editor_options_and_progress_receipts_use_the_copied_host_fixture
   let editor_executable = CommitEditorExecutable::compile();
   let editor = git_editor_command(&editor_executable.path());
   let mut host = Host::start().await;
-  commit_with_editor(&mut host, 2, root, &editor, false).await;
+  let operation = commit_with_editor(&mut host, 2, root, &editor, false).await;
   assert_eq!(
     std::fs::read_to_string(root.join("commit-editor-argument")).unwrap(),
     "test endpoint"
@@ -583,7 +571,7 @@ async fn commit_editor_options_and_progress_receipts_use_the_copied_host_fixture
   let target = std::fs::read_to_string(root.join("commit-editor-target")).unwrap();
   assert!(target.ends_with("COMMIT_EDITMSG"), "{target}");
   assert!(
-    host.progress.iter().any(has_commit_progress),
+    host.progress.iter().any(|event| has_commit_progress(event, 2, operation)),
     "missing bounded commit progress receipt: {:?}",
     host.progress
   );

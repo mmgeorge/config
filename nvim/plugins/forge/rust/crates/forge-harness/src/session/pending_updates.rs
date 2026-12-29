@@ -1,7 +1,7 @@
 //! Collect edits and editor events while the session is locked.
 
 use crate::session::input::SessionInputQueue;
-use crate::session::timeline::SessionTimeline;
+use crate::session::timeline::SharedTimeline;
 use {
   super::updates::{SessionUpdate, SessionUpdateSink},
   crate::session::{OutputUpdate, Session},
@@ -85,7 +85,7 @@ fn take_edit_patch(session: &mut Session) -> Option<super::edits::PendingEditPat
   session
     .edits
     .as_mut()?
-    .take_patch(&session.info.id, session.view.get::<std::sync::Mutex<SessionTimeline>>())
+    .take_patch(&session.info.id, session.view.get::<SharedTimeline>())
 }
 
 /// Own ordered session updates after the state lock is released.

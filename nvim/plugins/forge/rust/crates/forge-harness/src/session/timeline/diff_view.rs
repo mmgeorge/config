@@ -24,7 +24,7 @@ use {
   },
   std::{
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::Arc,
   },
 };
 
@@ -119,7 +119,7 @@ impl Transition {
 /// Non-diff node requests remain owned by the ordinary timeline expansion
 /// lifecycle.
 pub(crate) async fn update(
-  timeline: Arc<Mutex<SessionTimeline>>,
+  timeline: Arc<SharedTimeline>,
   request: &ViewRequest,
   data_root: PathBuf,
   diff: Arc<DiffEngine>,
@@ -127,7 +127,7 @@ pub(crate) async fn update(
   repositories: Arc<forge_git::store::RepositoryStore>,
 ) -> Result<Option<DiffUpdate>> {
   let (document, transition, operation) = {
-    let mut timeline = SessionTimeline::lock(&timeline)?;
+    let mut timeline = timeline.lock()?;
     let operation = Arc::clone(&timeline.document_lifetime);
     match request {
       ViewRequest::DiffInput { input } if input.action.starts_with("source_gap:") => {
@@ -266,8 +266,7 @@ pub(crate) async fn update(
     let result = async {
       let (options, source) = {
         let mut timeline = timeline
-          .lock()
-          .map_err(|_| crate::error::HarnessError::Poisoned("session timeline lock poisoned"))?;
+          .lock()?;
         ensure_document(&timeline, &operation)?;
         let session_id = timeline.records.session_id.clone();
         let open = Transcript::document_mut(&mut timeline.open, &document)?;
@@ -326,8 +325,7 @@ pub(crate) async fn update(
       loop {
         let refit = {
           let mut timeline = timeline
-            .lock()
-            .map_err(|_| crate::error::HarnessError::Poisoned("session timeline lock poisoned"))?;
+            .lock()?;
           ensure_document(&timeline, &operation)?;
           let open = Transcript::document_mut(&mut timeline.open, &document)?;
           if transition.options_if_current(open)?.is_none() {

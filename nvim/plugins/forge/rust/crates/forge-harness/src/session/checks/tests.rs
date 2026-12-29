@@ -2,9 +2,9 @@ use {
   super::*,
   crate::{
     error::Result,
-    session::{output::SessionOutput, service::EventEmitter},
+    session::output::SessionOutput,
   },
-  std::sync::{Arc, Mutex},
+  std::sync::Arc,
 };
 
 /// Open a supervisor over disposable storage without starting a worker.
@@ -18,9 +18,9 @@ fn make_runner(workspace: &std::path::Path, data: &std::path::Path) -> Arc<Check
       data_root: data.into(),
       workspace: workspace.into(),
     },
-    Arc::new(Mutex::new(timeline)),
+    Arc::new(crate::session::timeline::SharedTimeline::new(timeline)),
     Arc::default(),
-    EventEmitter::new(Arc::new(SessionOutput::new("checks-test").unwrap())),
+    Arc::new(SessionOutput::new("checks-test").unwrap()),
   )
   .unwrap()
 }

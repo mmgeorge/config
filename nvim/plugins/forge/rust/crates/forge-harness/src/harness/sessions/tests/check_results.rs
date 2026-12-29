@@ -2,6 +2,7 @@ use {
   crate::session::checks::CheckSupervisor,
   crate::history::pending_messages::PendingInputs,
   crate::session::input::SessionInputQueue,
+  crate::session::timeline::SharedTimeline,
 };
 use {
   super::{
@@ -60,7 +61,7 @@ fn enqueue_check_result(
 ) -> Result<()> {
   use {crate::history::pending_messages, forge_provider_api::forge::TurnKind};
   let id = forge_exchange::checks::result::result_message_id(&result.run_id);
-  let session_id = handle.view.session_id();
+  let session_id = handle.context.view.session_id();
   let message = pending_messages::PendingMessage::prepare(
     id,
     session_id.to_owned(),
@@ -77,17 +78,17 @@ async fn failed_stop_keeps_the_check_result_for_the_waiting_exchange() -> Result
 
   let root = tempfile::tempdir()?;
   let handle = start_fixture_session(root.path(), "waiting-check", None)?;
-  let session = handle.view.snapshot()?.session;
+  let session = handle.context.view.snapshot()?.session;
   let mut exchange = crate::history::test::running_exchange("waiting-for-check");
   exchange.session_id = session.id;
   exchange.agent_id = session.primary_agent_id;
-  let mut store = HistoryStore::open(&handle.view.data_root)?;
+  let mut store = HistoryStore::open(&handle.context.view.data_root)?;
   store.save_allocated_exchange_opening(&mut exchange, None, None)?;
-  let scope = admit_fixture_turn(&mut store, &*handle.session.lock().await, &exchange, 0)?;
+  let scope = admit_fixture_turn(&mut store, &*handle.context.live.lock().await, &exchange, 0)?;
   let address = native_fixture_address(scope);
   apply_fixture_turn_start(&mut store, &mut exchange, &address, 1)?;
   let run = "collected-before-stop";
-  let checks_root = handle.view.data_root.clone();
+  let checks_root = handle.context.view.data_root.clone();
   let collected = completed_check_fixture(&exchange.session_id, run);
   retain_completed_check_fixture(&mut store, &checks_root, &exchange, collected)?;
   let result = forge_provider_api::TurnResult::new(
@@ -107,9 +108,9 @@ async fn failed_stop_keeps_the_check_result_for_the_waiting_exchange() -> Result
     .context("provider turn result")?;
   exchange.apply_terminal_turn(&terminal);
   exchange.pause(100);
-  let writer = crate::history::writer::HistoryWriter::for_root(&handle.view.data_root)?;
+  let writer = crate::history::writer::HistoryWriter::for_root(&handle.context.view.data_root)?;
   {
-    let mut live = handle.session.lock().await;
+    let mut live = handle.context.live.lock().await;
     crate::session::test::wait_for_input(&mut live, &exchange)?;
     writer.exclusive(|store| {
       crate::history::test::execute_fixture_sql(
@@ -180,14 +181,12 @@ async fn check_follow_up_finishes_before_the_next_exchange_opens() -> Result<()>
   };
   let fixture = InputSession::start("check-before-next-exchange").await?;
   let handle = &fixture.handle;
-  let history = crate::history::ReadStore::current(&handle.view.data_root)?;
-  let timeline = handle.get::<std::sync::Mutex<SessionTimeline>>();
+  let history = crate::history::ReadStore::current(&handle.context.view.data_root)?;
+  let timeline = handle.get::<SharedTimeline>();
   let document = DocumentId("check-response-document".into());
-  timeline.lock().expect("transcript lock").open(
-    document.clone(),
-    ViewId("check-response-view".into()),
-    WidthProfile::default(),
-  )?;
+  timeline.update(|timeline| {
+    timeline.open(document.clone(), ViewId("check-response-view".into()), WidthProfile::default())
+  })?;
   let initial = "check-before-reply";
   let steering = "steering-before-check";
   let follow_up = "check-follow-up-before-reply";
@@ -224,10 +223,7 @@ async fn check_follow_up_finishes_before_the_next_exchange_opens() -> Result<()>
     .context("missing interim reply")?;
   assert_eq!(interim_message.pending_check_results, [check]);
   assert!(waiting.response().is_none(), "the interim reply became the exchange response");
-  let live = timeline
-    .lock()
-    .expect("transcript lock")
-    .snapshot(&document)?;
+  let live = timeline.read(|timeline| timeline.snapshot(&document))??;
   assert!(!live.block.iter().any(final_response), "interim reply presented as final");
 
   // The provider finished its turn. Also wait for the input receipt to retire.
@@ -274,26 +270,22 @@ async fn check_follow_up_finishes_before_the_next_exchange_opens() -> Result<()>
   );
   // Wait for the provider turn to start, then read the pending document update.
   let live = loop {
-    let live = handle.session.lock().await;
+    let live = handle.context.live.lock().await;
     let started = fixture.live_exchange(&original.id).is_some_and(|exchange| {
       exchange.turn.len() == 2
         && exchange.turn[1].state() == forge_exchange::turn::TurnState::Running
     });
     if started {
-      let mut opened = timeline.lock().expect("transcript lock");
-      opened.flush_document()?;
-      let thinking = opened
-        .snapshot(&document)?
-        .block
-        .into_iter()
+      let snapshot = timeline.update(|timeline| {
+        timeline.flush_document()?;
+        timeline.snapshot(&document)
+      })?;
+      let thinking = snapshot.block.into_iter()
         .filter_map(|block| block.metadata.node)
         .find(|node| node.id.0 == format!("{}:exchange", original.id))
         .context("live Thinking heading")?;
       assert_eq!(thinking.display, forge_buffer::node::NodeDisplay::Heading);
-      drop(opened);
-      crate::session::timeline::SessionTimeline::apply_request(
-        timeline,
-        crate::session::timeline::ViewRequest::Node {
+      timeline.apply_request(crate::session::timeline::ViewRequest::Node {
           request: forge_transcript::nodes::NodeRequest {
             document: document.clone(),
             view: ViewId("check-response-view".into()),
@@ -304,11 +296,11 @@ async fn check_follow_up_finishes_before_the_next_exchange_opens() -> Result<()>
             rows: 64,
             width: WidthProfile::default(),
           },
-        },
-      )?;
-      let mut opened = timeline.lock().expect("transcript lock");
-      opened.flush_document()?;
-      break opened.snapshot(&document)?;
+      })?;
+      break timeline.update(|timeline| {
+        timeline.flush_document()?;
+        timeline.snapshot(&document)
+      })?;
     }
     drop(live);
     tokio::task::yield_now().await;
@@ -448,7 +440,7 @@ async fn check_result_waits_for_its_own_exchange() -> Result<()> {
   fixture.submit("question", "What command ran?")?;
   fixture.wait(&barrier).await?;
   let handle = &fixture.handle;
-  let control = handle.command_lock.clone().acquire_owned().await?;
+  let control = handle.context.command_lock.clone().acquire_owned().await?;
   submit_check_result(handle, &origin, "deferred")?;
   let pending_inputs = handle.get::<PendingInputs>();
   drop(control);

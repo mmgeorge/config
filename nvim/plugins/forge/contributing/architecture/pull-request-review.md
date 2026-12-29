@@ -10,7 +10,7 @@ When the published patch validates against both sources, Forge checks its remove
 
 ## Creating a pull request
 
-The host pins the selected base and head, checks for merge conflicts and rejects an empty comparison before pushing. The earliest commit in the range supplies the initial title and the workspace template supplies the body when present. Neovim submits the chosen base and edited form to the [GitHub service](github-and-review.md#remote-mutations). The host saves the form under the repository and records its sequence with the creation request. Settlement restores the captured form unless a newer form has been saved. [Creation drafts](../../rust/crates/forge-github/src/draft.rs)
+The review service prepares the form from the local repository. The earliest commit in the selected range supplies the initial title, and the workspace template supplies the body when present. The host pins the selected base and head, checks for merge conflicts and rejects an empty comparison before pushing. When Neovim submits the form, the review service uses shared GitHub storage to save it under the repository and record its sequence with the creation request. Settlement restores the captured form unless a newer form has been saved. [Creation drafts](../../rust/crates/forge-github/src/draft.rs) · [Remote mutations](github-and-review.md#remote-mutations)
 
 ## Lifecycle and fields
 
@@ -18,7 +18,11 @@ Status is a header field, so changing it needs the complete metadata read. When 
 
 ## Review documents
 
-Overview opens when the header and description are ready. Files, checks, conversation and commits load independently so one failed section leaves the others readable. Picker previews own separate read-only documents until selection. On confirmation, Overview takes over the selected buffer and host document together. An existing editor takes precedence to preserve unsaved work. Moving away or closing the picker releases any preview it still owns.
+The review service binds a document to a local workspace and a pull request. It can decode a status snapshot supplied by Neovim. When the open request omits the snapshot, the service fetches the editable fields, overview and requested reviewers through its GitHub client. In both cases it restores the saved draft before publishing the document and retains the initial pages for the first header load. Later loads use the captured workspace, including when the service resolves a file or commit against local Git objects. [Review service](../../rust/crates/forge-github-view/src/service.rs)
+
+Overview opens when the header and description are ready. Files, checks, conversation and commits load independently. Each section keeps its last successful page data if a refresh or continuation fails. A new overview comparison invalidates the file and commit details tied to the previous comparison. [Section loading](../../rust/crates/forge-github-view/src/service/section.rs)
+
+Picker previews own separate read-only documents until selection. On confirmation, Overview takes over the selected buffer and host document together. An existing editor takes precedence to preserve unsaved work. Moving away or closing the picker releases any preview it still owns.
 
 Code that the parser cannot analyze still renders. The reply that loads a file, commit or walkthrough step carries each distinct failure once as `syntax_diagnostic`, and Neovim shows it as a notice.
 

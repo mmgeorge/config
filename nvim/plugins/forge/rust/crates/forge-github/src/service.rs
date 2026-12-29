@@ -14,7 +14,6 @@ use {
       NotificationActionResult, NotificationChange, NotificationPage, NotificationReadRequest,
       thread_id,
     },
-    pull_request::{PullRequestState, PullRequestTarget},
     queue::{
       MAX_REMOTE_OPERATIONS, RemoteIntent, RemoteOperation, RemoteQueue, RemoteResource,
       RemoteScope,
@@ -322,35 +321,6 @@ impl GithubService {
       })?
       .await
       .context("durable draft settlement ended without collection")?
-  }
-
-  /// Read a pull request with its title and body after earlier writes to it
-  /// settle.
-  pub async fn reconcile_pull_request(
-    &self,
-    remote: Arc<dyn GithubRemote>,
-    target: PullRequestTarget,
-  ) -> Result<PullRequestState> {
-    target.validate().map_err(not_started)?;
-    let resource =
-      RemoteResource::new(target.repository.clone(), target.number).map_err(not_started)?;
-    self
-      .run_mutation(
-        resource,
-        RemoteScope::PullRequest,
-        RemoteIntent::Reconcile,
-        move |operation| async move {
-          let state = remote.read_pull_request(target.clone()).await?;
-          state.validate(&target)?;
-          ensure!(
-            state.title.is_some() && state.body.is_some(),
-            "GitHub PR read omitted editable text"
-          );
-          operation.reconcile()?;
-          Ok(state)
-        },
-      )
-      .await
   }
 
   /// Serialize project edits with other writes to the same issue or PR.

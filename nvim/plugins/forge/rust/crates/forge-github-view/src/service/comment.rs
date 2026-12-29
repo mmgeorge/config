@@ -73,7 +73,7 @@ async fn recover_comment(
     reviews
       .github
       .recovery_resolve(
-        owner.remote.clone(),
+        reviews.remote.clone(),
         resource.clone(),
         retained.capture.operation_id.clone(),
         resolution,
@@ -127,14 +127,14 @@ async fn save_comment(
   capture: CapturedComment,
 ) -> Result<ReviewCommentResult> {
   let outcome = async {
-    let actor = owner
+    let actor = reviews
       .remote
       .read_actor(resource.repository.clone())
       .await
       .map_err(|error| GithubError::from(error).not_started())?;
     reviews
       .github
-      .review_mutation(owner.remote.clone(), ReviewMutationRequest {
+      .review_mutation(reviews.remote.clone(), ReviewMutationRequest {
         parent_node_id: Some(capture.parent_node_id.clone()),
         resource: resource.clone(),
         operation_id: capture.operation_id.clone(),
@@ -201,7 +201,7 @@ async fn read_comment(
 ) -> Result<ReviewCommentResult> {
   let remote_comment = reviews
     .github
-    .reconcile_comment(owner.remote.clone(), target.clone())
+    .reconcile_comment(reviews.remote.clone(), target.clone())
     .await?;
   let _draft_write = owner.draft_write.lock().await;
   let (snapshot, draft) = {
@@ -240,10 +240,7 @@ pub(super) async fn publish_comment_result(
     )?;
     return Ok(result);
   }
-  let analysis = reviews
-    .analysis
-    .as_ref()
-    .context("comment analysis service is unavailable")?;
+  let analysis = reviews.syntax.pool();
   let document_owner = owner.clone();
   analysis
     .run(

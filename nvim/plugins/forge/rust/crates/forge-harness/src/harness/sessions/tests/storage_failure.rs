@@ -109,7 +109,7 @@ async fn permanent_storage_failure_releases_waiters_and_keeps_provider_cleanup()
     .send(50, &sink)
     .await?;
   invoked.notified().await;
-  let before = handle.view.snapshot()?.session.access;
+  let before = handle.context.view.snapshot()?.session.access;
   let command = configuration::decode_permission(
     &SetPermission::new("provider-cleanup-timeout", PermissionChange::ToggleWriteEnabled)
       .into_request(51)?,
@@ -146,8 +146,8 @@ async fn permanent_storage_failure_releases_waiters_and_keeps_provider_cleanup()
     queued_state.state,
     crate::session::command_records::CommandState::Queued { .. }
   ));
-  let history = HistoryWriter::for_root(&handle.view.data_root)?;
-  let session = handle.view.session_id().to_owned();
+  let history = HistoryWriter::for_root(&handle.context.view.data_root)?;
+  let session = handle.context.view.session_id().to_owned();
   {
     {
       let connection = history.connection()?;
@@ -207,11 +207,12 @@ async fn permanent_storage_failure_releases_waiters_and_keeps_provider_cleanup()
     matches!(rejected, Err(crate::session::command::ExecuteCommandError::OutcomeUncommitted)),
     "{rejected:?}"
   );
-  assert_eq!(handle.view.snapshot()?.session.access, before);
+  assert_eq!(handle.context.view.snapshot()?.session.access, before);
   // Reopening the session replaces the failed handle.
   async {
     loop {
       let activity = handle
+        .context
         .view
         .activity
         .read()

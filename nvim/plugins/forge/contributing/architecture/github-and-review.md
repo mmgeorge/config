@@ -2,11 +2,11 @@
 
 The host shares repository storage, network access and a mutation queue across issue and [pull request review](pull-request-review.md) documents. Neovim owns local editing and presentation. The boundary matters when a request reaches GitHub but its confirmation never reaches the editor.
 
-`forge-github` handles remote requests, repository storage and the mutation queue. `forge-github-view` keeps editable issue and review documents open, renders their views and tracks their save results. Both views use draft revision checks for the underlying issue or pull request. [GitHub service](../../rust/crates/forge-github/src/service.rs) · [GitHub views](../../rust/crates/forge-github-view/src/lib.rs)
+`forge-github` handles remote requests, repository storage and the mutation queue. The host configures recovery before installing commands and gives both document services the same GitHub client and storage. The host owns repository metadata and notification commands. The issue service owns issue documents and synchronization. The review service owns review documents, prepares creation forms and handles the commands that save drafts and settle recorded writes. Both document services use draft revisions to detect conflicting local edits. [Host composition](../../rust/crates/forge-host/src/services.rs) · [GitHub storage](../../rust/crates/forge-github/src/service.rs) · [Issue documents](../../rust/crates/forge-github-view/src/issues/editor.rs) · [Review documents](../../rust/crates/forge-github-view/src/service.rs)
 
 ## Background jobs
 
-Storage, remote requests and mutations have independent concurrency limits. When the service closes, it stops accepting work and waits for completions from all three Tokio task sets. [Issue and review jobs](../../rust/crates/forge-github-view/src/jobs.rs) follow the same rule. Each owner keeps its task sets if the wait times out or the caller cancels it. A later shutdown can resume waiting without losing a write or its failure.
+Storage operations, remote reads and mutations have independent concurrency limits. Closing a document releases its place in the registry. Admitted writes retain the state they need to finish and settle. At shutdown, the host drains issue work, review work, GitHub storage and the HTTP client separately before joining repository and diff workers. Each owner retains unfinished work if the wait times out or the caller cancels it, so a later shutdown can continue collecting results. [Issue and review jobs](../../rust/crates/forge-github-view/src/jobs.rs) · [Host shutdown](../../rust/crates/forge-host/src/services.rs)
 
 ## GitHub HTTP client
 
@@ -21,6 +21,8 @@ Each editor maps local Markdown references to dropped files and their digests. M
 Repository data is partitioned by host, owner and repository. Ordinary operations share a lease. Cache deletion requires exclusive access, and the lock lives outside the removable directory so recreation cannot bypass that protection. Network waits release database handles, allowing other local work to proceed.
 
 ## Issue synchronization
+
+The issue service opens the cache for the selected repository and starts synchronization through shared storage. It can forward progress tagged with the initiating request. Progress is advisory. The storage job owns the page commits and the final result. [Issue synchronization command](../../rust/crates/forge-github-view/src/issues/editor.rs)
 
 The first sync commits each page, its cursor and the number of records fetched together. Open and all-issue imports have separate counters because their rows overlap. When an older cursor has no count, the editor omits the fraction rather than guessing from cached rows.
 
@@ -72,6 +74,6 @@ A failure before sending establishes rejection, and so does an HTTP client error
 
 For a new pull request or conversation comment, Neovim sends the user's choices through `github.review.mutate`. The host saves the PR form for a creation request. For either operation it checks for a retained record on the resource. An earlier creation takes precedence even when the new submission has identical text. Otherwise the host reads the actor, assigns the operation ID and records the request before dispatch. It verifies the actor and the remote target before sending the write.
 
-Neovim presents recovery choices for the recorded phase and sends the decision through `github.recovery.resolve`. The host verifies an explicitly linked remote result against the original request. Recovery can also close an unknown outcome or retry local settlement. It never resends the captured write. [GitHub routes](../../rust/crates/forge-host/src/services/github.rs) · [Recovery choices](../../lua/github/mutation.lua)
+Neovim presents recovery choices for the recorded phase and sends the decision to the review service. The service uses the shared recovery store to verify an explicitly linked remote result against the original request. Recovery can also close an unknown outcome or retry local settlement. It never resends the captured write. [Review commands](../../rust/crates/forge-github-view/src/service.rs) · [Recovery choices](../../lua/github/mutation.lua)
 
 If a project write loses confirmation, the service retains the affected resource, membership and field in the queue. It checks the remote state on refresh while holding the same resource’s queue lease. A match for the desired value confirms the edit. A match for the original value leaves the local edit staged for an explicit retry. A conflicting value, incomplete read or replaced item leaves the local edit available for review. The queue requires evidence for the same operation before releasing its uncertainty. [Project writes](../../rust/crates/forge-github/src/service.rs)

@@ -524,7 +524,7 @@ pub(super) fn apply_plan_tool(
       proposal.files = evidence.files;
       let comparison = evidence.comparison;
       if let Err(error) = execution.stage_completion(comparison.progress, now_ms) {
-        session.tasks.apply(
+        session.view.get::<crate::session::tasks::SessionTasks>().apply(
           &mut session.store,
           &proposal.permit,
           crate::task::TaskEvent::ExecutionUpdated(Box::new(proposal.execution)),
@@ -636,7 +636,7 @@ fn commit_execution_amendment(
   let revision = plan.model_revision;
   let (execution, approved_for_close) =
     current_interaction.commit_amendment(artifact, |record, change| {
-      session.tasks.submit_execution_amendment(
+      session.view.get::<crate::session::tasks::SessionTasks>().submit_execution_amendment(
         &mut session.store,
         &permit,
         crate::session::tasks::ExecutionAmendment {

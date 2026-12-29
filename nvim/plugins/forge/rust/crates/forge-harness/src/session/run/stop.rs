@@ -20,7 +20,7 @@ use {
       input::{InputMatch, InputUpdate, SessionInputQueue},
       provider::{InvocationScope, ThreadIdentity, approval::Approvals},
       tasks::SessionTasks,
-      timeline::SessionTimeline,
+      timeline::SharedTimeline,
       turn_interrupt::{InterruptFailure, TurnInterrupt},
     },
     task::TaskStatus,
@@ -106,7 +106,8 @@ pub(super) async fn stop(
   queued: QueuedCommand,
   step: u64,
 ) {
-  let SessionContext { live, session_id, .. } = env;
+  let session_id = env.session_id();
+  let live = &env.live;
   let provider_work = if runner.running_input.is_some() || runner.inputs.active() {
     true
   }
@@ -173,7 +174,7 @@ pub(super) async fn stop(
   }
   reply.events.extend(check_cleanup);
   for input in &reply.input {
-    match input.event(&env.session_id) {
+    match input.event(env.session_id()) {
       Ok(event) => reply.events.push(event.into()),
       Err(error) => {
         tracing::warn!(session_id, step, %error, "could not encode input queue change");
@@ -384,7 +385,7 @@ fn restore_unsent_prompt(
       .exchange
       .as_ref()
       .is_some_and(|active| active.can_restore_prompt);
-    let timeline = live.view.get::<std::sync::Mutex<SessionTimeline>>();
+    let timeline = live.view.get::<SharedTimeline>();
     let Some((input_id, submission)) = request.stop_unsent_prompt(can_restore, timeline)?
     else {
       return Ok(None);
@@ -429,12 +430,12 @@ fn collect_stopped_turn(
     crate::session::TurnCancelledError.into(),
     InputEnd::Stopped(interrupt),
     env.get::<Approvals>().clone(),
-    env.session_id.clone(),
+    env.session_id().to_owned(),
   ));
 }
 
 fn cancel_stopped_work(runner: &mut SessionLoop, env: &SessionContext, step: u64) {
-  let SessionContext { session_id, .. } = env;
+  let session_id = env.session_id();
   if let Some(ActiveCommand::Task(run)) = runner.command.as_mut() {
     run.stop();
   }
@@ -483,7 +484,7 @@ fn reject_stop(
   step: u64,
   error: HarnessError,
 ) {
-  let session_id = &env.session_id;
+  let session_id = env.session_id();
   if let HarnessError::TaskCommandError(failure) = error.kind() {
     let failure = CommandError::Task(failure.as_ref().clone());
     runner

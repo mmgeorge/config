@@ -1,7 +1,7 @@
 //! Build provider requests using the session's current settings and task.
 
 use {
-  super::{approvals::store::PermissionStore, provider::ProviderPrompt, questions::SessionQuestions, tools::ToolContext, *},
+  super::{provider::ProviderPrompt, questions::SessionQuestions, tools::ToolContext, *},
   crate::{
     history::session_cache::RuntimeSnapshot,
     plan::{PlanAuthoringScope, PlanDocument},
@@ -122,18 +122,13 @@ pub(crate) fn provider_prompt(
 }
 
 fn tool_context(session: &Session, mode: PromptMode) -> Result<ToolContext> {
-  let permission_policy = session
-    .view
-    .get::<RwLock<PermissionStore>>()
-    .write()
-    .map_err(|_| crate::HarnessError::Poisoned("permission store lock poisoned"))?
-    .refreshed()?;
-  let (generation, runtime) = session.tasks.callback_snapshot()?;
+  let permission_policy = session.view.get::<Approvals>().refreshed_policy()?;
+  let (generation, runtime) = session.view.get::<crate::session::tasks::SessionTasks>().callback_snapshot()?;
   let task = runtime.active_task.as_ref();
   let tools = ToolContext {
     session_permissions: Some(session.view.get::<Approvals>().clone()),
     permission_policy: Some(permission_policy),
-    tasks: Some(session.tasks.clone()),
+    tasks: Some(session.view.get::<crate::session::tasks::SessionTasks>().clone()),
     task_permit: task.map(|task| task.permit()),
     task_generation: Some(generation),
     ..ToolContext::inactive(mode)

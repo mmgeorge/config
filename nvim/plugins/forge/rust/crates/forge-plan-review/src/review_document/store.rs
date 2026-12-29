@@ -196,21 +196,11 @@ impl PlanReviewStore {
     digest: &str,
     annotation: Vec<ReviewAnnotation>,
   ) -> Result<()> {
-    let mut store = self.lock_documents()?;
-    let (document, admission) = store
-      .get_mut(id)
-      .context("plan review document is closed")?;
-    admission.check()?;
-    document.save_annotations(digest, annotation)
+    self.with_document(id, |document| document.save_annotations(digest, annotation))
   }
 
   pub fn submission(&self, input: DocumentInput) -> Result<ReviewSubmission> {
-    let mut store = self.lock_documents()?;
-    let (document, admission) = store
-      .get_mut(&input.document)
-      .context("plan review document is closed")?;
-    admission.check()?;
-    edit::submission(document, input)
+    self.with_document(&input.document, |document| edit::submission(document, &input))
   }
 
   pub fn admit(&self, id: DocumentId) -> Result<DocumentAdmission> {
@@ -242,10 +232,7 @@ impl PlanReviewStore {
   /// Reuse analysis for unchanged file sides before preparing a newer plan
   /// revision.
   pub fn prepare_update(&self, id: &DocumentId, source: &mut PlanReviewSource) -> Result<u64> {
-    let store = self.lock_documents()?;
-    let (document, admission) = store.get(id).context("plan review document is closed")?;
-    admission.check()?;
-    edit::prepare_update(document, source)
+    self.with_document(id, |document| edit::prepare_update(document, source))
   }
 
   /// Publish a prepared revision while retaining the document identity and
@@ -256,16 +243,13 @@ impl PlanReviewStore {
     source: PlanReviewSource,
     expected_version: u64,
   ) -> Result<ReviewResponse> {
-    let mut store = self.lock_documents()?;
-    let (document, admission) = store
-      .get_mut(id)
-      .context("plan review document is closed")?;
-    admission.check()?;
-    ensure!(
-      document.source.document.version == expected_version,
-      "plan changed while rendering the review"
-    );
-    edit::update(document, source)
+    self.with_document(id, |document| {
+      ensure!(
+        document.source.document.version == expected_version,
+        "plan changed while rendering the review"
+      );
+      edit::update(document, source)
+    })
   }
 
   /// Accept a definition only while its original action and source remain
@@ -276,29 +260,29 @@ impl PlanReviewStore {
     source: &crate::WorkspaceDefinition,
     target: &crate::DefinitionLocation,
   ) -> Result<ReviewResponse> {
-    let mut store = self.lock_documents()?;
-    let (document, admission) = store
-      .get_mut(&input.document)
-      .context("plan review document is closed")?;
-    admission.check()?;
+    self.with_document(&input.document, |document| {
+      Self::resolve_definition(document, input, source, target)
+    })
+  }
+
+  fn resolve_definition(
+    document: &mut ReadOnlyPlanReview,
+    input: &DocumentInput,
+    source: &crate::WorkspaceDefinition,
+    target: &crate::DefinitionLocation,
+  ) -> Result<ReviewResponse> {
     ensure!(
       matches!(input.action.as_str(), "jump_entity" | "open")
         && document.view.get(&input.view) == Some(&input.sequence),
       "definition action was superseded"
     );
-    let identity = document
-      .input_target(input)?
-      .context("definition action has no target")?;
+    let (row, identity) = ReadOnlyPlanReview::input_row(&document.id, &document.document, input)?;
+    let identity = identity.context("definition action has no target")?;
     let anchor = document
       .target
       .get(&identity)
       .context("definition target is unavailable")?
       .clone();
-    let row = document
-      .document
-      .block(&input.block)
-      .and_then(|block| block.text.row(input.position.row))
-      .context("definition row is unavailable")?;
     let design = &document.source.document.design;
     ensure!(
       navigation::workspace_definition(document, &anchor, row, input.position.column)?.as_ref()
@@ -382,14 +366,19 @@ impl PlanReviewStore {
     input: DocumentInput,
     selected_blocks: Option<&[BlockId]>,
   ) -> Result<ReviewResponse> {
-    let mut store = self.lock_documents()?;
-    let (document, admission) = store
-      .get_mut(&input.document)
-      .context("plan review document is closed")?;
-    admission.check()?;
+    self.with_document(&input.document, |document| {
+      Self::apply_action(document, &input, selected_blocks)
+    })
+  }
+
+  fn apply_action(
+    document: &mut ReadOnlyPlanReview,
+    input: &DocumentInput,
+    selected_blocks: Option<&[BlockId]>,
+  ) -> Result<ReviewResponse> {
     let action = input.action.as_str();
     if matches!(action, "viewed" | "unviewed") {
-      document.validate_input(&input)?;
+      document.validate_input(input)?;
       let mut files = document.source.read_viewed_files()?;
       let previous = files.clone();
       files.apply_blocks(
@@ -413,13 +402,7 @@ impl PlanReviewStore {
     }
     if action == "references" || action == "rename_entity" {
       let column = input.position.column;
-      let row = document
-        .document
-        .block(&input.block)
-        .and_then(|block| block.text.row(input.position.row))
-        .unwrap_or("")
-        .to_owned();
-      let anchor = document.action(&input)?;
+      let (anchor, row) = document.action(input)?;
       return if action == "rename_entity" {
         edit::rename(document, &anchor, &row, column)
       }
@@ -428,11 +411,11 @@ impl PlanReviewStore {
       };
     }
     if let Some(id) = action.strip_prefix("reveal_reference:") {
-      document.validate_input(&input)?;
+      document.validate_input(input)?;
       return navigation::reveal_reference(document, id);
     }
     if action == "schema" {
-      document.validate_input(&input)?;
+      document.validate_input(input)?;
       let text = forge_protocol::codec::to_string_pretty(&document.source.document)?;
       let text = forge_buffer::text::BufferText::from_rows(text.lines())?;
       let snapshot =
@@ -453,25 +436,19 @@ impl PlanReviewStore {
       _ => None,
     };
     if let Some(toggle) = filter_toggle {
-      document.validate_input(&input)?;
+      document.validate_input(input)?;
       return document.toggle_visibility(toggle);
     }
     if action.starts_with("source_gap:") {
-      document.validate_input(&input)?;
-      return document.expand_gap(&input);
+      document.validate_input(input)?;
+      return document.expand_gap(input);
     }
     if action == "toggle_declaration" {
-      document.validate_input(&input)?;
+      document.validate_input(input)?;
       return document.toggle_declaration(&input.block);
     }
     let column = input.position.column;
-    let row = document
-      .document
-      .block(&input.block)
-      .and_then(|block| block.text.row(input.position.row))
-      .unwrap_or("")
-      .to_owned();
-    let anchor = document.action(&input)?;
+    let (anchor, row) = document.action(input)?;
     navigation::describe(document, anchor, action, &row, column)
   }
 
@@ -481,12 +458,7 @@ impl PlanReviewStore {
     view: ViewId,
     width: Option<WidthProfile>,
   ) -> Result<ReviewResponse> {
-    let mut store = self.lock_documents()?;
-    let (document, admission) = store
-      .get_mut(id)
-      .context("plan review document is closed")?;
-    admission.check()?;
-    document.update_view(view, width)
+    self.with_document(id, |document| document.update_view(view, width))
   }
 
   pub async fn close(&self, id: &DocumentId) -> Result<()> {
@@ -500,6 +472,17 @@ impl PlanReviewStore {
     self.admission.cancel_all();
     self.lock_documents()?.clear();
     Ok(())
+  }
+
+  fn with_document<T>(
+    &self,
+    id: &DocumentId,
+    apply: impl FnOnce(&mut ReadOnlyPlanReview) -> Result<T>,
+  ) -> Result<T> {
+    let mut store = self.lock_documents()?;
+    let (document, admission) = store.get_mut(id).context("plan review document is closed")?;
+    admission.check()?;
+    apply(document)
   }
 
   fn lock_documents(&self) -> Result<MutexGuard<'_, OpenReviews>> {

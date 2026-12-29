@@ -6,14 +6,14 @@ use {
     error::Result,
     session::{
       provider::{HarnessEvent, NativeBindingStatus, Provider, ProviderError, ThreadScope},
-      timeline::{SessionTimeline, TimelineChange},
+      timeline::{SharedTimeline, TimelineChange},
     },
   },
   forge_provider_api::{BindingId, ProviderEvent, Todo, TurnAddress, TurnEvent},
   futures_util::future::{BoxFuture, MaybeDone, maybe_done},
   std::{
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::Arc,
   },
 };
 
@@ -63,28 +63,26 @@ pub(super) struct TodoRefresh {
   turn: TurnAddress,
   binding: BindingId,
   state: RefreshState,
-  timeline: Arc<Mutex<SessionTimeline>>,
+  timeline: Arc<SharedTimeline>,
 }
 
 impl TodoRefresh {
   fn apply(&self, result: Result<Vec<Todo>, ProviderError>) -> Result<Option<TimelineChange>> {
     // Failed reads clear stale progress from the previous provider update.
-    SessionTimeline::lock(&self.timeline)?.set_todos(result.unwrap_or_default())
+    self.timeline.update(|timeline| timeline.set_todos(result.unwrap_or_default()))
   }
 }
 
 impl Drop for TodoRefresh {
   fn drop(&mut self) {
-    if let Ok(mut timeline) = SessionTimeline::lock(&self.timeline) {
-      let _ = timeline.set_todos(Vec::new());
-    }
+    let _ = self.timeline.update(|timeline| timeline.set_todos(Vec::new()));
   }
 }
 
 /// Consume todo events here, including stale and child events.
 pub(super) fn apply_change(
   provider: &Arc<Provider>,
-  timeline: &Arc<Mutex<SessionTimeline>>,
+  timeline: &Arc<SharedTimeline>,
   exchange: &crate::session::Exchange,
   live: &Turn,
   todos: &mut Option<TodoRefresh>,
@@ -207,27 +205,20 @@ mod tests {
   };
   #[tokio::test]
   async fn failed_read_and_end_of_turn_remove_rows_and_cancel_unfinished_reads() -> Result<()> {
-    let timeline = Arc::new(Mutex::new(SessionTimeline::new("todos".into())));
-    timeline
-      .lock()
-      .unwrap()
-      .initialize_with_status(Vec::new(), None)?;
-    let status = timeline
-      .lock()
-      .unwrap()
-      .open(DocumentId("todo-test".into()), ViewId("todo-view".into()), Default::default())?
-      .status
-      .document;
+    let timeline = Arc::new(SharedTimeline::new(crate::session::timeline::SessionTimeline::new("todos".into())));
+    let status = timeline.update(|timeline| {
+      timeline.initialize_with_status(Vec::new(), None)?;
+      let opened = timeline.open(
+        DocumentId("todo-test".into()),
+        ViewId("todo-view".into()),
+        Default::default(),
+      )?;
+      Ok(opened.status.document)
+    })?;
     let visible = || -> Result<bool> {
-      Ok(
-        timeline
-          .lock()
-          .unwrap()
-          .snapshot(&status)?
-          .block
-          .iter()
-          .any(|block| block.id.0 == "harness:todos"),
-      )
+      timeline.read(|timeline| {
+        Ok(timeline.snapshot(&status)?.block.iter().any(|block| block.id.0 == "harness:todos"))
+      })?
     };
     let turn =
       crate::session::provider::test_support::address(&crate::session::provider::InvocationScope {

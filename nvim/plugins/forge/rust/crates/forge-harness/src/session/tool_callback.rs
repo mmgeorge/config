@@ -192,8 +192,9 @@ pub(super) fn apply_callback(
         running.turn.settlement(),
       )?;
       let changed = {
-        let mut timeline = SessionTimeline::lock(session.view.get::<std::sync::Mutex<SessionTimeline>>())?;
-        active.update(&mut timeline, |exchange| Ok(exchange.record_host_file_change(change)?))?
+        session.view.get::<SharedTimeline>().update(|timeline| {
+          active.update(timeline, |exchange| Ok(exchange.record_host_file_change(change)?))
+        })?
       };
       super::exchange::turn_report::commit_host_file_change(session, change, guard, changed)?;
       let patch = super::exchange::timeline_updates::refresh_live_exchange(session, active)?;
@@ -235,7 +236,8 @@ pub(super) fn apply_callback(
   let prepared = (|| -> Result<_> {
     crate::error::ensure!(running.tools.callback.is_none(), ToolRejectedError::Busy);
     let task = session
-      .tasks
+      .view
+      .get::<crate::session::tasks::SessionTasks>()
       .current()?
       .ok_or(ToolRejectedError::TaskMissing)?;
     running
@@ -302,7 +304,8 @@ fn validate_goal_request(
     .as_ref()
     .context("the goal request is missing")?;
   let task = session
-    .tasks
+    .view
+    .get::<crate::session::tasks::SessionTasks>()
     .current()?
     .context("live goal task disappeared")?;
   running
@@ -370,7 +373,8 @@ pub(super) fn complete_live_plan_submission(
   )?;
   live.applied = Some(CallbackReply::Applied);
   let task = session
-    .tasks
+    .view
+    .get::<crate::session::tasks::SessionTasks>()
     .current()?
     .context("live plan task disappeared")?;
   permit.validate_turn(Some(&task))?;
@@ -445,7 +449,7 @@ mod tests {
     let mut draft = files.authoring_import("session", &original)?;
     let design = draft.design.clone();
     let prepare = |draft: crate::plan::PlanDocument| {
-      files.prepare_submission("session", 1, original.clone(), draft)
+      files.prepare_submission("session", 1, &original, draft)
     };
     draft.design = design.validated(root).await?.into_design();
     let helpers = root.join(".forge/checks");
@@ -485,7 +489,7 @@ mod tests {
     assert!(pending.is_none());
     assert!(TurnUpdate::merge_reports(&[batch]).is_none());
     draft.design = design.validated(root).await?.into_design();
-    files.save_submission(prepare(draft)?)?;
+    prepare(draft)?;
     Ok(())
   }
 }

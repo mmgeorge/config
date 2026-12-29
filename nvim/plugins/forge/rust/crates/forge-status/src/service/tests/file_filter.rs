@@ -6,7 +6,7 @@ use {
     view::{DiffPresentation, DiffViewOptions},
   },
   forge_git::{revision::comparison::ComparisonRequest, test_support::stage},
-  forge_status::protocol::CountTarget,
+  crate::protocol::CountTarget,
 };
 
 #[tokio::test]
@@ -73,7 +73,7 @@ async fn structural_filters_follow_view_toggles_before_demand() {
       .await
       .unwrap()
       .state,
-    forge_status::BodyState::Deferred
+    crate::BodyState::Deferred
   );
 }
 
@@ -113,7 +113,7 @@ async fn paired_rows_determine_collapsed_membership_for_all_filters() {
     .body_snapshot(&id, target.id, target.generation)
     .await
     .unwrap();
-  assert_eq!(body.state, forge_status::BodyState::Deferred);
+  assert_eq!(body.state, crate::BodyState::Deferred);
 }
 
 #[tokio::test]
@@ -143,7 +143,7 @@ async fn full_file_filter_hides_replacements_without_demanding_bodies() {
     .body_snapshot(&id, target.id, target.generation)
     .await
     .unwrap();
-  assert_eq!(body.state, forge_status::BodyState::Deferred);
+  assert_eq!(body.state, crate::BodyState::Deferred);
   assert!(body.snapshot.is_none());
 }
 

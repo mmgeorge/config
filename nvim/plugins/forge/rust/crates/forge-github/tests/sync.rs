@@ -4,7 +4,6 @@ use {
     issue_store::IssueStore,
     lease::RepositoryLease,
     model::{ClosedIssue, GithubRepositoryId, IssueDetail, IssueRecord, SyncScope},
-    pull_request::{PullRequestState, PullRequestTarget},
     remote::{
       GithubRemote, IssueDetailRequest, IssuePage, IssuePageRequest, RemoteError, RemoteFailureKind,
     },
@@ -29,13 +28,6 @@ struct RemoteFixture {
 }
 
 impl GithubRemote for RemoteFixture {
-  fn read_pull_request(
-    &self,
-    _: PullRequestTarget,
-  ) -> Pin<Box<dyn Future<Output = Result<PullRequestState, RemoteError>> + Send + '_>> {
-    panic!("unexpected PR state read")
-  }
-
   fn read_repository_users(
     &self,
     _: GithubRepositoryId,
@@ -79,13 +71,6 @@ struct BlockedRemote {
 }
 
 impl GithubRemote for BlockedRemote {
-  fn read_pull_request(
-    &self,
-    _: PullRequestTarget,
-  ) -> Pin<Box<dyn Future<Output = Result<PullRequestState, RemoteError>> + Send + '_>> {
-    panic!("unexpected PR state read")
-  }
-
   fn read_repository_users(
     &self,
     _: GithubRepositoryId,

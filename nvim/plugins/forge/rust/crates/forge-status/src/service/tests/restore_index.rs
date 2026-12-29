@@ -6,7 +6,7 @@ use {
     revision::comparison::ComparisonRequest,
     test_support::{git, head_commit, stage, stage_and_commit, stage_conflict},
   },
-  forge_status::{StatusLocation, StatusSection, StatusSelection, StatusService, StatusSnapshot},
+  crate::{StatusLocation, StatusSection, StatusSelection, StatusService, StatusSnapshot},
   gix::{ObjectId, bstr::ByteSlice},
   std::{fs, path::Path},
 };

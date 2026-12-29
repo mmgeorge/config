@@ -206,7 +206,7 @@ pub(crate) use {
 };
 pub(crate) mod exchange;
 mod plan_execution;
-use exchange::{ExchangeAction, ExchangeEvent};
+use {exchange::{ExchangeAction, ExchangeEvent}, timeline::SharedTimeline};
 pub(crate) use {
   exchange::{ActiveExchange, ExchangeResult, InputRequest, RunningTurn, SendStage, StopReason},
   plan_execution::PlanVerificationError,
@@ -317,7 +317,6 @@ pub struct Session {
   /// input ends.
   question_model: Option<crate::settings::AskModel>,
   pub(crate) question_events: Option<crate::session::QuestionEvents>,
-  tasks: Arc<tasks::SessionTasks>,
   /// Measures the context each root turn adds while it reports context.
   context_growth: forge_exchange::metrics::context::ContextGrowth,
   compactions: compaction_history::Compactions,
@@ -341,10 +340,7 @@ pub struct Session {
   cold_check_setup: Option<i64>,
   pub(crate) output: Arc<SessionOutput>,
   view: Arc<SessionView>,
-  name: Arc<name::SessionName>,
-  binding: Arc<provider::SessionProvider>,
   store: HistoryStore,
-  submission_store: Arc<provider::submission::SubmissionStore>,
   /// The session is a chat forked to another provider, so its turns ask storage
   /// whether the source conversation's `<handoff>` is still owed.
   provider_fork: bool,
@@ -374,7 +370,7 @@ pub struct Session {
   new_session_model_verified: bool,
   /// Each configuration snapshot holds a receiver until its authority expires.
   configuration_readers: tokio::sync::watch::Sender<()>,
-  pub(in crate::session) session_updates: Option<updates::SessionUpdateSink>,
+  pub(crate) session_updates: Option<updates::SessionUpdateSink>,
   submitted_attachments: Vec<crate::attachment::InputAttachment>,
   pub(crate) parent_input: crate::session::provider::SteeringLane,
   turn_cancellation: Arc<TurnCancellation>,
@@ -485,7 +481,10 @@ impl Session {
         &self.info,
         &self.client_id,
       )?;
-      SessionTimeline::lock(self.view.get::<std::sync::Mutex<SessionTimeline>>())?.commit_fork_lineage();
+      self.view.get::<timeline::SharedTimeline>().update(|timeline| {
+        timeline.commit_fork_lineage();
+        Ok(())
+      })?;
     }
     else {
       session_history::insert_session(&self.store, &self.info, &self.client_id)?;
@@ -508,9 +507,9 @@ impl Session {
     let runtime = ProviderRuntime::new(provider, self.runtime.trace.clone());
     runtime.install_test_event_queue(
       &provider::SessionId::from(self.info.id.as_str()),
-      self.binding.events.current(),
+      self.view.get::<provider::SessionProvider>().events.current(),
     );
-    self.binding.replace(runtime.provider.clone());
+    self.view.get::<provider::SessionProvider>().replace(runtime.provider.clone());
     self.provider_runtime = Arc::new(runtime);
   }
 
@@ -592,7 +591,7 @@ impl Session {
   ) -> Result<LiveSessionSnapshot> {
     let metadata = exchange::timeline_updates::snapshot_metadata(self);
     let mut session = self.info.clone();
-    if let Some(name) = self.name.cached_name() {
+    if let Some(name) = self.view.get::<crate::session::name::SessionName>().cached_name() {
       session.name = name;
     }
     let mut snapshot =
@@ -624,10 +623,10 @@ impl Session {
   fn live_session_view(&self) -> Result<SessionInfo> {
     let mut session = self.info.clone();
     if session.id == self.view.session_id() {
-      if let Some(name) = self.name.cached_name() {
+      if let Some(name) = self.view.get::<crate::session::name::SessionName>().cached_name() {
         session.name = name;
       }
-      session.active_task = self.tasks.current()?;
+      session.active_task = self.view.get::<crate::session::tasks::SessionTasks>().current()?;
     }
     Ok(session)
   }
@@ -663,7 +662,7 @@ impl Session {
   }
 
   fn task_prompt_mode(&self) -> Result<PromptMode> {
-    let Some(task) = self.tasks.current()?
+    let Some(task) = self.view.get::<crate::session::tasks::SessionTasks>().current()?
     else {
       return Ok(PromptMode::Chat);
     };
@@ -686,7 +685,7 @@ impl Session {
 
   #[cfg(test)]
   fn current_execution(&self) -> Result<Option<PlanExecutionRecord>> {
-    let Some(task) = self.tasks.current()?
+    let Some(task) = self.view.get::<crate::session::tasks::SessionTasks>().current()?
     else {
       return Ok(None);
     };
@@ -738,7 +737,7 @@ impl Session {
     )? {
       self.info.name.clear();
       self.info.updated_at_ms = updated_at_ms;
-      self.name.update_provider_thread(&self.info.id, None);
+      self.view.get::<crate::session::name::SessionName>().update_provider_thread(&self.info.id, None);
     }
     Ok(())
   }

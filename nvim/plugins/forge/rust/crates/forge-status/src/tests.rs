@@ -7,17 +7,14 @@ use {
     identity::{DocumentId, InputSequence, ViewId},
     patch::BufferSnapshot,
   },
-  forge_diff::engine::DiffEngine,
   forge_git::{
     store::RepositoryStore,
     test_support::{init_repository, set_config, set_identity, stage_and_commit},
-    writer::GitWriteService,
   },
   std::{sync::Arc, time::Duration},
 };
 
-pub(crate) async fn fixture()
--> (tempfile::TempDir, StatusService, Arc<DiffEngine>, Arc<GitWriteService>) {
+pub(crate) async fn fixture() -> (tempfile::TempDir, StatusService) {
   let directory = tempfile::tempdir().unwrap();
   init_repository(directory.path());
   set_identity(directory.path());
@@ -44,9 +41,8 @@ pub(crate) async fn fixture()
   ));
   let diff =
     forge_diff::engine::DiffEngine::new(Arc::clone(&store.analysis), syntax.clone(), syntax.pool());
-  let writer = Arc::new(GitWriteService::new(Arc::clone(&store)));
-  let service = StatusService::new(store, Arc::clone(&diff), syntax, Arc::clone(&writer));
-  (directory, service, diff, writer)
+  let service = StatusService::new(store, diff, syntax);
+  (directory, service)
 }
 
 fn file<'a>(

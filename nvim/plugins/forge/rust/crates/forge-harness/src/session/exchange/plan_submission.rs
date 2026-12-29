@@ -73,15 +73,13 @@ impl PlanSubmissionJob {
     else {
       Some(store.read_submitted_document(&session_id, &plan.id, plan.model_revision)?)
     };
-    let revision = plan
-      .model_revision
-      .checked_add(1)
-      .context("plan revision exhausted")?;
-    let submitted = deadline
+    let model_revision = plan.model_revision;
+    let (revision, submitted) = deadline
       .process(move || {
-        let prepared =
-          store.prepare_submission(&session_id, revision, original, *request.document)?;
-        store.save_submission(prepared)
+        let revision = model_revision.checked_add(1).context("plan revision exhausted")?;
+        let submitted =
+          store.prepare_submission(&session_id, revision, &original, *request.document)?;
+        Ok::<_, crate::HarnessError>((revision, submitted))
       })
       .await?;
     let delta = crate::plan::revision::DeclarationDelta::between(
@@ -115,7 +113,8 @@ pub(in crate::session) fn commit_plan_submission(
   write: Box<PlanSubmissionWrite>,
 ) -> Result<OutputUpdate> {
   let task = session
-    .tasks
+    .view
+    .get::<crate::session::tasks::SessionTasks>()
     .current()?
     .context("planning task disappeared")?;
   permit.validate(Some(&task))?;
@@ -214,7 +213,7 @@ pub(in crate::session) fn commit_plan_submission(
     }
   };
   guard.begin_mutation();
-  if let Err(error) = session.tasks.apply_with_records(
+  if let Err(error) = session.view.get::<crate::session::tasks::SessionTasks>().apply_with_records(
     &mut session.store,
     permit,
     crate::task::TaskEvent::PlanSubmitted {
@@ -316,7 +315,7 @@ pub(super) fn finish_plan_tool(
       Ok(ExchangeAction::Wait)
     },
     Ok(plan_execution::PlanToolStage::Amendment(reply)) => {
-      if let Some(task) = session.tasks.current()?
+      if let Some(task) = session.view.get::<crate::session::tasks::SessionTasks>().current()?
         && let Some(callback_permit) = &running.tools.permit
       {
         callback_permit.advance(task.permit())?;

@@ -4,7 +4,7 @@ use {
   crate::session::checks::CheckSupervisor,
   crate::session::provider::approval::Approvals,
   crate::session::questions::SessionQuestions,
-  crate::session::timeline::SessionTimeline,
+  crate::session::timeline::SharedTimeline,
   super::{
     super::{InputRequest, InputStage, RunningTurn, Turn, TurnEvents, TurnQuestions},
     ExchangeDraft, PreparedPrompt,
@@ -15,7 +15,6 @@ use {
     plan::PlanExecutionState,
     session::{
       Exchange, Session, TurnCancellationSignal, TurnCancelledError,
-      approvals::store::PermissionStore,
       checks::{CheckToolContext, CheckToolLease, CheckToolScope},
       plan_execution::{PlanToolSender, PromptTask, TurnPlan},
       provider::{
@@ -24,7 +23,7 @@ use {
       },
       tasks::TaskCallbackPermit,
       tool_callback::TurnTools,
-      tools::lsp::LspService,
+      tools::lsp::LspSelection,
     },
     task::{Task, TaskPermit},
   },
@@ -32,7 +31,7 @@ use {
   forge_provider_api::InvocationScope,
   std::{
     path::PathBuf,
-    sync::{Arc, Mutex, RwLock, atomic::AtomicBool},
+    sync::{Arc, atomic::AtomicBool},
   },
 };
 
@@ -67,7 +66,7 @@ pub(super) fn prepare_thread_opening(
     crate::session::exchange::open_exchange::finalizing_exchange(session)?.is_none(),
     "previous exchange finalization is still pending"
   );
-  let current = session.tasks.current()?;
+  let current = session.view.get::<crate::session::tasks::SessionTasks>().current()?;
   let active = session
     .exchange
     .as_mut()
@@ -124,7 +123,7 @@ pub(super) fn start_turn(
     "exchange changed while opening the provider thread"
   );
   if let Some(permit) = &active.task_permit {
-    permit.validate(session.tasks.current()?.as_ref())?;
+    permit.validate(session.view.get::<crate::session::tasks::SessionTasks>().current()?.as_ref())?;
   }
   let running = start_provider_turn(session, &mut draft.prepared_prompt, thread)?;
   request.stage = InputStage::Turn {
@@ -168,26 +167,21 @@ pub(in crate::session::exchange) fn start_provider_turn(
   let submission_record = prepared.submission.record()?;
   let input_id = submission_record.input_message_id.as_deref();
   let mut session = live.info.clone();
-  session.active_task = live.tasks.current()?;
+  session.active_task = live.view.get::<crate::session::tasks::SessionTasks>().current()?;
   let task = prompt_task(session.active_task.as_ref(), prepared.mode, input_id);
   let (harness, inspection_lease) = crate::session::tools::session::HarnessInspectionScope::open(
     session,
     live.view.data_root.clone(),
-    live
-      .view
-      .get::<RwLock<PermissionStore>>()
-      .read()
-      .map_err(|_| crate::HarnessError::Poisoned("permission store lock poisoned"))?
-      .open()
-      .0,
+    live.view.get::<Approvals>().inspection_settings()?,
     policy.clone(),
     live.turn_cancellation.requested_flag(),
-    Some(live.view.get::<Mutex<SessionTimeline>>().clone()),
+    Some(live.view.get::<SharedTimeline>().clone()),
     live.runtime.trace.clone(),
     live.source_locations.clone(),
     callback_permit.clone(),
   )?;
-  let (lsp, lsp_lease) = live.view.get::<LspService>().scope(
+  let (lsp, lsp_lease) = live.runtime.lsp.scope(
+    live.view.get::<LspSelection>().clone(),
     live.info.id.clone(),
     prepared.exchange_id.to_string(),
     live.view.data_root.clone(),
@@ -223,10 +217,10 @@ pub(in crate::session::exchange) fn start_provider_turn(
   let (provider_event_sink, events) = crate::session::provider::events::channel(scope.clone());
   let tool_admission = Arc::new(crate::session::provider::tool_admission::ToolAdmission::default());
   tools.tool_admission = Some(tool_admission.clone());
-  let session_events = live.binding.events.current();
+  let session_events = live.view.get::<crate::session::provider::SessionProvider>().events.current();
   session_events.watch_tools(&scope, &tool_admission)?;
 
-  let current_task = live.tasks.current()?;
+  let current_task = live.view.get::<crate::session::tasks::SessionTasks>().current()?;
   let implementing = match &current_task {
     Some(task) => crate::session::plan_execution::execution_record(live, task)?,
     None => None,
@@ -234,7 +228,7 @@ pub(in crate::session::exchange) fn start_provider_turn(
   .is_some_and(|record| record.state == PlanExecutionState::Active);
   let plan_tool_requests = if request.mode == PromptMode::ExecutePlan && implementing {
     let (sender, receiver) = PlanToolSender::channel(
-      live.tasks.clone(),
+      live.view.get::<crate::session::tasks::SessionTasks>().clone(),
       tools
         .task_permit
         .clone()
@@ -281,7 +275,7 @@ pub(in crate::session::exchange) fn start_provider_turn(
     "provider prompt belongs to another exchange"
   );
   if let Some(permit) = &current.task_permit {
-    permit.validate(live.tasks.current()?.as_ref())?;
+    permit.validate(live.view.get::<crate::session::tasks::SessionTasks>().current()?.as_ref())?;
   }
   prepared_prompt.take();
   current.begin_prompt(exchange, &scope, &prompt.request.input);
@@ -294,7 +288,7 @@ pub(in crate::session::exchange) fn start_provider_turn(
       scope,
       thread,
       prompt,
-      live.submission_store.clone(),
+      live.view.get::<crate::session::provider::submission::SubmissionStore>().clone(),
       live.turn_cancellation.capture(),
       provider_event_sink,
       active,
@@ -469,7 +463,7 @@ fn attach_pending_inputs(
     else {
       pending.result_exchange_id() == Some(prepared.exchange_id.as_str())
         && session
-          .submission_store
+          .view.get::<crate::session::provider::submission::SubmissionStore>()
           .can_send_pending(&session.info.id, &pending.id, None)?
     };
     if include {
@@ -493,7 +487,7 @@ fn include_opening_input(
     PendingSource::Question(question) => {
       use crate::session::questions::{ReplyAction, ReplyContext};
 
-      let task = session.tasks.current()?;
+      let task = session.view.get::<crate::session::tasks::SessionTasks>().current()?;
       let replies = pending
         .input
         .replies()
@@ -509,7 +503,7 @@ fn include_opening_input(
       Ok(
         action == ReplyAction::IncludeWithTurn
           && session
-            .submission_store
+            .view.get::<crate::session::provider::submission::SubmissionStore>()
             .can_send_pending(&session.info.id, &pending.id, None)?,
       )
     },

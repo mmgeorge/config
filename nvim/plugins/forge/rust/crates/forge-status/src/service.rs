@@ -31,7 +31,7 @@ use {
     snapshot::LineStats,
     stash::{self, StashEntry, StashSide, StashTarget},
     store::RepositoryStore,
-    writer::{GitWriteAction, GitWriteService, GitWriteTicket, WriteOutcome, WriteTargetState},
+    writer::{GitWriteAction, GitWriteTicket, WriteOutcome, WriteTargetState},
   },
   forge_syntax::{
     source::{SourceSide, SourceVersion},
@@ -50,6 +50,9 @@ use {
   },
   tokio::{sync::broadcast, time::timeout},
 };
+
+#[cfg(test)]
+mod tests;
 
 const OPEN_STAGE_DEADLINE: Duration = Duration::from_secs(8);
 const FILE_QUERY_PAGE_LIMIT: usize = 100;
@@ -126,20 +129,20 @@ pub struct StatusOpenTarget {
 
 /// Reports bounded phase durations for one successful status document open.
 #[derive(Debug, Serialize)]
-pub struct StatusOpenTiming {
+pub(crate) struct StatusOpenTiming {
   pub(crate) admission_ms: u128,
   pub(crate) repository_discovery_ms: u128,
   #[serde(rename = "repository_observation_ms")]
   pub(crate) repository_scan_ms: u128,
   #[serde(rename = "repository_observation")]
-  pub repository_scan: forge_git::snapshot::SnapshotTiming,
+  pub(crate) repository_scan: forge_git::snapshot::SnapshotTiming,
   pub(crate) context_collection_ms: u128,
   pub(crate) ignored_paths_ms: u128,
   pub(crate) document_build_ms: u128,
   pub(crate) document_insert_ms: u128,
   pub(crate) total_ms: u128,
   pub(crate) changed_path_count: usize,
-  pub file_count: usize,
+  pub(crate) file_count: usize,
 }
 
 /// Owns at most eight status documents and reuses the host's repository and
@@ -149,8 +152,6 @@ pub struct StatusService {
   pub(crate) store: Arc<RepositoryStore>,
   pub(crate) diff: Arc<DiffEngine>,
   pub(crate) syntax: Arc<SourceAnalysis>,
-  pub(crate) writer: Arc<GitWriteService>,
-  context: Arc<crate::context::StatusContextService>,
   watches: Arc<crate::watcher::WorktreeStore>,
   pub(crate) document: Arc<Mutex<HashMap<DocumentId, Arc<tokio::sync::Mutex<StatusDocument>>>>>,
   pub(crate) admitted: Arc<DocumentAdmissionStore>,
@@ -161,18 +162,12 @@ pub struct StatusService {
 
 #[commands]
 impl StatusService {
-  pub fn new(
-    store: Arc<RepositoryStore>,
-    diff: Arc<DiffEngine>,
-    syntax: Arc<SourceAnalysis>,
-    writer: Arc<GitWriteService>,
-  ) -> Self {
+  /// Share the host's repository and analysis resources with Status documents.
+  pub fn new(store: Arc<RepositoryStore>, diff: Arc<DiffEngine>, syntax: Arc<SourceAnalysis>) -> Self {
     Self {
-      context: Arc::new(crate::context::StatusContextService::new(Arc::clone(&store))),
       store,
       diff,
       syntax,
-      writer,
       watches: Arc::default(),
       document: Arc::new(Mutex::new(HashMap::new())),
       admitted: Arc::new(DocumentAdmissionStore::default()),
@@ -182,13 +177,30 @@ impl StatusService {
     }
   }
 
+  /// Execute a Status document operation or resolve a source for history storage.
+  pub async fn document_operation(
+    &self,
+    request: crate::rpc::StatusRequest,
+    context: &forge_protocol::RequestContext,
+  ) -> Result<crate::rpc::StatusDocumentOutcome> {
+    crate::rpc::document(self, request, context).await
+  }
+
+  /// Execute a repository context operation or describe the source to open.
+  pub async fn context_operation(
+    &self,
+    request: crate::rpc::StatusContextRequest,
+  ) -> Result<crate::rpc::StatusContextOutcome> {
+    crate::rpc::context(self, request).await
+  }
+
   /// List the current Git stash stack for the owning Status repository.
-  pub async fn stash_list(&self, document: &DocumentId) -> Result<Vec<StashEntry>> {
+  pub(crate) async fn stash_list(&self, document: &DocumentId) -> Result<Vec<StashEntry>> {
     Ok(stash::list(&self.store, self.stash_repository(document).await?).await?)
   }
 
   /// Open one immutable stash layer with the normal Status file body machinery.
-  pub async fn stash_open(
+  pub(crate) async fn stash_open(
     &self,
     parent: &DocumentId,
     id: DocumentId,
@@ -226,7 +238,7 @@ impl StatusService {
 
   /// Validate editor identities, reserve a repository write, and wait for
   /// settlement.
-  pub async fn stash_write(
+  pub(crate) async fn stash_write(
     &self,
     document: &DocumentId,
     action: StashAction,
@@ -243,7 +255,7 @@ impl StatusService {
   /// Persist progress for the resolved base and checkout. Reject obsolete
   /// inputs, changed source versions, and conflicting updates from another
   /// view.
-  pub async fn review(
+  pub(crate) async fn review(
     &self,
     input: StatusInput,
     selection: Option<StatusSelection>,
@@ -264,7 +276,7 @@ impl StatusService {
   /// Adopt a confirmed discard only while its base document, HEAD, and
   /// repository generation still match. Otherwise the editor requests a fresh
   /// snapshot.
-  pub async fn discard_settlement(
+  pub(crate) async fn discard_settlement(
     &self,
     id: &DocumentId,
     base: DocumentRevision,
@@ -335,7 +347,7 @@ impl StatusService {
   }
 
   /// Queue the submitted message against the index left by earlier writers.
-  pub async fn commit_message(
+  pub(crate) async fn commit_message(
     &self,
     document: &DocumentId,
     message: String,
@@ -351,7 +363,7 @@ impl StatusService {
 
   /// Commit linked inline comparisons with their owning status view in one
   /// native transaction.
-  pub async fn change_diff_views(
+  pub(crate) async fn change_diff_views(
     &self,
     input: StatusInput,
     related: Vec<DocumentId>,
@@ -376,7 +388,7 @@ impl StatusService {
   }
 
   /// Expand a control in the addressed body without resolving a Git action.
-  pub async fn expand_gap(&self, input: StatusInput, gap: GapExpansion) -> Result<FileBodyUpdate> {
+  pub(crate) async fn expand_gap(&self, input: StatusInput, gap: GapExpansion) -> Result<FileBodyUpdate> {
     let crate::StatusLocation::Body {
       file,
       block,
@@ -390,7 +402,7 @@ impl StatusService {
   }
 
   /// Resolve expansion from the captured native declaration target.
-  pub async fn source_section(&self, input: StatusInput) -> Result<FileBodyUpdate> {
+  pub(crate) async fn source_section(&self, input: StatusInput) -> Result<FileBodyUpdate> {
     if matches!(input.action.as_str(), "toggle_extraction" | "toggle_replacement") {
       return crate::diff_view::toggle_row(self, input).await;
     }
@@ -493,7 +505,7 @@ impl StatusService {
   /// Open a working tree with the editor's diff preferences and report
   /// acquisition costs. Publish section and file headers without reading diff
   /// bodies or building syntax trees.
-  pub async fn open_with_view(
+  pub(crate) async fn open_with_view(
     &self,
     id: DocumentId,
     path: PathBuf,
@@ -507,7 +519,7 @@ impl StatusService {
   /// Read a worktree with pending index changes and release its admission
   /// before returning. The snapshot has no live document, subscription or
   /// watcher.
-  pub async fn worktree_preview(&self, id: DocumentId, path: PathBuf) -> Result<StatusSnapshot> {
+  pub(crate) async fn worktree_preview(&self, id: DocumentId, path: PathBuf) -> Result<StatusSnapshot> {
     let (snapshot, _) = self
       .read_worktree(id, path, Default::default(), DocumentLifetime::Preview)
       .await?;
@@ -540,7 +552,10 @@ impl StatusService {
     let changed_path_count = repository_snapshot.path.len();
     let stage_started = Instant::now();
     let context =
-      timeout(OPEN_STAGE_DEADLINE, self.context.collect_repository(Arc::clone(&repository)))
+      timeout(
+        OPEN_STAGE_DEADLINE,
+        crate::context::collect_repository(&self.store, Arc::clone(&repository)),
+      )
         .await
         .context("status open timed out while collecting repository context")??;
     let context_collection_ms = stage_started.elapsed().as_millis();
@@ -578,7 +593,7 @@ impl StatusService {
   }
 
   /// Keep the subscription alive only while this Status document is open.
-  pub async fn watch_worktree<F>(
+  pub(crate) async fn watch_worktree<F>(
     &self,
     id: &DocumentId,
     publish: impl Fn(Option<String>) -> F + Send + 'static,
@@ -596,13 +611,13 @@ impl StatusService {
     Ok(())
   }
 
-  pub async fn snapshot(&self, id: &DocumentId) -> Result<StatusSnapshot> {
+  pub(crate) async fn snapshot(&self, id: &DocumentId) -> Result<StatusSnapshot> {
     Ok(self.get(id)?.lock().await.snapshot())
   }
 
   /// Share the exact text that produced the reviewed rows. A later filesystem
   /// read could capture a different edit, or the worktree instead of the index.
-  pub async fn discussion_source(
+  pub(crate) async fn discussion_source(
     &self,
     id: &DocumentId,
     base: &str,
@@ -651,7 +666,7 @@ impl StatusService {
 
   /// Read counts for live file handles without publishing a new inventory or
   /// loading bodies.
-  pub async fn line_counts(
+  pub(crate) async fn line_counts(
     &self,
     id: &DocumentId,
     files: Vec<crate::protocol::CountTarget>,
@@ -771,7 +786,7 @@ impl StatusService {
   /// Classify current file versions without demanding or publishing bodies.
   /// Reject obsolete documents or views and omit obsolete file handles.
   /// Read and classification failures keep the heading and carry a diagnostic.
-  pub async fn filter_files(
+  pub(crate) async fn filter_files(
     &self,
     id: &DocumentId,
     revision: DocumentRevision,
@@ -929,7 +944,7 @@ impl StatusService {
     Ok(result)
   }
 
-  pub async fn open_local_with_view(
+  pub(crate) async fn open_local_with_view(
     &self,
     id: DocumentId,
     filename: PathBuf,
@@ -1011,7 +1026,7 @@ impl StatusService {
     crate::mutation::finish_open(self, document, DocumentLifetime::Registered).await
   }
 
-  pub async fn open_comparison(
+  pub(crate) async fn open_comparison(
     &self,
     id: DocumentId,
     workspace: PathBuf,
@@ -1058,7 +1073,7 @@ impl StatusService {
   /// lines. Reject stale captures, unsupported entries, and overlapping
   /// unstaged changes. Once the index is committed, a later refresh failure is
   /// reported separately.
-  pub async fn restore_branch_index(
+  pub(crate) async fn restore_branch_index(
     &self,
     input: StatusInput,
     selection: Option<StatusSelection>,
@@ -1068,7 +1083,7 @@ impl StatusService {
 
   /// Reconciles changed file ranges while preserving unchanged body blocks and
   /// their identities.
-  pub async fn refresh(&self, id: &DocumentId) -> Result<Option<StatusDelta>> {
+  pub(crate) async fn refresh(&self, id: &DocumentId) -> Result<Option<StatusDelta>> {
     let timing = |stage: &'static str, started: Instant| {
       tracing::info!(target: "forge::record", event_name = "status.refresh.phase",
                 stage, duration_ms = started.elapsed().as_secs_f64() * 1000.0,
@@ -1083,7 +1098,7 @@ impl StatusService {
     let _refresh = repository.begin_status_refresh().await;
     timing("repository_lock", waiting);
     let reconcile = Instant::now();
-    self.writer.reconcile(&repository).await?;
+    self.store.reconcile(&repository).await?;
     timing("writer_reconcile", reconcile);
     if self.mutation.has_pending(&repository).await {
       return Ok(None);
@@ -1157,10 +1172,7 @@ impl StatusService {
         ignored,
       );
     }
-    let context = self
-      .context
-      .collect_repository(Arc::clone(&repository))
-      .await?;
+    let context = crate::context::collect_repository(&self.store, Arc::clone(&repository)).await?;
     let mutations = self.mutation.lock(&repository).await?;
     if mutations.has_pending() {
       return Ok(None);
@@ -1176,7 +1188,7 @@ impl StatusService {
     )
   }
 
-  pub async fn context_action(&self, input: StatusInput) -> Result<crate::context::ContextAction> {
+  pub(crate) async fn context_action(&self, input: StatusInput) -> Result<crate::context::ContextAction> {
     let document_handle = self.get(&input.document)?;
     let mut document = document_handle.lock().await;
     let target = validate_input(&mut document, &input)?;
@@ -1188,11 +1200,11 @@ impl StatusService {
       .context("context target is unavailable")
   }
 
-  pub async fn context_commit_message(&self, workspace: PathBuf, oid: String) -> Result<String> {
-    self.context.commit_message(workspace, oid).await
+  pub(crate) async fn context_commit_message(&self, workspace: PathBuf, oid: String) -> Result<String> {
+    crate::context::commit_message(&self.store, workspace, oid).await
   }
 
-  pub async fn context_issues(&self, input: StatusInput, text: &str) -> Result<GitWriteTicket> {
+  pub(crate) async fn context_issues(&self, input: StatusInput, text: &str) -> Result<GitWriteTicket> {
     let document_handle = self.get(&input.document)?;
     let (repository, action) = {
       let mut document = document_handle.lock().await;
@@ -1211,10 +1223,10 @@ impl StatusService {
       })
     };
     let intent = self
-      .writer
+      .store
       .reserve_with_preconditions(repository, action)
       .await?;
-    Ok(self.writer.submit(intent)?)
+    Ok(intent.submit()?)
   }
 
   #[command("repository.status.navigate")]
@@ -1267,7 +1279,7 @@ impl StatusService {
   }
 
   /// Resolve a source line or publish one bounded step toward its diff row.
-  pub async fn reveal_line(
+  pub(crate) async fn reveal_line(
     &self,
     mut input: StatusInput,
     filename: &Path,
@@ -1319,7 +1331,7 @@ impl StatusService {
 
   /// Load a file body, deferring invalidated reads to the next demand without
   /// caching a failure.
-  pub async fn demand(&self, mut input: StatusInput) -> Result<FileBodyUpdate> {
+  pub(crate) async fn demand(&self, mut input: StatusInput) -> Result<FileBodyUpdate> {
     let mut syntax_diagnostic = None;
     let document_handle = self.get(&input.document)?;
     let mut document = document_handle.lock().await;
@@ -1463,7 +1475,7 @@ impl StatusService {
 
   /// Resolve stage, unstage, discard, and ignore from native file or raw-hunk
   /// identity. The editor confirms discard before admitting this call.
-  pub async fn act(
+  pub(crate) async fn act(
     &self,
     input: StatusInput,
     selection: Option<StatusSelection>,
@@ -1490,7 +1502,7 @@ impl StatusService {
     crate::write_selection::write_selection(self, input, selection, unignore).await
   }
 
-  pub async fn open_target(&self, input: StatusInput) -> Result<StatusOpenTarget> {
+  pub(crate) async fn open_target(&self, input: StatusInput) -> Result<StatusOpenTarget> {
     let document_handle = self.get(&input.document)?;
     let mut document = document_handle.lock().await;
     let target = validate_input(&mut document, &input)?;
@@ -1579,7 +1591,7 @@ impl StatusService {
     })
   }
 
-  pub fn close(&self, id: &DocumentId) -> bool {
+  pub(crate) fn close(&self, id: &DocumentId) -> bool {
     let admitted = self.admitted.cancel(id);
     self
       .document
@@ -1590,7 +1602,7 @@ impl StatusService {
       || admitted
   }
 
-  pub async fn close_collected(&self, id: &DocumentId) -> bool {
+  pub(crate) async fn close_collected(&self, id: &DocumentId) -> bool {
     let closed = self.close(id);
     self.admitted.wait_closed(id).await;
     closed
@@ -1602,7 +1614,7 @@ impl StatusService {
     self.document.lock().expect("status document lock").clear();
   }
 
-  pub async fn close_view(
+  pub(crate) async fn close_view(
     &self,
     id: &DocumentId,
     view: &forge_buffer::identity::ViewId,
@@ -1613,7 +1625,7 @@ impl StatusService {
     Ok(())
   }
 
-  pub async fn body_snapshot(
+  pub(crate) async fn body_snapshot(
     &self,
     id: &DocumentId,
     file: u64,
@@ -1640,7 +1652,7 @@ impl StatusService {
     })
   }
 
-  pub fn get(&self, id: &DocumentId) -> Result<Arc<tokio::sync::Mutex<StatusDocument>>> {
+  pub(crate) fn get(&self, id: &DocumentId) -> Result<Arc<tokio::sync::Mutex<StatusDocument>>> {
     self
       .document
       .lock()

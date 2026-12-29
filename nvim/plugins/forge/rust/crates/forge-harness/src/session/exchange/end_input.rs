@@ -731,7 +731,8 @@ fn record_task_failure(session: &mut Session, request: &InputRequest) -> Result<
     (Some(running), _) => running.plan.task.as_ref().map(|task| task.permit.clone()),
     (None, InputKind::TaskEntry { revision, .. } | InputKind::TaskFollowUp { revision, .. }) => {
       session
-        .tasks
+        .view
+        .get::<crate::session::tasks::SessionTasks>()
         .current()?
         .filter(|task| &task.revision == revision)
         .map(|task| task.permit())
@@ -741,7 +742,8 @@ fn record_task_failure(session: &mut Session, request: &InputRequest) -> Result<
   if let Some(permit) = permit {
     let _ =
       session
-        .tasks
+        .view
+        .get::<crate::session::tasks::SessionTasks>()
         .record_exchange_failure(&mut session.store, &permit, session.clock.now_ms())?;
   }
   Ok(())

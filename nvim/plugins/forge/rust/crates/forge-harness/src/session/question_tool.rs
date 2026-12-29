@@ -2,14 +2,13 @@
 //! commands.
 use {
   super::{
-    SessionTimeline, SessionView,
+    SharedTimeline, SessionView,
     context::SessionContext,
     question_event::{QuestionCreation, QuestionEventError, QuestionTool, QuestionToolCall},
     questions::{LocalQuestionWait, QuestionWaits, SessionQuestions},
     tasks::SessionTasks,
   },
   crate::session::provider::ThreadScope,
-  std::sync::Mutex,
   tokio::sync::oneshot,
 };
 
@@ -95,15 +94,12 @@ fn validate_creation(
 ) -> Result<(), QuestionEventError> {
   creation.validate_task(services.get::<SessionTasks>())?;
   let view = &services.view;
-  let timeline = view.get::<Mutex<SessionTimeline>>().lock().map_err(|_| {
-    QuestionEventError::State(crate::error::HarnessError::Rejected(
-      "session timeline lock poisoned".to_owned(),
-    ))
-  })?;
-  let source = timeline
-    .exchange(creation.exchange_id().as_str())
-    .ok_or(QuestionEventError::TargetMissing)?;
-  creation.validate_source(source, view.session_id())
+  view.get::<SharedTimeline>().read(|timeline| {
+    let source = timeline
+      .exchange(creation.exchange_id().as_str())
+      .ok_or(QuestionEventError::TargetMissing)?;
+    creation.validate_source(source, view.session_id())
+  }).map_err(QuestionEventError::State)?
 }
 
 /// Authenticate the exact live source after cancellation/configuration has had
@@ -126,15 +122,12 @@ fn validate_live_call(
       Err(QuestionEventError::ForeignScope)
     };
   };
-  let timeline = view.get::<Mutex<SessionTimeline>>().lock().map_err(|_| {
-    QuestionEventError::State(crate::error::HarnessError::Rejected(
-      "session timeline lock poisoned".to_owned(),
-    ))
-  })?;
-  let source = timeline
-    .exchange(call.scope().exchange_id.as_str())
-    .ok_or(QuestionEventError::TargetMissing)?;
-  validate_live_source(call.scope(), live_scope, view.session_id(), source)
+  view.get::<SharedTimeline>().read(|timeline| {
+    let source = timeline
+      .exchange(call.scope().exchange_id.as_str())
+      .ok_or(QuestionEventError::TargetMissing)?;
+    validate_live_source(call.scope(), live_scope, view.session_id(), source)
+  }).map_err(QuestionEventError::State)?
 }
 
 /// Authenticate against host admission without waiting for native turn

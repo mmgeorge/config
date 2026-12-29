@@ -95,7 +95,7 @@ fn close_exchange(session: &mut Session, finishing: &mut Finishing<'_>) -> Resul
   )?);
   if let Some((phase, _)) = phase
     && outcome == ExchangeOutcome::Complete
-    && session.tasks.current()?.is_none()
+    && session.view.get::<crate::session::tasks::SessionTasks>().current()?.is_none()
     && let Some(now_ms) = active.record().completed_at_ms()
   {
     append_execution_report(active, phase, now_ms);
@@ -124,7 +124,8 @@ fn verify_execution_phase(
       Err(error) => error.to_string(),
     };
   session
-    .tasks
+    .view
+    .get::<crate::session::tasks::SessionTasks>()
     .phase_refusal_record(pending.permit(), &exchange.id, &refusal)?;
   events.push(session.event(
     forge_protocol::contract::SessionEventName::ProviderEvent,

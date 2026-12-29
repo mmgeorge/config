@@ -110,7 +110,7 @@ impl QueuedInput {
     if *services.cancellation.subscribe().borrow() {
       return Ok(Some(InputAbandonment::Cancelled));
     }
-    if session_closing || suspended && !self.message.kind.runs_while_queue_paused() {
+    if session_closing || suspended {
       return Ok(Some(InputAbandonment::ReturnToQueue));
     }
     if !self.steering
@@ -132,7 +132,6 @@ impl QueuedInput {
       return Ok(Some(InputAbandonment::Superseded));
     }
     let suspended = !direct
-      && !self.message.kind.runs_while_queue_paused()
       && services.get::<SessionInputQueue>()
         .is_suspended()
         .map_err(OperationError::Domain)?;

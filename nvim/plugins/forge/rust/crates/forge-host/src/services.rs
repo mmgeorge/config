@@ -1,12 +1,13 @@
 use {
   forge_rpc_macros::commands,
-  crate::{error::{Context, Result}, router::Router},
+  crate::{error::{Context, Result}, router::Router, rpc::{markdown_preview, markdown_source_style}},
   forge_diff::engine::DiffEngine,
   forge_git::store::RepositoryStore,
   forge_github::{remote::GithubClient, service::GithubService},
   forge_github_view::service::ReviewService,
   forge_harness::{harness::sessions::HarnessHost, markdown_math::MarkdownMath, protocol::RuntimeMethod},
-  forge_protocol::{contract, outbound},
+  forge_protocol::{RequestContext, contract, outbound},
+  session_document::{SessionDocumentReply, SessionDocumentRequest, SessionSourceRequest},
   serde::{Deserialize, Serialize},
   std::{
     path::PathBuf,
@@ -19,12 +20,7 @@ use {
 pub const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(2);
 
 pub(crate) mod cache;
-mod git;
 mod github;
-mod issues;
-mod markdown;
-mod reply;
-mod review;
 mod session_document;
 mod status;
 mod status_requests;
@@ -55,26 +51,25 @@ pub struct ServiceConfig {
 /// Owns shared repository resources for one host without opening a repository
 /// at construction.
 pub(crate) struct Services {
-  diagrams: Arc<crate::plan_flow_image::Diagrams>,
-  pub(crate) history_data_root: Option<std::path::PathBuf>,
-  pub(crate) stop_pruning: Arc<std::sync::atomic::AtomicBool>,
-  pub(crate) markdown_math: Arc<MarkdownMath>,
+  diagram_renderer: Arc<crate::plan_flow_image::DiagramRenderer>,
+  history_data_root: Option<std::path::PathBuf>,
+  stop_pruning: Arc<std::sync::atomic::AtomicBool>,
+  markdown_math: Arc<MarkdownMath>,
   previews: Arc<forge_diff_view::view::suggestion::SuggestionStore>,
-  pub(crate) writer: Arc<forge_git::writer::GitWriteService>,
   text: Arc<forge_spelling::TextCorrectionService>,
-  pub(crate) syntax: Arc<forge_syntax::syntax::SourceAnalysis>,
+  syntax: Arc<forge_syntax::syntax::SourceAnalysis>,
   status: Arc<forge_status::StatusService>,
   status_events: Option<tokio_util::task::AbortOnDropHandle<Result<()>>>,
   exit_log: Option<std::path::PathBuf>,
   status_send_timing: bool,
   sources: Arc<forge_source_view::source_document::SourceDocumentService>,
   issues: Arc<forge_github_view::issues::editor::IssueDocumentService>,
-  pub(crate) repositories: Arc<RepositoryStore>,
-  pub(crate) diff: Arc<DiffEngine>,
+  repositories: Arc<RepositoryStore>,
+  diff: Arc<DiffEngine>,
   harness: Arc<HarnessHost>,
   github: Arc<GithubService>,
   review: Arc<ReviewService>,
-  pub(crate) github_remote: Arc<GithubClient>,
+  github_remote: Arc<GithubClient>,
 }
 
 #[commands]
@@ -95,7 +90,6 @@ impl Services {
       config.diagnostic_skip_line_stats,
       std::sync::atomic::Ordering::Relaxed,
     );
-    let writer = Arc::new(forge_git::writer::GitWriteService::new(Arc::clone(&repositories)));
     let pool = Arc::new(
       forge_syntax::workers::AnalysisPool::new(forge_syntax::workers::PoolLimits {
         workers: std::thread::available_parallelism()
@@ -110,7 +104,6 @@ impl Services {
       Arc::clone(&repositories),
       Arc::clone(&diff),
       Arc::clone(&syntax),
-      Arc::clone(&writer),
     );
     if let Some(directory) = config.status_ignored_directory {
       status.configure_ignored_directory(directory)?;
@@ -130,24 +123,25 @@ impl Services {
     if let Some(level) = config.log_level {
       let _ = harness.default_log_level.set(level);
     }
-    let review = ReviewService::with_engines(
+    let review = ReviewService::new(
       github.clone(),
+      github_remote.clone(),
       Arc::clone(&repositories),
       Arc::clone(&diff),
       Arc::clone(&syntax),
     );
     let issues = forge_github_view::issues::editor::IssueDocumentService::new(
       github.clone(),
+      github_remote.clone(),
       forge_buffer::edit::EditBudget::default(),
       pool,
     );
     Ok(Self {
-      diagrams: Default::default(),
+      diagram_renderer: Default::default(),
       history_data_root: config.history_data_root,
       stop_pruning: Default::default(),
       markdown_math,
       previews: Default::default(),
-      writer,
       text: Arc::new(forge_spelling::TextCorrectionService::new()),
       syntax,
       status: Arc::new(status),
@@ -173,19 +167,14 @@ impl Services {
     router.install(self.text.clone());
     router.install(self.sources.clone());
     router.install(self.status.clone());
-    router.install(Arc::new(git::GitHost {
-      repositories: self.repositories.clone(),
-      writer: self.writer.clone(),
-    }));
-    router.install(Arc::new(status_requests::StatusHost {
-      status: self.status.clone(),
-      repositories: self.repositories.clone(),
-      writer: self.writer.clone(),
-      sources: self.sources.clone(),
-    }));
-    self.install_github(&mut router);
+    router.install(self.github.clone());
+    router.install(self.github_remote.clone());
+    router.install(self.review.clone());
+    router.install(self.issues.clone());
+    router.install(self.harness.clone());
+    router.install(self.diagram_renderer.clone());
     self.install_harness(&mut router);
-    self.install_rendering(&mut router);
+    self.install_diagram_render(&mut router);
     router
   }
 
@@ -204,10 +193,10 @@ impl Services {
     self.sources.close_all();
     self.syntax.close();
 
-    let (status, harness, diagrams, text, review, issues, storage, remote) = tokio::join!(
+    let (status, harness, diagram_renderer, text, review, issues, storage, remote) = tokio::join!(
       status::shutdown(&self.status, self.exit_log.as_deref()),
       self.harness.shutdown(SHUTDOWN_DEADLINE),
-      self.diagrams.shutdown(),
+      self.diagram_renderer.shutdown(),
       self.text.shutdown(SHUTDOWN_DEADLINE),
       self.review.shutdown(SHUTDOWN_DEADLINE),
       self.issues.shutdown(SHUTDOWN_DEADLINE),
@@ -222,7 +211,7 @@ impl Services {
     let results = [
       status,
       harness.context("shut down Harness sessions"),
-      diagrams,
+      diagram_renderer,
       text.context("shut down text correction"),
       review.context("shut down GitHub reviews"),
       issues.context("shut down GitHub issues"),
@@ -238,32 +227,7 @@ impl Services {
     results.into_iter().collect()
   }
 
-  fn install_github(&self, router: &mut Router) {
-    router.install(self.github.clone());
-    router.install(self.github_remote.clone());
-    router.install(self.review.clone());
-    router.install(Arc::new(github::GithubHost {
-      github: self.github.clone(),
-      remote: self.github_remote.clone(),
-      repositories: self.repositories.clone(),
-    }));
-    router.install(Arc::new(issues::Issues {
-      github: self.github.clone(),
-      remote: self.github_remote.clone(),
-      documents: self.issues.clone(),
-    }));
-    router.install(Arc::new(review::ReviewHost {
-      review: self.review.clone(),
-      remote: self.github_remote.clone(),
-    }));
-  }
-
   fn install_harness(&self, router: &mut Router) {
-    router.install(self.harness.clone());
-    router.install(Arc::new(session_document::SessionDocuments {
-      harness: self.harness.clone(),
-      sources: self.sources.clone(),
-    }));
     let harness = self.harness.clone();
     router.register("session.initialize", Box::new(move |context, mut request| {
       let params = request.take_params()?;
@@ -285,33 +249,106 @@ impl Services {
   }
 
   fn install_runtime(&self, router: &mut Router) {
-    for &(name, _) in contract::METHODS {
+    for &(name, ref policy) in contract::METHODS {
       let Ok(method) = RuntimeMethod::decode(name) else { continue };
       let harness = self.harness.clone();
       router.register(name, Box::new(move |context, request| {
-        let message = harness.enqueue_message(context, method, request)?;
-        let harness = harness.clone();
-        Ok(Box::pin(async move { Ok(harness.handle_message(message).await?) }))
+        let task = harness.clone().dispatch(context, method, policy, request)?;
+        Ok(Box::pin(async move { Ok(task.await?) }))
       }));
     }
   }
 
-  fn install_rendering(&self, router: &mut Router) {
-    router.install(Arc::new(markdown::Markdown {
-      math: self.markdown_math.clone(),
-      previews: self.previews.clone(),
-      syntax: self.syntax.clone(),
-      diff: self.diff.clone(),
-    }));
-    router.install(self.diagrams.clone());
-    let diagrams = self.diagrams.clone();
+  fn install_diagram_render(&self, router: &mut Router) {
+    let diagram_renderer = self.diagram_renderer.clone();
     router.register("plan.diagram.render", Box::new(move |context, mut request| {
-      let render = diagrams.prepare(request.take_params()?)?;
+      let render = diagram_renderer.prepare(request.take_params()?)?;
       Ok(Box::pin(async move {
         let result = render.render().await?;
         Ok(context.reply(result).await?)
       }))
     }));
+  }
+
+  #[command("repository.status.context")]
+  async fn status_context(
+    &self,
+    request: forge_status::rpc::StatusContextRequest,
+  ) -> Result<status_requests::StatusContextReply> {
+    status_requests::context(&self.status, &self.sources, request).await
+  }
+
+  #[command("repository.status.document")]
+  async fn status_document(
+    &self,
+    request: forge_status::rpc::StatusRequest,
+    context: &RequestContext,
+  ) -> Result<status_requests::StatusDocumentReply> {
+    status_requests::document(&self.status, request, context).await
+  }
+
+  #[command("session.active.document")]
+  async fn session_document(
+    &self,
+    request: SessionDocumentRequest,
+    context: &RequestContext,
+  ) -> Result<SessionDocumentReply> {
+    let session = context.session_id().map(str::to_owned);
+    match request {
+      SessionDocumentRequest::Source(SessionSourceRequest::OpenDiff { document, input }) => {
+        let source = self.harness.saved_diff(session, input).await?;
+        let opened = self.sources.open_saved_diff(document, "Saved diff".into(), source).await?;
+        Ok(SessionDocumentReply::Source(opened))
+      },
+      SessionDocumentRequest::View(view) => {
+        Ok(SessionDocumentReply::View(self.harness.view(session, view).await?))
+      },
+    }
+  }
+
+  #[command("markdown.preview")]
+  async fn preview(
+    &self,
+    operation: markdown_preview::Operation,
+    context: &RequestContext,
+  ) -> Result<Option<markdown_preview::PreviewResult>> {
+    match operation {
+      markdown_preview::Operation::Release(request) => {
+        self.previews.release(request.id, request.release_generation);
+        Ok(None)
+      },
+      markdown_preview::Operation::Render(request) => {
+        markdown_preview::render(
+          &self.markdown_math, &self.previews, &self.syntax, &self.diff, context, request,
+        ).await.map(Some)
+      },
+    }
+  }
+
+  #[command("markdown.source_style")]
+  async fn source_style(
+    &self,
+    request: markdown_source_style::SourceStyleRequest,
+  ) -> Result<markdown_source_style::SourceStyleResult> {
+    markdown_source_style::style(&self.syntax, request).await
+  }
+
+  #[command("github.repository.metadata")]
+  async fn repository_metadata(&self, params: github::MetadataParams) -> Result<github::RepositoryMetadata> {
+    Ok(self.github.metadata(self.github_remote.clone(), params.cache_directory, params.request).await?)
+  }
+
+  #[command("github.notification.list")]
+  async fn notification_list(&self, params: github::NotificationPageParams) -> Result<github::NotificationPage> {
+    Ok(self.github.notification_page(params.directory, self.github_remote.clone(), params.request).await?)
+  }
+
+  #[command("github.notification.action")]
+  async fn notification_action(
+    &self,
+    params: github::NotificationActionParams,
+  ) -> Result<github::NotificationActionResult> {
+    Ok(self.github.notification_action(self.github_remote.clone(), params).await?)
   }
 
   #[command("history.prune")]

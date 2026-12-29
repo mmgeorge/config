@@ -439,7 +439,7 @@ pub(super) fn report_interrupt(
   severity: Option<Severity>,
 ) {
   let diagnostic = super::event::ProviderDiagnostic { code: Some(code), text: message, data: severity };
-  if let Err(error) = provider.diagnostics.emit(diagnostic) {
+  if let Err(error) = provider.output.provider_diagnostic(&diagnostic) {
     tracing::warn!(code, %error, "could not send Stop diagnostic");
   }
 }

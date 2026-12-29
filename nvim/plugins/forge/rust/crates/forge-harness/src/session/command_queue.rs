@@ -22,7 +22,7 @@ pub(super) struct StopTargetId {
 
 /// Schedule live-session commands in admission order and notify their waiters.
 pub(super) struct CommandQueue {
-  records: CommandRecords,
+  records: Arc<CommandRecords>,
   pending: BTreeMap<u64, QueuedCommand>,
   availability: tokio::sync::watch::Sender<QueueAvailability>,
   output: std::sync::Arc<super::output::SessionOutput>,
@@ -117,7 +117,7 @@ impl CommandQueue {
 
   /// Start the FIFO with the command records shared with intake.
   pub(super) fn new(
-    records: CommandRecords,
+    records: Arc<CommandRecords>,
     output: std::sync::Arc<super::output::SessionOutput>,
   ) -> Self {
     Self {

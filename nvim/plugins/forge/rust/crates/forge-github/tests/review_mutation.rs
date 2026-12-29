@@ -8,7 +8,6 @@ use {
       GithubNotificationRemote, NotificationAction, NotificationActionParams, NotificationChange,
       NotificationPage, NotificationReadRequest,
     },
-    pull_request::{PullRequestState, PullRequestTarget},
     recovery::{RecoveryOperation, RecoveryPhase, RecoveryResource, RecoveryResourceKind},
     remote::{
       GithubRemote, IssueDetailRequest, IssuePage, IssuePageRequest, RemoteActor, RemoteError,
@@ -69,13 +68,6 @@ impl GithubRemote for Remote {
         .into(),
       })
     })
-  }
-
-  fn read_pull_request(
-    &self,
-    _: PullRequestTarget,
-  ) -> Pin<Box<dyn Future<Output = Result<PullRequestState, RemoteError>> + Send + '_>> {
-    unreachable!()
   }
 
   fn read_repository_users(

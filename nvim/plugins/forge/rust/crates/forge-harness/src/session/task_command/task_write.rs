@@ -71,43 +71,45 @@ impl TaskWrite {
     now_ms: i64,
   ) -> Result<TaskCommandCheckpoint, TaskCommandError> {
     let command = task_intent(&request.command);
-    let permit = self.permit().cloned();
     let context = TaskCommitContext {
       id: &request.id,
-      permit: permit.as_ref(),
+      permit: None,
       now_ms,
       notice_placement,
     };
     match self {
-      Self::Resume(_) => {
+      Self::Resume(permit) => {
         let TaskCommand::Resume(request) = command
         else {
           unreachable!("resuming requires the captured resume command")
         };
-        tasks.resume(store, context, request)
+        tasks.resume(store, TaskCommitContext { permit: Some(&permit), ..context }, request)
       },
-      Self::Review { change, .. } => tasks.commit_plan_review(store, context, command, *change),
+      Self::Review { prior, change } => {
+        tasks.commit_plan_review(
+          store,
+          TaskCommitContext { permit: prior.as_ref(), ..context },
+          command,
+          *change,
+        )
+      },
       Self::Execution(update) => tasks.commit_plan_execution(
         store,
-        context,
+        TaskCommitContext { permit: update.prior.as_ref(), ..context },
         &update.selection,
         update.change,
         update.question_set,
       ),
-      Self::LocalChange(_) => tasks.save_local_change(store, context, command),
-      Self::OpenCurrentPlan { source, .. } => tasks.confirm_open_plan(store, context, source),
-      Self::Start { task, source, .. } => tasks.start_task(store, context, task, source),
-    }
-  }
-
-  /// Get the task selected when the change was prepared, or none if no task was
-  /// active.
-  fn permit(&self) -> Option<&TaskPermit> {
-    match self {
-      Self::Review { prior, .. } | Self::Start { prior, .. } => prior.as_ref(),
-      Self::Execution(update) => update.prior.as_ref(),
-      Self::Resume(permit) | Self::LocalChange(permit) | Self::OpenCurrentPlan { permit, .. } => {
-        Some(permit)
+      Self::LocalChange(permit) => tasks.save_local_change(
+        store,
+        TaskCommitContext { permit: Some(&permit), ..context },
+        command,
+      ),
+      Self::OpenCurrentPlan { permit, source } => {
+        tasks.confirm_open_plan(store, TaskCommitContext { permit: Some(&permit), ..context }, source)
+      },
+      Self::Start { prior, task, source } => {
+        tasks.start_task(store, TaskCommitContext { permit: prior.as_ref(), ..context }, task, source)
       },
     }
   }

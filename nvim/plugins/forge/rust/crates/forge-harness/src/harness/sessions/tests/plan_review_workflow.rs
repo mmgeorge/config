@@ -48,7 +48,7 @@ impl ReviewFixture {
       crate::error::bail!("expected implementation task");
     };
     let files =
-      crate::plan::PlanFileStore::new(&self.handle.view.data_root, self.root.path())?;
+      crate::plan::PlanFileStore::new(&self.handle.context.view.data_root, self.root.path())?;
     let directory = files.report_directory(&self.session_id, &execution.record.id);
     std::fs::write(directory.join("implementation.md"), text)?;
     Ok(())
@@ -302,7 +302,7 @@ impl ReviewFixture {
   async fn settled(&self, what: &str, condition: impl Fn(&Self) -> Result<bool>) -> Result<()> {
     tokio::time::timeout(Duration::from_secs(8), async {
       loop {
-        if self.handle.provider_slot.available_permits() == 1 && condition(self)? {
+        if self.handle.context.provider_slot.available_permits() == 1 && condition(self)? {
           break Ok::<(), crate::error::HarnessError>(());
         }
         tokio::task::yield_now().await;
@@ -435,7 +435,7 @@ impl ReviewFixture {
   }
 
   fn store(&self) -> Result<HistoryStore> {
-    HistoryStore::open(&self.handle.view.data_root)
+    HistoryStore::open(&self.handle.context.view.data_root)
   }
 
   async fn finish(self) -> Result<()> {
@@ -708,7 +708,7 @@ async fn unfolded_rust_tests_follow_declaration_visibility() -> Result<()> {
 
   let fixture = ReviewFixture::open(true).await?;
   let files =
-    crate::plan::PlanFileStore::new(&fixture.handle.view.data_root, fixture.root.path())?;
+    crate::plan::PlanFileStore::new(&fixture.handle.context.view.data_root, fixture.root.path())?;
   let path = "tests/editor_ui_test.rs";
   let declaration = "#[testing::test]\nasync fn private_case();\n#[test]\npub fn public_case();\n#[cfg(test)]\nmod tests {\n  pub fn nested_case();\n}\n";
   let mut plan = crate::plan::test_fixture("review", "Review the editor tests.");

@@ -13,7 +13,7 @@ use {
         command::{invokes_tui_test, normalize_command_in},
         directory::{DirectoryGrant, DirectoryPolicy},
         document,
-        matcher::{PermissionEvaluation, PermissionRequest, PermissionTarget},
+        matcher::{CompiledPermissionDocument, PermissionEvaluation, PermissionRequest, PermissionTarget},
         store::PermissionStore,
       },
       provider::{
@@ -516,6 +516,14 @@ impl Approvals {
       root_write_scope: Mutex::new(HashMap::new()),
       approval_mode_by_thread: Mutex::new(HashMap::new()),
     }
+  }
+
+  pub(crate) fn inspection_settings(&self) -> Result<String> {
+    Ok(self.store.read().map_err(|_| store_poisoned())?.open().0)
+  }
+
+  pub(crate) fn refreshed_policy(&self) -> Result<Arc<CompiledPermissionDocument>> {
+    self.store.write().map_err(|_| store_poisoned())?.refreshed()
   }
 
   pub(crate) fn store(&self) -> Arc<RwLock<PermissionStore>> {
@@ -1042,20 +1050,6 @@ impl Approvals {
 
   fn pending(&self) -> Result<MutexGuard<'_, BTreeMap<String, PendingApproval>>> {
     lock(&self.pending_map, "approval registry lock poisoned")
-  }
-}
-
-impl crate::session::service::Service for Approvals {
-  type Event<'a> = std::convert::Infallible;
-  type Resources<'a> = &'a crate::session::SessionInfo;
-
-  fn install(
-    context: &crate::session::service::ServiceContext<'_, Self>,
-    session: &crate::session::SessionInfo,
-  ) -> Result<Arc<Self>> {
-    let approvals = Self::new(context.get::<RwLock<PermissionStore>>()?);
-    approvals.configure_timeout(&session.id, session.approval_timeout)?;
-    Ok(Arc::new(approvals))
   }
 }
 

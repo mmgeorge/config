@@ -22,7 +22,7 @@ pub(super) async fn handle(runner: &mut SessionLoop, env: &SessionContext, step:
     runner
       .queue
       .commands
-      .retention_failed(&env.session_id, step);
+      .retention_failed(env.session_id(), step);
     env.provider_slot.close();
     stop_after_storage_failure(runner, env, step).await;
   }
@@ -38,7 +38,7 @@ pub(super) async fn handle(runner: &mut SessionLoop, env: &SessionContext, step:
 }
 
 async fn stop_after_storage_failure(runner: &mut SessionLoop, env: &SessionContext, step: u64) {
-  let SessionContext { session_id, .. } = env;
+  let session_id = env.session_id();
   if let Some(command) = runner.command.as_mut() {
     command
       .queued_mut()
@@ -61,7 +61,7 @@ async fn stop_after_storage_failure(runner: &mut SessionLoop, env: &SessionConte
       ),
       InputEnd::Unhandled(interrupt),
       env.get::<Approvals>().clone(),
-      session_id.clone(),
+      session_id.to_owned(),
     ));
   }
   // Uncollected sends can still reach the provider. Leave an idle thread
@@ -105,10 +105,10 @@ async fn retain_failed_turn_wake(
 /// Check for output already shown to the editor that the history writer could
 /// not save.
 fn history_write_failed(env: &SessionContext, step: u64) -> bool {
-  let Some(failure) = env.get::<HistoryWriter>().failure(&env.session_id)
+  let Some(failure) = env.get::<HistoryWriter>().failure(env.session_id())
   else {
     return false;
   };
-  tracing::error!(session_id = %env.session_id, step, ?failure, "session history write failed");
+  tracing::error!(session_id = %env.session_id(), step, ?failure, "session history write failed");
   true
 }

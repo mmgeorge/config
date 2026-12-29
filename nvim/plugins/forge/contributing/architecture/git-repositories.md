@@ -8,7 +8,7 @@ A linked checkout has its own worktree, private Git directory and index, but sha
 
 ## Repository store and read admission
 
-The host shares repository handles and admits native reads through a bounded worker pool. Active readers hold leases. Invalidation advances the repository generation, so a result from an older read cannot become the new snapshot. Shutdown closes admission and requests cancellation of outstanding reads.
+The host shares one repository store across commands and services. The store reuses repository handles and admits native reads through a bounded worker pool. Active readers hold leases. Invalidation advances the repository generation, so a result from an older read cannot become the new snapshot. Shutdown closes admission and requests cancellation of outstanding reads.
 
 ## Status scans
 
@@ -45,7 +45,11 @@ The repository service refreshes local and remote branch names together. Neovim 
 
 ## Commands
 
-Native repository reads and the Git writer use blocking workers for synchronous Git commands. The command runner owns the child, drains both output streams and collects the process on completion, cancellation or timeout. This keeps blocking work off the editor and asynchronous request handlers.
+The repository store handles editor Git commands and admits writes from Status and worktree operations through the same queue. It orders overlapping operations by the resources they can change, such as a checkout's index or shared Git references. A write intent holds the reservation from admission until the caller submits or drops it. [Repository store](../../rust/crates/forge-git/src/store.rs)
+
+An editor write reserves its queue position, then captures source preconditions after earlier overlapping writes settle. Status can also reserve immediately and attach checks tied to the edit the user saw. At execution, the worker verifies the applicable checks before changing the repository. Once submitted, the worker retains its reservation through process collection and settlement, even if the editor stops waiting. [Write execution](../../rust/crates/forge-git/src/writer.rs)
+
+Native reads and writes run on blocking workers. The command runner drains both output streams and collects the process on completion, cancellation or timeout. Write progress carries the originating request ID and the operation ID used for cancellation. Each progress send has a two-second deadline. The final receipt describes the outcomes after collection and distinguishes a write that never started from one with an uncertain outcome.
 
 ## Harness operation ownership
 

@@ -35,7 +35,7 @@ pub(crate) struct SessionQueue {
 impl SessionQueue {
   /// Open a session queue and its sender using the session's command records.
   pub(crate) fn open(
-    records: CommandRecords,
+    records: Arc<CommandRecords>,
     output: Arc<super::SessionOutput>,
   ) -> (SessionSender, Self) {
     let session_id = output.session_id().to_owned();
@@ -91,7 +91,7 @@ pub(crate) struct SessionSender {
 
 /// Serialize command admission and queue insertion with the same lock.
 pub(super) struct CommandIntake {
-  records: std::sync::Mutex<Option<CommandRecords>>,
+  records: std::sync::Mutex<Option<Arc<CommandRecords>>>,
   sender: mpsc::WeakSender<SessionEvent>,
   availability: tokio::sync::watch::Receiver<QueueAvailability>,
   session_id: String,
@@ -188,7 +188,7 @@ impl SessionSender {
     Ok(
       records
         .as_ref()
-        .map_or_else(Vec::new, CommandRecords::admitted_prompts),
+        .map_or_else(Vec::new, |records| records.admitted_prompts()),
     )
   }
 

@@ -66,13 +66,13 @@ async fn delete_stopping_session(
   );
   if let Some(handle) = selected {
     require_idle_deletion(handle)?;
-    handle.session.lock().await.release_lease()?;
+    handle.context.live.lock().await.release_lease()?;
   }
   crate::history::writer::HistoryWriter::lease_for(Path::new(&registry.initialize.data_root))?
     .delete_session(target)?;
   if let Some(handle) = selected {
-    handle.provider_slot.close();
-    handle.command_lock.close();
+    handle.context.provider_slot.close();
+    handle.context.command_lock.close();
     sessions.handles.remove(target);
   }
   sessions.stopped_epochs.remove(target);
@@ -93,11 +93,13 @@ fn require_idle_deletion(handle: &SessionHandle) -> Result<()> {
     }
   };
   let _control = handle
+    .context
     .command_lock
     .clone()
     .try_acquire_owned()
     .map_err(|error| blocked(error, "control work"))?;
   let _execution = handle
+    .context
     .provider_slot
     .try_acquire()
     .map_err(|error| blocked(error, "execution"))?;

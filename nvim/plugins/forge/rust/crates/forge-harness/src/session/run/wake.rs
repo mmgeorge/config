@@ -88,7 +88,8 @@ pub(super) async fn wait(
   step: u64,
   waiting_for_state: bool,
 ) {
-  let SessionContext { live, session_id, .. } = env;
+  let session_id = env.session_id();
+  let live = &env.live;
   let allowed = scheduling::allowed_work(runner, env);
   let event_status = scheduling::collection_status(runner);
   let input_status = scheduling::turn_status(runner);

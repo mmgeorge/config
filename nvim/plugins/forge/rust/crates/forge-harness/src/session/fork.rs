@@ -243,7 +243,7 @@ pub(crate) fn live_fork_source(session: &Session) -> Option<(SessionInfo, Option
       })
       .cloned();
     let mut source = session.info.clone();
-    if let Some(name) = session.name.cached_name() {
+    if let Some(name) = session.view.get::<crate::session::name::SessionName>().cached_name() {
       source.name = name;
     }
     (source, checkpoint)

@@ -66,15 +66,13 @@ async fn removed_prompt_id_cannot_requeue_before_reopen() -> Result<()> {
     Ok(request)
   };
   let (sink, unread) = forge_protocol::outbound::channel();
-  client
-    .service
-    .handle_request(
-      Some(session.clone()),
-      forge_harness::protocol::RuntimeMethod::SessionInputApply,
-      submit("first-send")?.into_request(1)?,
-      &sink,
-    )
-    .await?;
+  forge_test::client::dispatch_request(
+    &client.service,
+    Some(&session),
+    submit("first-send")?.into_request(1)?,
+    &sink,
+  )?
+  .await?;
   drop(unread);
   let initial = client.rpc(session_id, GetInput {}).await?;
   let replay = client.rpc(session_id, submit("first-send")?).await?;

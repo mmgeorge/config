@@ -48,7 +48,8 @@ pub(super) fn opening_checkpoint(
   );
   let executing = staged.mode == PromptMode::ExecutePlan;
   let task = session
-    .tasks
+    .view
+    .get::<crate::session::tasks::SessionTasks>()
     .current()?
     .filter(|task| baseline_event(task, executing).is_some());
   let capture = if (executing || task.is_some())
@@ -99,7 +100,7 @@ pub(super) fn save_opening_checkpoint(
   super::open_exchange::update_waiting_exchange(session, |session, active| {
     let checkpoint = result.checkpoint.and_then(|checkpoint| {
       if let Some(permit) = &active.task_permit {
-        permit.validate(session.tasks.current()?.as_ref())?;
+        permit.validate(session.view.get::<crate::session::tasks::SessionTasks>().current()?.as_ref())?;
       }
       Ok(checkpoint)
     });
@@ -113,7 +114,8 @@ fn save_task_checkpoint(
   checkpoint: CheckpointRecord,
 ) -> Result<()> {
   let task = session
-    .tasks
+    .view
+    .get::<crate::session::tasks::SessionTasks>()
     .current()?
     .context("workspace task was removed")?;
   permit.validate(Some(&task))?;
@@ -124,7 +126,7 @@ fn save_task_checkpoint(
     id,
     ..checkpoint.clone()
   });
-  session.tasks.apply_with_records(
+  session.view.get::<crate::session::tasks::SessionTasks>().apply_with_records(
     &mut session.store,
     &permit,
     event,
@@ -164,7 +166,7 @@ fn save_exchange_checkpoint(
   );
   // Keep the task's change baseline even while its first input awaits provider
   // acceptance.
-  let task = session.tasks.current()?;
+  let task = session.view.get::<crate::session::tasks::SessionTasks>().current()?;
   let scope = exchange
     .check_scope_id
     .as_deref()
@@ -194,7 +196,8 @@ fn save_exchange_checkpoint(
       .is_some_and(|entry| exchange.input_message_id.as_deref() == Some(entry.id.as_str()));
   if let Some(event) = baseline_event(&task, for_task) {
     session
-      .tasks
+      .view
+      .get::<crate::session::tasks::SessionTasks>()
       .apply(&mut session.store, &task.permit(), event(id), session.clock.now_ms())?;
     session.task_checkpoint = Some(checkpoint);
   }

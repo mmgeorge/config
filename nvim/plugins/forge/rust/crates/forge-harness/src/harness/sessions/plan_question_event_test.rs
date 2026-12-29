@@ -14,7 +14,7 @@ const ANSWER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3600)
 async fn fixture() -> Result<(tempfile::TempDir, Arc<SessionHandle>, AnswerPlanQuestion)> {
   use crate::session::ApprovalMode;
   let (root, handle) = super::question_event_test::question_session().await?;
-  let session = handle.view.session_id();
+  let session = handle.context.view.session_id();
   let review = crate::plan::PlanReview::new("sample-digest".into(), &[
     ApprovalMode::Ask,
     ApprovalMode::Deny,
@@ -53,7 +53,7 @@ async fn fixture() -> Result<(tempfile::TempDir, Arc<SessionHandle>, AnswerPlanQ
     created_at_ms: 1,
     updated_at_ms: 1,
   };
-  let mut store = HistoryStore::open(&handle.view.data_root)?;
+  let mut store = HistoryStore::open(&handle.context.view.data_root)?;
   handle
     .get::<SessionTasks>()
     .start_test_task(&mut store, crate::task::Task::plan(plan, 1)?, 1)?;
@@ -80,9 +80,8 @@ async fn read_answers(
   mut output: outbound::Receiver,
 ) -> Result<Vec<ActiveElicitation>> {
   let boundary = "plan-answer event marker";
-  handle
-    .output
-    .send(provider_error(handle.view.session_id(), boundary, None))?;
+  handle.context.output
+    .send(provider_error(handle.context.view.session_id(), boundary, None))?;
   let mut updates = Vec::new();
   loop {
     let (message, _) = tokio::time::timeout(ANSWER_TIMEOUT, output.recv())
@@ -140,9 +139,9 @@ async fn plan_decision_releases_ordering_before_receipt_commit() -> Result<()> {
 async fn plan_answer_receipt_failure_rolls_back_decision_and_task() -> Result<()> {
   let (_root, handle, request) = fixture().await?;
   let (_sink, output) = question_output(&handle)?;
-  let session = handle.view.session_id();
+  let session = handle.context.view.session_id();
 
-  let database = crate::history::test::raw_connection(&handle.view.data_root)?;
+  let database = crate::history::test::raw_connection(&handle.context.view.data_root)?;
   let (reject, receipts) = {
     (
       "CREATE TRIGGER fail_plan_answer_receipt BEFORE INSERT ON command_receipt
@@ -165,7 +164,7 @@ async fn plan_answer_receipt_failure_rolls_back_decision_and_task() -> Result<()
   assert_eq!(error.code(), "question_answer_state_unavailable");
   let error = crate::error::HarnessError::from(error);
   assert!(format!("{error:#}").contains("answer receipt rejected"), "{error:#}");
-  let plan = HistoryStore::read_only(&handle.view.data_root)?
+  let plan = HistoryStore::read_only(&handle.context.view.data_root)?
     .load_plan("sample-plan")?
     .unwrap();
   assert!(plan.review.unwrap().elicitation.answer.is_empty());
@@ -220,7 +219,7 @@ async fn plan_answer_receipt_failure_rolls_back_decision_and_task() -> Result<()
     .active_elicitation;
   assert_eq!(delayed_update, second_update, "an older answer replaced a newer one");
 
-  let plan = HistoryStore::read_only(&handle.view.data_root)?
+  let plan = HistoryStore::read_only(&handle.context.view.data_root)?
     .load_plan("sample-plan")?
     .unwrap();
   let answers = plan.review.unwrap().elicitation;

@@ -4,7 +4,8 @@ use {
     RepositoryIdentity, RepositoryPath,
     error::{Context, Result, ensure},
     resolve_argument,
-    writer::{GitWriteAction, GitWriteService},
+    store::RepositoryStore,
+    writer::GitWriteAction,
   },
   gix::parallel::{self, reduce::IdentityWithResult},
   serde::Deserialize,
@@ -12,6 +13,7 @@ use {
     fs,
     io::ErrorKind,
     path::{Path, PathBuf},
+    sync::Arc,
   },
 };
 
@@ -30,12 +32,11 @@ pub struct CopyPaths {
 impl CopyPaths {
   /// Reserve the destination worktree and verify it again before setup
   /// continues.
-  pub async fn run(self, writer: &GitWriteService) -> Result<Checkout> {
-    let store = &writer.store;
+  pub async fn run(self, store: &Arc<RepositoryStore>) -> Result<Checkout> {
     let destination = self.checkout.path.clone();
     let checkout = self.checkout.clone();
     let root = self.root.clone();
-    write(writer, &destination, GitWriteAction::CopyWorktreePaths(Box::new(self)), || {
+    write(store, &destination, GitWriteAction::CopyWorktreePaths(Box::new(self)), || {
       format!("copy worktree files into {}", destination.display())
     })
     .await?;

@@ -1,6 +1,6 @@
 use {
   crate::session::{
-    service::EventEmitter,
+    output::SessionOutput,
     timeline::TimelineChange,
     updates::SessionUpdate,
   },
@@ -44,14 +44,14 @@ pub(super) struct CheckProgressUpdates {
 
 impl CheckProgressUpdates {
   /// Start a check event worker with one pending progress slot.
-  pub(super) fn new(events: EventEmitter<super::CheckSupervisor>) -> Self {
+  pub(super) fn new(output: Arc<SessionOutput>) -> Self {
     let pending = Arc::new(Mutex::new(CheckEvent::default()));
     let (wake, mut receiver) = mpsc::channel(1);
     let queue = Arc::clone(&pending);
     let worker = tokio::spawn(async move {
       while receiver.recv().await.is_some() {
         let pending = std::mem::take(&mut *queue.lock().expect("check progress lock poisoned"));
-        if let Err(error) = events.emit(pending) {
+        if let Err(error) = output.checks_changed(pending) {
           tracing::warn!(%error, "could not emit check progress");
         }
       }
@@ -90,10 +90,7 @@ impl CheckProgressUpdates {
 mod tests {
   use {
     super::*,
-    crate::{
-      error::{Context, Result},
-      session::output::SessionOutput,
-    },
+    crate::error::{Context, Result},
     forge_protocol::{contract::SessionEventName, outbound},
   };
 
@@ -104,7 +101,7 @@ mod tests {
     let output = Arc::new(SessionOutput::new("session")?);
     let (sender, mut receiver) = outbound::channel();
     output.attach(sender)?;
-    let progress = CheckProgressUpdates::new(EventEmitter::new(output));
+    let progress = CheckProgressUpdates::new(output);
     for revision in 1..=2 {
       progress.refresh(TimelineChange::status_changed("session".into(), revision));
     }

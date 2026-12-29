@@ -87,7 +87,6 @@ pub(super) async fn read_commit_diff(
               &repository,
               &identity,
               record,
-              owner.workspace.is_some(),
               &mut timing,
             )
             .await?,
@@ -114,10 +113,7 @@ pub(super) async fn read_commit_diff(
         document.diff_view.committed()
       };
       view = prepare_commit_view(
-        service
-          .analysis
-          .clone()
-          .context("review analysis unavailable")?,
+        service.syntax.pool(),
         view,
         options,
       )
@@ -147,7 +143,6 @@ async fn acquire_commit_file(
   repository: &Arc<forge_git::repository::RepositoryState>,
   identity: &ReviewComparisonIdentity,
   record: forge_git::snapshot::PathRecord,
-  has_workspace: bool,
   timing: &mut ReviewDiffTiming,
 ) -> Result<CommitFile> {
   let store = &reviews.repositories;
@@ -163,7 +158,6 @@ async fn acquire_commit_file(
   let path = record.path.display_label();
   let navigation = std::str::from_utf8(record.path.raw())
     .ok()
-    .filter(|_| has_workspace)
     .map(|path| {
       forge_diff_view::navigation::FileNavigation::from_paths(path.to_owned(), path.to_owned())
     });
@@ -202,14 +196,8 @@ async fn acquire_commit_file(
       more: false,
     };
     analyze_file(
-      reviews
-        .diff
-        .as_ref()
-        .context("review diff service is unavailable")?,
-      reviews
-        .syntax
-        .as_ref()
-        .context("review syntax service is unavailable")?,
+      &reviews.diff,
+      &reviews.syntax,
       identity.clone(),
       summary,
       [
@@ -264,10 +252,7 @@ pub(super) async fn change_commit_source(
   change: super::file::FileViewChange,
 ) -> Result<Option<forge_buffer::patch::BufferPatch>> {
   let owner = reviews.owner(id)?;
-  let pool = reviews
-    .analysis
-    .clone()
-    .context("review analysis service is unavailable")?;
+  let pool = reviews.syntax.pool();
   reviews
     .jobs
     .run(async move {

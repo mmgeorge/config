@@ -11,6 +11,27 @@ use {
 };
 
 #[test]
+fn plan_metadata_resolves_paths_without_plan_files() -> Result<()> {
+  let root = tempfile::tempdir()?;
+  let mut history = HistoryStore::open(root.path())?;
+  history.save_session(&session("catalog", ".")?)?;
+  assert!(history.list_plan("catalog")?.is_empty());
+  history.save_plan(&draft("seeds", "catalog")?)?;
+
+  let history = HistoryStore::read_only(root.path())?;
+  let state = dunce::canonicalize(forge_harness::history::state::directory(root.path()))?;
+  let directory = state.join("plans");
+  let path = directory.join("catalog").join("seeds").join("working.md");
+  let plan = history.load_plan("seeds")?.unwrap();
+  let plans = history.list_plan("catalog")?;
+  assert_eq!(plan.working_path, path.to_string_lossy());
+  assert_eq!(plans.len(), 1);
+  assert_eq!(plans[0].working_path, plan.working_path);
+  assert!(!directory.exists());
+  Ok(())
+}
+
+#[test]
 fn implementation_update_saves_without_rereading_the_previous_record() -> Result<()> {
   use {
     forge_harness::plan::PlanExecutionState,

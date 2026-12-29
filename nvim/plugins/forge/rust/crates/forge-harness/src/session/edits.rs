@@ -1,18 +1,18 @@
 //! Order successful workspace mutations across a root invocation and its
 //! children.
 use {
-  super::{Exchange, Session, SessionTimeline, TimelineChange},
+  super::{Exchange, Session, SharedTimeline, TimelineChange},
   crate::error::Result,
   forge_exchange::{
     HostFileChange,
     change::replay::EditLedger,
     metrics::LiveEdits,
-    turn::{ToolLifecycle, ToolState},
+    turn::{ToolAddress, ToolLifecycle, ToolState},
   },
   forge_provider_api::{InvocationScope, ItemId, ProviderChangeSet, host_tools::ToolCallId},
   std::{
     collections::{HashMap, HashSet, hash_map::Entry},
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Weak},
   },
   tokio::sync::watch,
 };
@@ -74,7 +74,7 @@ impl ExchangeEdits {
   pub(super) fn take_patch(
     &mut self,
     session: &str,
-    timeline: &Arc<Mutex<SessionTimeline>>,
+    timeline: &Arc<SharedTimeline>,
   ) -> Option<PendingEditPatch> {
     if !std::mem::take(&mut self.pending) {
       return None;
@@ -158,7 +158,7 @@ impl EditCapture {
 pub(super) struct PendingEditPatch {
   pub(super) session_id: String,
   exchange_id: forge_provider_api::ExchangeId,
-  timeline: Arc<Mutex<SessionTimeline>>,
+  timeline: Arc<SharedTimeline>,
   replay: Replay,
   lifetime: Weak<()>,
   revision: usize,
@@ -167,11 +167,12 @@ pub(super) struct PendingEditPatch {
 impl PendingEditPatch {
   pub(super) async fn resolve(&self) -> Result<Option<TimelineChange>> {
     let edits = completed(self.replay.clone()).await;
-    let mut timeline = SessionTimeline::lock(&self.timeline)?;
-    if self.lifetime.upgrade().is_none() {
-      return Ok(None);
-    }
-    timeline.refresh_edits(self.exchange_id.as_str(), self.revision, &edits.view())
+    self.timeline.update(|timeline| {
+      if self.lifetime.upgrade().is_none() {
+        return Ok(None);
+      }
+      timeline.refresh_edits(self.exchange_id.as_str(), self.revision, &edits.view())
+    })
   }
 }
 
@@ -179,21 +180,16 @@ impl PendingEditPatch {
 pub(super) fn record_edit(
   session: &mut Session,
   exchange: &Exchange,
-  change: &crate::session::ExchangeChange,
+  call: &ToolAddress,
+  lifecycle: ToolLifecycle,
 ) {
-  use crate::session::{ExchangeChange, ToolEdit};
-  let ExchangeChange::Tool(ToolEdit::Lifecycle(update)) = change
-  else {
-    return;
-  };
-  let Some((_, tool, _)) = exchange.tool_history_record(&update.call)
+  let Some((_, tool, _)) = exchange.tool_history_record(call)
   else {
     return;
   };
   if tool.kind != "file_change" {
     return;
   }
-  let call = &update.call;
   let root_id = if exchange.opening == crate::session::ExchangeOpening::NativeAgent {
     call.turn.scope.exchange_id.as_str()
   }
@@ -209,7 +205,7 @@ pub(super) fn record_edit(
   };
   // Admission has already matched the native thread and turn to this scope.
   let key = (call.turn.scope.clone(), call.item_id.clone());
-  if !matches!(update.lifecycle, ToolLifecycle::Completed) {
+  if !matches!(lifecycle, ToolLifecycle::Completed) {
     root
       .native_edits
       .entry(key)

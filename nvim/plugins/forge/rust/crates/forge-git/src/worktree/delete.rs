@@ -3,10 +3,11 @@ use {
   crate::{
     error::{Context, Result, ensure},
     repository::RepositoryState,
-    writer::{GitWriteAction, GitWriteService},
+    store::RepositoryStore,
+    writer::GitWriteAction,
   },
   serde::Deserialize,
-  std::{path::PathBuf, process::Command},
+  std::{path::PathBuf, process::Command, sync::Arc},
 };
 
 /// Delete only the local ref selected in the branch picker.
@@ -25,8 +26,7 @@ pub struct DeleteBranch {
 
 impl DeleteBranch {
   /// Ask before deleting a tip not reachable from any remote-tracking branch.
-  pub async fn run(self, writer: &GitWriteService) -> Result<Removal> {
-    let store = &writer.store;
+  pub async fn run(self, store: &Arc<RepositoryStore>) -> Result<Removal> {
     let source = self.source.clone();
     if self.confirmation.is_none() {
       let repository = store
@@ -44,7 +44,7 @@ impl DeleteBranch {
         confirmation: self.base.commit,
       });
     }
-    write(writer, &source, GitWriteAction::DeleteBranch(Box::new(self)), || {
+    write(store, &source, GitWriteAction::DeleteBranch(Box::new(self)), || {
       format!("delete local branch in {}", source.display())
     })
     .await?;

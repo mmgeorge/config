@@ -5,6 +5,7 @@ pub use forge_exchange::input::{
 use {
   forge_exchange::input::{
     AttachmentSelection, InputConfig, InputEditId, InputId, STOP_DRAFT_PREFIX, STOP_DRAFT_RESTORED,
+    SteeringPriority,
   },
   serde::{Deserialize, Serialize},
 };
@@ -20,8 +21,8 @@ pub(super) use readiness::can_send;
 pub(crate) use {
   queue::{ProvisionalInput, ProvisionalInputUpdate, SessionInputQueue},
   readiness::{
-    InputQueuePolicy, InputReadiness, ScheduleError, questions_block_task_work,
-    select_pending_input, successor_turn_pending, task_successor_pending,
+    InputQueuePolicy, InputReadiness, ScheduleError, select_pending_input, successor_turn_pending,
+    task_successor_pending,
   },
 };
 mod steering;
@@ -53,10 +54,8 @@ impl InputMatch<'_> {
   }
 }
 
-/// Decide when a queued input can run and which task it belongs to.
+/// Classify provider receipts and task ownership for input.
 pub(crate) trait InputKindExt {
-  fn runs_while_queue_paused(&self) -> bool;
-
   fn submission_policy(
     &self,
     id: InputId,
@@ -72,20 +71,6 @@ pub(crate) trait InputKindExt {
 }
 
 impl InputKindExt for InputKind {
-  /// A task input or reply can pass paused composer drafts.
-  ///
-  /// A task entry exists only while its task runs, and a Stop pauses the task
-  /// itself, so the pause of the composer queue never has to hold one.
-  fn runs_while_queue_paused(&self) -> bool {
-    matches!(
-      self,
-      Self::Question { .. }
-        | Self::Clarification { .. }
-        | Self::TaskEntry { .. }
-        | Self::TaskFollowUp { .. }
-    )
-  }
-
   /// Choose how the queue tracks an input sent to the provider.
   fn submission_policy(
     &self,
@@ -203,6 +188,25 @@ pub struct InputOperation {
   pub action: InputAction,
 }
 
+impl InputOperation {
+  /// Copy the action and pause preconditions from an input command.
+  pub(crate) fn from_request(request: &super::command::CommandRequest) -> Self {
+    let super::command::Command::Input {
+      action,
+      expected_revision,
+    } = &request.command
+    else {
+      unreachable!("only input commands mutate the input queue")
+    };
+    Self {
+      id: request.id.as_str().to_owned(),
+      action: action.clone(),
+      pause_revision: expected_revision.revision,
+      after_pause: expected_revision.after.as_ref().map(|id| id.as_str().to_owned()),
+    }
+  }
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct InputUpdate {
   pub snapshot: Option<InputSnapshot>,
@@ -285,25 +289,16 @@ impl InputSnapshot {
       .filter(move |message| message.is_stop_return() && message.id.as_str().starts_with(&prefix))
   }
 
-  /// Pick the first eligible input in each class and preserve unresolved send
-  /// evidence.
+  /// Pick the first queued and unreserved user steer.
   pub(crate) fn select_steering(&self) -> Option<usize> {
-    self
-      .messages
-      .iter()
-      .enumerate()
-      .filter_map(|(index, message)| {
-        let priority = message.steering_priority()?;
-        if self.suspended && !message.kind.runs_while_queue_paused() {
-          return None;
-        }
-        match message.status() {
-          InputStatus::Queued if message.reservation().is_none() => Some((priority, index)),
-          _ => None,
-        }
-      })
-      .min()
-      .map(|(_, index)| index)
+    if self.suspended {
+      return None;
+    }
+    self.messages.iter().position(|message| {
+      message.steering_priority() == Some(SteeringPriority::User)
+        && message.status() == InputStatus::Queued
+        && message.reservation().is_none()
+    })
   }
 }
 

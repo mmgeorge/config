@@ -20,7 +20,8 @@ pub(in crate::session::run) async fn finish_input(
   env: &SessionContext,
   step: u64,
 ) {
-  let SessionContext { live, session_id: session, .. } = env;
+  let session = env.session_id();
+  let live = &env.live;
   if runner.queue.commands.storage_unavailable() {
     let mut command = run.command;
     command.fail_waiters(ExecuteCommandError::OutcomeUncommitted);
@@ -66,7 +67,7 @@ pub(in crate::session::run) async fn finish_input(
         runner.questions.inputs.request();
         let _ = crate::session::question_input::refresh_question_rows(&env.view);
       }
-      if let Err(error) = env.view.events::<SessionInputQueue>().emit(&update) {
+      if let Err(error) = env.output.input_changed(&update) {
         tracing::warn!(session, step, %error, "could not send input queue change");
       }
       // Changing the queue can also change which prompt the idle status shows
@@ -121,7 +122,8 @@ pub(in crate::session::run) async fn handle(
   input_status: &TurnStatus,
   wake: (InputSendTarget, InputSendEvent),
 ) {
-  let SessionContext { live, session_id, .. } = env;
+  let session_id = env.session_id();
+  let live = &env.live;
   let (target, event) = wake;
   let mut run = runner.inputs.take(&target);
   let input = run.queued.input.clone();
@@ -147,7 +149,7 @@ pub(in crate::session::run) async fn handle(
       }
       send_updates(&mut runner.queue.commands, updates, env, step).await;
       if let Some(changed) = changed {
-        if let Err(error) = env.view.events::<SessionInputQueue>().emit(&changed) {
+        if let Err(error) = env.output.input_changed(&changed) {
           tracing::warn!(session_id, step, %error, "could not send input queue change");
         }
       }
@@ -164,7 +166,7 @@ pub(in crate::session::run) async fn handle(
         run.prompt_request(&input, turn.id, receipt);
       }
       if let Some(changed) = changed {
-        if let Err(error) = env.view.events::<SessionInputQueue>().emit(&changed) {
+        if let Err(error) = env.output.input_changed(&changed) {
           tracing::warn!(session_id, step, %error, "could not send input queue change");
         }
       }
@@ -184,7 +186,7 @@ pub(in crate::session::run) async fn handle(
         tracing::warn!(session_id, step, revision = input.revision, %error, "could not send input events");
       }
       if let Some(changed) = changed {
-        if let Err(error) = env.view.events::<SessionInputQueue>().emit(&changed) {
+        if let Err(error) = env.output.input_changed(&changed) {
           tracing::warn!(session_id, step, %error, "could not send input queue change");
         }
       }
@@ -204,7 +206,7 @@ pub(in crate::session::run) async fn handle(
       // The record above keeps only metadata, and the published text names a
       // code. The cause itself goes to the local log.
       let diagnostic = forge_protocol::message::SessionEvent::new(
-        session_id.clone(),
+        session_id.to_owned(),
         forge_protocol::contract::SessionEventName::ProviderEvent,
         crate::session::event::ProviderDiagnostic {
           code: Some(error.code()),
@@ -255,7 +257,7 @@ pub(in crate::session::run) async fn handle(
         runner.cleanup.stop_input(input, env);
       }
       if let Some(changed) = changed {
-        if let Err(error) = env.view.events::<SessionInputQueue>().emit(&changed) {
+        if let Err(error) = env.output.input_changed(&changed) {
           tracing::warn!(session_id, step, %error, "could not send input queue change");
         }
       }
@@ -270,7 +272,7 @@ pub(in crate::session::run) async fn submission_update(
   step: u64,
   update: SubmissionUpdate,
 ) -> WakeEnd {
-  let SessionContext { session_id, .. } = env;
+  let session_id = env.session_id();
   let submission = match update {
     SubmissionUpdate::Evidence(id) => id,
     SubmissionUpdate::Unavailable(id) => {
@@ -287,7 +289,7 @@ pub(in crate::session::run) async fn submission_update(
   {
     Ok(update) => {
       if let Some(update) = update {
-        if let Err(error) = env.view.events::<SessionInputQueue>().emit(&update) {
+        if let Err(error) = env.output.input_changed(&update) {
           tracing::warn!(session_id, step, %error, "could not send input queue change");
         }
         // Acceptance of task input acknowledged the task entry or

@@ -35,6 +35,8 @@ use {
 };
 
 mod saved;
+#[cfg(test)]
+mod tests;
 
 #[derive(Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
@@ -75,39 +77,41 @@ enum SourceReply {
   Closed { closed: bool },
 }
 
+/// Initial editor state for an opened source document.
 #[derive(Debug, Serialize)]
 pub struct SourceOpen {
   #[serde(skip_serializing_if = "Option::is_none")]
-  pub diff_view: Option<forge_diff_view::view::DiffViewOptions>,
-  pub snapshot: BufferSnapshot,
-  pub state: BodyState,
-  pub more: bool,
-  pub(crate) title: String,
-  pub(crate) object: String,
-  pub(crate) revision: String,
+  diff_view: Option<forge_diff_view::view::DiffViewOptions>,
+  snapshot: BufferSnapshot,
+  state: BodyState,
+  more: bool,
+  title: String,
+  object: String,
+  revision: String,
   #[serde(skip_serializing_if = "Option::is_none")]
-  pub(crate) syntax_diagnostic: Option<String>,
+  syntax_diagnostic: Option<String>,
 }
 
 /// Source document state and its optional buffer patch.
 #[derive(Debug, Serialize)]
-pub struct SourceDocumentUpdate {
+struct SourceDocumentUpdate {
   #[serde(skip_serializing_if = "Option::is_none")]
-  pub diff_view: Option<forge_diff_view::view::DiffViewOptions>,
-  pub patch: Option<BufferPatch>,
-  pub state: BodyState,
-  pub more: bool,
+  diff_view: Option<forge_diff_view::view::DiffViewOptions>,
+  patch: Option<BufferPatch>,
+  state: BodyState,
+  more: bool,
 }
 
 #[derive(Debug, Serialize)]
-pub struct SourceSnapshot {
+struct SourceSnapshot {
   #[serde(flatten)]
-  pub snapshot: BufferSnapshot,
+  snapshot: BufferSnapshot,
   #[serde(skip_serializing_if = "Option::is_none")]
-  pub diff_view: Option<forge_diff_view::view::DiffViewOptions>,
-  pub more: bool,
+  diff_view: Option<forge_diff_view::view::DiffViewOptions>,
+  more: bool,
 }
 
+/// Own the source documents opened by editor commands and host services.
 pub struct SourceDocumentService {
   store: Arc<RepositoryStore>,
   diff: Arc<forge_diff::engine::DiffEngine>,
@@ -119,6 +123,7 @@ pub struct SourceDocumentService {
 
 #[commands]
 impl SourceDocumentService {
+  /// Share the repository and analysis resources used to open source documents.
   pub fn new(
     store: Arc<RepositoryStore>,
     diff: Arc<forge_diff::engine::DiffEngine>,
@@ -134,6 +139,7 @@ impl SourceDocumentService {
     }
   }
 
+  /// Open saved comparison text and retain its raw rows if analysis fails.
   pub async fn open_saved_diff(
     &self,
     id: DocumentId,
@@ -145,7 +151,7 @@ impl SourceDocumentService {
 
   /// Open all matching before and after snapshots underneath the selected
   /// directory.
-  pub async fn open_before_after(
+  async fn open_before_after(
     &self,
     id: DocumentId,
     directory: PathBuf,
@@ -161,12 +167,9 @@ impl SourceDocumentService {
     .await
   }
 
+  /// Publish immutable literal text under a new document identity.
   pub fn open_text(&self, id: DocumentId, title: String, text: Vec<u8>) -> Result<SourceOpen> {
     self.open_literal(id, title, text, "text")
-  }
-
-  pub fn open_diff_text(&self, id: DocumentId, title: String, text: Vec<u8>) -> Result<SourceOpen> {
-    self.open_literal(id, title, text, "diff")
   }
 
   fn open_literal(
@@ -190,7 +193,7 @@ impl SourceDocumentService {
     id: DocumentId,
     title: String,
     source: SourceVersion,
-    syntax_diagnostic: Option<String>,
+    saved_diagnostic: Option<String>,
     kind: &str,
     admission: DocumentAdmission,
   ) -> Result<SourceOpen> {
@@ -202,7 +205,7 @@ impl SourceDocumentService {
       .collect();
     let mut document = SourceDocument {
       saved: None,
-      saved_diagnostic: None,
+      saved_diagnostic: saved_diagnostic.clone(),
       diff_view: (kind == "diff").then(forge_diff_view::view::DiffViewState::default),
       buffer: BufferDocument::new(id.clone(), Vec::new())?,
       source: Some(source),
@@ -221,28 +224,10 @@ impl SourceDocumentService {
         metadata: BlockMetadata::default(),
       }])?;
     }
-    let output = SourceOpen {
-      diff_view: document.diff_view.as_ref().map(|view| view.committed()),
-      snapshot: document.buffer.snapshot(),
-      state: document.state.clone(),
-      more: document.state == BodyState::Partial,
-      title,
-      object,
-      revision: kind.into(),
-      syntax_diagnostic,
-    };
-    let mut documents = self.document.lock().expect("source document lock");
-    ensure!(
-      !self.closed.load(Ordering::Acquire),
-      "source document service closed during open"
-    );
-    ensure!(!documents.contains_key(&id), "source document identity is already open");
-    document._admission.check()?;
-    documents.insert(id, Arc::new(tokio::sync::Mutex::new(document)));
-    Ok(output)
+    self.publish(id, document, title, object, kind.into(), saved_diagnostic)
   }
 
-  pub async fn open(
+  async fn open(
     &self,
     id: DocumentId,
     workspace: PathBuf,
@@ -315,13 +300,25 @@ impl SourceDocumentService {
         }
       },
     }
+    self.publish(id, document, title, resolved.blob.to_string(), revision, syntax_diagnostic)
+  }
+
+  fn publish(
+    &self,
+    id: DocumentId,
+    document: SourceDocument,
+    title: String,
+    object: String,
+    revision: String,
+    syntax_diagnostic: Option<String>,
+  ) -> Result<SourceOpen> {
     let output = SourceOpen {
       diff_view: document.diff_view.as_ref().map(|view| view.committed()),
       snapshot: document.buffer.snapshot(),
       state: document.state.clone(),
       more: document.state == BodyState::Partial,
       title,
-      object: resolved.blob.to_string(),
+      object,
       revision,
       syntax_diagnostic,
     };
@@ -336,7 +333,7 @@ impl SourceDocumentService {
     Ok(output)
   }
 
-  pub async fn demand(&self, input: DocumentInput) -> Result<SourceDocumentUpdate> {
+  async fn demand(&self, input: DocumentInput) -> Result<SourceDocumentUpdate> {
     input.validate()?;
     ensure!(
       matches!(
@@ -401,7 +398,7 @@ impl SourceDocumentService {
     document.append_page()
   }
 
-  pub async fn snapshot_state(&self, id: &DocumentId) -> Result<SourceSnapshot> {
+  async fn snapshot_state(&self, id: &DocumentId) -> Result<SourceSnapshot> {
     let owner = self.get(id)?;
     let document = owner.lock().await;
     Ok(SourceSnapshot {
@@ -411,36 +408,29 @@ impl SourceDocumentService {
     })
   }
 
-  pub async fn snapshot(&self, id: &DocumentId) -> Result<BufferSnapshot> {
-    Ok(self.get(id)?.lock().await.buffer.snapshot())
-  }
-
-  pub async fn close_view(&self, id: &DocumentId, view: &ViewId) -> Result<()> {
+  async fn close_view(&self, id: &DocumentId, view: &ViewId) -> Result<()> {
     self.get(id)?.lock().await.input.remove(view);
     Ok(())
   }
 
-  pub fn close(&self, id: &DocumentId) -> bool {
+  fn close(&self, id: &DocumentId) -> bool {
+    let mut documents = self.document.lock().expect("source document lock");
     let admitted = self.admitted.cancel(id);
-    self
-      .document
-      .lock()
-      .expect("source document lock")
-      .remove(id)
-      .is_some()
-      || admitted
+    documents.remove(id).is_some() || admitted
   }
 
-  pub async fn close_collected(&self, id: &DocumentId) -> bool {
+  async fn close_collected(&self, id: &DocumentId) -> bool {
     let closed = self.close(id);
     self.admitted.wait_closed(id).await;
     closed
   }
 
+  /// Revoke pending opens and release all published source documents.
   pub fn close_all(&self) {
+    let mut documents = self.document.lock().expect("source document lock");
     self.closed.store(true, Ordering::Release);
     self.admitted.cancel_all();
-    self.document.lock().expect("source document lock").clear();
+    documents.clear();
   }
 
   #[command("repository.source.document")]

@@ -10,12 +10,11 @@ use {
       TurnTarget,
       provider::{PromptMode, ProviderInput, ThreadIdentity},
       tasks::latest_turn_completed_normally,
-      timeline::SessionTimeline,
+      timeline::SharedTimeline,
       updates::{SessionUpdate, SessionUpdateSink},
     },
     task::{TaskStatus, TaskTurnId},
   },
-  std::sync::Mutex,
 };
 
 /// Drop approval-timeout feedback that a normally completed exchange already
@@ -51,11 +50,10 @@ pub(in crate::session) fn begin_timeout_turn(
     // Normal settlement discards this feedback. When a different turn starts
     // first, that turn takes it, so automatic dispatch uses the latest executed
     // exchange.
-    let (display, completed_turn) = {
-      let timeline = SessionTimeline::lock(session.view.get::<Mutex<SessionTimeline>>())?;
+    let (display, completed_turn) = session.view.get::<SharedTimeline>().read(|timeline| {
       let exchange = timeline.latest_executed_root_exchange();
       (
-        feedback.display(exchange)?,
+        feedback.display(exchange),
         exchange
           .filter(|exchange| exchange.is_finished() && feedback.belongs_to_exchange(exchange))
           .map(|exchange| TaskTurnId {
@@ -63,13 +61,14 @@ pub(in crate::session) fn begin_timeout_turn(
             turn_ordinal: exchange.turn.len(),
           }),
       )
-    };
+    })?;
+    let display = display?;
     let feedback = feedback.feedback();
-    if let Some(task) = session.tasks.current()? {
+    if let Some(task) = session.view.get::<crate::session::tasks::SessionTasks>().current()? {
       if let Some(source) = completed_turn
         && matches!(task.status(), TaskStatus::Running | TaskStatus::Waiting)
       {
-        session.tasks.add_timeout_to_follow_up(
+        session.view.get::<crate::session::tasks::SessionTasks>().add_timeout_to_follow_up(
           &mut session.store,
           &task.permit(),
           &source,

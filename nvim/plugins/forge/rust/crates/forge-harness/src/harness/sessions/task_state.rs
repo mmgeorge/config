@@ -22,7 +22,7 @@ pub(super) async fn respond_plan_freshness(
   handle: &SessionHandle,
   PlanFreshness { plan_id, digest }: PlanFreshness,
 ) -> Result<CommandOutput> {
-  let session_view = handle.view.clone();
+  let session_view = handle.context.view.clone();
   let paths = tokio::task::spawn_blocking(move || {
     session_view
       .plans()
@@ -43,7 +43,7 @@ pub(super) async fn apply_task(
   if let Some(review) = review {
     review.bind(&mut command);
   }
-  let session_view = &handle.view;
+  let session_view = &handle.context.view;
   use crate::session::command::{Command, CommandId, CommandRequest, TaskCommand};
   let id = CommandId::new(command.operation_id.clone())?;
   let result = async {
@@ -225,7 +225,7 @@ fn select_answered_plan(
   handle: &SessionHandle,
   target: &PlanQuestionTarget,
 ) -> Result<PlanExecutionSelection> {
-  let view = &handle.view;
+  let view = &handle.context.view;
   let plan = crate::history::ReadStore::current(&view.data_root)?
     .load_plan(&target.id)?
     .context("selected review plan is missing")?;
@@ -252,11 +252,11 @@ pub(super) async fn apply_plan_edit(
 ) -> Result<CommandOutput> {
   use crate::session::command::{Command, CommandRequest, PlanEdit, TaskCommand};
   let (id, intent) = message.into_request(review.as_ref())?;
-  let plan = crate::history::ReadStore::current(&handle.view.data_root)?
+  let plan = crate::history::ReadStore::current(&handle.context.view.data_root)?
     .load_plan(intent.plan.as_str())?
     .context("selected plan is missing")?;
   ensure!(
-    plan.session_id == handle.view.session_id(),
+    plan.session_id == handle.context.view.session_id(),
     "plan belongs to another session"
   );
   let current = handle.get::<SessionTasks>().current()?;
@@ -378,24 +378,27 @@ async fn refresh_edited_review(
   else {
     crate::error::bail!("plan edit returned another command outcome");
   };
-  let validate = || -> Result<()> {
-    let current = crate::history::ReadStore::current(&handle.view.data_root)?
+  let validate = || -> Result<crate::plan::PlanRecord> {
+    let current = crate::history::ReadStore::current(&handle.context.view.data_root)?
       .load_plan(&plan.id)?
       .context("edited plan is missing")?;
     selected.validate(&current)?;
-    Ok(())
+    Ok(current)
   };
-  validate()?;
-  let mut source = handle.view.plans().capture_plan_review(
-    &plan.id,
-    plan
+  let current = validate()?;
+  let mut source = handle.context.view.plans().capture_reviewed_plan(
+    &current,
+    current
       .review_digest
       .as_deref()
       .context("edited plan has no review digest")?,
   )?;
-  source.execution_review = handle.view.execution_review(&plan.id).await?;
+  source.execution_review = handle.context.view.execution_review(&plan.id).await?;
   let expected_version = handle.get::<PlanReviewStore>().prepare_update(document, &mut source)?;
-  source.analyze(syntax, || Ok(validate()?)).await?;
+  source.analyze(syntax, || {
+    validate()?;
+    Ok(())
+  }).await?;
   validate()?;
   handle
     .get::<PlanReviewStore>()

@@ -5,7 +5,7 @@ use {
     end_input::{EndStep, EndingInput},
     *,
   },
-  crate::session::input::InputKind,
+  crate::session::{input::InputKind, timeline::SharedTimeline},
   finish_turn::FinishedTurn,
   start::{ExchangeDraft, Opening, PlanningContext, QuestionDiscussion},
 };
@@ -183,7 +183,7 @@ impl InputRequest {
   pub(crate) fn stop_unsent_prompt(
     &self,
     can_restore: bool,
-    timeline: &Arc<std::sync::Mutex<SessionTimeline>>,
+    timeline: &Arc<SharedTimeline>,
   ) -> Result<Option<(String, forge_provider_api::SubmissionId)>> {
     let submission = match &self.stage {
       InputStage::Opening(draft) => self
@@ -218,7 +218,7 @@ impl InputRequest {
 
   /// Distinguish an unsent prompt from one the provider could already be
   /// processing.
-  pub(crate) fn send_stage(&self, timeline: &Arc<std::sync::Mutex<SessionTimeline>>) -> SendStage {
+  pub(crate) fn send_stage(&self, timeline: &Arc<SharedTimeline>) -> SendStage {
     let Some(running) = self.running()
     else {
       return SendStage::Unsent;
@@ -242,11 +242,11 @@ impl InputRequest {
       Ok(Some(_))
         if self.finished().is_none()
           && self.invocation_scope().ok().flatten().is_none_or(|scope| {
-            SessionTimeline::lock(timeline).ok().is_none_or(|timeline| {
+            timeline.read(|timeline| {
               timeline
                 .exchange(scope.exchange_id.as_str())
                 .is_none_or(|exchange| !exchange.has_invocation(&scope))
-            })
+            }).unwrap_or(true)
           }) =>
       {
         SendStage::InFlight
@@ -260,7 +260,7 @@ impl InputRequest {
   pub(crate) fn needs_checkpoint(
     &self,
     exchange: Option<&Exchange>,
-    timeline: &Arc<std::sync::Mutex<SessionTimeline>>,
+    timeline: &Arc<SharedTimeline>,
   ) -> bool {
     if self.send_stage(timeline) == SendStage::Unsent {
       return false;

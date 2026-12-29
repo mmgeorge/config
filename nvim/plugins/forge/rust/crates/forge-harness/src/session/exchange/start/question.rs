@@ -175,7 +175,7 @@ pub(super) fn resume_required_answer(
     exchange_id == question.exchange_id,
     "required answer cannot replace a newer exchange"
   );
-  let task = session.tasks.current()?;
+  let task = session.view.get::<crate::session::tasks::SessionTasks>().current()?;
   crate::error::ensure!(
     task.as_ref().map(|task| task.id.as_str()) == question.task_id.as_deref(),
     "required answer task authority changed"

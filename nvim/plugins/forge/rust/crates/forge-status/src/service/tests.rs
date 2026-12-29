@@ -16,7 +16,7 @@ async fn untracked_lua_table_shows_added_rows_on_first_demand() {
     .await
     .unwrap();
   let record = file(&snapshot, "garden.lua", None);
-  let target = forge_status::protocol::CountTarget {
+  let target = crate::protocol::CountTarget {
     id: record.id,
     generation: record.generation,
   };
@@ -131,7 +131,7 @@ async fn rust_extraction_round_trips_both_hunks_and_rejects_stale_toggles() {
       location = body_location(record, &expanded, expanded_call, 0);
     }
     sequence += 1;
-    let forge_status::StatusAction::Accepted(_, ticket) = service
+    let crate::StatusAction::Accepted(_, ticket) = service
       .act(captured(&snapshot, location, sequence, action), None)
       .await
       .unwrap()
@@ -340,10 +340,10 @@ async fn extraction_expands_in_place_and_keeps_the_destination_comparison() {
     else {
       let location = body_location(record, &loaded, call, 0);
       let command = captured(&snapshot, location.clone(), sequence, "stage");
-      let forge_status::StatusAction::Accepted(_, ticket) = service
+      let crate::StatusAction::Accepted(_, ticket) = service
         .act(
           command,
-          Some(forge_status::StatusSelection {
+          Some(crate::StatusSelection {
             target: vec![location],
           }),
         )
@@ -405,7 +405,7 @@ async fn delimiter_only_hunk_stages_with_emphasis_disabled() {
       .any(|mark| mark.capture == "ForgeInlineAddBg")
   );
   let location = body_location(file(&snapshot, "send.ts", None), &loaded, heading, 0);
-  let forge_status::StatusAction::Accepted(_, ticket) = service
+  let crate::StatusAction::Accepted(_, ticket) = service
     .act(captured(&snapshot, location, 2, "stage"), None)
     .await
     .unwrap()
@@ -420,7 +420,7 @@ async fn delimiter_only_hunk_stages_with_emphasis_disabled() {
 async fn staging_a_new_callback_line_includes_the_renamed_statement_only() {
   use {
     forge_git::test_support::{git, stage_and_commit},
-    forge_status::StatusSelection,
+    crate::StatusSelection,
   };
   let (directory, service, ..) = fixture().await;
   let root = directory.path();
@@ -457,7 +457,7 @@ async fn staging_a_new_callback_line_includes_the_renamed_statement_only() {
     .unwrap();
   let target = body_location(file(&snapshot, "order.ts", None), &loaded, row, 0);
   let command = captured(&snapshot, target.clone(), 2, "stage");
-  let forge_status::StatusAction::Accepted(_, ticket) = service
+  let crate::StatusAction::Accepted(_, ticket) = service
     .act(
       command,
       Some(StatusSelection {
@@ -480,7 +480,7 @@ async fn staging_a_new_callback_line_includes_the_renamed_statement_only() {
 async fn structural_selection_stages_only_the_reflowed_statement() {
   use {
     forge_git::test_support::{git, stage_and_commit},
-    forge_status::StatusSelection,
+    crate::StatusSelection,
   };
   let (directory, service, ..) = fixture().await;
   let root = directory.path();
@@ -563,7 +563,7 @@ async fn structural_selection_stages_only_the_reflowed_statement() {
   );
   let target = body_location(file(&snapshot, "order.ts", None), &loaded, find("}"), 0);
   let command = captured(&snapshot, target.clone(), 2, "stage");
-  let forge_status::StatusAction::Accepted(_, ticket) = service
+  let crate::StatusAction::Accepted(_, ticket) = service
     .act(
       command,
       Some(StatusSelection {
@@ -596,9 +596,8 @@ use {
       add_detached_worktree, head_commit, init_repository, lfs_pointer, set_config, set_identity,
       stage, stage_and_commit,
     },
-    writer::GitWriteService,
   },
-  forge_status::{
+  crate::{
     BodyState, StatusAction, StatusInput, StatusLocation, StatusSection, StatusService,
     StatusSnapshot, protocol::StatusFile,
   },
@@ -612,7 +611,7 @@ trait OpenStatus {
     &self,
     id: DocumentId,
     path: std::path::PathBuf,
-  ) -> forge_status::error::Result<StatusSnapshot>;
+  ) -> crate::error::Result<StatusSnapshot>;
 }
 
 impl OpenStatus for StatusService {
@@ -620,7 +619,7 @@ impl OpenStatus for StatusService {
     &self,
     id: DocumentId,
     path: std::path::PathBuf,
-  ) -> forge_status::error::Result<StatusSnapshot> {
+  ) -> crate::error::Result<StatusSnapshot> {
     let (snapshot, _) = self.open_with_view(id, path, Default::default()).await?;
     Ok(snapshot)
   }
@@ -630,14 +629,14 @@ impl OpenStatus for StatusService {
 async fn pending_write_returns_its_typed_cancellation_failure() {
   use forge_git::{GitError, RepositoryPath, mutation::OperationId, writer::GitWriteAction};
 
-  let (directory, service, store, writer) = fixture().await;
+  let (directory, service, store) = fixture().await;
   let root = directory.path();
   let snapshot = service
     .open(DocumentId("cancelled-stage".into()), root.to_owned())
     .await
     .unwrap();
   let repository = store.open(root.to_owned()).await.unwrap().unwrap();
-  let blocker = writer
+  let blocker = store
     .reserve(repository, GitWriteAction::Stage {
       path: vec![RepositoryPath::new(b"sample.txt".to_vec()).unwrap()],
     })
@@ -656,14 +655,13 @@ async fn pending_write_returns_its_typed_cancellation_failure() {
 
   let error = ticket.finish().await.unwrap_err();
   assert!(
-    matches!(&error, forge_status::StatusError::WriteFailure { primary, secondary }
+    matches!(&error, crate::StatusError::WriteFailure { primary, secondary }
             if matches!(primary.as_ref(), GitError::Rejected(_)) && secondary.is_empty()),
     "{error:?}"
   );
 }
 
-async fn fixture() -> (tempfile::TempDir, StatusService, Arc<RepositoryStore>, Arc<GitWriteService>)
-{
+async fn fixture() -> (tempfile::TempDir, StatusService, Arc<RepositoryStore>) {
   let directory = tempfile::tempdir().unwrap();
   init_repository(directory.path());
   set_identity(directory.path());
@@ -681,11 +679,11 @@ async fn fixture() -> (tempfile::TempDir, StatusService, Arc<RepositoryStore>, A
     .unwrap()
     .set_modified(std::time::SystemTime::now() + Duration::from_secs(3600))
     .unwrap();
-  let (service, store, writer) = status_service();
-  (directory, service, store, writer)
+  let (service, store) = status_service();
+  (directory, service, store)
 }
 
-fn status_service() -> (StatusService, Arc<RepositoryStore>, Arc<GitWriteService>) {
+fn status_service() -> (StatusService, Arc<RepositoryStore>) {
   let store = Arc::new(RepositoryStore::default());
   let pool =
     Arc::new(forge_syntax::workers::AnalysisPool::new(forge_syntax::workers::PoolLimits {
@@ -694,10 +692,8 @@ fn status_service() -> (StatusService, Arc<RepositoryStore>, Arc<GitWriteService
     }));
   let syntax = SourceAnalysis::new(pool.clone());
   let diff = DiffEngine::new(Arc::clone(&store.analysis), syntax.clone(), pool);
-  let writer = Arc::new(GitWriteService::new(Arc::clone(&store)));
-  let service =
-    StatusService::new(Arc::clone(&store), Arc::clone(&diff), syntax, Arc::clone(&writer));
-  (service, store, writer)
+  let service = StatusService::new(Arc::clone(&store), diff, syntax);
+  (service, store)
 }
 
 #[tokio::test]
@@ -738,7 +734,7 @@ async fn successive_ignores_from_one_revision_move_both_selected_paths() {
       .act(input(&snapshot, name, sequence, "ignore"), None)
       .await
       .unwrap();
-    let forge_status::StatusAction::Delta(Some(delta)) = action
+    let crate::StatusAction::Delta(Some(delta)) = action
     else {
       panic!("missing marker update")
     };
@@ -780,7 +776,7 @@ async fn whole_stage_replaces_loaded_staged_hunks_without_recovery() {
     .act(captured(&snapshot, StatusLocation::File { id }, 3, "stage"), None)
     .await
     .unwrap();
-  let forge_status::StatusAction::Accepted(accepted, ticket) = action
+  let crate::StatusAction::Accepted(accepted, ticket) = action
   else {
     panic!("missing prediction")
   };
@@ -821,7 +817,7 @@ async fn writes_to_large_sections_emit_only_affected_handles() {
   let mut snapshot = service.open(doc.clone(), root.to_owned()).await.unwrap();
   let mut events = service.subscribe_updates();
   for (sequence, action) in [(1, "stage"), (2, "unstage")] {
-    let forge_status::StatusAction::Accepted(accepted, ticket) = service
+    let crate::StatusAction::Accepted(accepted, ticket) = service
       .act(input(&snapshot, "sample.txt", sequence, action), None)
       .await
       .unwrap()
@@ -863,7 +859,7 @@ async fn writes_to_large_sections_emit_only_affected_handles() {
     }
     snapshot = service.snapshot(&doc).await.unwrap();
   }
-  let forge_status::StatusAction::Write(ticket) = service
+  let crate::StatusAction::Write(ticket) = service
     .act(input(&snapshot, "sample.txt", 3, "discard"), None)
     .await
     .unwrap()
@@ -908,7 +904,7 @@ async fn dense_section_moves_publish_contiguous_splices() {
     (1, StatusSection::Unstaged, "stage"),
     (2, StatusSection::Staged, "unstage"),
   ] {
-    let forge_status::StatusAction::Accepted(accepted, ticket) = service
+    let crate::StatusAction::Accepted(accepted, ticket) = service
       .act(captured(&snapshot, StatusLocation::Section { section }, sequence, action), None)
       .await
       .unwrap()
@@ -1054,14 +1050,14 @@ async fn changed_section_membership_keeps_new_files_out_of_stage() {
 async fn queued_unstage_all_checks_root_coverage_at_execution() {
   use forge_git::{RepositoryPath, test_support::git, writer::GitWriteAction};
   for late_file in [false, true] {
-    let (directory, service, store, writer) = fixture().await;
+    let (directory, service, store) = fixture().await;
     let root = directory.path();
     let id = DocumentId("queued-all".into());
     let initial = service.open(id.clone(), root.to_owned()).await.unwrap();
     let repository = store.open(root.to_owned()).await.unwrap().unwrap();
     // Hold queue order until both keystrokes have been accepted against the
     // prediction.
-    let blocker = writer
+    let blocker = store
       .reserve(repository, GitWriteAction::Stage {
         path: vec![RepositoryPath::new(b"sample.txt".to_vec()).unwrap()],
       })
@@ -1224,7 +1220,7 @@ async fn hydrated_lfs_displays_payload_diff_without_line_writes() {
     assert!(!text.contains("oid sha256:"));
     let location =
       body_location(file(&snapshot, "sample.spec.ts", None), loaded, &loaded.block[0], 0);
-    let selection = forge_status::StatusSelection {
+    let selection = crate::StatusSelection {
       target: vec![location.clone()],
     };
     for (sequence, action) in [(3, "stage"), (4, "discard")] {
@@ -1343,7 +1339,7 @@ async fn lfs_count_page_keeps_both_sides_unknown() {
     file(&snapshot, "source.ts", Some(StatusSection::Unstaged)),
     file(&snapshot, "sample.txt", Some(StatusSection::Unstaged)),
   ]
-  .map(|file| forge_status::protocol::CountTarget {
+  .map(|file| crate::protocol::CountTarget {
     id: file.id,
     generation: file.generation,
   });
@@ -1467,7 +1463,7 @@ async fn displayed_group_selects_the_same_edits_from_each_row() {
       assert_eq!(rows(&loaded), ["@@ +2 -0", "first", "old", "second"]);
       let location = body_location(record, &loaded, &loaded.block[index], 0);
       sequence += 1;
-      let forge_status::StatusAction::Accepted(accepted, ticket) = service
+      let crate::StatusAction::Accepted(accepted, ticket) = service
         .act(captured(&snapshot, location, sequence, action), None)
         .await
         .unwrap()
@@ -1528,7 +1524,7 @@ async fn expanding_context_preserves_displayed_hunk_stage_and_unstage() {
       .unwrap_or_else(|| panic!("missing omitted context in {:?}", rows(&loaded)));
     assert!(gap.metadata.source_anchor.is_none() && gap.metadata.target.is_empty());
     let location = body_location(record, &loaded, gap, 0);
-    let visual = forge_status::StatusSelection {
+    let visual = crate::StatusSelection {
       target: vec![location.clone()],
     };
     let rejected = service
@@ -1565,7 +1561,7 @@ async fn expanding_context_preserves_displayed_hunk_stage_and_unstage() {
       .find(|block| block.text.row(0).is_some_and(|row| row.starts_with("@@")))
       .unwrap();
     let location = body_location(record, &expanded, heading, 0);
-    let forge_status::StatusAction::Accepted(_, ticket) = service
+    let crate::StatusAction::Accepted(_, ticket) = service
       .act(captured(&snapshot, location, sequence + 4, action), None)
       .await
       .unwrap()
@@ -1676,7 +1672,7 @@ async fn status_gap_rejects_stale_requests_and_expands_from_both_ends() {
 async fn plain_text_value_edit_has_one_combined_target() {
   use {
     forge_git::test_support::{git, stage_and_commit},
-    forge_status::StatusSelection,
+    crate::StatusSelection,
   };
 
   let (directory, service, ..) = fixture().await;
@@ -1762,7 +1758,7 @@ async fn plain_text_value_edit_has_one_combined_target() {
   assert_eq!(git(root, &["show", ":sample.txt"]), original);
   let target = vec![body_location(record, &restored, row, 0)];
   let command = captured(&snapshot, target[0].clone(), 4, "stage");
-  let forge_status::StatusAction::Accepted(_, ticket) = service
+  let crate::StatusAction::Accepted(_, ticket) = service
     .act(command, Some(StatusSelection { target }))
     .await
     .unwrap()
@@ -1777,7 +1773,7 @@ async fn plain_text_value_edit_has_one_combined_target() {
 async fn selecting_displaced_edits_preserves_neighbors() {
   use {
     forge_git::test_support::git,
-    forge_status::{StatusAction, StatusSelection},
+    crate::{StatusAction, StatusSelection},
   };
 
   let (directory, service, ..) = fixture().await;
@@ -1904,7 +1900,7 @@ async fn selecting_displaced_edits_preserves_neighbors() {
 async fn paired_rows_stage_only_the_selected_modification() {
   use {
     forge_git::test_support::{git, stage_and_commit},
-    forge_status::StatusSelection,
+    crate::StatusSelection,
   };
 
   let (directory, service, ..) = fixture().await;
@@ -1936,7 +1932,7 @@ async fn paired_rows_stage_only_the_selected_modification() {
     .collect();
   assert_eq!(target.len(), 1);
   let command = captured(&snapshot, target[0].clone(), 2, "stage");
-  let forge_status::StatusAction::Accepted(_, ticket) = service
+  let crate::StatusAction::Accepted(_, ticket) = service
     .act(command, Some(StatusSelection { target }))
     .await
     .unwrap()
@@ -1950,7 +1946,7 @@ async fn paired_rows_stage_only_the_selected_modification() {
 /// A visual line still addresses exactly one side of a grouped edit.
 #[tokio::test]
 async fn visual_selection_leaves_other_group_members_in_place() {
-  use {forge_git::test_support::git, forge_status::StatusSelection};
+  use {forge_git::test_support::git, crate::StatusSelection};
   let (directory, service, ..) = fixture().await;
   let path = directory.path();
   std::fs::write(path.join("sample.txt"), b"first\nold\nsecond\n").unwrap();
@@ -1971,7 +1967,7 @@ async fn visual_selection_leaves_other_group_members_in_place() {
   let selection = StatusSelection {
     target: vec![location.clone()],
   };
-  let forge_status::StatusAction::Accepted(accepted, ticket) = service
+  let crate::StatusAction::Accepted(accepted, ticket) = service
     .act(captured(&snapshot, location, 2, "stage"), Some(selection))
     .await
     .unwrap()
@@ -2154,7 +2150,7 @@ async fn branch_review_moves_only_selected_visual_line_without_writing_index() {
   let reviewed = service
     .review(
       captured(&initial, location.clone(), 2, "viewed"),
-      Some(forge_status::StatusSelection {
+      Some(crate::StatusSelection {
         target: vec![location],
       }),
     )
@@ -2351,7 +2347,7 @@ async fn branch_review_counts_net_changes_between_base_and_saved_file() {
   let unviewed = file(&snapshot, "sample.txt", Some(StatusSection::Unstaged));
   assert!(snapshot.cursor_counts);
   assert_eq!(unviewed.stats, LineStats::Unknown);
-  let target = forge_status::protocol::CountTarget {
+  let target = crate::protocol::CountTarget {
     id: unviewed.id,
     generation: unviewed.generation,
   };
@@ -2391,7 +2387,7 @@ async fn branch_review_counts_net_changes_between_base_and_saved_file() {
   let refreshed = service.snapshot(&snapshot.document).await.unwrap();
   let deleted = file(&refreshed, "sample.txt", Some(StatusSection::Unstaged));
   assert_eq!(deleted.stats, LineStats::Unknown);
-  let target = forge_status::protocol::CountTarget {
+  let target = crate::protocol::CountTarget {
     id: deleted.id,
     generation: deleted.generation,
   };
@@ -2470,7 +2466,7 @@ async fn opening_publishes_all_headers_without_bodies_then_demand_adds_exact_row
   assert_eq!(scan["line_stats_source_reads"], 0);
   assert!(scan["line_stats_preparation_us"].is_number());
   assert!(wire_timing["repository_observation_ms"].is_number());
-  let target = forge_status::protocol::CountTarget {
+  let target = crate::protocol::CountTarget {
     id: record.id,
     generation: record.generation,
   };
@@ -2516,7 +2512,7 @@ async fn opening_publishes_all_headers_without_bodies_then_demand_adds_exact_row
 
 #[tokio::test]
 async fn count_pages_separate_staged_and_worktree_sources_and_reject_stale_handles() {
-  use forge_status::protocol::CountTarget;
+  use crate::protocol::CountTarget;
   let (directory, service, ..) = fixture().await;
   let path = directory.path().join("sample.txt");
   std::fs::write(&path, "one\ntwo\n").unwrap();
@@ -2569,7 +2565,7 @@ async fn load_counts(
   document: &DocumentId,
   file: &StatusFile,
 ) -> LineStats {
-  let target = forge_status::protocol::CountTarget {
+  let target = crate::protocol::CountTarget {
     id: file.id,
     generation: file.generation,
   };
@@ -2600,7 +2596,7 @@ async fn collapsed_stage_move_keeps_requested_counts() {
     else {
       StatusLocation::File { id: unstaged.id }
     };
-    let forge_status::StatusAction::Accepted(accepted, ticket) = service
+    let crate::StatusAction::Accepted(accepted, ticket) = service
       .act(captured(&snapshot, location, 1, "stage"), None)
       .await
       .unwrap()
@@ -2628,12 +2624,12 @@ async fn collapsed_stage_move_keeps_requested_counts() {
 #[tokio::test]
 async fn worktree_preview_includes_pending_index_without_retaining_a_document() {
   use forge_git::{RepositoryPath, writer::GitWriteAction};
-  let (directory, service, store, writer) = fixture().await;
+  let (directory, service, store) = fixture().await;
   let root = directory.path();
   let id = DocumentId("live".into());
   let snapshot = service.open(id.clone(), root.to_owned()).await.unwrap();
   let repository = store.open(root.to_owned()).await.unwrap().unwrap();
-  let blocker = writer
+  let blocker = store
     .reserve(repository, GitWriteAction::Stage {
       path: vec![RepositoryPath::new(b"sample.txt".to_vec()).unwrap()],
     })
@@ -2664,7 +2660,7 @@ async fn worktree_preview_includes_pending_index_without_retaining_a_document() 
 #[tokio::test]
 async fn collapsed_stage_move_expires_counts_when_git_stages_different_bytes() {
   use forge_git::{RepositoryPath, writer::GitWriteAction};
-  let (directory, service, store, writer) = fixture().await;
+  let (directory, service, store) = fixture().await;
   let root = directory.path();
   let id = DocumentId("changed-stage-counts".into());
   let snapshot = service.open(id.clone(), root.to_owned()).await.unwrap();
@@ -2675,7 +2671,7 @@ async fn collapsed_stage_move_expires_counts_when_git_stages_different_bytes() {
     deleted: 1
   });
   let repository = store.open(root.to_owned()).await.unwrap().unwrap();
-  let blocker = writer
+  let blocker = store
     .reserve(repository, GitWriteAction::Stage {
       path: vec![RepositoryPath::new(b"sample.txt".to_vec()).unwrap()],
     })
@@ -2826,7 +2822,7 @@ async fn body_continuation_is_bounded_and_loaded_blocks_remain() {
       .unwrap(),
     0,
   );
-  let forge_status::StatusAction::Accepted(_, ticket) = service
+  let crate::StatusAction::Accepted(_, ticket) = service
     .act(captured(&snapshot, location, 9, "stage"), None)
     .await
     .unwrap()
@@ -2967,14 +2963,14 @@ async fn linked_status_diff_controls_publish_matching_bodies_and_protocol_fixtur
   }
   #[derive(serde::Serialize)]
   struct StatusRecording {
-    initial: forge_status::StatusSnapshot,
-    child_initial: forge_status::StatusSnapshot,
-    full: [forge_status::FileBodyUpdate; 2],
-    semantic: Vec<forge_status::StatusUpdate>,
-    expanded: forge_status::FileBodyUpdate,
-    public: Vec<forge_status::StatusUpdate>,
-    public_full: Vec<forge_status::StatusUpdate>,
-    all_full: Vec<forge_status::StatusUpdate>,
+    initial: crate::StatusSnapshot,
+    child_initial: crate::StatusSnapshot,
+    full: [crate::FileBodyUpdate; 2],
+    semantic: Vec<crate::StatusUpdate>,
+    expanded: crate::FileBodyUpdate,
+    public: Vec<crate::StatusUpdate>,
+    public_full: Vec<crate::StatusUpdate>,
+    all_full: Vec<crate::StatusUpdate>,
   }
   let fixture = StatusRecording {
     initial,

@@ -218,6 +218,55 @@ async fn malformed_revision_request_gets_one_correlated_error_and_keeps_the_host
 }
 
 #[tokio::test]
+async fn stdio_and_embedded_configuration_preserve_the_request_id_and_update_session_policy() {
+  use {
+    forge_harness::{
+      protocol::configuration::{ConfigurationReceipt, ConfigurationState},
+      session::ApprovalMode,
+    },
+    forge_protocol::RpcRequest,
+    forge_test::{
+      SessionFixture, client::dispatch_request,
+      protocol::{input::ActiveState, settings::ConfigureSession},
+    },
+  };
+
+  let id = 43;
+  let configure = || ConfigureSession::default()
+    .approval_mode(ApprovalMode::Allow)
+    .session_policy();
+  let mut embedded = SessionFixture::builder().open().await.unwrap();
+  let client = &mut embedded.client;
+  dispatch_request(
+    &client.service,
+    Some(&embedded.session),
+    configure().into_request(id).unwrap(),
+    &client.sink,
+  ).unwrap().await.unwrap();
+  let response = client.response(id).await.unwrap();
+  assert_eq!(response.id, id);
+  let embedded_reply: ConfigurationReceipt = result(&response);
+  let embedded_policy = client.state(&embedded.session).await.unwrap().session.approval_mode;
+  embedded.shutdown().await.unwrap();
+
+  let workspace = tempfile::tempdir().unwrap();
+  let data = tempfile::tempdir().unwrap();
+  let mut host = HostProcess::start().await;
+  host.send(routed(2, None, initialize(workspace.path(), data.path(), "policy-test"))).await;
+  let opened: SessionOpening = result(&host.response(2).await);
+  let session = opened.session.unwrap().id;
+  host.send(routed(id, Some(&session), configure())).await;
+  let stdio_reply: ConfigurationReceipt = result(&host.response(id).await);
+  host.send(routed(44, Some(&session), GetState {})).await;
+  let stdio_state: ActiveState = result(&host.response(44).await);
+  assert_eq!(embedded_reply.state, ConfigurationState::Completed);
+  assert_eq!(stdio_reply.state, embedded_reply.state);
+  assert_eq!(embedded_policy, ApprovalMode::Allow);
+  assert_eq!(stdio_state.session.approval_mode, embedded_policy);
+  assert!(host.finish().await.1.success());
+}
+
+#[tokio::test]
 async fn malformed_json_ends_the_connection_without_a_reply() {
   let mut host = HostProcess::start().await;
   host.input.as_mut().unwrap().write_all(b"not a request\n").await.unwrap();

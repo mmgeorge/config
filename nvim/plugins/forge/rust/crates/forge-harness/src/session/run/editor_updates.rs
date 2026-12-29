@@ -8,7 +8,7 @@ use {
     session::{
       OutputUpdate, Session, command::CommandId, command_queue::CommandQueue,
       context::SessionContext, input::SessionInputQueue, provider::SessionProvider,
-      timeline::SessionTimeline,
+      timeline::SharedTimeline,
     },
   },
   forge_protocol::{contract::SessionEventName, message::SessionEvent},
@@ -32,17 +32,15 @@ async fn send_session_snapshot(services: &SessionContext) -> Result<()> {
     let live = services.live.lock().await;
     let mut snapshot = live.live_snapshot()?;
     let patch = view
-      .get::<std::sync::Mutex<SessionTimeline>>()
-      .lock()
-      .map_err(|_| {
-        crate::error::HarnessError::Rejected("session timeline lock poisoned".to_owned())
-      })?
-      .refresh_task_notices(
-        view.get::<SessionCache>(),
-        snapshot.status.clone(),
-        snapshot.check_status.take(),
-        snapshot.status_thoughts,
-      )?;
+      .get::<SharedTimeline>()
+      .update(|timeline| {
+        timeline.refresh_task_notices(
+          view.get::<SessionCache>(),
+          snapshot.status.clone(),
+          snapshot.check_status.take(),
+          snapshot.status_thoughts,
+        )
+      })?;
     (snapshot, patch)
   };
   let mut events: Vec<OutputUpdate> = vec![
@@ -144,10 +142,8 @@ pub(super) fn flush_visual_batch(services: &SessionContext, session: &str, step:
     return;
   }
   let result = services
-    .get::<std::sync::Mutex<SessionTimeline>>()
-    .lock()
-    .map_err(|_| crate::error::HarnessError::Rejected("session timeline lock poisoned".to_owned()))
-    .and_then(|mut timeline| services.output.flush_document(&mut timeline, false));
+    .get::<SharedTimeline>()
+    .update(|timeline| services.output.flush_document(timeline, false));
   if let Err(error) = result {
     tracing::warn!(session, step, %error, "document flush failed");
   }

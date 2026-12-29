@@ -3,7 +3,7 @@
 use {
   super::*,
   crate::session::{
-    SendStage, provider::SessionProvider, task_command::TaskSendGate, timeline::SessionTimeline,
+    SendStage, provider::SessionProvider, task_command::TaskSendGate, timeline::SharedTimeline,
   },
 };
 
@@ -79,7 +79,7 @@ pub(super) fn select_command(
 ) -> Option<CommandStart> {
   let command = runner.command.as_ref();
   let turn = runner.running_input.as_ref();
-  let timeline = services.get::<std::sync::Mutex<SessionTimeline>>();
+  let timeline = services.get::<SharedTimeline>();
   let provider = services.get::<SessionProvider>();
   let binding_lost = provider.binding_lost();
   let storage_failed = runner.queue.commands.storage_unavailable();

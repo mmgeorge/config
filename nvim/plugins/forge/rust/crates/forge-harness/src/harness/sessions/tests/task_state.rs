@@ -1,7 +1,7 @@
 use {
   crate::session::checks::CheckSupervisor,
   crate::session::tasks::SessionTasks,
-  crate::session::timeline::SessionTimeline,
+  crate::session::timeline::SharedTimeline,
 };
 use {
   super::{
@@ -67,7 +67,7 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
     )
     .await?;
   let status_document = super::opened_transcript(published)?.status.document;
-  let files = crate::plan::PlanFileStore::new(&handle.view.data_root, root.path())?;
+  let files = crate::plan::PlanFileStore::new(&handle.context.view.data_root, root.path())?;
   let mut document = crate::plan::test_fixture("acceptance-fixture", "Preserve plan state");
   let mut design = crate::plan::DeclarationDesign::open(root.path())?;
   design.document.overview = "Preserve plan state\n\nA native turn is still responding.\n\nWait for the planning turn to finish before implementation.".into();
@@ -87,7 +87,7 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
   plan.model_revision = 1;
   plan.review_digest = Some(digest);
   plan.state = crate::plan::PlanState::AwaitingReview;
-  let mut store = HistoryStore::open(&handle.view.data_root)?;
+  let mut store = HistoryStore::open(&handle.context.view.data_root)?;
   store.save_plan(&plan)?;
   handle.get::<SessionTasks>().start_test_task(
     &mut store,
@@ -192,7 +192,7 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
     // Stop acknowledges before native collection releases the provider for
     // shutdown.
     let permit =
-      tokio::time::timeout(Duration::from_secs(2), handle.provider_slot.acquire())
+      tokio::time::timeout(Duration::from_secs(2), handle.context.provider_slot.acquire())
         .await
         .context("the interrupted planning turn did not release the provider slot")??;
     drop(permit);
@@ -325,7 +325,7 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
         running.record.progress, execution.record.progress,
         "the running turn saved progress"
       );
-      assert_eq!(handle.provider_slot.available_permits(), 0);
+      assert_eq!(handle.context.provider_slot.available_permits(), 0);
       script
         .apply_command(&session_id, MockResponseCommand::Release { id: barrier.into() })
         .await?;
@@ -333,7 +333,7 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
     tokio::time::timeout(Duration::from_secs(3), async {
       loop {
         if handle.get::<SessionTasks>().current()?.is_none()
-          && handle.provider_slot.available_permits() == 1
+          && handle.context.provider_slot.available_permits() == 1
         {
           break Ok::<(), crate::error::HarnessError>(());
         }
@@ -347,10 +347,8 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
     let published_rows = |document: &forge_buffer::identity::DocumentId| -> Result<Vec<String>> {
       Ok(
         handle
-          .get::<std::sync::Mutex<SessionTimeline>>()
-          .lock()
-          .unwrap()
-          .snapshot(document)?
+          .get::<SharedTimeline>()
+          .read(|timeline| timeline.snapshot(document))??
           .block
           .iter()
           .flat_map(|block| block.text.rows().map(str::to_owned).collect::<Vec<_>>())
@@ -449,12 +447,12 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
         rows: 64,
         width,
       };
-      let reopened = std::sync::Mutex::new(reopened);
-      SessionTimeline::apply_request(&reopened, ViewRequest::Node {
-        request: request.clone(),
+      let reopened = SharedTimeline::new(reopened);
+      reopened.apply_request(ViewRequest::Node { request: request.clone() })?;
+      let expanded = reopened.update(|timeline| {
+        timeline.flush_document()?;
+        timeline.snapshot(&document)
       })?;
-      reopened.lock().unwrap().flush_document()?;
-      let expanded = reopened.lock().unwrap().snapshot(&document)?;
       let implementation = expanded
         .block
         .iter()
@@ -464,13 +462,12 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
       request.sequence += 1;
       request.node = implementation.id.0.clone();
       request.generation = implementation.generation;
-      SessionTimeline::apply_request(&reopened, ViewRequest::Node { request })?;
-      reopened.lock().unwrap().flush_document()?;
-      let details = reopened
-        .lock()
-        .unwrap()
-        .snapshot(&document)?
-        .block
+      reopened.apply_request(ViewRequest::Node { request })?;
+      let snapshot = reopened.update(|timeline| {
+        timeline.flush_document()?;
+        timeline.snapshot(&document)
+      })?;
+      let details = snapshot.block
         .iter()
         .flat_map(|block| block.text.rows())
         .collect::<Vec<_>>()
@@ -528,7 +525,7 @@ async fn goal_budget_waits_for_its_exchange_to_close() -> Result<()> {
     .send(request.id, &fixture.sink)
     .await?;
   fixture.wait(&initial).await?;
-  let history = crate::history::ReadStore::current(&handle.view.data_root)?;
+  let history = crate::history::ReadStore::current(&handle.context.view.data_root)?;
   let original = fixture.started_exchange(&history).await?;
   let check = "goal-budget-check";
   let finish_check = crate::session::checks::hold_tool_check(
@@ -569,7 +566,7 @@ async fn goal_budget_waits_for_its_exchange_to_close() -> Result<()> {
   assert_eq!(closed.state(), crate::session::ExchangeState::Complete);
   assert_eq!(closed.turn.len(), 2);
   assert_eq!(budget()?.0, 1, "the two-turn exchange charged more than one allowance");
-  let mut store = HistoryStore::open(&handle.view.data_root)?;
+  let mut store = HistoryStore::open(&handle.context.view.data_root)?;
   assert!(
     crate::history::task::close_exchange(
       &mut store,

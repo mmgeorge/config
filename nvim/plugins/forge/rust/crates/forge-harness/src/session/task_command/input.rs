@@ -1,7 +1,6 @@
 //! Find the input reserved by a task command and announce concurrent goal
 //! replacement.
 
-use crate::session::input::SessionInputQueue;
 use crate::session::tasks::SessionTasks;
 use crate::{
   session::{
@@ -34,12 +33,7 @@ pub(super) fn claim(
   {
     return Err(TaskSynchronizationError::TargetChanged);
   }
-  let snapshot = context
-    .view
-    .get::<SessionInputQueue>()
-    .snapshot()
-    .map_err(|_| TaskSynchronizationError::StateUnavailable)?;
-  let pending = task_input::pending(context, current.as_ref(), &snapshot)
+  let pending = task_input::pending(context, current.as_ref())
     .map_err(|_| TaskSynchronizationError::StateUnavailable)?;
   pending
     .filter(|message| message.id.as_str() == input.as_str())

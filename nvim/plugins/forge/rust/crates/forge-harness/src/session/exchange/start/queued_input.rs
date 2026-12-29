@@ -92,7 +92,7 @@ fn resume_queued_input(
   input: ProviderInput,
 ) -> Result<PreparedPrompt> {
   let mode = session.task_prompt_mode()?;
-  if let Some(task) = session.tasks.current()? {
+  if let Some(task) = session.view.get::<crate::session::tasks::SessionTasks>().current()? {
     opening.input.planning = super::task::planning_context(session, &task, mode)?;
   }
   super::stage_turn(

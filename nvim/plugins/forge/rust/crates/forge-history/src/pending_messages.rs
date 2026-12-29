@@ -175,6 +175,8 @@ impl PendingMessage {
 /// recipient.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct QuestionSource {
+  /// Operation identity within the recipient session.
+  pub operation_id: String,
   /// Exchange addresses that own the replies in the bundle.
   pub exchange_ids: Vec<String>,
   /// Task that owned the question, when present.
@@ -277,6 +279,9 @@ impl PendingInputs {
   /// Close this queue and discard its inputs and view reservations.
   pub fn retire(&self) {
     let mut queue = self.lock();
+    if !queue.live {
+      return;
+    }
     *queue = PendingQueue::default();
     self.changed.notify_one();
   }
@@ -295,6 +300,14 @@ impl PendingInputs {
   /// admission order.
   pub fn snapshot(&self) -> Vec<Arc<PendingMessage>> {
     self.lock().by_order.values().cloned().collect()
+  }
+
+  /// Get the queued question replies in admission order.
+  pub fn question_replies(&self) -> Vec<Arc<PendingMessage>> {
+    self.lock().by_order.values()
+      .filter(|message| matches!(message.source, PendingSource::Question(_)))
+      .cloned()
+      .collect()
   }
 
   /// Check whether the session still has this input.

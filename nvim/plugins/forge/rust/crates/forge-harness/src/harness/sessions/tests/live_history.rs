@@ -20,7 +20,7 @@ use {
         CommandOutcome, CommandRequest,
       },
       provider::mock_response::{MockResponseCommand, MockResponseControl},
-      timeline::{SessionTimeline, ViewRequest},
+      timeline::{SessionTimeline, SharedTimeline, ViewRequest},
     },
   },
   forge_buffer::{
@@ -122,11 +122,7 @@ async fn context_growth_reaches_live_and_reopened_exchange() -> Result<()> {
       fixture.wait_for_usage(51_200).await?;
       let label = "│ 42.1k → 51.2k";
       assert!(!contains(&fixture.snapshot().await?, label));
-      drop(crate::session::timeline::SessionTimeline::lock_for_display(
-        fixture.handle.get::<std::sync::Mutex<SessionTimeline>>(),
-        display,
-        None,
-      )?);
+      fixture.handle.get::<SharedTimeline>().with_display(display, None, |_| Ok(()))?;
       assert!(contains(&fixture.snapshot().await?, label));
       fixture.release(&hidden).await?;
     }
@@ -259,8 +255,7 @@ async fn stream_and_close_exchange() -> Result<()> {
         fixture.wait(&before_output).await?;
         let exchange_id = fixture.wait_for_started_exchange(&database).await?;
         loop {
-            let presented = {
-                let timeline = fixture.handle.get::<std::sync::Mutex<SessionTimeline>>().lock().unwrap();
+            let presented = fixture.handle.get::<SharedTimeline>().read(|timeline| {
                 timeline.live_exchange(&exchange_id.to_string()).is_some_and(|exchange| {
                     exchange.turn.last().is_some_and(|turn| {
                         exchange
@@ -268,7 +263,7 @@ async fn stream_and_close_exchange() -> Result<()> {
                             .is_some_and(|record| record.started_at_ms.is_some())
                     })
                 })
-            };
+            })?;
             if presented {
                 break;
             }
@@ -297,18 +292,16 @@ async fn stream_and_close_exchange() -> Result<()> {
             [exchange_id], |row| row.get(0),
         )?;
         let live_exchange = loop {
+            if let Some(exchange) = fixture.handle.get::<SharedTimeline>()
+                .read(|timeline| timeline.live_exchange(&exchange_id.to_string()).cloned())?
             {
-                let timeline = fixture.handle.get::<std::sync::Mutex<SessionTimeline>>().lock().unwrap();
-                if let Some(exchange) = timeline.live_exchange(&exchange_id.to_string())
-                {
-                    break exchange.clone();
-                }
+                break exchange;
             }
             tokio::task::yield_now().await;
         };
         let active_checkpoint_count: i64 = database.query_row("SELECT count(*) FROM checkpoint", [], |row| row.get(0))?;
         assert_eq!(active_checkpoint_count, initial_checkpoint_count + 1);
-        drop(fixture.handle.session.lock().await);
+        drop(fixture.handle.context.live.lock().await);
         let before_snapshot = fixture.writer.connection()?.total_changes();
         let snapshot = fixture.snapshot().await?;
         assert!(contains(&snapshot, "Applying the orchard patch"));
@@ -330,13 +323,11 @@ async fn stream_and_close_exchange() -> Result<()> {
         audit.phase("continuing and closing the exchange");
         fixture.release(&hold).await?;
         loop {
-            let first_turn_finished = {
-                let timeline = fixture.handle.get::<std::sync::Mutex<SessionTimeline>>().lock().unwrap();
-                timeline
-                    .live_exchange(&exchange_id.to_string())
+            let first_turn_finished = fixture.handle.get::<SharedTimeline>().read(|timeline| {
+                timeline.live_exchange(&exchange_id.to_string())
                     .and_then(|exchange| exchange.turn.first())
                     .is_some_and(|turn| turn.completed_at_ms().is_some())
-            };
+            })?;
             if first_turn_finished {
                 break;
             }
@@ -345,7 +336,7 @@ async fn stream_and_close_exchange() -> Result<()> {
         finish_check()?;
         fixture.wait_for_text("The exchange finished.").await?;
         wait_for_close(&database, exchange_id).await?;
-        while fixture.handle.provider_slot.available_permits() == 0 {
+        while fixture.handle.context.provider_slot.available_permits() == 0 {
             tokio::task::yield_now().await;
         }
         let (closing, turn_count, with_boundary, input, output): (String, i64, i64, i64, i64) = database.query_row(
@@ -425,7 +416,7 @@ async fn stop_live_exchange(output_free: bool) -> Result<()> {
   steps.push(TestPromptStep::Barrier { id: hold.clone() });
   fixture.script(steps).await?;
   let resumed_exchange_id = if output_free {
-    let mut store = crate::history::HistoryStore::open(&fixture.handle.view.data_root)?;
+    let mut store = crate::history::HistoryStore::open(&fixture.handle.context.view.data_root)?;
     let tasks = fixture.handle.get::<SessionTasks>();
     let task = tasks.start_test_task(
       &mut store,
@@ -453,17 +444,14 @@ async fn stop_live_exchange(output_free: bool) -> Result<()> {
     .await?;
     fixture.wait(&hold).await?;
     let exchange = fixture.wait_for_started_exchange(&database).await?;
-    drop(fixture.handle.session.lock().await);
+    drop(fixture.handle.context.live.lock().await);
     assert!(
       fixture
         .handle
-        .get::<std::sync::Mutex<SessionTimeline>>()
-        .lock()
-        .unwrap()
-        .live_exchange(&exchange.to_string())
-        .is_some_and(|exchange| {
+        .get::<SharedTimeline>()
+        .read(|timeline| timeline.live_exchange(&exchange.to_string()).is_some_and(|exchange| {
           matches!(exchange.opening, crate::session::ExchangeOpening::TaskFollowUp { .. })
-        })
+        }))?
     );
     Some(exchange)
   }
@@ -656,7 +644,7 @@ async fn late_cancelled_goal_preserves_transcript_order() -> Result<()> {
   crate::session::checks::configure_fixture(root.path());
   let fixture = Box::pin(LiveHistoryFixture::start(initialize(&root, "mock"))).await?;
   let database = fixture.database()?;
-  let history = crate::history::ReadStore::current(&fixture.handle.view.data_root)?;
+  let history = crate::history::ReadStore::current(&fixture.handle.context.view.data_root)?;
   let mut timeline = SessionTimeline::new(fixture.session.clone());
   timeline.initialize_with_status(Vec::new(), None)?;
   let document = DocumentId("late-summary".into());
@@ -780,7 +768,7 @@ impl LiveHistoryFixture {
       .provider_handle()
       .mock_response_control()
       .context("mock controls")?;
-    let writer = HistoryWriter::for_root(&handle.view.data_root)?;
+    let writer = HistoryWriter::for_root(&handle.context.view.data_root)?;
     Ok(Self {
       service,
       handle,
@@ -796,7 +784,7 @@ impl LiveHistoryFixture {
 
   async fn arm(&self, audit: &Arc<SelectAudit>) -> Result<()> {
     {
-      let live = self.handle.session.lock().await;
+      let live = self.handle.context.live.lock().await;
       SelectAudit::install(
         crate::session::test::fixture_connection(&live),
         "session connection",
@@ -806,7 +794,7 @@ impl LiveHistoryFixture {
     let connection = self.writer.connection()?;
     SelectAudit::install(&connection, "history writer", audit)?;
     drop(connection);
-    let reader = crate::history::ReadStore::current(&self.handle.view.data_root)?;
+    let reader = crate::history::ReadStore::current(&self.handle.context.view.data_root)?;
     SelectAudit::install(
       crate::history::test::fixture_connection(&reader),
       "pooled history reader",
@@ -817,7 +805,7 @@ impl LiveHistoryFixture {
 
   async fn disarm(&self) -> Result<()> {
     {
-      let live = self.handle.session.lock().await;
+      let live = self.handle.context.live.lock().await;
       crate::session::test::fixture_connection(&live)
         .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
     }
@@ -825,14 +813,14 @@ impl LiveHistoryFixture {
       .writer
       .connection()?
       .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
-    let reader = crate::history::ReadStore::current(&self.handle.view.data_root)?;
+    let reader = crate::history::ReadStore::current(&self.handle.context.view.data_root)?;
     crate::history::test::fixture_connection(&reader)
       .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
     Ok(())
   }
 
   fn database(&self) -> Result<Connection> {
-    Ok(raw_connection(&self.handle.view.data_root)?)
+    Ok(raw_connection(&self.handle.context.view.data_root)?)
   }
 
   /// Render committed rows from a fresh reader without replaying session
@@ -842,7 +830,7 @@ impl LiveHistoryFixture {
     exchange: i64,
     display: forge_transcript::heading::HeadingDisplay,
   ) -> Result<String> {
-    let store = crate::history::HistoryStore::read_only(&self.handle.view.data_root)?;
+    let store = crate::history::HistoryStore::read_only(&self.handle.context.view.data_root)?;
     crate::history::test::fixture_connection(&store).authorizer(Some(
       |context: AuthContext<'_>| match context.action {
         AuthAction::Read {
@@ -948,6 +936,7 @@ impl LiveHistoryFixture {
   async fn wait_for_usage(&self, used: u64) -> Result<()> {
     while self
       .handle
+      .context
       .view
       .context_usage()?
       .map(|usage| usage.used)
@@ -1003,13 +992,11 @@ impl LiveHistoryFixture {
 
   async fn wait_for_started_exchange(&self, _database: &Connection) -> Result<i64> {
     loop {
-      let started = {
-        let timeline = self.handle.get::<std::sync::Mutex<SessionTimeline>>().lock().unwrap();
-        timeline
-          .unfinished_exchange()
+      let started = self.handle.get::<SharedTimeline>().read(|timeline| {
+        timeline.unfinished_exchange()
           .filter(|exchange| !exchange.turn.is_empty())
           .map(|exchange| exchange.id.parse::<i64>())
-      };
+      })?;
       if let Some(exchange_id) = started {
         return Ok(exchange_id?);
       }

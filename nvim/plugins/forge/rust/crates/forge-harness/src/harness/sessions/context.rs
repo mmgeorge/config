@@ -131,9 +131,9 @@ pub(super) async fn respond(handle: &SessionHandle, request: Request) -> Result<
 pub(super) async fn inspect(handle: &SessionHandle) -> crate::error::Result<ContextSnapshot> {
   let provider = handle.provider_handle();
   let request = handle.get::<SessionProvider>().catalog.read().await.clone();
-  let last_usage = handle.view.context_usage()?;
+  let last_usage = handle.context.view.context_usage()?;
   let session_id = request.harness_session_id.clone();
-  let root = handle.view.data_root.clone();
+  let root = handle.context.view.data_root.clone();
   let reads = tokio::task::spawn_blocking(move || {
     let store = ReadStore::current(&root)?;
     store.read_snapshot(|| store.context_reads(&session_id))

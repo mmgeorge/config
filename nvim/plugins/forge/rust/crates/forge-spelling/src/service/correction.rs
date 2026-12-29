@@ -1,6 +1,6 @@
-use forge_spelling::{
-  TextCorrectionService,
-  contract::{
+use {
+  super::TextCorrectionService,
+  crate::contract::{
     ByteRange, CorrectRequest, CorrectionDecision, InitializeRequest, OccurrenceId, ProfileId,
   },
 };

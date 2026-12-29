@@ -7,13 +7,13 @@ use {
       history::TranscriptRequest,
       session::{Attachment, SessionPreview, SessionPreviewRequest},
     },
-    session::timeline::{OpenedTranscript, SessionTimeline},
+    session::timeline::{OpenedTranscript, SessionTimeline, SharedTimeline},
     settings::SettingsStore,
   },
 };
 
 /// Keep shutdown behind the saved-history read and its response send.
-pub struct SessionHistory<'runtime> {
+pub(super) struct SessionHistory<'runtime> {
   pub(super) runtime: &'runtime HarnessHost,
   pub(super) _activity: RwLockReadGuard<'runtime, ()>,
   pub(super) registry: Arc<SessionRegistry>,
@@ -21,7 +21,7 @@ pub struct SessionHistory<'runtime> {
 
 impl SessionHistory<'_> {
   /// Read and encode the preview on the bounded repository read queue.
-  pub async fn preview(&self, preview: SessionPreviewRequest) -> Result<CommandOutput> {
+  pub(super) async fn preview(&self, preview: SessionPreviewRequest) -> Result<CommandOutput> {
     let root = PathBuf::from(&self.registry.initialize.data_root);
     self
       .runtime
@@ -41,7 +41,7 @@ impl SessionHistory<'_> {
 
   /// Open a read-only transcript, or read its history again if the editor
   /// already shows it.
-  pub async fn transcript(
+  pub(super) async fn transcript(
     &self,
     session_id: String,
     request: TranscriptRequest,
@@ -55,7 +55,7 @@ impl SessionHistory<'_> {
       .saved_timeline(&view.document_id);
     let timeline = retained
       .clone()
-      .unwrap_or_else(|| Arc::new(std::sync::Mutex::new(SessionTimeline::new(session_id.clone()))));
+      .unwrap_or_else(|| Arc::new(SharedTimeline::new(SessionTimeline::new(session_id.clone()))));
     let registry = self.registry.clone();
     let opened = {
       let timeline = timeline.clone();
@@ -74,7 +74,7 @@ impl SessionHistory<'_> {
 
 /// The first page of a saved transcript with its session and display settings.
 #[derive(serde::Serialize)]
-pub struct SavedTranscript {
+pub(crate) struct SavedTranscript {
   session: crate::session::SessionInfo,
   show_transcript_guides: bool,
   show_exchange_timestamps: bool,
@@ -86,7 +86,7 @@ impl SavedTranscript {
   fn open(
     registry: &SessionRegistry,
     session_id: &str,
-    timeline: &std::sync::Mutex<SessionTimeline>,
+    timeline: &SharedTimeline,
     view: Attachment,
   ) -> Result<Self> {
     let root = Path::new(&registry.initialize.data_root);
@@ -100,22 +100,37 @@ impl SavedTranscript {
     let settings = SettingsStore::read_only(root)?
       .get(&session.workspace, session_id, session.provider.as_str())?
       .desired;
-    let refresh = SessionTimeline::lock(timeline)?
-      .holds(&view.document_id)
-      .then_some(&view.document_id);
-    let mut timeline =
-      SessionTimeline::lock_for_display(timeline, settings.heading_display(), refresh)?;
-    let page = timeline
-      .history_to_load(&view.width, view.viewport_rows, None)
-      .map(|window| window.read(&store))
-      .transpose()?;
-    let document = timeline.open_prepared_attachment(
-      view.document_id,
-      view.view_id,
-      view.width,
-      view.viewport_rows,
-      page,
-    )?;
+    let display = settings.heading_display();
+    let refresh = timeline.read(|timeline| timeline.holds(&view.document_id))?;
+    let document = if refresh {
+      timeline.with_display(display, Some(&view.document_id), |timeline| {
+        timeline.open_prepared_attachment(
+          view.document_id.clone(),
+          view.view_id,
+          view.width,
+          view.viewport_rows,
+          None,
+        )
+      })?
+    }
+    else {
+      timeline.with_display(display, None, |_| Ok(()))?;
+      timeline.with_attachment(
+        view.width,
+        view.viewport_rows,
+        || Ok(()),
+        |window| window.read(&store),
+        |timeline, width, prepared| {
+          timeline.open_prepared_attachment(
+            view.document_id,
+            view.view_id,
+            width,
+            view.viewport_rows,
+            prepared,
+          )
+        },
+      )?
+    };
     Ok(Self {
       session,
       show_transcript_guides: settings.show_transcript_guides.unwrap_or(true),

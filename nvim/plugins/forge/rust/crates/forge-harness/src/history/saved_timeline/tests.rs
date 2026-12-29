@@ -218,7 +218,7 @@ fn timeline_window_preserves_tied_standalone_rows_and_attached_headers() -> Resu
 /// prompts.
 #[test]
 fn attachment_refills_older_history_without_replacing_visible_entries() -> Result<()> {
-  use crate::session::timeline::{SessionTimeline, ViewReply, ViewRequest};
+  use crate::session::timeline::{SessionTimeline, SharedTimeline, ViewReply, ViewRequest};
 
   let (_history, store) = saved_history()?;
   store.connection.execute_batch(
@@ -249,7 +249,7 @@ fn attachment_refills_older_history_without_replacing_visible_entries() -> Resul
     .map(|block| block.id.clone())
     .collect::<Vec<_>>();
   assert!(!visible.iter().any(|block| block.0 == "notice:20"));
-  let timeline = std::sync::Mutex::new(session);
+  let timeline = SharedTimeline::new(session);
   let view = ViewId("view".into());
   // The latest notice displaces the first visible row in a same-sized history
   // query.
@@ -261,11 +261,10 @@ fn attachment_refills_older_history_without_replacing_visible_entries() -> Resul
     token_usage: false,
     ..SHOWN
   };
-  let refreshed = {
-    let mut timeline = SessionTimeline::lock_for_display(&timeline, display, None)?;
+  let refreshed = timeline.with_display(display, None, |timeline| {
     timeline.flush_document()?;
-    timeline.snapshot(&document)?
-  };
+    timeline.snapshot(&document)
+  })?;
   assert!(
     refreshed
       .block
@@ -292,13 +291,13 @@ fn attachment_refills_older_history_without_replacing_visible_entries() -> Resul
     document: document.clone(),
     revision: refreshed.revision,
   };
-  let ViewReply::Sync(reply) = SessionTimeline::apply_request(&timeline, request)?
+  let ViewReply::Sync(reply) = timeline.apply_request(request)?
   else {
     panic!("expected a history patch")
   };
   assert!(!reply.state.history_pending);
   assert!(reply.snapshot.is_none());
-  let full = timeline.lock().unwrap().snapshot(&document)?;
+  let full = timeline.read(|timeline| timeline.snapshot(&document))??;
   assert_eq!(
     previous_prompt(&timeline, &full, &view, "1:prompt", 2)?.map(|anchor| anchor.block),
     Some(BlockId("15:prompt".into()))
@@ -320,7 +319,7 @@ fn returning_to_main_uses_the_latest_headings() -> Result<()> {
     crate::session::{
       agents::{Agent, AgentKey},
       provider::{InvocationScope, ThreadIdentity},
-      timeline::{SessionTimeline, ViewRequest},
+      timeline::{SessionTimeline, SharedTimeline, ViewRequest, test_support::try_read},
     },
     forge_provider_api::{
       BindingId,
@@ -329,7 +328,7 @@ fn returning_to_main_uses_the_latest_headings() -> Result<()> {
       },
     },
     std::sync::{
-      Arc, Mutex,
+      Arc,
       atomic::{AtomicBool, Ordering},
     },
   };
@@ -367,8 +366,8 @@ fn returning_to_main_uses_the_latest_headings() -> Result<()> {
   timeline
     .agent_records_mut()
     .insert(child.clone(), Arc::new(record));
-  let timeline = Arc::new(Mutex::new(timeline));
-  SessionTimeline::apply_request(&timeline, ViewRequest::SelectAgent {
+  let timeline = Arc::new(SharedTimeline::new(timeline));
+  timeline.apply_request(ViewRequest::SelectAgent {
     document: document.clone(),
     sequence: 1,
     run_id: Some(child.0),
@@ -390,8 +389,8 @@ fn returning_to_main_uses_the_latest_headings() -> Result<()> {
           context_growth: true,
           ..SHOWN
         };
-        if during_read.try_lock().is_err()
-          || SessionTimeline::lock_for_display(&during_read, display, None).is_err()
+        if try_read(&during_read, |_| ()).is_none()
+          || during_read.with_display(display, None, |_| Ok(())).is_err()
         {
           return Authorization::Deny;
         }
@@ -399,17 +398,16 @@ fn returning_to_main_uses_the_latest_headings() -> Result<()> {
       Authorization::Allow
     }))?;
   drop(reader);
-  SessionTimeline::apply_request(&timeline, ViewRequest::SelectAgent {
+  timeline.apply_request(ViewRequest::SelectAgent {
     document: document.clone(),
     sequence: 2,
     run_id: None,
     exchange_id: None,
   })?;
-  let main = {
-    let mut timeline = timeline.lock().unwrap();
+  let main = timeline.update(|timeline| {
     timeline.flush_document()?;
-    timeline.snapshot(&document)?
-  };
+    timeline.snapshot(&document)
+  })?;
   assert!(
     main
       .block
@@ -424,7 +422,7 @@ fn returning_to_main_uses_the_latest_headings() -> Result<()> {
 /// width.
 #[test]
 fn fork_divider_stays_last_across_navigation_and_resizes() -> Result<()> {
-  use crate::session::timeline::SessionTimeline;
+  use crate::session::timeline::{SessionTimeline, SharedTimeline};
 
   let (_history, store) = saved_history()?;
   fork_at_last_turn(&store)?;
@@ -450,7 +448,7 @@ fn fork_divider_stays_last_across_navigation_and_resizes() -> Result<()> {
       .all(|block| block.metadata.prompt_input_id.is_none())
   );
   let document = DocumentId("fork".into());
-  let fork = std::sync::Mutex::new(fork);
+  let fork = SharedTimeline::new(fork);
   assert_eq!(
     previous_prompt(
       &fork,
@@ -467,16 +465,15 @@ fn fork_divider_stays_last_across_navigation_and_resizes() -> Result<()> {
       columns,
       ..Default::default()
     };
-    SessionTimeline::apply_request(&fork, crate::session::timeline::ViewRequest::Resize {
+    fork.apply_request(crate::session::timeline::ViewRequest::Resize {
       document: document.clone(),
       view: ViewId("fork-view".into()),
       width: width.clone(),
     })?;
-    let snapshot = {
-      let mut fork = fork.lock().unwrap();
-      fork.flush_document()?;
-      fork.snapshot(&document)?
-    };
+    let snapshot = fork.update(|timeline| {
+      timeline.flush_document()?;
+      timeline.snapshot(&document)
+    })?;
     let divider = snapshot
       .block
       .last()
@@ -497,13 +494,13 @@ fn fork_divider_stays_last_across_navigation_and_resizes() -> Result<()> {
 }
 
 fn previous_prompt(
-  timeline: &std::sync::Mutex<crate::session::timeline::SessionTimeline>,
+  timeline: &crate::session::timeline::SharedTimeline,
   snapshot: &BufferSnapshot,
   view: &ViewId,
   from: &str,
   sequence: u64,
 ) -> Result<Option<BlockAnchor>> {
-  use crate::session::timeline::{SessionTimeline, ViewReply, ViewRequest};
+  use crate::session::timeline::{ViewReply, ViewRequest};
 
   let block = snapshot
     .block
@@ -522,7 +519,7 @@ fn previous_prompt(
     target: block.target_at(position).cloned(),
   };
   let ViewReply::Navigation(reply) =
-    SessionTimeline::apply_request(timeline, ViewRequest::NavigatePrompt {
+    timeline.apply_request(ViewRequest::NavigatePrompt {
       input,
       previous: true,
     })?
@@ -1295,7 +1292,7 @@ fn saved_compaction_body_loads_only_its_indexed_page() -> Result<()> {
 #[test]
 fn refreshed_view_follows_changes_and_rollback_from_another_host() -> Result<()> {
   use {
-    crate::session::timeline::{SessionTimeline, ViewRequest},
+    crate::session::timeline::{SessionTimeline, SharedTimeline, ViewRequest},
     forge_transcript::nodes::{NodeAction, NodeRequest},
   };
 
@@ -1311,7 +1308,7 @@ fn refreshed_view_follows_changes_and_rollback_from_another_host() -> Result<()>
     .find(|block| block.id.0 == "1:summary")
     .and_then(|block| block.metadata.node.as_ref())
     .context("missing Thought heading")?;
-  let timeline = std::sync::Mutex::new(timeline);
+  let timeline = SharedTimeline::new(timeline);
   let request = NodeRequest {
     document: document.clone(),
     view,
@@ -1322,13 +1319,13 @@ fn refreshed_view_follows_changes_and_rollback_from_another_host() -> Result<()>
     rows: 200,
     width: WidthProfile::default(),
   };
-  SessionTimeline::apply_request(&timeline, ViewRequest::Node { request })?;
+  timeline.apply_request(ViewRequest::Node { request })?;
   let refresh = |sql: &str| {
     store.connection.execute_batch(sql)?;
-    let mut timeline =
-      SessionTimeline::lock_for_display(&timeline, HeadingDisplay::default(), Some(&document))?;
-    timeline.flush_document()?;
-    Ok::<_, crate::HarnessError>(timeline.snapshot(&document)?.block)
+    timeline.with_display(HeadingDisplay::default(), Some(&document), |timeline| {
+      timeline.flush_document()?;
+      Ok(timeline.snapshot(&document)?.block)
+    })
   };
 
   let revised =

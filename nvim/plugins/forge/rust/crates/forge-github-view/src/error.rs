@@ -33,6 +33,21 @@ pub enum GithubViewError {
   /// Reports a classified failure returned by a GitHub remote.
   #[error(transparent)]
   Remote(#[from] forge_github::remote::RemoteError),
+  /// The project field still has its original value.
+  #[error("Original project state still present")]
+  ProjectChangeUnchanged,
+  /// The project state differs from the captured edit baseline.
+  #[error("GitHub project state changed")]
+  ProjectChangeConflict,
+  /// Applying the change failed before the remote write began.
+  #[error(transparent)]
+  ProjectChangeNotStarted(Box<forge_github::error::GithubError>),
+  /// Encoding an issue synchronization update failed.
+  #[error(transparent)]
+  ProgressEncode(serde_json::Error),
+  /// Sending an issue synchronization update failed.
+  #[error(transparent)]
+  ProgressSend(std::io::Error),
   /// Reports failure to enter a Tokio runtime.
   #[error(transparent)]
   Runtime(#[from] tokio::runtime::TryCurrentError),

@@ -20,9 +20,9 @@ use {
 /// Result of applying a Status action.
 #[expect(
   clippy::large_enum_variant,
-  reason = "The router consumes one action immediately. Keep the public status delta inline without allocating a separate box for each reply."
+  reason = "Status consumes one action immediately. Keep the status delta inline without allocating a separate box."
 )]
-pub enum StatusAction {
+pub(crate) enum StatusAction {
   Accepted(crate::StatusActionAccepted, crate::StatusOperationTicket),
   Write(GitWriteTicket),
   Delta(Option<StatusDelta>),
@@ -329,7 +329,7 @@ pub(crate) async fn write_selection(
     GitWriteAction::Batch { action }
   };
   let mut intent = service
-    .writer
+    .store
     .reserve_with_preconditions(repository, action)
     .await?;
   intent.validate_source_snapshots(&displayed_head, path_snapshots)?;
@@ -354,7 +354,7 @@ pub(crate) async fn write_selection(
       Ok(())
     }))?;
   }
-  Ok(StatusAction::Write(service.writer.submit(intent)?))
+  Ok(StatusAction::Write(intent.submit()?))
 }
 
 fn selected_files(

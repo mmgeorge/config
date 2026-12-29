@@ -125,13 +125,31 @@ impl SessionEvents {
 pub(crate) struct SessionProvider {
   pub(crate) current: std::sync::RwLock<Arc<crate::session::provider::Provider>>,
   pub(crate) events: SessionEvents,
-  pub(super) diagnostics: super::service::EventEmitter<Self>,
+  pub(super) output: Arc<super::SessionOutput>,
   pub(crate) lane: Arc<tokio::sync::RwLock<()>>,
   pub(crate) catalog: tokio::sync::RwLock<crate::session::provider::ProviderSessionSettings>,
   pub(crate) revision: AtomicU64,
 }
 
 impl SessionProvider {
+  /// Bind the provider runtime and event queue to this session.
+  pub(super) fn new(
+    runtime: &ProviderRuntime,
+    session: &super::SessionInfo,
+    output: Arc<super::SessionOutput>,
+  ) -> crate::error::Result<Self> {
+    let events = runtime.event_queue(&SessionId::from(session.id.as_str()))?;
+    let catalog = ProviderSessionSettings::from_session(session)?;
+    Ok(Self {
+      current: std::sync::RwLock::new(runtime.provider.clone()),
+      events: SessionEvents::new(events),
+      output,
+      lane: Arc::new(tokio::sync::RwLock::new(())),
+      catalog: tokio::sync::RwLock::new(catalog),
+      revision: AtomicU64::new(0),
+    })
+  }
+
   pub(super) async fn read(&self) -> ProviderReadGuard {
     let lease = self.lane.clone().read_owned().await;
     ProviderReadGuard {
@@ -166,27 +184,6 @@ impl SessionProvider {
     let mut current = self.catalog.write().await;
     *current = catalog;
     self.revision.fetch_add(1, Ordering::AcqRel);
-  }
-}
-
-impl super::service::Service for SessionProvider {
-  type Event<'a> = super::event::ProviderDiagnostic<'a>;
-  type Resources<'a> = (&'a ProviderRuntime, &'a super::SessionInfo);
-
-  fn install(
-    context: &super::service::ServiceContext<'_, Self>,
-    (runtime, session): Self::Resources<'_>,
-  ) -> crate::error::Result<Arc<Self>> {
-    let events = runtime.event_queue(&SessionId::from(session.id.as_str()))?;
-    let catalog = ProviderSessionSettings::from_session(session)?;
-    Ok(Arc::new(Self {
-      current: std::sync::RwLock::new(runtime.provider.clone()),
-      events: SessionEvents::new(events),
-      diagnostics: context.events(),
-      lane: Arc::new(tokio::sync::RwLock::new(())),
-      catalog: tokio::sync::RwLock::new(catalog),
-      revision: AtomicU64::new(0),
-    }))
   }
 }
 

@@ -24,17 +24,39 @@ use {
   tokio::sync::{Semaphore, mpsc::error::TrySendError, oneshot, watch},
 };
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct SelectionState {
   enabled: bool,
   generation: u64,
 }
 
-struct Selection(watch::Sender<SelectionState>);
+/// Bind LSP preference changes to one live session, including across reopens.
+pub(crate) struct LspSelection(watch::Sender<SelectionState>);
 
-impl Default for Selection {
-  fn default() -> Self {
-    Self(watch::channel(SelectionState::default()).0)
+impl LspSelection {
+  pub(crate) fn new(enabled: bool) -> Arc<Self> {
+    Arc::new(Self(watch::channel(SelectionState { enabled, generation: 0 }).0))
+  }
+
+  pub(crate) fn enabled(&self) -> bool {
+    self.0.borrow().enabled
+  }
+
+  /// Invalidate outstanding scopes even when tools are subsequently re-enabled.
+  pub(crate) fn set_enabled(&self, enabled: bool) {
+    self.0.send_if_modified(|state| {
+      if state.enabled == enabled {
+        return false;
+      }
+      state.enabled = enabled;
+      state.generation = state.generation.checked_add(1)
+        .expect("LSP selection generation does not exhaust u64");
+      true
+    });
+  }
+
+  pub(crate) fn revoke(&self) {
+    self.set_enabled(false);
   }
 }
 
@@ -118,19 +140,15 @@ fn send_cleanup(sender: &outbound::Sender, event: SessionEvent) {
 pub(crate) struct LspService {
   sender: Mutex<Option<outbound::Sender>>,
   pending: Mutex<HashMap<String, Pending>>,
-  selection: Mutex<HashMap<String, Arc<Selection>>>,
   slots: Semaphore,
   pub(super) mutations: Arc<tokio::sync::Mutex<()>>,
 }
-
-crate::session::service::shared_service!(LspService);
 
 impl Default for LspService {
   fn default() -> Self {
     Self {
       sender: Mutex::new(None),
       pending: Mutex::new(HashMap::new()),
-      selection: Mutex::new(HashMap::new()),
       slots: Semaphore::new(4),
       mutations: Arc::new(tokio::sync::Mutex::new(())),
     }
@@ -144,38 +162,6 @@ impl LspService {
     *self.sender.lock().unwrap() = Some(sender);
   }
 
-  /// Revoke old scopes whenever the effective preference changes.
-  pub(crate) fn set_enabled(&self, session: &str, enabled: bool) {
-    let selection = self
-      .selection
-      .lock()
-      .unwrap()
-      .entry(session.into())
-      .or_default()
-      .clone();
-    selection.0.send_if_modified(|state| {
-      if state.enabled == enabled {
-        return false;
-      }
-      state.enabled = enabled;
-      state.generation = state
-        .generation
-        .checked_add(1)
-        .expect("LSP selection generation does not exhaust u64");
-      true
-    });
-  }
-
-  /// Return the current preference for snapshots and transport initialization.
-  pub(crate) fn enabled(&self, session: &str) -> bool {
-    self
-      .selection
-      .lock()
-      .unwrap()
-      .get(session)
-      .is_some_and(|selection| selection.0.borrow().enabled)
-  }
-
   /// Cancel editor work before the host connection drains.
   pub(crate) fn close(&self) {
     self.sender.lock().unwrap().take();
@@ -186,6 +172,7 @@ impl LspService {
   /// policy.
   pub(crate) fn scope(
     self: &Arc<Self>,
+    selection: Arc<LspSelection>,
     session: String,
     interaction: String,
     root: PathBuf,
@@ -194,13 +181,6 @@ impl LspService {
     cancelled: watch::Receiver<bool>,
     callback_permit: Option<crate::session::tasks::TaskCallbackPermit>,
   ) -> (Arc<LspScope>, LspLease) {
-    let selection = self
-      .selection
-      .lock()
-      .unwrap()
-      .entry(session.clone())
-      .or_default()
-      .clone();
     let generation = selection.0.borrow().generation;
     let access = Arc::new(LspAccess {
       session,
@@ -360,7 +340,7 @@ pub(super) struct LspAccess {
   cancelled: watch::Receiver<bool>,
   active: watch::Sender<bool>,
   callback_permit: Option<crate::session::tasks::TaskCallbackPermit>,
-  selection: Arc<Selection>,
+  selection: Arc<LspSelection>,
   generation: u64,
 }
 
@@ -374,8 +354,9 @@ impl LspAccess {
     if let Some(callback_permit) = &self.callback_permit {
       callback_permit.validate_scope()?;
     }
+    let selection = self.selection.0.borrow();
     ensure!(
-      self.selection.0.borrow().enabled && self.selection.0.borrow().generation == self.generation,
+      selection.enabled && selection.generation == self.generation,
       "cancelled: LSP tools were disabled or their configuration changed."
     );
     Ok(())

@@ -370,7 +370,7 @@ fn task_close_event(
   let mut events = Vec::new();
   match decision {
     Some(crate::task::TaskKind::Plan) => {
-      if let Some(task) = session.tasks.current()?
+      if let Some(task) = session.view.get::<crate::session::tasks::SessionTasks>().current()?
         && let crate::task::WorkflowSnapshot::Plan { plan } = &task.workflow
         && plan.artifact.state == PlanState::Failed
       {
@@ -379,7 +379,8 @@ fn task_close_event(
     },
     Some(crate::task::TaskKind::Goal | crate::task::TaskKind::Implement) => {
       if session
-        .tasks
+        .view
+        .get::<crate::session::tasks::SessionTasks>()
         .current()?
         .is_some_and(|task| task.kind() != crate::task::TaskKind::Plan)
       {

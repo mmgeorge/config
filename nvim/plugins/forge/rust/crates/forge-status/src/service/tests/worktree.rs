@@ -8,7 +8,6 @@ use {
       write_commit, write_index_tree,
     },
     worktree::{self, Base, Checkout, CopyPaths, Create, Removal, Remove},
-    writer::GitWriteService,
   },
   std::{fs, path::PathBuf, sync::Arc},
 };
@@ -21,7 +20,6 @@ struct Fixture {
   main: gix::ObjectId,
   remote: gix::ObjectId,
   store: Arc<RepositoryStore>,
-  writer: GitWriteService,
 }
 
 impl Fixture {
@@ -47,7 +45,6 @@ impl Fixture {
     add_detached_worktree(&bare, &source, main);
     set_head_branch(&source, "main");
     let store = Arc::new(RepositoryStore::default());
-    let writer = GitWriteService::new(Arc::clone(&store));
     Ok(Self {
       _directory: directory,
       root,
@@ -56,7 +53,6 @@ impl Fixture {
       main,
       remote,
       store,
-      writer,
     })
   }
 
@@ -128,7 +124,7 @@ async fn copy_paths_preserve_file_times_and_skip_unlisted_missing_and_existing_p
   fs::write(fixture.source.join("Cargo.lock"), "dependencies")?;
   fs::write(fixture.source.join("existing"), "original")?;
   fs::write(output.join("existing"), "keep")?;
-  request.run(&fixture.writer).await?;
+  request.run(&fixture.store).await?;
   assert_eq!(fs::read(output.join("Cargo.lock"))?, b"dependencies");
   assert_eq!(fs::read(output.join("existing"))?, b"keep");
   assert!(!output.join("missing").exists());
@@ -147,7 +143,7 @@ async fn copy_paths_use_master_when_main_is_not_checked_out() -> Result<()> {
   set_reference(&fixture.bare, "refs/heads/master", fixture.main);
   set_head_branch(&fixture.source, "master");
   fs::write(fixture.source.join("Cargo.lock"), "master")?;
-  let checkout = request.run(&fixture.writer).await?;
+  let checkout = request.run(&fixture.store).await?;
   assert_eq!(fs::read(checkout.path.join("Cargo.lock"))?, b"master");
   Ok(())
 }
@@ -159,7 +155,7 @@ async fn copy_paths_skip_an_unavailable_main_and_master() -> Result<()> {
   set_reference(&fixture.bare, "refs/heads/topic", fixture.main);
   set_head_branch(&fixture.source, "topic");
   fs::write(fixture.source.join("Cargo.lock"), "other checkout")?;
-  let checkout = request.run(&fixture.writer).await?;
+  let checkout = request.run(&fixture.store).await?;
   assert!(!checkout.path.join("Cargo.lock").exists());
   Ok(())
 }
@@ -172,12 +168,12 @@ async fn copy_paths_never_follow_source_or_destination_links() -> Result<()> {
   let external = tempfile::tempdir()?;
   let target = fixture.source.join("target");
   std::os::unix::fs::symlink(external.path(), &target)?;
-  assert!(request.clone().run(&fixture.writer).await.is_err());
+  assert!(request.clone().run(&fixture.store).await.is_err());
   fs::remove_file(&target)?;
   fs::create_dir(&target)?;
   fs::write(target.join("build"), "compiled")?;
   std::os::unix::fs::symlink(external.path(), request.checkout.path.join("target"))?;
-  assert!(request.run(&fixture.writer).await.is_err());
+  assert!(request.run(&fixture.store).await.is_err());
   assert!(!external.path().join("build").exists());
   Ok(())
 }
@@ -190,11 +186,11 @@ async fn copy_paths_reject_escapes_and_stale_destinations_before_copying() -> Re
   for path in ["../escape", "/absolute", ".git/config", "a/../b"] {
     let mut invalid = request.clone();
     invalid.copy_paths.push(path.into());
-    assert!(invalid.run(&fixture.writer).await.is_err());
+    assert!(invalid.run(&fixture.store).await.is_err());
   }
   request.checkout.commit = fixture.main.to_string();
   let output = request.checkout.path.clone();
-  assert!(request.run(&fixture.writer).await.is_err());
+  assert!(request.run(&fixture.store).await.is_err());
   assert!(!output.join("Cargo.lock").exists());
   Ok(())
 }
@@ -209,11 +205,11 @@ async fn failed_copy_discards_staging_and_retry_keeps_completed_paths() -> Resul
   fs::write(fixture.source.join("build/ok"), "compiled")?;
   let blocked = fixture.source.join("build/.git");
   fs::write(&blocked, "nested repository")?;
-  assert!(request.clone().run(&fixture.writer).await.is_err());
+  assert!(request.clone().run(&fixture.store).await.is_err());
   assert!(!output.join("build").exists());
   fs::remove_file(blocked)?;
   fs::write(fixture.source.join("Cargo.lock"), "second")?;
-  request.run(&fixture.writer).await?;
+  request.run(&fixture.store).await?;
   assert_eq!(fs::read(output.join("Cargo.lock"))?, b"first");
   assert_eq!(fs::read(output.join("build/ok"))?, b"compiled");
   Ok(())
@@ -318,7 +314,7 @@ async fn writer_previews_pushed_checkout_before_branch_deletion() -> Result<()> 
     },
     confirmation: None,
   };
-  let preview = request.clone().run(&fixture.writer).await?;
+  let preview = request.clone().run(&fixture.store).await?;
   let Removal::Confirm {
     changes,
     confirmation,
@@ -328,7 +324,7 @@ async fn writer_previews_pushed_checkout_before_branch_deletion() -> Result<()> 
   };
   assert_eq!(changes, ["Pushed tip"]);
   request.confirmation = Some(confirmation);
-  assert!(request.run(&fixture.writer).await.is_err());
+  assert!(request.run(&fixture.store).await.is_err());
   assert_eq!(head_commit(&fixture.source), fixture.main);
   Ok(())
 }
@@ -351,7 +347,7 @@ async fn writer_requires_consent_for_unpublished_branch() -> Result<()> {
     },
     confirmation: None,
   };
-  let preview = request.clone().run(&fixture.writer).await?;
+  let preview = request.clone().run(&fixture.store).await?;
   let Removal::Confirm {
     confirmation,
     changes,
@@ -364,7 +360,7 @@ async fn writer_requires_consent_for_unpublished_branch() -> Result<()> {
   assert!(changes[4].ends_with("local 3"));
   assert_eq!(changes[5], "  ...and 2 more");
   request.confirmation = Some(confirmation);
-  request.run(&fixture.writer).await?;
+  request.run(&fixture.store).await?;
   assert!(!fixture.bare.join("refs/heads/topic").exists());
   Ok(())
 }
@@ -376,7 +372,7 @@ async fn writer_attaches_an_existing_local_branch_without_resetting_it() -> Resu
   let mut request = fixture.create("topic");
   request.mode = forge_git::worktree::BranchMode::Local;
   request.base.reference = "refs/heads/topic".into();
-  let checkout = request.run(&fixture.writer).await?;
+  let checkout = request.run(&fixture.store).await?;
   assert_eq!(head_commit(&checkout.path), fixture.remote);
   assert_eq!(checkout.branch.as_deref(), Some("topic"));
   Ok(())
@@ -388,7 +384,7 @@ async fn writer_creates_nested_branch_at_remote_commit_and_leaves_source_untouch
   let head = fixture.bare.join("worktrees/main/HEAD");
   let original = fs::read(&head)?;
   fs::write(fixture.source.join("local"), "unsaved")?;
-  let checkout = fixture.create("team/topic").run(&fixture.writer).await?;
+  let checkout = fixture.create("team/topic").run(&fixture.store).await?;
   assert_eq!(checkout.path, fixture.root.join("team/topic"));
   assert_eq!(checkout.branch.as_deref(), Some("team/topic"));
   assert_eq!(head_commit(&checkout.path), fixture.remote);
@@ -403,7 +399,7 @@ async fn writer_rejects_base_moved_after_selection_without_creating_a_branch() -
   let fixture = Fixture::new()?;
   let create = fixture.create("topic");
   set_reference(&fixture.bare, &create.base.reference, fixture.main);
-  let error = create.run(&fixture.writer).await.unwrap_err();
+  let error = create.run(&fixture.store).await.unwrap_err();
   assert!(error.to_string().contains("base branch changed"), "{error}");
   assert!(!fixture.root.join("topic").exists());
   assert!(!fixture.bare.join("refs/heads/topic").exists());
@@ -417,7 +413,7 @@ async fn writer_rejects_existing_branches_and_empty_or_nested_destinations() -> 
   set_reference(&fixture.bare, "refs/heads/existing", fixture.main);
   for branch in ["existing", "empty", "main/nested"] {
     let request = fixture.create(branch);
-    assert!(request.run(&fixture.writer).await.is_err(), "{branch}");
+    assert!(request.run(&fixture.store).await.is_err(), "{branch}");
   }
   assert!(!fixture.root.join("existing").exists());
   assert!(!fixture.bare.join("refs/heads/empty").exists());
@@ -438,7 +434,7 @@ async fn writer_keeps_missing_registrations_reserved() -> Result<()> {
     "team/topic"
   };
   let request = fixture.create(branch);
-  let error = request.run(&fixture.writer).await.unwrap_err();
+  let error = request.run(&fixture.store).await.unwrap_err();
   assert!(error.to_string().contains("conflicts with registration"), "{error}");
   assert!(fixture.bare.join("worktrees/topic/gitdir").is_file());
   assert!(!missing.exists());
@@ -458,7 +454,7 @@ async fn writer_rejects_branch_shorthand_and_non_relative_destinations() -> Resu
     "/outside",
   ] {
     let request = fixture.create(branch);
-    assert!(request.run(&fixture.writer).await.is_err(), "{branch}");
+    assert!(request.run(&fixture.store).await.is_err(), "{branch}");
   }
   assert!(!fixture.bare.join("topic").exists());
   Ok(())
@@ -475,7 +471,7 @@ async fn writer_rejects_a_parent_link_to_another_checkout_or_outside_the_root() 
   ] {
     std::os::unix::fs::symlink(target, fixture.root.join(name))?;
     let request = fixture.create(&format!("{name}/topic"));
-    assert!(request.run(&fixture.writer).await.is_err());
+    assert!(request.run(&fixture.store).await.is_err());
     assert!(!target.join("topic").exists());
   }
   Ok(())
@@ -502,7 +498,7 @@ async fn removal_protects_nested_registered_checkouts() -> Result<()> {
   let fixture = Fixture::new()?;
   let nested = fixture.source.join("nested");
   add_detached_worktree(&fixture.bare, &nested, fixture.remote);
-  let error = fixture.removal().run(&fixture.writer).await.unwrap_err();
+  let error = fixture.removal().run(&fixture.store).await.unwrap_err();
   assert!(error.to_string().contains("containing another checkout"), "{error}");
   assert!(nested.join(".git").is_file());
   Ok(())
@@ -513,14 +509,14 @@ async fn removal_keeps_the_branch_and_refuses_the_invoking_checkout() -> Result<
   let fixture = Fixture::new()?;
   let mut current = fixture.removal();
   current.source = fixture.source.clone();
-  assert!(current.run(&fixture.writer).await.is_err());
+  assert!(current.run(&fixture.store).await.is_err());
   let mut request = fixture.removal();
-  let Removal::Confirm { confirmation, .. } = request.clone().run(&fixture.writer).await?
+  let Removal::Confirm { confirmation, .. } = request.clone().run(&fixture.store).await?
   else {
     panic!("removed clean checkout without confirmation")
   };
   request.confirmation = Some(confirmation);
-  let removed = request.run(&fixture.writer).await?;
+  let removed = request.run(&fixture.store).await?;
   assert!(matches!(removed, Removal::Removed));
   forge_test_support::protocol::assert_matches_recording("worktree-removed.json", &removed);
   assert!(!fixture.source.exists());
@@ -544,7 +540,7 @@ async fn removal_requires_consent_for_exact_staged_unstaged_and_untracked_change
   let local = fixture.source.join("local");
   fs::write(&local, "one")?;
   let mut request = fixture.removal();
-  let preview = request.clone().run(&fixture.writer).await?;
+  let preview = request.clone().run(&fixture.store).await?;
   let Removal::Confirm {
     changes,
     confirmation,
@@ -565,10 +561,10 @@ async fn removal_requires_consent_for_exact_staged_unstaged_and_untracked_change
   );
   request.confirmation = Some(confirmation.clone());
   fs::write(&local, "two")?;
-  assert!(request.clone().run(&fixture.writer).await.is_err());
+  assert!(request.clone().run(&fixture.store).await.is_err());
   assert_eq!(fs::read(&local)?, b"two");
   fs::write(&local, "one")?;
-  assert!(matches!(request.run(&fixture.writer).await?, Removal::Removed));
+  assert!(matches!(request.run(&fixture.store).await?, Removal::Removed));
   assert!(!fixture.source.exists());
   Ok(())
 }
@@ -579,7 +575,7 @@ async fn shared_root_cannot_authorize_worktree_creation() -> Result<()> {
   let mut request = fixture.create("topic");
   request.workspace = fixture.root.clone();
   request.source = fixture.root.clone();
-  assert!(request.run(&fixture.writer).await.is_err());
+  assert!(request.run(&fixture.store).await.is_err());
   assert!(!fixture.root.join("topic").exists());
   Ok(())
 }
@@ -592,7 +588,7 @@ async fn only_registered_sources_with_the_matching_bare_root_marker_can_create()
   assert!(worktree::list(&fixture.store, ordinary).await.is_err());
   let request = fixture.create("topic");
   fs::write(fixture.root.join(".git"), "gitdir: ./ordinary/.git\n")?;
-  let error = request.run(&fixture.writer).await.unwrap_err();
+  let error = request.run(&fixture.store).await.unwrap_err();
   assert!(error.to_string().contains("root .git file"), "{error}");
   assert!(!fixture.root.join("topic").exists());
   Ok(())

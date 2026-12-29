@@ -16,7 +16,7 @@ use {
   crate::{
     error::{Context, Result, ensure},
     history::{
-      pending_messages::PendingInputs,
+      pending_messages::{PendingInputs, PendingMessage, PendingSource},
       question_cache::{QuestionCache, QuestionIndex},
       writer::HistoryWriter,
     },
@@ -127,9 +127,9 @@ fn clarification_digest(request: &impl Serialize) -> Result<String> {
 struct QuestionState {
   snapshot: QuestionSnapshot,
   original: Arc<QuestionSnapshot>,
-  original_replies: BTreeSet<String>,
+  pending_changes: pending_replies::PendingChanges,
   changed_questions: BTreeSet<usize>,
-  pending_replies: Vec<PendingQuestionReply>,
+  new_replies: Vec<PendingQuestionReply>,
 }
 
 #[derive(Default)]
@@ -368,39 +368,68 @@ impl SessionQuestions {
     if detached.is_empty() {
       return Ok(false);
     }
-    let replies = pending_replies::list(&self.pending_inputs)?;
     if self.runtime().cancelled_exchanges.contains(exchange_id) {
       return Ok(false);
     }
-    Ok(replies.iter().any(|message| {
-      message.kind == QuestionMessageKind::Answer
-        && std::iter::once(&message.reply)
-          .chain(&message.additional_replies)
-          .any(|reply| {
-            detached.iter().any(|id| id.as_str() == reply.question_id) && !delivered.contains(reply)
-          })
-    }))
+    for message in self.pending_inputs.question_replies() {
+      let PendingSource::Question(source) = &message.source
+      else {
+        continue;
+      };
+      if source.message_kind != QuestionMessageKind::Answer {
+        continue;
+      }
+      if Self::replies(&message)?.iter().any(|reply| {
+        detached.iter().any(|id| id.as_str() == reply.question_id) && !delivered.contains(reply)
+      }) {
+        return Ok(true);
+      }
+    }
+    Ok(false)
   }
 
-  /// Get committed question replies available for sending to the provider.
+  /// Check whether a committed reply can leave the outbox under its operation ID.
+  pub(crate) fn has_pending_reply(&self, operation_id: &str) -> Result<bool> {
+    let key = pending_replies::pending_key(&self.session_id, operation_id);
+    let Some(message) = self.pending_inputs.get(&key) else {
+      return Ok(false);
+    };
+    self.reply_available(&message)
+  }
+
+  #[cfg(test)]
   pub(crate) fn pending_replies(&self) -> Result<Vec<PendingQuestionReply>> {
-    let mut replies = pending_replies::list(&self.pending_inputs)?;
-    replies.retain(|reply| {
-      !self.has_live_wait(&reply.question_id)
-        && !self
-          .pending_inputs
-          .awaits_tool_confirmation(&pending_replies::pending_key(&self.session_id, &reply.id))
-    });
+    let mut replies = Vec::new();
+    for message in self.pending_inputs.question_replies() {
+      let PendingSource::Question(source) = &message.source
+      else {
+        continue;
+      };
+      if !self.reply_available(&message)? {
+        continue;
+      }
+      let (reply, additional_replies) = Self::replies(&message)?
+        .split_first().context("pending question batch has no replies")?;
+      replies.push(PendingQuestionReply {
+        id: source.operation_id.clone(),
+        question_id: reply.question_id.clone().try_into()?,
+        task_id: source.task_id.clone(),
+        kind: source.message_kind,
+        text: source.text.clone(),
+        reply: reply.clone(),
+        additional_replies: additional_replies.to_vec(),
+      });
+    }
     Ok(replies)
   }
 
   /// Check whether this reply still belongs to a live provider tool call.
-  pub(crate) fn has_live_wait(&self, id: &QuestionId) -> bool {
+  fn has_live_wait(&self, id: &str) -> bool {
     self
       .waiting
       .lock()
       .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .contains(id)
+      .iter().any(|waiting| waiting.as_str() == id)
   }
 
   /// Check whether the session queued this clarification.
@@ -465,17 +494,37 @@ impl SessionQuestions {
     reply::disposition(self, task_id, replies, context)
   }
 
-  /// Keep task work behind independently runnable answers only.
-  pub(crate) fn replies_block_work(&self) -> Result<bool> {
-    for reply in self.pending_replies()? {
-      let replies = std::iter::once(&reply.reply).chain(&reply.additional_replies);
-      if self.reply_disposition(reply.task_id.as_deref(), replies, ReplyContext::Readiness)?
-        == ReplyAction::StartTurn
+  /// Keep task work behind required questions and independently runnable replies.
+  pub(crate) fn blocks_task_work(&self) -> Result<bool> {
+    if self.snapshot().required_pending() {
+      return Ok(true);
+    }
+    for message in self.pending_inputs.question_replies() {
+      let PendingSource::Question(source) = &message.source
+      else {
+        continue;
+      };
+      if self.reply_available(&message)?
+        && self.reply_disposition(
+          source.task_id.as_deref(),
+          Self::replies(&message)?.iter(),
+          ReplyContext::Readiness,
+        )? == ReplyAction::StartTurn
       {
         return Ok(true);
       }
     }
     Ok(false)
+  }
+
+  fn reply_available(&self, message: &PendingMessage) -> Result<bool> {
+    let first = Self::replies(message)?.first().context("pending question batch has no replies")?;
+    Ok(!self.has_live_wait(&first.question_id)
+      && !self.pending_inputs.awaits_tool_confirmation(&message.id))
+  }
+
+  fn replies(message: &PendingMessage) -> Result<&[forge_provider_api::QuestionReply]> {
+    message.input.replies().context("pending question batch has no replies")
   }
 
   /// Retire an exchange's required questions, whose tools can no longer return
@@ -743,7 +792,7 @@ impl SessionQuestions {
       ensure!(saved.matches_digest(&digest), "question operation identity was reused");
       return Ok(saved.replay(&transaction)?);
     }
-    let mut state = self.load_state()?;
+    let mut state = self.load_state();
     decisions::apply(self, &transaction, &mut state, commands, &operation_id, grouping)?;
 
     let pending = state.save(&transaction, self)?;
@@ -772,37 +821,15 @@ impl SessionQuestions {
       .unwrap_or_else(std::sync::PoisonError::into_inner)
   }
 
-  fn load_state(&self) -> Result<QuestionState> {
+  fn load_state(&self) -> QuestionState {
     let original = self.snapshot();
-    let pending_replies = pending_replies::list(&self.pending_inputs)?;
-    Ok(QuestionState {
+    QuestionState {
       snapshot: (*original).clone(),
       original,
-      original_replies: pending_replies
-        .iter()
-        .map(|message| message.id.clone())
-        .collect(),
-      pending_replies,
+      pending_changes: Default::default(),
+      new_replies: Vec::new(),
       changed_questions: BTreeSet::new(),
-    })
-  }
-}
-
-impl crate::session::service::Service for SessionQuestions {
-  type Event<'a> = QuestionEvent<'a>;
-  type Resources<'a> = (&'a crate::session::SessionInfo, u64);
-
-  fn install(
-    context: &crate::session::service::ServiceContext<'_, Self>,
-    (session, revision): Self::Resources<'_>,
-  ) -> Result<Arc<Self>> {
-    Ok(Arc::new(Self::open_session(
-      &session.id,
-      Path::new(&session.workspace),
-      Some(revision),
-      context.get::<HistoryWriter>()?.as_ref().clone(),
-      context.get::<PendingInputs>()?,
-    )?))
+    }
   }
 }
 

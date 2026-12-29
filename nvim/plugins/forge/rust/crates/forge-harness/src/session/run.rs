@@ -104,8 +104,6 @@ struct SessionLoop {
   shutdown: Option<SessionShutdown>,
   /// A wake selected in one pass and applied on the next.
   pending_wake: Option<Wake>,
-  /// Checks and edits can finish after the turn that requested them.
-  session_update_sink: crate::session::updates::SessionUpdateSink,
   /// Updates from work that outlives a single turn.
   session_updates: crate::session::updates::SessionUpdateStream,
   reconnect_requests:
@@ -114,24 +112,23 @@ struct SessionLoop {
 
 impl SessionLoop {
   /// Process commands and provider events until shutdown finishes.
-  async fn process(mut self, env: SessionContext) {
-    let SessionContext { session_id, .. } = &env;
-    env.live.lock().await.session_updates = Some(self.session_update_sink.clone());
+  async fn process(mut self, env: &SessionContext) {
+    let session_id = env.session_id();
     let mut step = 0_u64;
-    match super::task_input::restore_pending_entry(&env) {
+    match super::task_input::restore_pending_entry(env) {
       Ok(Some(update)) => {
-        if let Err(error) = env.view.events::<SessionInputQueue>().emit(&update) {
+        if let Err(error) = env.output.input_changed(&update) {
           tracing::warn!(session_id, step, %error, "could not send input queue change");
         }
       },
       Ok(None) => {},
       Err(error) => {
-        self.fail_startup(&env, "Restore task input", &error);
+        self.fail_startup(env, "Restore task input", &error);
       },
     }
     loop {
       step = step.checked_add(1).expect("session update step exhausted");
-      if self.update(&env, step).await.is_break() {
+      if self.update(env, step).await.is_break() {
         return;
       }
     }
@@ -140,7 +137,7 @@ impl SessionLoop {
   /// Apply intake and ready wakes in order until the next numbered step can
   /// start.
   async fn update(&mut self, env: &SessionContext, step: u64) -> ControlFlow<()> {
-    let SessionContext { session_id, .. } = env;
+    let session_id = env.session_id();
     let command_at_step_entry = self.command.is_some();
     let mut event_budget = EVENT_BUDGET;
     loop {
@@ -206,21 +203,21 @@ impl SessionLoop {
     step::start_question_tools(self, env);
     handlers::checks::start_checks(self, env, &mut waiting_for_state);
     if let Err(error) = approval_timeout::start(self, env, step, &mut waiting_for_state).await {
-      tracing::warn!(session = %env.session_id, step, %error, "could not start approval timeout turn");
+      tracing::warn!(session = %env.session_id(), step, %error, "could not start approval timeout turn");
     }
     step::retry_configuration(self, env, step, &mut waiting_for_state).await;
     input_delivery::deliver(self, env, step).await;
     step::advance_turn(self, env, step, had_request).await;
     step::close_interrupted_turn(self, env, step).await;
     if let Err(error) = handlers::checks::send_pending_check_result(self, env, step).await {
-      tracing::debug!(session = %env.session_id, step, %error, "could not send check result");
+      tracing::debug!(session = %env.session_id(), step, %error, "could not send check result");
     }
     waiting_for_state
   }
 
   /// Wait for earlier editor updates before serving a reconnect snapshot.
   async fn advance_reconnect(&mut self, env: &SessionContext, step: u64) {
-    let SessionContext { live, session_id: session, .. } = env;
+    let session = env.session_id();
     while let Some(request) = self.reconnect_requests.pop_front() {
       if request.is_closed() {
         continue;
@@ -233,7 +230,7 @@ impl SessionLoop {
       // Reconnect then reads the committed state with the last published
       // runtime metadata instead of waiting. The capture may read saved
       // history, so it runs on the blocking pool.
-      let capture_state = live.clone();
+      let capture_state = env.live.clone();
       let view = env.view.clone();
       let output = env.output.clone();
       let result = tokio::task::spawn_blocking(move || {
@@ -365,13 +362,13 @@ struct RefusedSettings {
 /// loop.
 pub(crate) fn start(
   queue: SessionQueue,
-  context: SessionContext,
+  context: Arc<SessionContext>,
+  session_updates: super::updates::SessionUpdateStream,
   reopen_thread: super::provider_lifecycle::OpenProviderThread,
 ) -> tokio::task::JoinHandle<()> {
   let env = &context;
   let checks = env.get::<CheckSupervisor>();
   let (check_sender, check_events) = crate::session::checks::tool_runs::CheckRequests::channel();
-  let (session_update_sink, session_updates) = crate::session::updates::channel();
   let mut session = SessionLoop {
     queue,
     queued_turn: None,
@@ -386,7 +383,6 @@ pub(crate) fn start(
     settings_retry: SettingsRetry::default(),
     shutdown: None,
     pending_wake: None,
-    session_update_sink,
     session_updates,
     inputs: Inputs {
       prompt: None,
@@ -402,7 +398,21 @@ pub(crate) fn start(
   if let Err(error) = checks.install_routes(check_sender) {
     session.fail_startup(env, "Register check commands", &error);
   }
-  tokio::spawn(session.process(context))
+  let lifetime = LoopLifetime(context);
+  tokio::spawn(async move {
+    let lifetime = lifetime;
+    session.process(&lifetime.0).await;
+  })
+}
+
+/// Release resources owned by the loop even when its future never starts.
+struct LoopLifetime(Arc<SessionContext>);
+
+impl Drop for LoopLifetime {
+  fn drop(&mut self) {
+    self.0.get::<super::tools::lsp::LspSelection>().revoke();
+    self.0.output.close();
+  }
 }
 
 enum InputSendTarget {

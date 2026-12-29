@@ -2,7 +2,7 @@ use crate::history::session_cache::SessionCache;
 use {super::*, crate::task::ExecuteSelection};
 
 fn accept_review(live: &mut Session, request: ExecuteSelection) -> Result<()> {
-  let current = live.tasks.current()?;
+  let current = live.view.get::<crate::session::tasks::SessionTasks>().current()?;
   let now = live.clock.now_ms();
   let plan = live
     .store
@@ -135,7 +135,8 @@ async fn resolving_execution_with(
   })?;
   let mut exchange = review_exchange(&live.info.id, "review-exchange", "Revise ownership", 1);
   let task = live
-    .tasks
+    .view
+    .get::<crate::session::tasks::SessionTasks>()
     .current()?
     .context("missing implementation task")?;
   let entry = task
@@ -156,7 +157,7 @@ async fn resolving_execution_with(
     checkpoint,
   )?;
   let exchange = active.record().clone();
-  let task = live.tasks.current()?.unwrap();
+  let task = live.view.get::<crate::session::tasks::SessionTasks>().current()?.unwrap();
   accept_task_entry(&mut live, &task, 2)?;
   Ok(ResolvingExecution {
     _workspace: workspace,
@@ -185,7 +186,8 @@ async fn pending_implementation_uses_its_opening_checkpoint() -> Result<()> {
   let fixture = resolving_execution(&[]).await?;
   let task = fixture
     .live
-    .tasks
+    .view
+    .get::<crate::session::tasks::SessionTasks>()
     .current()?
     .context("missing implementation task")?;
   let crate::task::WorkflowSnapshot::Implement { execution } = &task.workflow
@@ -282,7 +284,7 @@ async fn finish_phase_case(changed: bool) -> Result<()> {
   std::fs::write(fixture._workspace.path().join("src/owner.rs"), "pub struct Owner;\n")?;
   let live = &mut fixture.live;
   let address = start_indexed_review_turn(live, &mut fixture.exchange, 3)?;
-  let task = live.tasks.current()?.unwrap();
+  let task = live.view.get::<crate::session::tasks::SessionTasks>().current()?.unwrap();
   let execution = live.current_execution()?.unwrap();
   let evidence = crate::session::plan_execution::plan_tool_job(
     live,
@@ -365,7 +367,7 @@ async fn finish_phase_case(changed: bool) -> Result<()> {
     )?,
     Some(crate::task::TaskKind::Implement),
   );
-  assert!(live.tasks.current()?.is_none());
+  assert!(live.view.get::<crate::session::tasks::SessionTasks>().current()?.is_none());
   let saved = live
     .store
     .load_exchange(&fixture.exchange.id)?
@@ -412,7 +414,7 @@ async fn submit_execution_revision(
     exchange,
     ..
   } = execution_fixture;
-  let task = live.tasks.current()?.unwrap();
+  let task = live.view.get::<crate::session::tasks::SessionTasks>().current()?.unwrap();
   let mut document = live
     .view
     .get::<PlanFileStore>()
@@ -513,7 +515,7 @@ async fn accepting_a_submitted_amendment_fences_the_old_turn() -> Result<()> {
                   })
   ));
   let ResolvingExecution { live, plan, .. } = &mut execution_fixture;
-  let before = live.tasks.current()?.unwrap();
+  let before = live.view.get::<crate::session::tasks::SessionTasks>().current()?.unwrap();
   accept_review(live, ExecuteSelection {
     plan_id: Some(plan.id.clone()),
     digest: submitted.review_digest.clone(),
@@ -521,7 +523,7 @@ async fn accepting_a_submitted_amendment_fences_the_old_turn() -> Result<()> {
     ..Default::default()
   })?;
   assert_eq!(live.store.load_plan(&plan.id)?.unwrap().state, PlanState::Accepted);
-  let after = live.tasks.current()?.unwrap();
+  let after = live.view.get::<crate::session::tasks::SessionTasks>().current()?.unwrap();
   assert_ne!(after.revision, before.revision);
   let generation = |task: &crate::task::Task| match &task.workflow {
     crate::task::WorkflowSnapshot::Implement { execution } => execution.record.generation,
@@ -556,8 +558,8 @@ async fn resolve_revision_after_resume_reuses_the_execution_tool_approval() -> R
   let mut execution_fixture = resolving_execution(&[]).await?;
   {
     let live = &mut execution_fixture.live;
-    let running = live.tasks.current()?.unwrap();
-    let paused = live.tasks.pause(&mut live.store, &running.revision, 3)?;
+    let running = live.view.get::<crate::session::tasks::SessionTasks>().current()?.unwrap();
+    let paused = live.view.get::<crate::session::tasks::SessionTasks>().pause(&mut live.store, &running.revision, 3)?;
     live
       .store
       .commit_task_change(&live.info.id, Some(&paused.revision), 4, |active| {
@@ -568,13 +570,13 @@ async fn resolve_revision_after_resume_reuses_the_execution_tool_approval() -> R
           .context("missing implementation task")?
           .resume(Some(instruction), 4)
       })?;
-    let resumed = live.tasks.current()?.unwrap();
+    let resumed = live.view.get::<crate::session::tasks::SessionTasks>().current()?.unwrap();
     accept_task_entry(live, &resumed, 5)?;
   }
   let submitted = submit_execution_revision(&mut execution_fixture, 2).await?;
   close_indexed_review_source(&mut execution_fixture)?;
   let ResolvingExecution { live, .. } = &mut execution_fixture;
-  let current = live.tasks.current()?;
+  let current = live.view.get::<crate::session::tasks::SessionTasks>().current()?;
   let selection = crate::session::command::PlanExecutionSelection::capture(
     &submitted,
     current.as_ref(),

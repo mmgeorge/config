@@ -1,4 +1,4 @@
-use crate::session::timeline::SessionTimeline;
+use crate::session::timeline::SharedTimeline;
 use {
   crate::session::input::SessionInputQueue,
   crate::session::provider::approval::Approvals,
@@ -34,7 +34,7 @@ impl InputSession {
     let root = tempfile::tempdir()?;
     crate::session::checks::configure_fixture(root.path());
     let handle = start_fixture_session(root.path(), client_id, None)?;
-    let session = handle.view.session_id().to_owned();
+    let session = handle.context.view.session_id().to_owned();
     let (sink, output) = forge_protocol::outbound::channel();
     let reader = drain_output(output);
     handle.attach_input(&sink)?;
@@ -116,18 +116,16 @@ impl InputSession {
 
   /// Read the saved exchanges for this session.
   pub(super) fn exchanges(&self) -> Result<Vec<crate::session::Exchange>> {
-    HistoryStore::read_only(&self.handle.view.data_root)?.list_exchange(&self.session)
+    HistoryStore::read_only(&self.handle.context.view.data_root)?.list_exchange(&self.session)
   }
 
   /// Read the live exchange without requiring a SQLite commit.
   pub(super) fn live_exchange(&self, id: &str) -> Option<crate::session::Exchange> {
     self
       .handle
-      .get::<std::sync::Mutex<SessionTimeline>>()
-      .lock()
+      .get::<SharedTimeline>()
+      .read(|timeline| timeline.live_exchange(id).map(|exchange| (**exchange).clone()))
       .expect("timeline lock")
-      .live_exchange(id)
-      .map(|exchange| (**exchange).clone())
   }
 
   /// Read the exchange after the session applies the provider turn start.
@@ -153,7 +151,7 @@ impl InputSession {
     id: &str,
   ) -> Result<crate::session::provider_slot::ProviderPermit> {
     self.release(id).await?;
-    Ok(self.handle.provider_slot.acquire().await?)
+    Ok(self.handle.context.provider_slot.acquire().await?)
   }
 
   /// Queue one user prompt, as the editor's composer does.
@@ -185,7 +183,7 @@ impl InputSession {
     count: usize,
   ) -> Result<Vec<crate::session::Exchange>> {
     loop {
-      if self.handle.provider_slot.available_permits() == 1
+      if self.handle.context.provider_slot.available_permits() == 1
         && self
           .handle
           .get::<SessionInputQueue>()
@@ -193,7 +191,7 @@ impl InputSession {
           .messages
           .is_empty()
       {
-        let exchanges = crate::history::ReadStore::current(&self.handle.view.data_root)?
+        let exchanges = crate::history::ReadStore::current(&self.handle.context.view.data_root)?
           .list_exchange(&self.session)?;
         if exchanges.len() >= count && exchanges.iter().all(|exchange| exchange.is_finished()) {
           return Ok(exchanges);
@@ -256,6 +254,7 @@ async fn an_expired_approval_resumes_when_a_fork_releases_the_provider() -> Resu
   let fixture = InputSession::start("pending-approval").await?;
   let handle = &fixture.handle;
   let blocked = handle
+    .context
     .provider_slot
     .try_acquire()
     .expect("idle session");
@@ -279,7 +278,7 @@ async fn an_expired_approval_resumes_when_a_fork_releases_the_provider() -> Resu
         access: Default::default(),
         amendment: None,
         root_write_scope: None,
-        workspace: handle.view.data_root.clone(),
+        workspace: handle.context.view.data_root.clone(),
         session_id: fixture.session.clone(),
         settings_root: None,
       }),
@@ -330,7 +329,7 @@ async fn document_shows_admitted_inputs_while_the_session_is_busy() -> Result<()
     .await?;
   let revision = super::opened_transcript(opened)?.transcript.revision;
   let (sink, mut frames) = forge_protocol::outbound::channel();
-  let live = fixture.handle.session.lock().await;
+  let live = fixture.handle.context.live.lock().await;
   let submit = async |id, request| -> Result<()> {
     let output = fixture.handle.input_request(request, &sink, None).await?;
     Ok(output.send(id, &sink).await?)
@@ -417,7 +416,7 @@ async fn document_shows_admitted_inputs_while_the_session_is_busy() -> Result<()
     1,
     "{lines:?}"
   );
-  let data = &fixture.handle.view.data_root;
+  let data = &fixture.handle.context.view.data_root;
   {
     let reader = crate::history::ReadStore::current(data)?;
     let connection = crate::history::test::fixture_connection(&reader);
@@ -509,7 +508,7 @@ async fn hold_provider_turn() -> Result<HeldProviderTurn> {
       },
     })
     .await?;
-  let threads = handle.session.lock().await.provider_threads();
+  let threads = handle.context.live.lock().await.provider_threads();
   let thread = threads
     .open_thread(&crate::session::provider::SessionId::from(session.as_str()))
     .await?;

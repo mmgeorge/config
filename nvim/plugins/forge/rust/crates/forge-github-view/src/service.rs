@@ -2,7 +2,9 @@ use {
   forge_rpc_macros::commands,
   crate::{
     error::{Context, Result, ensure},
+    draft::DraftFields,
     jobs::JobOwner,
+    review::ReviewFields,
   },
   forge_buffer::{
     identity::{BlockId, DocumentId, InputSequence, RegionId, ViewId},
@@ -11,7 +13,12 @@ use {
   },
   forge_github::{
     pull_request::{PullRequestEdit, PullRequestOutcome, PullRequestResult, PullRequestTarget},
-    recovery::RecoveryOperation,
+    model::GithubRepositoryId,
+    recovery::{RecoveryOperation, RecoveryRecord, RecoveryResource},
+    review_api::{ReviewPage, ReviewReadRequest, ReviewSection},
+    review_mutation::{
+      RecoveryResolution, ReviewCreationRequest, ReviewCreationResult, ReviewMutationRequest,
+    },
     remote::GithubRemote,
   },
   std::{
@@ -42,7 +49,7 @@ use {
   crate::review::{
     ReviewCommentCommand, ReviewDraftRevision, ReviewVerdict,
     file::ReviewFileDiff,
-    section::{ReviewSectionState, ReviewSectionTiming},
+    section::ReviewSectionTiming,
   },
   commit::CommitDiff,
   file::FileViewChange,
@@ -56,7 +63,7 @@ use {
     ReviewDraftOperation, ReviewDraftUpdate, ReviewMode, ReviewSnapshot, SaveGroup, draft_revision,
   },
   forge_buffer::edit::{EditBudget, RegionEdit},
-  forge_github::service::GithubService,
+  forge_github::service::{GithubService, RecoveryAcknowledged},
   serde::{Deserialize, Serialize},
   tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot},
 };
@@ -66,12 +73,15 @@ pub use {
     walkthrough::{WalkthroughPresentation, WalkthroughSide},
   },
   comment::ReviewCommentResult,
+  section::ReviewSectionRead,
   document::ReviewMaterialization,
   input::{ReviewActionResult, ReviewEditorOperation},
   walkthrough::{ReviewWalkthroughResult, WalkthroughPrompt},
 };
 
 const MAX_DOCUMENTS: usize = 64;
+
+type SectionTimings = BTreeMap<String, ReviewSectionTiming>;
 
 #[derive(Debug, Serialize)]
 pub struct ReviewSaveResult {
@@ -109,9 +119,9 @@ pub struct ReviewSubmissionResult {
 #[derive(Clone)]
 pub struct ReviewService {
   repositories: Arc<forge_git::store::RepositoryStore>,
-  diff: Option<Arc<forge_diff::engine::DiffEngine>>,
-  syntax: Option<Arc<forge_syntax::syntax::SourceAnalysis>>,
-  analysis: Option<Arc<forge_syntax::workers::AnalysisPool>>,
+  diff: Arc<forge_diff::engine::DiffEngine>,
+  syntax: Arc<forge_syntax::syntax::SourceAnalysis>,
+  remote: Arc<dyn GithubRemote>,
   epoch: uuid::Uuid,
   state: Arc<Mutex<ServiceState>>,
   github: GithubService,
@@ -127,35 +137,23 @@ struct ServiceState {
   document: BTreeMap<DocumentId, Arc<RetainedReview>>,
 }
 
-enum ReviewSource {
-  Captured {
-    workspace: std::path::PathBuf,
-    text: PullRequestEdit,
-    pages: BTreeMap<ReviewSectionKind, forge_github::review_api::ReviewPage>,
-  },
-  Remote,
-}
-
 struct RetainedReview {
-  workspace: Option<std::path::PathBuf>,
+  workspace: PathBuf,
   document: Mutex<ReviewDocument>,
   /// Serialize draft edits and keep a failed batched-review start pending for
   /// retry.
   draft_write: tokio::sync::Mutex<bool>,
   section_render: tokio::sync::Mutex<()>,
   merge_base: tokio::sync::Mutex<Option<file::LocalMergeBase>>,
-  remote: Arc<dyn GithubRemote>,
-  initial_page: Mutex<BTreeMap<ReviewSectionKind, forge_github::review_api::ReviewPage>>,
+  initial_page: Mutex<BTreeMap<ReviewSectionKind, ReviewPage>>,
   remote_active: AtomicBool,
   _admission: OwnedSemaphorePermit,
 }
 
 impl RetainedReview {
   fn validate_directory(&self, directory: &std::path::Path) -> Result<()> {
-    if let Some(workspace) = &self.workspace {
-      validate_workspace(directory)?;
-      ensure!(workspace == directory, "review workspace differs from its captured owner");
-    }
+    validate_workspace(directory)?;
+    ensure!(self.workspace.as_path() == directory, "review workspace differs from its captured owner");
     Ok(())
   }
 }
@@ -192,6 +190,44 @@ impl Drop for RemoteGuard {
 
 #[commands]
 impl ReviewService {
+  /// Create a review service with the shared GitHub remote and local engines.
+  pub fn new(
+    github: GithubService,
+    remote: Arc<dyn GithubRemote>,
+    repositories: Arc<forge_git::store::RepositoryStore>,
+    diff: Arc<forge_diff::engine::DiffEngine>,
+    syntax: Arc<forge_syntax::syntax::SourceAnalysis>,
+  ) -> Self {
+    Self {
+      repositories,
+      diff,
+      syntax,
+      remote,
+      epoch: uuid::Uuid::new_v4(),
+      state: Arc::new(Mutex::new(ServiceState::default())),
+      github,
+      budget: EditBudget::default(),
+      document_admission: Arc::new(Semaphore::new(MAX_DOCUMENTS)),
+      jobs: Arc::new(JobOwner::new("review")),
+    }
+  }
+
+  /// Open a pull request from a captured workspace and supplied or fetched fields.
+  pub async fn open(
+    &self,
+    directory: PathBuf,
+    repository: GithubRepositoryId,
+    number: u64,
+    initial: Option<PullRequestSnapshot>,
+  ) -> Result<ReviewSnapshot> {
+    validate_workspace(&directory)?;
+    let (target, text, pages) = match initial {
+      Some(snapshot) => snapshot::decode(repository, number, snapshot)?,
+      None => self.fetch_initial(&directory, repository, number).await?,
+    };
+    self.open_review(directory, target, text, pages).await
+  }
+
   /// Show PR Overview while retaining any review draft on its document.
   pub async fn show_overview(&self, id: &DocumentId) -> Result<()> {
     let owner = self.owner(id)?;
@@ -364,68 +400,8 @@ impl ReviewService {
     self.write_draft_patch(resource, patch).await
   }
 
-  pub fn new(github: GithubService) -> Self {
-    Self {
-      repositories: Arc::new(forge_git::store::RepositoryStore::default()),
-      diff: None,
-      syntax: None,
-      analysis: None,
-      epoch: uuid::Uuid::new_v4(),
-      state: Arc::new(Mutex::new(ServiceState::default())),
-      github,
-      budget: EditBudget::default(),
-      document_admission: Arc::new(Semaphore::new(MAX_DOCUMENTS)),
-      jobs: Arc::new(JobOwner::new("review")),
-    }
-  }
-
-  pub fn with_analysis(
-    github: GithubService,
-    analysis: Arc<forge_syntax::workers::AnalysisPool>,
-  ) -> Self {
-    let mut service = Self::new(github);
-    service.analysis = Some(analysis);
-    service
-  }
-
-  /// Create a review service with the host's repository, diff, and syntax
-  /// services.
-  pub fn with_engines(
-    github: GithubService,
-    repositories: Arc<forge_git::store::RepositoryStore>,
-    diff: Arc<forge_diff::engine::DiffEngine>,
-    syntax: Arc<forge_syntax::syntax::SourceAnalysis>,
-  ) -> Self {
-    let mut service = Self::with_analysis(github, syntax.pool());
-    service.repositories = repositories;
-    service.diff = Some(diff);
-    service.syntax = Some(syntax);
-    service
-  }
-
-  /// Opens a PR from a complete status lookup without repeating remote header
-  /// reads.
-  pub async fn open_pr_snapshot(
-    &self,
-    directory: std::path::PathBuf,
-    remote: Arc<dyn GithubRemote>,
-    repository: forge_github::model::GithubRepositoryId,
-    number: u64,
-    snapshot: PullRequestSnapshot,
-  ) -> Result<ReviewSnapshot> {
-    validate_workspace(&directory)?;
-    let (target, text, page) = snapshot::decode(repository, number, snapshot)?;
-    self
-      .open_review(remote, target, ReviewSource::Captured {
-        workspace: directory,
-        text,
-        pages: page,
-      })
-      .await
-  }
-
-  /// Supplies refreshed header pages from the shared status lookup.
-  pub fn retain_pr_snapshot(
+  /// Supply refreshed header pages from the shared status lookup.
+  fn retain_pr_snapshot(
     &self,
     id: &DocumentId,
     directory: &std::path::Path,
@@ -433,7 +409,7 @@ impl ReviewService {
   ) -> Result<()> {
     let owner = self.owner(id)?;
     ensure!(
-      owner.workspace.as_deref() == Some(directory),
+      owner.workspace.as_path() == directory,
       "review snapshot workspace changed"
     );
     let target = owner
@@ -453,21 +429,16 @@ impl ReviewService {
     Ok(())
   }
 
-  /// Reads remote text before publishing a document. Failed or abandoned opens
-  /// release admission.
-  pub async fn open_repository_pr(
+  async fn fetch_initial(
     &self,
-    directory: std::path::PathBuf,
-    remote: Arc<dyn GithubRemote>,
-    repository: forge_github::model::GithubRepositoryId,
+    directory: &std::path::Path,
+    repository: GithubRepositoryId,
     number: u64,
-  ) -> Result<ReviewSnapshot> {
-    validate_workspace(&directory)?;
-    use forge_github::review_api::{ReviewReadRequest, ReviewSection};
+  ) -> Result<(PullRequestTarget, PullRequestEdit, BTreeMap<ReviewSectionKind, ReviewPage>)> {
     let read = |view| {
       self
         .github
-        .review_page(directory.clone(), remote.clone(), ReviewReadRequest {
+        .review_page(directory.to_path_buf(), self.remote.clone(), ReviewReadRequest {
           repository: repository.clone(),
           number,
           view,
@@ -500,28 +471,15 @@ impl ReviewService {
       (ReviewSectionKind::Overview, overview),
       (ReviewSectionKind::RequestedReviewers, reviewer),
     ]);
-    self
-      .open_review(remote, target, ReviewSource::Captured {
-        workspace: directory,
-        text,
-        pages: initial_page,
-      })
-      .await
-  }
-
-  pub async fn open_pr(
-    &self,
-    remote: Arc<dyn GithubRemote>,
-    target: PullRequestTarget,
-  ) -> Result<ReviewSnapshot> {
-    self.open_review(remote, target, ReviewSource::Remote).await
+    Ok((target, text, initial_page))
   }
 
   async fn open_review(
     &self,
-    remote: Arc<dyn GithubRemote>,
+    workspace: PathBuf,
     target: PullRequestTarget,
-    source: ReviewSource,
+    text: PullRequestEdit,
+    initial_page: BTreeMap<ReviewSectionKind, ReviewPage>,
   ) -> Result<ReviewSnapshot> {
     target.validate()?;
     let admission = Arc::clone(&self.document_admission)
@@ -540,32 +498,7 @@ impl ReviewService {
     let service = self.clone();
     self.jobs.spawn(async move {
       let result = async {
-        let (workspace, text, initial_page) = match source {
-          ReviewSource::Captured {
-            workspace,
-            text,
-            pages,
-          } => (Some(workspace), text, pages),
-          ReviewSource::Remote => {
-            let observation = service
-              .github
-              .reconcile_pull_request(remote.clone(), target.clone())
-              .await?;
-            (
-              None,
-              PullRequestEdit {
-                title: observation.title,
-                body: observation.body,
-              },
-              BTreeMap::new(),
-            )
-          },
-        };
-        let resource = forge_github::recovery::RecoveryResource {
-          repository: target.repository.clone(),
-          kind: forge_github::recovery::RecoveryResourceKind::PullRequest,
-          number: target.number,
-        };
+        let resource = pull_request_resource(&target);
         let mut document = ReviewDocument::open(id.clone(), target, text, service.budget.clone())?;
         if service.github.recovery_configured()
           && let Some(draft) = service.github.review_draft(resource).await?
@@ -583,7 +516,6 @@ impl ReviewService {
           draft_write: tokio::sync::Mutex::default(),
           section_render: tokio::sync::Mutex::new(()),
           merge_base: tokio::sync::Mutex::new(None),
-          remote,
           initial_page: Mutex::new(initial_page),
           remote_active: AtomicBool::new(false),
           _admission: admission,
@@ -658,7 +590,7 @@ impl ReviewService {
           }
           document.target.repository.clone()
         };
-        let actor = owner.remote.read_actor(repository).await?;
+        let actor = service.remote.read_actor(repository).await?;
         if let Some(edit) = selected {
           return fields::save_fields(&service, &owner, SaveGroup::Field(edit), &actor).await;
         }
@@ -691,11 +623,8 @@ impl ReviewService {
     self.run_owned(id, fields::reconcile).await
   }
 
-  /// Returns bounded phase timings without section content.
-  pub fn section_timings(
-    &self,
-    id: &DocumentId,
-  ) -> Result<std::collections::BTreeMap<String, ReviewSectionTiming>> {
+  /// Get bounded phase timings without section content.
+  fn section_timings(&self, id: &DocumentId) -> Result<SectionTimings> {
     let owner = self.owner(id)?;
     let document = owner.document.lock().expect("review document poisoned");
     Ok(
@@ -712,7 +641,6 @@ impl ReviewService {
     &self,
     id: &DocumentId,
     directory: PathBuf,
-    remote: Arc<dyn GithubRemote>,
   ) -> Result<bool> {
     let previous = self
       .owner(id)?
@@ -722,31 +650,26 @@ impl ReviewService {
       .comparison()
       .cloned();
     let (overview, reviewer) = tokio::join!(
-      self.read_section(id, directory.clone(), remote.clone(), ReviewSectionKind::Overview, None),
-      self.read_section(id, directory, remote, ReviewSectionKind::RequestedReviewers, None),
+      self.read_section(id, directory.clone(), ReviewSectionKind::Overview, None),
+      self.read_section(id, directory, ReviewSectionKind::RequestedReviewers, None),
     );
     let overview = overview?;
     ensure!(
-      overview.complete && overview.item.len() == 1,
+      overview.complete && overview.count == 1,
       "PR header requires one complete overview"
     );
     ensure!(reviewer?.complete, "PR header reviewer metadata is incomplete");
-    let current = overview
-      .item
-      .first()
-      .and_then(|item| item.comparison.as_ref());
-    Ok(previous.is_some() && current != previous.as_ref())
+    Ok(previous.is_some() && overview.comparison != previous)
   }
 
-  /// Loads independent overview sections concurrently and retains each
+  /// Load independent overview sections concurrently and retain each
   /// successful result.
-  pub async fn load(
+  async fn load(
     &self,
     id: &DocumentId,
     directory: PathBuf,
-    remote: Arc<dyn GithubRemote>,
   ) -> Vec<crate::error::GithubViewError> {
-    let read = |section| self.read_section(id, directory.clone(), remote.clone(), section, None);
+    let read = |section| self.read_section(id, directory.clone(), section, None);
     let (file, check, conversation, commit) = tokio::join!(
       read(ReviewSectionKind::Files),
       read(ReviewSectionKind::Checks),
@@ -759,21 +682,21 @@ impl ReviewService {
       .collect()
   }
 
+  /// Fetch and publish one page for the document's captured workspace.
   pub async fn read_section(
     &self,
     id: &DocumentId,
     directory: PathBuf,
-    remote: Arc<dyn GithubRemote>,
     section: ReviewSectionKind,
     cursor: Option<String>,
-  ) -> Result<ReviewSectionState> {
+  ) -> Result<ReviewSectionRead> {
     let started = std::time::Instant::now();
     let owner = self.owner(id)?;
     owner.validate_directory(&directory)?;
-    section::read_section(owner, started, self, directory, remote, section, cursor).await
+    section::read_section(owner, started, self, directory, section, cursor).await
   }
 
-  pub async fn read_file_more(&self, id: &DocumentId, path: String) -> Result<ReviewFileDiff> {
+  async fn read_file_more(&self, id: &DocumentId, path: String) -> Result<ReviewFileDiff> {
     file::change_file_view(self, id, path, FileViewChange::Continuation).await
   }
 
@@ -1017,9 +940,9 @@ impl ReviewService {
   }
 
   #[command("github.review.document.file.viewed.set")]
-  async fn rpc_file_viewed_set(&self, params: ReviewSetViewedParams) -> Result<ViewedSaved> {
+  async fn rpc_file_viewed_set(&self, params: ReviewSetViewedParams) -> Result<DraftSaved> {
     self.set_viewed(&params.document, params.selection, params.viewed).await?;
-    Ok(ViewedSaved { saved: true })
+    Ok(DraftSaved { saved: true })
   }
 
   #[command("github.review.document.batch.submit")]
@@ -1087,6 +1010,122 @@ impl ReviewService {
   async fn rpc_close(&self, params: ReviewDocumentParams) -> Result<ReviewClosed> {
     self.close_document(&params.document)?;
     Ok(ReviewClosed { closed: true })
+  }
+
+  #[command("github.review.document.open")]
+  async fn rpc_open(&self, params: ReviewOpenParams) -> Result<ReviewSnapshot> {
+    self.open(params.directory, params.repository, params.number, params.initial).await
+  }
+
+  #[command("github.review.document.header.load")]
+  async fn rpc_header_load(&self, params: ReviewLoadParams) -> Result<ReviewHeader> {
+    if let Some(initial) = params.initial {
+      self.retain_pr_snapshot(&params.document, &params.directory, initial)?;
+    }
+    let comparison_changed = self
+      .header(&params.document, params.directory)
+      .await?;
+    let timing = self.section_timings(&params.document)?;
+    Ok(ReviewHeader { comparison_changed, timing })
+  }
+
+  #[command("github.review.document.load")]
+  async fn rpc_load(&self, params: ReviewLoadParams) -> Result<ReviewLoad> {
+    let diagnostic = self
+      .load(&params.document, params.directory)
+      .await
+      .into_iter()
+      .map(|error| error.to_string())
+      .collect();
+    let timing = self.section_timings(&params.document)?;
+    Ok(ReviewLoad { diagnostic, timing })
+  }
+
+  #[command("github.review.document.section.get")]
+  async fn rpc_section_get(&self, params: ReviewSectionParams) -> Result<ReviewSectionReply> {
+    let section = self
+      .read_section(
+        &params.document,
+        params.directory,
+        params.section,
+        params.cursor,
+      )
+      .await?;
+    Ok(ReviewSectionReply { timing: section.timing })
+  }
+
+  #[command("github.pull_request.creation.prepare")]
+  async fn pull_request_creation_prepare(
+    &self,
+    params: CreationPrepareParams,
+  ) -> Result<PullRequestEdit> {
+    Ok(PullRequestEdit::prepare(
+      &self.repositories,
+      params.directory,
+      params.base_commit,
+      params.head_commit,
+    )
+    .await?)
+  }
+
+  #[command("github.review.mutate")]
+  async fn review_mutate(&self, params: ReviewMutateParams) -> Result<ReviewMutateResult> {
+    let remote = self.remote.clone();
+    let result = match params {
+      ReviewMutateParams::Captured { request } => {
+        ReviewMutateResult::Captured(self.github.review_mutation(remote, request).await?)
+      },
+      ReviewMutateParams::Creation { creation } => ReviewMutateResult::Creation(
+        self.github.create_review_item::<ReviewFields>(remote, creation).await?,
+      ),
+    };
+    Ok(result)
+  }
+
+  #[command("github.recovery.resolve")]
+  async fn recovery_resolve(&self, params: RecoveryResolveParams) -> Result<RecoveryRecord> {
+    let remote = self.remote.clone();
+    let record = match params {
+      RecoveryResolveParams::Captured { resource, operation_id, resolution } => {
+        self.github
+          .recovery_resolve(remote, resource, operation_id, resolution)
+          .await?
+      },
+      RecoveryResolveParams::Creation { resource, operation_id, decision } => {
+        let resolution = match decision {
+          CreationDecision::Resolve(resolution) => Some(resolution),
+          CreationDecision::Retry { resolution: SettlementAction::RetrySettlement } => None,
+        };
+        self
+          .github
+          .recover_review_creation::<ReviewFields>(remote, resource, operation_id, resolution)
+          .await?
+      },
+    };
+    Ok(record)
+  }
+
+  #[command("github.recovery.draft.settle")]
+  async fn recovery_draft_settle(
+    &self,
+    params: RecoverySettleDraftParams,
+  ) -> Result<RecoveryAcknowledged> {
+    self
+      .github
+      .recovery_settle_draft(params.resource, params.operation_id, params.draft)
+      .await?;
+    Ok(RecoveryAcknowledged { acknowledged: true })
+  }
+
+  #[command("github.review.draft.get")]
+  async fn review_draft_get(&self, params: ReviewDraftReadParams) -> Result<Option<DraftFields>> {
+    Ok(self.github.review_draft::<ReviewFields>(params.resource).await?)
+  }
+
+  #[command("github.review.draft.save")]
+  async fn review_draft_save(&self, params: ReviewDraftWriteParams) -> Result<DraftSaved> {
+    self.github.review_draft_write(params.resource, params.draft).await?;
+    Ok(DraftSaved { saved: true })
   }
 
   fn owner(&self, id: &DocumentId) -> Result<Arc<RetainedReview>> {
@@ -1175,7 +1214,7 @@ struct ReviewSetViewedParams {
 }
 
 #[derive(Serialize)]
-struct ViewedSaved {
+struct DraftSaved {
   saved: bool,
 }
 
@@ -1253,6 +1292,131 @@ struct ReviewSaveParams {
 #[derive(Serialize)]
 struct ReviewClosed {
   closed: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewOpenParams {
+  initial: Option<PullRequestSnapshot>,
+  directory: PathBuf,
+  repository: GithubRepositoryId,
+  number: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewLoadParams {
+  document: DocumentId,
+  directory: PathBuf,
+  initial: Option<PullRequestSnapshot>,
+}
+
+#[derive(Serialize)]
+struct ReviewHeader {
+  comparison_changed: bool,
+  timing: SectionTimings,
+}
+
+#[derive(Serialize)]
+struct ReviewLoad {
+  diagnostic: Vec<String>,
+  timing: SectionTimings,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewSectionParams {
+  document: DocumentId,
+  directory: PathBuf,
+  section: ReviewSectionKind,
+  cursor: Option<String>,
+}
+
+/// Durations for one section read. Its rows arrive with the next render.
+#[derive(Serialize)]
+struct ReviewSectionReply {
+  timing: ReviewSectionTiming,
+}
+
+/// Checkout and commit pair captured in the creation form.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreationPrepareParams {
+  directory: PathBuf,
+  base_commit: String,
+  head_commit: String,
+}
+
+/// Require a distinct field for new intent. An incomplete capture must fail
+/// decoding.
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum ReviewMutateParams {
+  Captured { request: ReviewMutationRequest },
+  Creation { creation: ReviewCreationRequest },
+}
+
+/// Resource whose review draft the editor requests.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewDraftReadParams {
+  resource: RecoveryResource,
+}
+
+/// Recovery decision for a captured mutation or captured creation.
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum RecoveryResolveParams {
+  Captured {
+    resource: RecoveryResource,
+    operation_id: String,
+    resolution: RecoveryResolution,
+  },
+  Creation {
+    resource: RecoveryResource,
+    operation_id: String,
+    decision: CreationDecision,
+  },
+}
+
+/// Resolve a creation or retry settling an already confirmed result.
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum CreationDecision {
+  Resolve(RecoveryResolution),
+  Retry { resolution: SettlementAction },
+}
+
+/// Action for a creation with a pending local settlement.
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum SettlementAction {
+  RetrySettlement,
+}
+
+/// Recovered operation and its final draft contents.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecoverySettleDraftParams {
+  resource: RecoveryResource,
+  operation_id: String,
+  draft: DraftFields,
+}
+
+/// Editable review fields for one resource.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewDraftWriteParams {
+  resource: RecoveryResource,
+  draft: DraftFields,
+}
+
+/// Result of review mutation or creation in the original wire shape.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum ReviewMutateResult {
+  Captured(RecoveryRecord),
+  Creation(ReviewCreationResult),
 }
 
 fn pull_request_resource(target: &PullRequestTarget) -> forge_github::recovery::RecoveryResource {

@@ -10,7 +10,8 @@ use {
     test_support::{fixture_state, repository},
   },
   crate::error::{Context, Result},
-  std::sync::{Arc, Mutex},
+  crate::session::timeline::SharedTimeline,
+  std::sync::Arc,
 };
 
 /// Keep a detached question's exchange paused across turn end until the reply
@@ -227,7 +228,7 @@ async fn clarification_for_a_missing_review_keeps_the_session_model() -> Result<
 #[tokio::test(start_paused = true)]
 async fn restarted_steering_leaves_status_before_the_next_provider_event() -> Result<()> {
   use {
-    super::super::{ProviderInput, SessionTimeline, TurnTarget},
+    super::super::{ProviderInput, TurnTarget},
     forge_buffer::{
       identity::{DocumentId, ViewId},
       width::WidthProfile,
@@ -253,19 +254,19 @@ async fn restarted_steering_leaves_status_before_the_next_provider_event() -> Re
   exchange.pause_for_restart(4)?;
   crate::session::exchange::timeline_updates::update_live_exchange(&state, exchange)?;
   let document = DocumentId("meadow".into());
-  let opened = SessionTimeline::lock(state.view.get::<Mutex<SessionTimeline>>())?.open(
+  let timeline = state.view.get::<SharedTimeline>().clone();
+  let opened = timeline.update(|timeline| timeline.open(
     document.clone(),
     ViewId("map".into()),
     WidthProfile::default(),
-  )?;
+  ))?;
   let delay = opened
     .state
     .activity_due_in_ms
     .context("missing pending steering")?;
   tokio::time::advance(std::time::Duration::from_millis(delay + 1)).await;
   let revision = opened.transcript.revision;
-  let before = SessionTimeline::lock(state.view.get::<Mutex<SessionTimeline>>())?
-    .sync(&document, revision)?
+  let before = timeline.update(|timeline| timeline.sync(&document, revision))?
     .status
     .context("missing steering row")?;
   assert!(
@@ -289,8 +290,7 @@ async fn restarted_steering_leaves_status_before_the_next_provider_event() -> Re
     crate::session::exchange::open_exchange::live_exchange(&state, staged.exchange_id.as_str())?
       .context("staged exchange")?;
   assert!(exchange.pending_status_inputs().next().is_none());
-  let after = SessionTimeline::lock(state.view.get::<Mutex<SessionTimeline>>())?
-    .sync(&document, revision)?
+  let after = timeline.update(|timeline| timeline.sync(&document, revision))?
     .status
     .context("steering row was not removed")?;
   assert!(

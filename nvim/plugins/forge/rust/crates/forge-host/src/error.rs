@@ -87,12 +87,6 @@ fn additional_failures(errors: &[HostError]) -> String {
   message
 }
 
-impl From<forge_github::remote::RemoteError> for HostError {
-  fn from(source: forge_github::remote::RemoteError) -> Self {
-    forge_github::error::GithubError::from(source).into()
-  }
-}
-
 impl From<forge_git::GitError> for HostError {
   fn from(source: forge_git::GitError) -> Self {
     Self::Git(Box::new(source))
@@ -119,7 +113,16 @@ impl From<forge_source_view::SourceViewError> for HostError {
 
 impl From<forge_github_view::error::GithubViewError> for HostError {
   fn from(source: forge_github_view::error::GithubViewError) -> Self {
-    Self::GithubView(Box::new(source))
+    use forge_github_view::error::GithubViewError;
+    let code = match source {
+      GithubViewError::ProjectChangeUnchanged => "project_change_unchanged",
+      GithubViewError::ProjectChangeConflict => "project_change_conflict",
+      GithubViewError::ProjectChangeNotStarted(_) => "project_change_not_started",
+      GithubViewError::ProgressSend(error) => return Self::Io(error),
+      GithubViewError::ProgressEncode(error) => return Self::Json(error),
+      other => return Self::GithubView(Box::new(other)),
+    };
+    Self::Rpc { code, message: source.to_string() }
   }
 }
 
@@ -271,6 +274,25 @@ pub(crate) use {bail, ensure};
 #[cfg(test)]
 mod tests {
   use super::HostError;
+
+  #[test]
+  fn project_failures_preserve_client_recovery_choices() {
+    use {
+      forge_github::error::GithubError,
+      forge_github_view::error::GithubViewError::*,
+      forge_protocol::message::ProtocolError,
+    };
+    let failure = GithubError::Invalid("missing column".into());
+    for (failure, code, message) in [
+      (ProjectChangeUnchanged, "project_change_unchanged", "Original project state still present"),
+      (ProjectChangeConflict, "project_change_conflict", "GitHub project state changed"),
+      (ProjectChangeNotStarted(Box::new(failure)), "project_change_not_started", "missing column"),
+    ] {
+      let reply = ProtocolError::from(HostError::from(failure));
+      assert_eq!(reply.code, code);
+      assert_eq!(reply.message, message);
+    }
+  }
 
   #[test]
   fn nested_context_keeps_combined_diagnostics() {

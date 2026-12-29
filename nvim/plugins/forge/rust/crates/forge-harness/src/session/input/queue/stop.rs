@@ -1,7 +1,7 @@
 //! Decide what Stop leaves in the live input queue.
 
 use {
-  super::super::{InputKind, InputRoute, InputStatus, InputUpdate, mutation::QueueMutation},
+  super::super::{InputRoute, InputStatus, InputUpdate, mutation::QueueMutation},
   crate::{
     error::{Context, Result},
     session::provider::submission::{SubmissionStatus, SubmissionStore},
@@ -27,38 +27,6 @@ pub(super) fn discard_queued(
         .push(mutation.remove(index).id.as_str().to_owned());
     }
   }
-}
-
-/// Retire unaccepted task sends so the paused task can schedule a fresh input
-/// on resume.
-pub(super) fn retire_task_inputs(
-  mutation: &mut QueueMutation<'_>,
-  update: &mut InputUpdate,
-  submissions: &Arc<SubmissionStore>,
-) -> Result<()> {
-  let mut stopped = Vec::new();
-  for (index, message) in mutation.messages().iter().enumerate() {
-    if !matches!(message.kind, InputKind::TaskEntry { .. } | InputKind::TaskFollowUp { .. })
-      || message.status() != InputStatus::Sending
-    {
-      continue;
-    }
-    let Some(id) = message.submission_id()
-    else {
-      continue;
-    };
-    let record = submissions.submission(id)?.retire_for_stop()?;
-    if !matches!(record.send_state, SubmissionStatus::Accepted) {
-      stopped.push(index);
-    }
-  }
-  for index in stopped.into_iter().rev() {
-    update
-      .removed
-      .push(mutation.remove(index).id.as_str().to_owned());
-  }
-  update.removed.reverse();
-  Ok(())
 }
 
 /// Keep handed-off input in its exchange and return provably unsent input to

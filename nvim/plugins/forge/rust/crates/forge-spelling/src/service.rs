@@ -21,7 +21,6 @@ use {
 
 /// Own bounded local workers and immutable terminology profiles independently
 /// of providers.
-#[derive(Clone)]
 pub struct TextCorrectionService {
   inner: Arc<ServiceState>,
 }
@@ -43,11 +42,6 @@ struct Profile {
   terminology: HashSet<String>,
   revision: String,
 }
-impl Default for TextCorrectionService {
-  fn default() -> Self {
-    Self::new()
-  }
-}
 #[commands]
 impl TextCorrectionService {
   /// Create an idle owner without loading dictionaries or starting a provider.
@@ -67,10 +61,18 @@ impl TextCorrectionService {
     }
   }
 
+  /// Wait for owned worker completion after stopping new work.
+  pub async fn shutdown(&self, duration: Duration) -> Result<(), TextError> {
+    self.close();
+    tokio::time::timeout(duration, self.inner.tasks.wait())
+      .await
+      .map_err(|_| TextError::Worker("local text workers did not stop".into()))
+  }
+
   /// Validate a complete replacement and publish it without altering other
   /// profiles.
   #[command("text.initialize")]
-  pub async fn initialize(&self, request: InitializeRequest) -> Result<ProfileReady, TextError> {
+  async fn initialize(&self, request: InitializeRequest) -> Result<ProfileReady, TextError> {
     let initialization = {
       let mut profiles = self
         .inner
@@ -153,7 +155,7 @@ impl TextCorrectionService {
 
   /// Evaluate one occurrence against exactly the initialized profile revision.
   #[command("text.correct")]
-  pub async fn correct(&self, request: CorrectRequest) -> Result<CorrectionDecision, TextError> {
+  async fn correct(&self, request: CorrectRequest) -> Result<CorrectionDecision, TextError> {
     let profile = self
       .inner
       .profile
@@ -180,18 +182,10 @@ impl TextCorrectionService {
   }
 
   /// Stop admission and invalidate work without detaching its owning worker.
-  pub fn close(&self) {
+  fn close(&self) {
     self.inner.closed.store(true, Ordering::Release);
     self.inner.tasks.close();
     self.inner.worker.close();
-  }
-
-  /// Wait for owned worker completion after stopping new work.
-  pub async fn shutdown(&self, duration: Duration) -> Result<(), TextError> {
-    self.close();
-    tokio::time::timeout(duration, self.inner.tasks.wait())
-      .await
-      .map_err(|_| TextError::Worker("local text workers did not stop".into()))
   }
 
   /// Run CPU and filesystem work off the host input loop while retaining its
@@ -223,13 +217,16 @@ impl TextCorrectionService {
 }
 
 #[cfg(test)]
+mod correction;
+
+#[cfg(test)]
 mod tests {
   use super::*;
   use tokio::sync::oneshot;
 
   #[tokio::test]
   async fn shutdown_owns_abandoned_workers() {
-    let service = TextCorrectionService::new();
+    let service = Arc::new(TextCorrectionService::new());
     let (enter, entered) = oneshot::channel();
     let (release, released) = oneshot::channel();
     let (complete, mut completed) = oneshot::channel();

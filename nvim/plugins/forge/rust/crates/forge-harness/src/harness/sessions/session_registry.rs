@@ -27,22 +27,18 @@ pub(super) struct SessionEntries {
   pub(super) handles: HashMap<String, Arc<SessionHandle>>,
   pub(super) stopped_epochs: HashMap<String, String>,
   /// Read-only transcripts, one per document that the editor shows.
-  pub(super) saved_timelines: Vec<SharedTimeline>,
+  pub(super) saved_timelines: Vec<Arc<SharedTimeline>>,
 }
-
-/// Share a transcript with the blocking reads that load its history.
-pub(super) type SharedTimeline = Arc<std::sync::Mutex<SessionTimeline>>;
 
 impl SessionEntries {
   /// Find the read-only transcript that a document belongs to.
-  pub(super) fn saved_timeline(&self, document: &DocumentId) -> Option<SharedTimeline> {
+  pub(super) fn saved_timeline(&self, document: &DocumentId) -> Option<Arc<SharedTimeline>> {
     self
       .saved_timelines
       .iter()
       .find(|timeline| {
         timeline
-          .lock()
-          .is_ok_and(|timeline| timeline.holds(document))
+          .read(|timeline| timeline.holds(document)).is_ok_and(|holds| holds)
       })
       .cloned()
   }
@@ -234,14 +230,14 @@ impl SessionRegistry {
     &self,
     session_id: &str,
     document: Option<&DocumentId>,
-  ) -> Result<(Option<Arc<SessionHandle>>, SharedTimeline)> {
+  ) -> Result<(Option<Arc<SessionHandle>>, Arc<SharedTimeline>)> {
     if let Some(document) = document
       && let Some(saved) = self.sessions.read().await.saved_timeline(document)
     {
       return Ok((None, saved));
     }
     let session = self.open_session(session_id).await?;
-    let timeline = session.get::<std::sync::Mutex<SessionTimeline>>().clone();
+    let timeline = session.get::<SharedTimeline>().clone();
     Ok((Some(session), timeline))
   }
 
@@ -252,7 +248,7 @@ impl SessionRegistry {
       .write()
       .await
       .saved_timelines
-      .retain(|timeline| timeline.lock().is_ok_and(|timeline| timeline.is_open()));
+      .retain(|timeline| timeline.read(SessionTimeline::is_open).is_ok_and(|open| open));
   }
 
   pub(super) async fn resolve(&self, session_id: &str) -> Result<Arc<SessionHandle>> {

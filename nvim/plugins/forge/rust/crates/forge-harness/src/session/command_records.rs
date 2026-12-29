@@ -20,12 +20,10 @@ use {
 pub(crate) enum CommandState {
   /// The request is waiting to start.
   Queued { revision: u64 },
-  /// The session started the command and retains its asynchronous stage.
-  Active {
-    revision: u64,
-    /// Task state already committed while its input is pending.
-    task_checkpoint: Option<TaskCommandCheckpoint>,
-  },
+  /// The session started the command and has yet to commit its change.
+  Active { revision: u64 },
+  /// The task change committed and its input is waiting to reach the provider.
+  InputPending { revision: u64 },
   /// The result or typed failure committed before notifying observers.
   Finished {
     revision: u64,
@@ -38,7 +36,8 @@ impl CommandState {
   pub(crate) fn revision(&self) -> u64 {
     match self {
       Self::Queued { revision }
-      | Self::Active { revision, .. }
+      | Self::Active { revision }
+      | Self::InputPending { revision }
       | Self::Finished { revision, .. } => *revision,
     }
   }
@@ -93,12 +92,10 @@ pub(super) struct CommandPosition {
 }
 
 /// Share fresh command records across the services of one live session.
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub(crate) struct CommandRecords {
-  records: Arc<Mutex<CommandEntries>>,
+  records: Mutex<CommandEntries>,
 }
-
-impl super::service::DefaultService for CommandRecords {}
 
 impl CommandRecords {
   /// Get the retained request and its current state.
@@ -178,7 +175,6 @@ impl CommandRecords {
     }
     let state = CommandState::Active {
       revision: current.state.next_revision()?,
-      task_checkpoint: None,
     };
     records.set_state(id, state);
     Ok(())
@@ -205,7 +201,7 @@ impl CommandRecords {
   /// Stage the input result until its transaction commits. Host-generated input
   /// may have its own domain receipt and no command record.
   pub(crate) fn stage_input(
-    &self,
+    self: &Arc<Self>,
     id: &str,
     update: &InputUpdate,
   ) -> Result<Option<PendingCommandState>, CommandRecordError> {
@@ -235,7 +231,7 @@ impl CommandRecords {
   /// Stage a task command's result, or its checkpoint while the input waits to
   /// be sent.
   pub(crate) fn stage_checkpoint(
-    &self,
+    self: &Arc<Self>,
     id: &CommandId,
     checkpoint: &TaskCommandCheckpoint,
   ) -> Result<PendingCommandState, CommandRecordError> {
@@ -245,10 +241,7 @@ impl CommandRecords {
         revision,
         outcome: Ok(CommandOutcome::Task(outcome.as_ref().clone())),
       },
-      TaskCommandCheckpoint::InputPending { .. } => CommandState::Active {
-        revision,
-        task_checkpoint: Some(checkpoint.clone()),
-      },
+      TaskCommandCheckpoint::InputPending { .. } => CommandState::InputPending { revision },
     };
     Ok(PendingCommandState {
       records: self.clone(),
@@ -267,7 +260,7 @@ impl CommandRecords {
 
 /// Hold a command update until its transaction commits.
 pub(crate) struct PendingCommandState {
-  records: CommandRecords,
+  records: Arc<CommandRecords>,
   id: CommandId,
   state: CommandState,
 }
@@ -304,12 +297,7 @@ impl CommandEntries {
     self
       .by_id
       .get(id)
-      .filter(|record| {
-        matches!(record.state, CommandState::Active {
-          task_checkpoint: None,
-          ..
-        })
-      })
+      .filter(|record| matches!(record.state, CommandState::Active { .. }))
       .ok_or(CommandRecordError::NotActive)
   }
 }
@@ -400,7 +388,7 @@ mod tests {
   /// Open the input queue with the session's shared command records.
   fn input_queue(
     root: &std::path::Path,
-    commands: CommandRecords,
+    commands: Arc<CommandRecords>,
   ) -> crate::error::Result<SessionInputQueue> {
     super::persist_test_session(root, "session")?;
     let submissions = crate::session::provider::submission::SubmissionStore::open(root)?;
@@ -440,7 +428,7 @@ mod tests {
   #[test]
   fn input_and_command_result_commit_together() -> crate::error::Result<()> {
     let root = tempfile::tempdir()?;
-    let commands = CommandRecords::default();
+    let commands = Arc::<CommandRecords>::default();
     let input = input_queue(root.path(), commands.clone())?;
     let operation = operation()?;
     let request = Arc::new(CommandRequest::from_input(operation.clone(), None)?);
@@ -497,7 +485,7 @@ mod tests {
     assert!(replay.finished);
 
     // Reopening forgets the live command result and keeps the accepted input.
-    let next = CommandRecords::default();
+    let next = Arc::<CommandRecords>::default();
     assert!(!next.admit(&request)?.finished);
     next.start(&request.id)?;
     let input = input_queue(root.path(), next)?;
@@ -511,7 +499,7 @@ mod tests {
   /// interleaving at the public API.
   #[test]
   fn late_result_does_not_resolve_the_replacement_session() -> crate::error::Result<()> {
-    let previous = CommandRecords::default();
+    let previous = Arc::<CommandRecords>::default();
     let request = Arc::new(CommandRequest::from_input(operation()?, None)?);
     previous.admit(&request)?;
     previous.start(&request.id)?;
@@ -521,7 +509,7 @@ mod tests {
     };
     let result = previous.stage_input(request.id.as_str(), &update)?.unwrap();
 
-    let replacement = CommandRecords::default();
+    let replacement = Arc::<CommandRecords>::default();
     replacement.admit(&request)?;
     replacement.start(&request.id)?;
     result.publish();
@@ -541,6 +529,49 @@ mod tests {
         .into_result()
         .is_none()
     );
+    Ok(())
+  }
+
+  /// Keep task checkpoint staging distinct from final input completion. The
+  /// queue serializes these steps, so callers cannot attempt a second stage.
+  #[test]
+  fn task_checkpoint_can_stage_only_once() -> crate::error::Result<()> {
+    use crate::{
+      session::command::{NewTask, TaskCommand, TaskCommandOutcome},
+      task::{Task, TaskInputId},
+    };
+
+    let commands = Arc::<CommandRecords>::default();
+    let request = Arc::new(CommandRequest {
+      id: CommandId::new("catalog-goal")?,
+      command: Command::Task(TaskCommand::StartGoal(NewTask::new("Catalog the seeds.".into())?)),
+    });
+    let task = Task::goal("Catalog the seeds.".into(), Default::default(), 1).selection();
+    let input = TaskInputId::fresh();
+    let checkpoint = TaskCommandCheckpoint::InputPending {
+      task: task.clone(),
+      input: input.clone(),
+    };
+    commands.admit(&request)?;
+    assert!(matches!(
+      commands.stage_checkpoint(&request.id, &checkpoint),
+      Err(CommandRecordError::NotActive)
+    ));
+    commands.start(&request.id)?;
+    commands.stage_checkpoint(&request.id, &checkpoint)?.publish();
+    assert!(matches!(
+      commands.stage_checkpoint(&request.id, &checkpoint),
+      Err(CommandRecordError::NotActive)
+    ));
+    let receipt = commands
+      .finish(
+        &request.id,
+        Ok(CommandOutcome::Task(TaskCommandOutcome::Scheduled { task, input })),
+      )?
+      .into_result()
+      .unwrap()?;
+    assert_eq!(receipt.revision, 4);
+    assert!(commands.admit(&request)?.finished);
     Ok(())
   }
 }

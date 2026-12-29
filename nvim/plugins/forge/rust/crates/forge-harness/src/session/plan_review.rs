@@ -341,6 +341,15 @@ impl<'session> SessionPlans<'session> {
     let plan = store
       .load_plan(plan_id)?
       .context("plan review record is missing")?;
+    self.capture_reviewed_plan(&plan, expected_digest)
+  }
+
+  /// Capture a loaded plan at the digest selected by the caller.
+  pub(crate) fn capture_reviewed_plan(
+    &self,
+    plan: &PlanRecord,
+    expected_digest: &str,
+  ) -> Result<crate::plan::review_source::PlanReviewSource> {
     crate::error::ensure!(plan.session_id == self.session_id, "plan belongs to another session");
     crate::error::ensure!(
       plan.review_digest.as_deref() == Some(expected_digest),
@@ -376,7 +385,7 @@ impl<'session> SessionPlans<'session> {
 
   /// Apply one captured plan-document edit and return guarded finite domain
   /// records.
-  pub(crate) async fn prepare_plan_edit(
+  pub(crate) fn prepare_plan_edit(
     &self,
     edit: &crate::session::command::PlanEdit,
     current: Option<&crate::task::Task>,
@@ -397,20 +406,18 @@ impl<'session> SessionPlans<'session> {
     if plan.session_id != self.session_id {
       return Err(TaskCommandError::PlanChanged);
     }
-    let digest = plan
-      .review_digest
-      .clone()
-      .ok_or(TaskCommandError::PlanChanged)?;
     let document = self
       .plan_file
       .read_working_document(self.session_id, &plan.id)
       .map_err(|error| TaskCommandError::rejected_with_cause(&error))?;
     let current_digest = forge_plan::digest_serialized(&document)
       .map_err(|error| TaskCommandError::rejected_with_cause(&error.into()))?;
-    if document.version != plan.document_version || current_digest != digest {
+    if document.version != plan.document_version
+      || plan.review_digest.as_deref() != Some(current_digest.as_str())
+    {
       return Err(TaskCommandError::PlanChanged);
     }
-    let changed: Result<_> = async {
+    let changed: Result<_> = (|| {
       match &edit.request().change {
         PlanEditChange::RenameSymbol { symbol, name } => {
           let (previous, edited) =
@@ -422,39 +429,12 @@ impl<'session> SessionPlans<'session> {
             to: name.clone(),
           }]))
         },
-        PlanEditChange::DeleteTests { tests } => {
-          let edited = self
-            .plan_file
-            .remove_tests(self.session_id, &plan.id, plan.document_version, &digest, tests)
-            .await?;
-          Ok((edited, removed_test_edits(tests)))
-        },
+        PlanEditChange::DeleteTests { tests } => self.prepare_check_edit(&document, None, tests),
         PlanEditChange::UpdateChecks { invocations, tests } => {
-          let edited = self
-            .plan_file
-            .update_checks(
-              self.session_id,
-              &plan.id,
-              plan.document_version,
-              &digest,
-              crate::plan::PlanCheckSelection {
-                invocations: invocations.as_deref(),
-                removed_tests: tests,
-              },
-            )
-            .await?;
-          let mut edits = Vec::new();
-          if let Some(requests) = invocations {
-            edits.push(PlanEdit::SetCheckInvocations {
-              invocations: requests.clone(),
-            });
-          }
-          edits.extend(removed_test_edits(tests));
-          Ok((edited, edits))
+          self.prepare_check_edit(&document, invocations.as_deref(), tests)
         },
       }
-    }
-    .await;
+    })();
     let (edited, edits) = changed.map_err(|error| TaskCommandError::rejected_with_cause(&error))?;
     plan.document_version = edited.document.version;
     plan.title = edited.document.title;
@@ -487,6 +467,30 @@ impl<'session> SessionPlans<'session> {
       task: change,
       records,
     })
+  }
+
+  fn prepare_check_edit(
+    &self,
+    document: &crate::plan::PlanDocument,
+    invocations: Option<&[forge_protocol::checks::Invocation]>,
+    tests: &[crate::plan::PlanTestSelection],
+  ) -> Result<(crate::plan::PlanRevisionWrite, Vec<PlanEdit>)> {
+    let edited = self.plan_file.update_checks(
+      self.session_id,
+      document,
+      crate::plan::PlanCheckSelection {
+        invocations,
+        removed_tests: tests,
+      },
+    )?;
+    let mut edits = Vec::new();
+    if let Some(invocations) = invocations {
+      edits.push(PlanEdit::SetCheckInvocations {
+        invocations: invocations.to_vec(),
+      });
+    }
+    edits.extend(removed_test_edits(tests));
+    Ok((edited, edits))
   }
 
   /// Prepare a captured task mutation with its review evidence intact.
@@ -567,7 +571,7 @@ impl<'session> SessionPlans<'session> {
           .review_digest
           .as_deref()
           .context("review digest is missing")?;
-        let source = self.capture_plan_review(&plan.id, digest)?;
+        let source = self.capture_reviewed_plan(&plan, digest)?;
         if let Some(expected) = &review.saved_source_digest {
           crate::error::ensure!(
             expected == &source.saved_digest,
@@ -646,7 +650,7 @@ impl<'session> SessionPlans<'session> {
         review.digest.as_deref(),
         "plan changed after the review action began",
       )?;
-      let reviewed = self.capture_plan_review(&plan.id, digest)?;
+      let reviewed = self.capture_reviewed_plan(&plan, digest)?;
       if let Some(expected) = &review.saved_source_digest {
         crate::error::ensure!(
           expected == &reviewed.saved_digest,
@@ -866,16 +870,13 @@ impl<'session> SessionPlans<'session> {
   ) -> std::result::Result<ValidatedPlanExecution, crate::session::command::TaskCommandError> {
     let request = selection.normalized_request();
     let (capture, choices) = self
-      .capture_execution(&request, cache)
+      .capture_execution(selection.source(), &request, cache)
       .and_then(|capture| {
         let choices = self.execution_choices(&capture, &request, &approval_modes)?;
         Ok((capture, choices))
       })
       .map_err(|error| crate::session::command::TaskCommandError::rejected_with_cause(&error))?;
     selection.source().validate(&capture.plan)?;
-    let store = crate::history::ReadStore::current(self.data_root)
-      .map_err(|_| crate::session::command::TaskCommandError::StateUnavailable)?;
-    crate::history::plan::validate_plan_source(&store, self.session_id, selection.source())?;
     let mut request = request;
     request.saved_source_digest = Some(capture.reviewed.saved_digest.clone());
     request.plan_executor = Some(choices.execution.executor);
@@ -1005,7 +1006,8 @@ impl<'session> SessionPlans<'session> {
   /// match the project.
   fn capture_execution(
     &self,
-    selection: &crate::task::ExecuteSelection,
+    selection: &crate::session::command::PlanSelection,
+    request: &crate::task::ExecuteSelection,
     cache: &SessionCache,
   ) -> Result<ExecutionCapture> {
     let store = crate::history::ReadStore::current(self.data_root)?;
@@ -1015,22 +1017,16 @@ impl<'session> SessionPlans<'session> {
     session
       .active_task
       .clone_from(&cache.runtime()?.active_task);
-    let plan = match selection.plan_id.as_deref() {
-      Some(id) => store.load_plan(id)?,
-      None => store
-        .list_plan(&session.id)?
-        .into_iter()
-        .rev()
-        .find(|plan| plan.model_revision > 0),
-    }
-    .context("plan is missing")?;
+    let plan = store
+      .load_plan(selection.id().as_str())?
+      .context("plan is missing")?;
     let digest = plan.require_review(
       &session.id,
-      selection.digest.as_deref(),
+      request.digest.as_deref(),
       "plan changed after the accept action began",
     )?;
-    let reviewed = self.capture_plan_review(&plan.id, digest)?;
-    if let Some(expected) = selection.saved_source_digest.as_deref() {
+    let reviewed = self.capture_reviewed_plan(&plan, digest)?;
+    if let Some(expected) = request.saved_source_digest.as_deref() {
       crate::error::ensure!(
         expected == reviewed.saved_digest,
         "saved plan source changed during acceptance"

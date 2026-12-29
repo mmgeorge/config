@@ -105,12 +105,12 @@ pub(crate) async fn write(
     },
   };
   let intent = service
-    .writer
+    .store
     .reserve(repository, GitWriteAction::Stash(Box::new(action)))?;
   if let Some((head, snapshot)) = expected {
     intent.validate_source_snapshots(&head, snapshot)?;
   }
-  let outcome = service.writer.submit(intent)?.finish().await?;
+  let outcome = intent.submit()?.finish().await?;
   let diagnostic = outcome
     .target
     .iter()

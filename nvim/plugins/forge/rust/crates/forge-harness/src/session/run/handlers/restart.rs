@@ -64,7 +64,7 @@ pub(in crate::session::run) fn recover_after_failure(
   failed: FailedWork,
   action: RecoveryAction,
 ) {
-  let SessionContext { session_id, .. } = env;
+  let session_id = env.session_id();
   tracing::debug!(
       target: "forge::record", event_name = "provider.recovery.decision",
       session_id, step, recovery = ?action, state = ?runner.provider.state,
@@ -128,12 +128,12 @@ pub(in crate::session::run) fn recover_after_binding_loss(
   env: &SessionContext,
   step: u64,
 ) {
-  tracing::info!(session_id = %env.session_id, step, "native session binding lost");
+  tracing::info!(session_id = %env.session_id(), step, "native session binding lost");
   request_recovery(runner, env, step);
 }
 
 fn request_recovery(runner: &mut SessionLoop, env: &SessionContext, step: u64) {
-  let SessionContext { session_id, .. } = env;
+  let session_id = env.session_id();
   if runner.provider.restart.is_closing() {
     return;
   }
@@ -169,7 +169,7 @@ pub(in crate::session::run) fn restart_succeeded(
   env: &SessionContext,
   step: u64,
 ) {
-  let SessionContext { session_id, .. } = env;
+  let session_id = env.session_id();
   tracing::info!(
       target: "forge::record", event_name = "provider.recovery.finished",
       session_id, step, recovery_step = provider.restart.failure_step(), succeeded = true,
@@ -194,7 +194,7 @@ pub(in crate::session::run) fn restart_failed(
 ) {
   tracing::error!(
       target: "forge::record", event_name = "provider.recovery.finished",
-      session_id = %env.session_id, step, recovery_step = runner.provider.restart.failure_step(),
+      session_id = %env.session_id(), step, recovery_step = runner.provider.restart.failure_step(),
       succeeded = false, %error,
   );
   if matches!(error, crate::session::provider_lifecycle::ProviderLifecycleError::SessionClosed) {
@@ -203,7 +203,7 @@ pub(in crate::session::run) fn restart_failed(
     runner.provider.fail(env, SESSION_FAILED);
     return;
   }
-  let SessionContext { session_id, .. } = env;
+  let session_id = env.session_id();
   env.get::<SessionCache>().mark_configuration_uncertain();
   // Prompts waiting on this recovery, and every later command and prompt, fail
   // with this cause rather than a generic one.
@@ -215,7 +215,7 @@ pub(in crate::session::run) fn restart_failed(
     crate::session::provider_lifecycle::ProviderLifecycleError::SessionUnavailable(reason.clone()),
   ));
   let event = forge_protocol::message::SessionEvent::new(
-    session_id.clone(),
+    session_id.to_owned(),
     forge_protocol::contract::SessionEventName::ProviderEvent,
     crate::session::event::ProviderDiagnostic {
       code: Some("provider_restart_failed"),

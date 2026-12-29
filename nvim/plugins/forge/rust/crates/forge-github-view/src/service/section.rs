@@ -9,25 +9,30 @@ use {
     },
   },
   forge_github::{
-    remote::GithubRemote,
     review_api::{ReviewId, ReviewReadRequest, ReviewRecord},
   },
   std::{path::PathBuf, sync::Arc},
 };
+
+/// Published metadata for a section read. The document retains its rows.
+#[derive(Debug)]
+pub struct ReviewSectionRead {
+  /// Durations for the completed read.
+  pub timing: ReviewSectionTiming,
+  pub(super) complete: bool,
+  pub(super) count: usize,
+  pub(super) comparison: Option<ReviewComparisonIdentity>,
+}
 
 pub(super) async fn read_section(
   owner: std::sync::Arc<super::RetainedReview>,
   started: std::time::Instant,
   reviews: &ReviewService,
   directory: PathBuf,
-  remote: Arc<dyn GithubRemote>,
   section: ReviewSectionKind,
   cursor: Option<String>,
-) -> Result<ReviewSectionState> {
-  let analysis = reviews
-    .analysis
-    .clone()
-    .context("review analysis service is unavailable")?;
+) -> Result<ReviewSectionRead> {
+  let analysis = reviews.syntax.pool();
   let (request, parent_node) = {
     let _section_render = owner.section_render.lock().await;
     let mut document = owner.document.lock().expect("review document poisoned");
@@ -78,13 +83,13 @@ pub(super) async fn read_section(
       async {
         match initial {
           Some(page) => Ok(page),
-          None => service.github.review_page(directory, remote, request).await,
+          None => service.github.review_page(directory, service.remote.clone(), request).await,
         }
       },
       async {
         if section == ReviewSectionKind::Overview {
           Some(
-            owner
+            service
               .remote
               .read_header(metadata_repository, number, Some(parent_node.clone()))
               .await,
@@ -109,7 +114,6 @@ pub(super) async fn read_section(
       );
       analysis
         .run(forge_syntax::workers::WorkPriority::Foreground, move || {
-          let bytes = serde_json::to_vec(&page.records)?.len();
           let fields = match page.records.first() {
             Some(ReviewRecord::Overview(record)) if refresh_fields => {
               Some(forge_github::pull_request::PullRequestEdit {
@@ -124,7 +128,7 @@ pub(super) async fn read_section(
             .into_iter()
             .map(|record| normalize(section, record, number, &parent_node).map(Arc::new))
             .collect::<Result<Vec<_>>>()?;
-          Ok::<_, GithubViewError>((item, bytes, page.next_cursor, page.complete, fields))
+          Ok::<_, GithubViewError>((item, page.next_cursor, page.complete, fields))
         })
         .await?
         .context("review section analysis ended without a result")?
@@ -149,7 +153,7 @@ pub(super) async fn read_section(
         .checked_add(1)
         .context("review section revision exhausted")?;
       let outcome = (|| {
-        let (item, page_bytes, next_cursor, complete, fields) = loaded_section?;
+        let (item, next_cursor, complete, fields) = loaded_section?;
         let previous = document.section.get(&section).expect("admitted section");
         let mut candidate = if cursor.is_some() {
           previous.clone()
@@ -158,10 +162,6 @@ pub(super) async fn read_section(
           ReviewSectionState::default()
         };
         candidate.item.extend(item);
-        candidate.bytes = candidate
-          .bytes
-          .checked_add(page_bytes)
-          .context("section byte count overflow")?;
         let mut identities = std::collections::HashSet::new();
         ensure!(
           candidate
@@ -219,8 +219,14 @@ pub(super) async fn read_section(
               }
             }
           }
-          document.section.insert(section, candidate.clone());
-          Ok(candidate)
+          let result = ReviewSectionRead {
+            timing,
+            complete: candidate.complete,
+            count: candidate.item.len(),
+            comparison: candidate.item.first().and_then(|item| item.comparison.clone()),
+          };
+          document.section.insert(section, candidate);
+          Ok(result)
         },
         Err(failure) => {
           if section == ReviewSectionKind::Overview {

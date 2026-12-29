@@ -134,7 +134,7 @@ pub(in crate::session) fn apply_turn_result(
   discard_rejected_callbacks(&mut output, &mut batches);
   if matches!(mode, PromptMode::Plan | PromptMode::PlanDiscussion)
     && let Some(permit) = task
-    && permit.validate(session.tasks.current()?.as_ref()).is_err()
+    && permit.validate(session.view.get::<crate::session::tasks::SessionTasks>().current()?.as_ref()).is_err()
   {
     output.plan_submit = None;
     output.lsp_edit_error = None;
@@ -249,8 +249,8 @@ mod receipt_tests {
           event: crate::session::provider::TurnEvent::Completed(completed),
         },
       );
-      use {crate::session::timeline::SessionTimeline, std::sync::Mutex};
-      let timeline = std::sync::Arc::clone(live.view.get::<Mutex<SessionTimeline>>());
+      use crate::session::timeline::SharedTimeline;
+      let timeline = std::sync::Arc::clone(live.view.get::<SharedTimeline>());
       let context = crate::session::provider_events::exchange_event_context(
         &mut live,
         active.record(),
@@ -259,9 +259,8 @@ mod receipt_tests {
         &[],
         None,
       )?;
-      let mut timeline = timeline.lock().unwrap();
       assert!(matches!(
-        active.update(&mut timeline, |record| context.apply(record, &address, &event))?,
+        timeline.update(|timeline| active.update(timeline, |record| context.apply(record, &address, &event)))?,
         crate::session::ExchangeChange::Terminal(_)
       ));
     }

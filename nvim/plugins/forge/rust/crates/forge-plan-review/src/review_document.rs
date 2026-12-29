@@ -456,27 +456,28 @@ impl ReadOnlyPlanReview {
     })
   }
 
-  fn action(&mut self, input: &DocumentInput) -> Result<PlanNavigationAnchor> {
-    let target = self
-      .validate_input(input)?
-      .context("plan review input has no source target")?;
-    Ok(
-      self
-        .target
-        .get(&target)
-        .context("plan review source target is missing")?
-        .clone(),
-    )
+  fn action(&mut self, input: &DocumentInput) -> Result<(PlanNavigationAnchor, String)> {
+    let (row, target) = self.validate_input(input)?;
+    let row = row.to_owned();
+    let target = target.context("plan review input has no source target")?;
+    let anchor = self
+      .target
+      .get(&target)
+      .context("plan review source target is missing")?;
+    Ok((anchor.clone(), row))
   }
 
-  fn input_target(&self, input: &DocumentInput) -> Result<Option<TargetId>> {
+  fn input_row<'a>(
+    id: &DocumentId,
+    document: &'a BufferDocument,
+    input: &DocumentInput,
+  ) -> Result<(&'a str, Option<TargetId>)> {
     input.validate()?;
     ensure!(
-      input.document == self.id && input.revision == self.document.revision(),
+      &input.document == id && input.revision == document.revision(),
       "plan review input revision changed"
     );
-    let block = self
-      .document
+    let block = document
       .block(&input.block)
       .context("plan review input block is missing")?;
     let line = block
@@ -494,18 +495,18 @@ impl ReadOnlyPlanReview {
       .find(|target| target.range.start <= input.position && input.position < target.range.end)
       .map(|target| target.id.clone());
     ensure!(input.target == target, "plan review input target changed");
-    Ok(target)
+    Ok((line, target))
   }
 
-  fn validate_input(&mut self, input: &DocumentInput) -> Result<Option<TargetId>> {
+  fn validate_input(&mut self, input: &DocumentInput) -> Result<(&str, Option<TargetId>)> {
     let sequence = self
       .view
       .get(&input.view)
       .context("plan review view is closed")?;
     ensure!(input.sequence.0 > sequence.0, "plan review input was superseded");
-    let target = self.input_target(input)?;
+    let resolved = Self::input_row(&self.id, &self.document, input)?;
     self.view.insert(input.view.clone(), input.sequence);
-    Ok(target)
+    Ok(resolved)
   }
 
   fn diff_view(&self) -> DiffViewOptions {

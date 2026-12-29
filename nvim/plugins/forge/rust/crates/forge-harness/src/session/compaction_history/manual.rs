@@ -110,9 +110,7 @@ pub(in crate::session) fn begin_manual_compaction(
     )?,
   };
   let interrupted = if let Some(id) = interrupted {
-    let current = SessionTimeline::lock(session.view.get::<std::sync::Mutex<SessionTimeline>>())?
-      .unfinished_exchange()
-      .cloned();
+    let current = session.view.get::<SharedTimeline>().read(|timeline| timeline.unfinished_exchange().cloned())?;
     if let Some(exchange) = current.filter(|exchange| {
       exchange.id == id.as_str() && exchange.state() == crate::session::ExchangeState::Running
     }) {
@@ -144,7 +142,7 @@ pub(in crate::session) fn begin_manual_compaction(
       }
     },
   };
-  let task = session.tasks.current()?.map(|task| task.permit());
+  let task = session.view.get::<crate::session::tasks::SessionTasks>().current()?.map(|task| task.permit());
   session.compactions.active = Some(ActiveCompaction {
     record: record.clone(),
     compaction: compaction.clone(),
@@ -152,7 +150,7 @@ pub(in crate::session) fn begin_manual_compaction(
   let mut state = ManualCompaction {
     provider_session_id,
     task,
-    events: session.binding.events.current(),
+    events: session.view.get::<crate::session::provider::SessionProvider>().events.current(),
     compaction,
     record,
   };
@@ -213,7 +211,7 @@ pub(in crate::session) fn save_manual_compaction_result(
       return finish_failed_compaction(session, state, error.clone().into());
     },
   };
-  let current_task = session.tasks.current()?;
+  let current_task = session.view.get::<crate::session::tasks::SessionTasks>().current()?;
   let current_session = match &state.task {
     Some(permit) => permit.validate(current_task.as_ref()),
     None if current_task.is_none() => Ok(()),
@@ -223,7 +221,10 @@ pub(in crate::session) fn save_manual_compaction_result(
   }
   .and_then(|()| {
     crate::error::ensure!(
-      Arc::ptr_eq(&state.events, &session.binding.events.current())
+      Arc::ptr_eq(
+        &state.events,
+        &session.view.get::<crate::session::provider::SessionProvider>().events.current(),
+      )
         && session.info.provider_session_id.as_deref() == Some(state.provider_session_id.as_str()),
       "provider thread changed during compaction"
     );

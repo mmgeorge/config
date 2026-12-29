@@ -5,8 +5,7 @@ use {
     error::{Context, Result, ensure},
     history::HistoryStore,
     plan::{
-      PlanDocument, PlanExecutionRecord, PlanFileStore, PlanGeneration, PlanLifecycleRecord,
-      PlanRecord, PlanReview,
+      PlanExecutionRecord, PlanGeneration, PlanLifecycleRecord, PlanRecord, PlanReview, paths,
     },
     task::{Task, WorkflowSnapshot},
   },
@@ -18,7 +17,14 @@ use {
   },
   rusqlite::Connection,
   serde::{Deserialize, Serialize},
+  std::path::PathBuf,
 };
+
+/// Canonical settings and leased artifact roots for a history connection.
+pub(super) struct PlanRoots {
+  pub(super) settings: PathBuf,
+  pub(super) state: PathBuf,
+}
 
 /// Retain the review and recovery facts that the indexed plan row does not own.
 #[derive(Deserialize, Serialize)]
@@ -114,25 +120,25 @@ pub(super) fn write_task_row(
 /// together.
 pub(super) fn write_plan(
   connection: &Connection,
-  files: &PlanFileStore,
+  roots: &PlanRoots,
   record: &PlanRecord,
   lifecycle: &[PlanLifecycleRecord],
 ) -> Result<PlanRecord> {
   let previous = SavedPlan::load(connection, &record.id)?;
-  write_plan_from_predecessor(connection, files, record, lifecycle, previous)
+  write_plan_from_predecessor(connection, roots, record, lifecycle, previous)
 }
 
 /// Save a live plan using review facts published by its owning task.
 pub(super) fn write_prepared_plan(
   connection: &Connection,
-  files: &PlanFileStore,
+  roots: &PlanRoots,
   record: &PlanRecord,
   lifecycle: &[PlanLifecycleRecord],
   predecessor: &PlanRecord,
 ) -> Result<PlanRecord> {
   write_plan_from_predecessor(
     connection,
-    files,
+    roots,
     record,
     lifecycle,
     Some(SavedPlan {
@@ -145,7 +151,7 @@ pub(super) fn write_prepared_plan(
 
 fn write_plan_from_predecessor(
   connection: &Connection,
-  files: &PlanFileStore,
+  roots: &PlanRoots,
   record: &PlanRecord,
   lifecycle: &[PlanLifecycleRecord],
   previous: Option<SavedPlan<PlanRuntime>>,
@@ -156,7 +162,7 @@ fn write_plan_from_predecessor(
     preserve_review_answers(&mut record, plan.runtime.review);
     plan.metadata
   });
-  write(connection, files, expected.as_ref(), submitted_version, &record, lifecycle)?;
+  write(connection, roots, expected.as_ref(), submitted_version, &record, lifecycle)?;
   records::save_runtime(connection, &record.id, &record.session_id, &PlanRuntime::from(&record))?;
   Ok(record)
 }
@@ -164,32 +170,32 @@ fn write_plan_from_predecessor(
 /// Rebuild the plan from its indexed metadata and committed review facts.
 pub(super) fn read_plan(
   connection: &Connection,
-  files: &PlanFileStore,
+  roots: &PlanRoots,
   id: &str,
 ) -> Result<Option<PlanRecord>> {
-  Ok(SavedPlan::load(connection, id)?.map(|plan| plan_record(files, plan)))
+  Ok(SavedPlan::load(connection, id)?.map(|plan| plan_record(roots, plan)))
 }
 
 /// Append lifecycle evidence in the caller's plan or task transaction.
 pub(super) fn append_plan_lifecycle(
   connection: &Connection,
-  files: &PlanFileStore,
+  roots: &PlanRoots,
   record: &PlanLifecycleRecord,
   cached_plan: Option<&PlanRecord>,
 ) -> Result<()> {
   let plan = plan_row_for_write(connection, &record.plan_id, cached_plan)?;
-  forge_history::plan::append_lifecycle(connection, files.settings_root(), &plan, record)
+  forge_history::plan::append_lifecycle(connection, &roots.settings, &plan, record)
     .map_err(crate::HarnessError::from)
 }
 
 pub(super) fn append_plan_submission(
   connection: &Connection,
-  files: &PlanFileStore,
+  roots: &PlanRoots,
   submission: &crate::history::PlanSubmissionHistory<'_>,
   cached_plan: Option<&PlanRecord>,
 ) -> Result<()> {
   let plan = plan_row_for_write(connection, &submission.lifecycle.plan_id, cached_plan)?;
-  forge_history::plan::append_submission(connection, files.settings_root(), &plan, submission)
+  forge_history::plan::append_submission(connection, &roots.settings, &plan, submission)
     .map_err(crate::HarnessError::from)
 }
 
@@ -210,7 +216,7 @@ pub(crate) fn plan_submission_placement(
 
 pub(super) fn append_plan_amendment(
   connection: &Connection,
-  files: &PlanFileStore,
+  roots: &PlanRoots,
   execution: &PlanExecutionRecord,
   amendment: &crate::history::PlanAmendmentHistory<'_>,
   cached_plan: Option<&PlanRecord>,
@@ -218,7 +224,7 @@ pub(super) fn append_plan_amendment(
   let plan = plan_row_for_write(connection, &execution.plan_id, cached_plan)?;
   forge_history::plan::append_amendment(
     connection,
-    files.settings_root(),
+    &roots.settings,
     &plan,
     execution,
     amendment,
@@ -349,26 +355,25 @@ fn preserve_review_answers(record: &mut PlanRecord, previous: Option<PlanReview>
 
 pub(super) fn list_plans(
   connection: &Connection,
-  files: &PlanFileStore,
+  roots: &PlanRoots,
   session_id: &str,
 ) -> Result<Vec<PlanRecord>> {
   let mut plans: Vec<_> = SavedPlan::list(connection, session_id)?
     .into_iter()
-    .map(|plan| plan_record(files, plan))
+    .map(|plan| plan_record(roots, plan))
     .collect();
   plans.sort_by_key(|plan| plan.created_at_ms);
   Ok(plans)
 }
 
-fn plan_record(files: &PlanFileStore, plan: SavedPlan<PlanRuntime>) -> PlanRecord {
+fn plan_record(roots: &PlanRoots, plan: SavedPlan<PlanRuntime>) -> PlanRecord {
   let SavedPlan {
     metadata: row,
     runtime,
     submitted_version,
   } = plan;
   PlanRecord {
-    working_path: files
-      .working_path(&row.session_id, &row.id)
+    working_path: paths::working(&roots.state, &row.session_id, &row.id)
       .to_string_lossy()
       .into_owned(),
     id: row.id,
@@ -424,7 +429,7 @@ impl From<&PlanRecord> for PlanRow {
 /// Validate the expected row in the same transaction as task and input changes.
 fn write(
   connection: &Connection,
-  files: &PlanFileStore,
+  roots: &PlanRoots,
   expected: Option<&PlanRow>,
   expected_document_version: Option<u64>,
   target: &PlanRecord,
@@ -445,7 +450,7 @@ fn write(
         row.id
       );
       if row.accepted_revision != expected.and_then(|plan| plan.accepted_revision) {
-        read_document(files, &row, revision, document_version)?;
+        verify_frozen_document(roots, &row, revision, document_version)?;
       }
     }
     else {
@@ -460,22 +465,22 @@ fn write(
     forge_history::plan::freeze_version(connection, &row, revision, document_version)?;
   }
   for event in lifecycle {
-    append_lifecycle(connection, files.settings_root(), &row, event)?;
+    append_lifecycle(connection, &roots.settings, &row, event)?;
   }
   Ok(())
 }
 
-fn read_document(
-  files: &PlanFileStore,
+fn verify_frozen_document(
+  roots: &PlanRoots,
   row: &PlanRow,
   revision: u32,
   document_version: u64,
-) -> Result<PlanDocument> {
-  let document = files.read_submitted_document(&row.session_id, &row.id, revision)?;
+) -> Result<()> {
+  let document = paths::read_submitted(&roots.state, &row.session_id, &row.id, revision)?;
   ensure!(
     document.plan_id == row.id && document.version == document_version,
     "frozen plan {} revision {revision} does not match recorded metadata",
     row.id
   );
-  Ok(document)
+  Ok(())
 }

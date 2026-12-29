@@ -6,7 +6,7 @@ use {
     input::DocumentInput,
   },
   forge_git::store::RepositoryStore,
-  forge_source_view::{error::Result, source_document::SourceDocumentService},
+  crate::{error::Result, source_document::SourceDocumentService},
   std::sync::Arc,
 };
 
@@ -47,7 +47,7 @@ async fn source_paging_preserves_rows_and_retires_view_sequences() -> Result<()>
   let patch = update.patch.expect("the last row requires a patch");
   patch.validate()?;
   assert_eq!(patch.base, input.revision);
-  let snapshot = service.snapshot(&id).await?;
+  let snapshot = service.snapshot_state(&id).await?.snapshot;
   assert_eq!(snapshot.revision, patch.next);
   let rows = snapshot
     .block

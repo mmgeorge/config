@@ -19,10 +19,7 @@ pub(super) async fn change_diff_view(
   action: DiffViewAction,
 ) -> Result<DiffViewUpdate> {
   let owner = reviews.owner(id)?;
-  let pool = reviews
-    .analysis
-    .clone()
-    .context("review analysis service is unavailable")?;
+  let pool = reviews.syntax.pool();
   let request = owner
     .document
     .lock()

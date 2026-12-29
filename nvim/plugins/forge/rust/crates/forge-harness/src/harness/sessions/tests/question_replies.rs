@@ -91,8 +91,8 @@ async fn question_reply_reaches_provider_once(stop_before_reply: bool) -> Result
       Ok(())
     }
   });
-  let provider = host_fixture_provider(&handle.view.data_root, provider);
-  handle.session.lock().await.set_provider_for_test(provider);
+  let provider = host_fixture_provider(&handle.context.view.data_root, provider);
+  handle.context.live.lock().await.set_provider_for_test(provider);
   let (sink, frames) = forge_protocol::outbound::channel();
   let reader = super::bootstrap::drain_output(frames);
   submit_input(&service, &handle, &session, 1, "opening", "Opening prompt", &sink).await?;
@@ -117,7 +117,7 @@ async fn question_reply_reaches_provider_once(stop_before_reply: bool) -> Result
     }],
   )?;
   let control = if stop_before_reply {
-    Some(handle.command_lock.acquire().await?)
+    Some(handle.context.command_lock.acquire().await?)
   }
   else {
     None
@@ -194,7 +194,7 @@ async fn question_reply_reaches_provider_once(stop_before_reply: bool) -> Result
     );
   }
   release.notify_one();
-  let history = crate::history::ReadStore::current(&handle.view.data_root)?;
+  let history = crate::history::ReadStore::current(&handle.context.view.data_root)?;
   while !history
     .load_exchange(receiving_exchange.as_str())?
     .is_some_and(|exchange| exchange.is_finished())

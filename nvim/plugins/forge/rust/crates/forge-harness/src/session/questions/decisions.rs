@@ -26,10 +26,9 @@ pub(super) fn apply(
   operation_id: &str,
   grouping: ReplyGrouping,
 ) -> Result<()> {
-  let reply_start = state.pending_replies.len();
   apply_decisions(questions, transaction, state, commands)?;
   if matches!(grouping, ReplyGrouping::ByTask) {
-    group_replies(questions, state, operation_id, reply_start);
+    group_replies(questions, state, operation_id);
   }
   Ok(())
 }
@@ -154,13 +153,7 @@ fn apply_decision(
       question
         .previous
         .push(std::mem::replace(&mut question.content, next));
-      state.pending_replies.retain(|message| {
-        message.reply.question_id != question.id.as_str()
-          && message
-            .additional_replies
-            .iter()
-            .all(|reply| reply.question_id != question.id.as_str())
-      });
+      state.pending_changes.invalidate(&questions.pending_inputs, question.id.as_str());
       None
     },
     QuestionAction::Withdraw { reason } => {
@@ -194,7 +187,7 @@ fn apply_decision(
     question: question.content.question.clone(),
     response,
   };
-  state.pending_replies.push(PendingQuestionReply {
+  state.new_replies.push(PendingQuestionReply {
     id: message_id,
     question_id: question.id.clone(),
     task_id: question.task_id.clone(),
@@ -248,14 +241,13 @@ fn group_replies(
   questions: &SessionQuestions,
   state: &mut QuestionState,
   operation_id: &str,
-  reply_start: usize,
 ) {
   // Keep each task's complete set of answers together as one input.
   let pending = state.snapshot.required_pending();
   let mut grouped: Vec<PendingQuestionReply> = Vec::new();
   let mut by_task = HashMap::<Option<String>, usize>::new();
   let mut held = Vec::new();
-  for mut message in state.pending_replies.split_off(reply_start) {
+  for mut message in std::mem::take(&mut state.new_replies) {
     if let forge_provider_api::QuestionReplyResponse::Answer {
       required_questions_remain,
       ..
@@ -263,7 +255,7 @@ fn group_replies(
     {
       *required_questions_remain = pending;
     }
-    if questions.has_live_wait(&message.question_id) {
+    if questions.has_live_wait(message.question_id.as_str()) {
       held.push(message);
       continue;
     }
@@ -282,6 +274,6 @@ fn group_replies(
       grouped.push(message);
     }
   }
-  state.pending_replies.extend(grouped);
-  state.pending_replies.extend(held);
+  state.new_replies.extend(grouped);
+  state.new_replies.extend(held);
 }

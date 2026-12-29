@@ -12,6 +12,7 @@ use {
     questions::SessionQuestions,
   },
   forge_history::turn::TurnKey,
+  std::ops::ControlFlow,
 };
 
 /// A refused steer can arrive as the opening prompt of a successor invocation.
@@ -94,9 +95,11 @@ fn record_live_input(
 ) -> Result<TimelineChange> {
   let now_ms = session.clock.now_ms();
   let (prepared, incremental) = save_input(session, active.record(), input, now_ms)?;
-  let mut timeline = SessionTimeline::lock(session.view.get::<Mutex<SessionTimeline>>())?;
-  if incremental && timeline.can_append_input(active.record()) {
-    let (id, changed) = active.update(&mut timeline, |exchange| {
+  let placement = session.view.get::<SharedTimeline>().update(|timeline| {
+    if !incremental || !timeline.can_append_input(active.record()) {
+      return Ok(ControlFlow::Continue(prepared));
+    }
+    let (id, changed) = active.update(timeline, |exchange| {
       let (prompt, changed) = exchange.apply_accepted_input(prepared);
       Ok((prompt.id.clone(), changed))
     })?;
@@ -104,9 +107,13 @@ fn record_live_input(
     let exchange = active.record();
     let prompt = exchange.input_node(&id).expect("accepted input");
     let status = session.view.exchange_status(Some(exchange))?;
-    return timeline.append_input(&exchange.id, prompt, changed, &status);
-  }
-  drop(timeline);
+    let patch = timeline.append_input(&exchange.id, prompt, changed, &status)?;
+    Ok(ControlFlow::Break(patch))
+  })?;
+  let prepared = match placement {
+    ControlFlow::Break(patch) => return Ok(patch),
+    ControlFlow::Continue(prepared) => prepared,
+  };
   // Placement handles belong to this record, so install before merging any
   // changed rows.
   active.record_mut().apply_accepted_input(prepared);

@@ -1190,6 +1190,14 @@
                 "end": 1
               }
             },
+            "source_lines": [
+              {
+                "row": 0,
+                "path": "source.rs",
+                "line": 1,
+                "bytes": 18
+              }
+            ],
             "capture_table": [
               "@keyword.modifier.rust",
               "@keyword.function.rust",
@@ -1316,6 +1324,14 @@
               },
               "after": null
             },
+            "source_lines": [
+              {
+                "row": 0,
+                "path": "source.rs",
+                "line": 2,
+                "bytes": 15
+              }
+            ],
             "target": [
               {
                 "id": "file:cb0d1df92d2bca57:source:1:none",
@@ -1447,6 +1463,14 @@
                 "end": 2
               }
             },
+            "source_lines": [
+              {
+                "row": 0,
+                "path": "source.rs",
+                "line": 2,
+                "bytes": 17
+              }
+            ],
             "target": [
               {
                 "id": "file:cb0d1df92d2bca57:source:none:1",
@@ -1581,6 +1605,14 @@
                 "end": 3
               }
             },
+            "source_lines": [
+              {
+                "row": 0,
+                "path": "source.rs",
+                "line": 3,
+                "bytes": 1
+              }
+            ],
             "capture_table": [
               "@punctuation.bracket.rust"
             ],
@@ -1649,6 +1681,14 @@
                 "end": 4
               }
             },
+            "source_lines": [
+              {
+                "row": 0,
+                "path": "source.rs",
+                "line": 4,
+                "bytes": 13
+              }
+            ],
             "capture_table": [
               "@keyword.function.rust",
               "@variable.rust",
@@ -1766,6 +1806,14 @@
               },
               "after": null
             },
+            "source_lines": [
+              {
+                "row": 0,
+                "path": "source.rs",
+                "line": 5,
+                "bytes": 18
+              }
+            ],
             "target": [
               {
                 "id": "file:cb0d1df92d2bca57:source:4:none",
@@ -1897,6 +1945,14 @@
                 "end": 5
               }
             },
+            "source_lines": [
+              {
+                "row": 0,
+                "path": "source.rs",
+                "line": 5,
+                "bytes": 17
+              }
+            ],
             "target": [
               {
                 "id": "file:cb0d1df92d2bca57:source:none:4",
@@ -2031,6 +2087,14 @@
                 "end": 6
               }
             },
+            "source_lines": [
+              {
+                "row": 0,
+                "path": "source.rs",
+                "line": 6,
+                "bytes": 1
+              }
+            ],
             "capture_table": [
               "@punctuation.bracket.rust"
             ],
@@ -2388,6 +2452,14 @@
                 "end": 1
               }
             },
+            "source_lines": [
+              {
+                "row": 0,
+                "path": "source.rs",
+                "line": 1,
+                "bytes": 18
+              }
+            ],
             "layout": {
               "indent": 6,
               "marker": null,
@@ -2519,6 +2591,14 @@
               },
               "after": null
             },
+            "source_lines": [
+              {
+                "row": 0,
+                "path": "source.rs",
+                "line": 2,
+                "bytes": 15
+              }
+            ],
             "layout": {
               "indent": 6,
               "marker": null,
@@ -2640,6 +2720,14 @@
                 "end": 2
               }
             },
+            "source_lines": [
+              {
+                "row": 0,
+                "path": "source.rs",
+                "line": 2,
+                "bytes": 20
+              }
+            ],
             "layout": {
               "indent": 6,
               "marker": null,
@@ -2764,6 +2852,14 @@
                 "end": 3
               }
             },
+            "source_lines": [
+              {
+                "row": 0,
+                "path": "source.rs",
+                "line": 3,
+                "bytes": 1
+              }
+            ],
             "layout": {
               "indent": 6,
               "marker": null,
@@ -2837,6 +2933,14 @@
                 "end": 4
               }
             },
+            "source_lines": [
+              {
+                "row": 0,
+                "path": "source.rs",
+                "line": 4,
+                "bytes": 13
+              }
+            ],
             "layout": {
               "indent": 6,
               "marker": null,
@@ -2959,6 +3063,14 @@
               },
               "after": null
             },
+            "source_lines": [
+              {
+                "row": 0,
+                "path": "source.rs",
+                "line": 5,
+                "bytes": 18
+              }
+            ],
             "layout": {
               "indent": 6,
               "marker": null,
@@ -3080,6 +3192,14 @@
                 "end": 5
               }
             },
+            "source_lines": [
+              {
+                "row": 0,
+                "path": "source.rs",
+                "line": 5,
+                "bytes": 21
+              }
+            ],
             "layout": {
               "indent": 6,
               "marker": null,
@@ -3204,6 +3324,14 @@
                 "end": 6
               }
             },
+            "source_lines": [
+              {
+                "row": 0,
+                "path": "source.rs",
+                "line": 6,
+                "bytes": 1
+              }
+            ],
             "layout": {
               "indent": 6,
               "marker": null,
@@ -3480,6 +3608,14 @@
                 "end": 1
               }
             },
+            "source_lines": [
+              {
+                "row": 0,
+                "path": "source.rs",
+                "line": 1,
+                "bytes": 18
+              }
+            ],
             "layout": {
               "indent": 6,
               "marker": null,
@@ -3611,6 +3747,14 @@
               },
               "after": null
             },
+            "source_lines": [
+              {
+                "row": 0,
+                "path": "source.rs",
+                "line": 2,
+                "bytes": 15
+              }
+            ],
             "layout": {
               "indent": 6,
               "marker": null,
@@ -3732,6 +3876,14 @@
                 "end": 2
               }
             },
+            "source_lines": [
+              {
+                "row": 0,
+                "path": "source.rs",
+                "line": 2,
+                "bytes": 19
+              }
+            ],
             "layout": {
               "indent": 6,
               "marker": null,
@@ -3856,6 +4008,14 @@
                 "end": 3
               }
             },
+            "source_lines": [
+              {
+                "row": 0,
+                "path": "source.rs",
+                "line": 3,
+                "bytes": 1
+              }
+            ],
             "layout": {
               "indent": 6,
               "marker": null,
@@ -3929,6 +4089,14 @@
                 "end": 4
               }
             },
+            "source_lines": [
+              {
+                "row": 0,
+                "path": "source.rs",
+                "line": 4,
+                "bytes": 13
+              }
+            ],
             "layout": {
               "indent": 6,
               "marker": null,
@@ -4051,6 +4219,14 @@
               },
               "after": null
             },
+            "source_lines": [
+              {
+                "row": 0,
+                "path": "source.rs",
+                "line": 5,
+                "bytes": 18
+              }
+            ],
             "layout": {
               "indent": 6,
               "marker": null,
@@ -4172,6 +4348,14 @@
                 "end": 5
               }
             },
+            "source_lines": [
+              {
+                "row": 0,
+                "path": "source.rs",
+                "line": 5,
+                "bytes": 20
+              }
+            ],
             "layout": {
               "indent": 6,
               "marker": null,
@@ -4296,6 +4480,14 @@
                 "end": 6
               }
             },
+            "source_lines": [
+              {
+                "row": 0,
+                "path": "source.rs",
+                "line": 6,
+                "bytes": 1
+              }
+            ],
             "layout": {
               "indent": 6,
               "marker": null,
@@ -8323,6 +8515,14 @@
                       "end": 1
                     }
                   },
+                  "source_lines": [
+                    {
+                      "row": 0,
+                      "path": "source.rs",
+                      "line": 1,
+                      "bytes": 18
+                    }
+                  ],
                   "content_node": "commit:ffffffffffffffffffffffffffffffffffffffff:file:cb0d1df92d2bca57:declaration:66c862e08f0fbed2ea2e5d48bf6fcbe1cbb31605c440df6e8aaeab9c24036bef",
                   "section": [
                     {
@@ -8487,6 +8687,14 @@
                     },
                     "after": null
                   },
+                  "source_lines": [
+                    {
+                      "row": 0,
+                      "path": "source.rs",
+                      "line": 2,
+                      "bytes": 15
+                    }
+                  ],
                   "content_node": "commit:ffffffffffffffffffffffffffffffffffffffff:file:cb0d1df92d2bca57:declaration:66c862e08f0fbed2ea2e5d48bf6fcbe1cbb31605c440df6e8aaeab9c24036bef",
                   "layout": {
                     "indent": 6,
@@ -8607,6 +8815,14 @@
                       "end": 2
                     }
                   },
+                  "source_lines": [
+                    {
+                      "row": 0,
+                      "path": "source.rs",
+                      "line": 2,
+                      "bytes": 19
+                    }
+                  ],
                   "content_node": "commit:ffffffffffffffffffffffffffffffffffffffff:file:cb0d1df92d2bca57:declaration:66c862e08f0fbed2ea2e5d48bf6fcbe1cbb31605c440df6e8aaeab9c24036bef",
                   "layout": {
                     "indent": 6,
@@ -8730,6 +8946,14 @@
                       "end": 3
                     }
                   },
+                  "source_lines": [
+                    {
+                      "row": 0,
+                      "path": "source.rs",
+                      "line": 3,
+                      "bytes": 1
+                    }
+                  ],
                   "content_node": "commit:ffffffffffffffffffffffffffffffffffffffff:file:cb0d1df92d2bca57:declaration:66c862e08f0fbed2ea2e5d48bf6fcbe1cbb31605c440df6e8aaeab9c24036bef",
                   "layout": {
                     "indent": 6,
@@ -10970,6 +11194,14 @@
                     "end": 1
                   }
                 },
+                "source_lines": [
+                  {
+                    "row": 0,
+                    "path": "source.rs",
+                    "line": 1,
+                    "bytes": 18
+                  }
+                ],
                 "content_node": "commit:ffffffffffffffffffffffffffffffffffffffff:file:cb0d1df92d2bca57:declaration:66c862e08f0fbed2ea2e5d48bf6fcbe1cbb31605c440df6e8aaeab9c24036bef",
                 "section": [
                   {
@@ -11136,6 +11368,14 @@
                   },
                   "after": null
                 },
+                "source_lines": [
+                  {
+                    "row": 0,
+                    "path": "source.rs",
+                    "line": 2,
+                    "bytes": 15
+                  }
+                ],
                 "content_node": "commit:ffffffffffffffffffffffffffffffffffffffff:file:cb0d1df92d2bca57:declaration:66c862e08f0fbed2ea2e5d48bf6fcbe1cbb31605c440df6e8aaeab9c24036bef",
                 "layout": {
                   "indent": 6,
@@ -11258,6 +11498,14 @@
                     "end": 2
                   }
                 },
+                "source_lines": [
+                  {
+                    "row": 0,
+                    "path": "source.rs",
+                    "line": 2,
+                    "bytes": 19
+                  }
+                ],
                 "content_node": "commit:ffffffffffffffffffffffffffffffffffffffff:file:cb0d1df92d2bca57:declaration:66c862e08f0fbed2ea2e5d48bf6fcbe1cbb31605c440df6e8aaeab9c24036bef",
                 "layout": {
                   "indent": 6,
@@ -11383,6 +11631,14 @@
                     "end": 3
                   }
                 },
+                "source_lines": [
+                  {
+                    "row": 0,
+                    "path": "source.rs",
+                    "line": 3,
+                    "bytes": 1
+                  }
+                ],
                 "content_node": "commit:ffffffffffffffffffffffffffffffffffffffff:file:cb0d1df92d2bca57:declaration:66c862e08f0fbed2ea2e5d48bf6fcbe1cbb31605c440df6e8aaeab9c24036bef",
                 "layout": {
                   "indent": 6,
@@ -13574,6 +13830,14 @@
                     "end": 1
                   }
                 },
+                "source_lines": [
+                  {
+                    "row": 0,
+                    "path": "source.rs",
+                    "line": 1,
+                    "bytes": 18
+                  }
+                ],
                 "content_node": "commit:ffffffffffffffffffffffffffffffffffffffff:file:cb0d1df92d2bca57:declaration:66c862e08f0fbed2ea2e5d48bf6fcbe1cbb31605c440df6e8aaeab9c24036bef",
                 "section": [
                   {
@@ -13740,6 +14004,14 @@
                   },
                   "after": null
                 },
+                "source_lines": [
+                  {
+                    "row": 0,
+                    "path": "source.rs",
+                    "line": 2,
+                    "bytes": 15
+                  }
+                ],
                 "content_node": "commit:ffffffffffffffffffffffffffffffffffffffff:file:cb0d1df92d2bca57:declaration:66c862e08f0fbed2ea2e5d48bf6fcbe1cbb31605c440df6e8aaeab9c24036bef",
                 "layout": {
                   "indent": 6,
@@ -13862,6 +14134,14 @@
                     "end": 2
                   }
                 },
+                "source_lines": [
+                  {
+                    "row": 0,
+                    "path": "source.rs",
+                    "line": 2,
+                    "bytes": 19
+                  }
+                ],
                 "content_node": "commit:ffffffffffffffffffffffffffffffffffffffff:file:cb0d1df92d2bca57:declaration:66c862e08f0fbed2ea2e5d48bf6fcbe1cbb31605c440df6e8aaeab9c24036bef",
                 "layout": {
                   "indent": 6,
@@ -13987,6 +14267,14 @@
                     "end": 3
                   }
                 },
+                "source_lines": [
+                  {
+                    "row": 0,
+                    "path": "source.rs",
+                    "line": 3,
+                    "bytes": 1
+                  }
+                ],
                 "content_node": "commit:ffffffffffffffffffffffffffffffffffffffff:file:cb0d1df92d2bca57:declaration:66c862e08f0fbed2ea2e5d48bf6fcbe1cbb31605c440df6e8aaeab9c24036bef",
                 "layout": {
                   "indent": 6,
@@ -14188,6 +14476,14 @@
                       "end": 1
                     }
                   },
+                  "source_lines": [
+                    {
+                      "row": 0,
+                      "path": "source.rs",
+                      "line": 1,
+                      "bytes": 18
+                    }
+                  ],
                   "capture_table": [
                     "@keyword.modifier.rust",
                     "@keyword.function.rust",
@@ -14312,6 +14608,14 @@
                     },
                     "after": null
                   },
+                  "source_lines": [
+                    {
+                      "row": 0,
+                      "path": "source.rs",
+                      "line": 2,
+                      "bytes": 15
+                    }
+                  ],
                   "target": [
                     {
                       "id": "file:cb0d1df92d2bca57:source:1:none",
@@ -14441,6 +14745,14 @@
                       "end": 2
                     }
                   },
+                  "source_lines": [
+                    {
+                      "row": 0,
+                      "path": "source.rs",
+                      "line": 2,
+                      "bytes": 17
+                    }
+                  ],
                   "target": [
                     {
                       "id": "file:cb0d1df92d2bca57:source:none:1",
@@ -14573,6 +14885,14 @@
                       "end": 3
                     }
                   },
+                  "source_lines": [
+                    {
+                      "row": 0,
+                      "path": "source.rs",
+                      "line": 3,
+                      "bytes": 1
+                    }
+                  ],
                   "capture_table": [
                     "@punctuation.bracket.rust"
                   ],
@@ -14773,6 +15093,14 @@
                       "end": 1
                     }
                   },
+                  "source_lines": [
+                    {
+                      "row": 0,
+                      "path": "source.rs",
+                      "line": 1,
+                      "bytes": 18
+                    }
+                  ],
                   "layout": {
                     "indent": 6,
                     "marker": null,
@@ -14902,6 +15230,14 @@
                     },
                     "after": null
                   },
+                  "source_lines": [
+                    {
+                      "row": 0,
+                      "path": "source.rs",
+                      "line": 2,
+                      "bytes": 15
+                    }
+                  ],
                   "layout": {
                     "indent": 6,
                     "marker": null,
@@ -15021,6 +15357,14 @@
                       "end": 2
                     }
                   },
+                  "source_lines": [
+                    {
+                      "row": 0,
+                      "path": "source.rs",
+                      "line": 2,
+                      "bytes": 19
+                    }
+                  ],
                   "layout": {
                     "indent": 6,
                     "marker": null,
@@ -15143,6 +15487,14 @@
                       "end": 3
                     }
                   },
+                  "source_lines": [
+                    {
+                      "row": 0,
+                      "path": "source.rs",
+                      "line": 3,
+                      "bytes": 1
+                    }
+                  ],
                   "layout": {
                     "indent": 6,
                     "marker": null,
@@ -15394,6 +15746,14 @@
                       "end": 1
                     }
                   },
+                  "source_lines": [
+                    {
+                      "row": 0,
+                      "path": "source.rs",
+                      "line": 1,
+                      "bytes": 18
+                    }
+                  ],
                   "layout": {
                     "indent": 6,
                     "marker": null,
@@ -15523,6 +15883,14 @@
                     },
                     "after": null
                   },
+                  "source_lines": [
+                    {
+                      "row": 0,
+                      "path": "source.rs",
+                      "line": 2,
+                      "bytes": 15
+                    }
+                  ],
                   "layout": {
                     "indent": 6,
                     "marker": null,
@@ -15642,6 +16010,14 @@
                       "end": 2
                     }
                   },
+                  "source_lines": [
+                    {
+                      "row": 0,
+                      "path": "source.rs",
+                      "line": 2,
+                      "bytes": 20
+                    }
+                  ],
                   "layout": {
                     "indent": 6,
                     "marker": null,
@@ -15764,6 +16140,14 @@
                       "end": 3
                     }
                   },
+                  "source_lines": [
+                    {
+                      "row": 0,
+                      "path": "source.rs",
+                      "line": 3,
+                      "bytes": 1
+                    }
+                  ],
                   "layout": {
                     "indent": 6,
                     "marker": null,
@@ -17048,6 +17432,14 @@
                     "end": 1
                   }
                 },
+                "source_lines": [
+                  {
+                    "row": 0,
+                    "path": "source.rs",
+                    "line": 1,
+                    "bytes": 18
+                  }
+                ],
                 "capture_table": [
                   "@keyword.modifier.rust",
                   "@keyword.function.rust",
@@ -17174,6 +17566,14 @@
                   },
                   "after": null
                 },
+                "source_lines": [
+                  {
+                    "row": 0,
+                    "path": "source.rs",
+                    "line": 2,
+                    "bytes": 15
+                  }
+                ],
                 "target": [
                   {
                     "id": "file:cb0d1df92d2bca57:source:1:none",
@@ -17305,6 +17705,14 @@
                     "end": 2
                   }
                 },
+                "source_lines": [
+                  {
+                    "row": 0,
+                    "path": "source.rs",
+                    "line": 2,
+                    "bytes": 17
+                  }
+                ],
                 "target": [
                   {
                     "id": "file:cb0d1df92d2bca57:source:none:1",
@@ -17439,6 +17847,14 @@
                     "end": 3
                   }
                 },
+                "source_lines": [
+                  {
+                    "row": 0,
+                    "path": "source.rs",
+                    "line": 3,
+                    "bytes": 1
+                  }
+                ],
                 "capture_table": [
                   "@punctuation.bracket.rust"
                 ],
@@ -17796,6 +18212,14 @@
                     "end": 1
                   }
                 },
+                "source_lines": [
+                  {
+                    "row": 0,
+                    "path": "source.rs",
+                    "line": 1,
+                    "bytes": 18
+                  }
+                ],
                 "layout": {
                   "indent": 6,
                   "marker": null,
@@ -17927,6 +18351,14 @@
                   },
                   "after": null
                 },
+                "source_lines": [
+                  {
+                    "row": 0,
+                    "path": "source.rs",
+                    "line": 2,
+                    "bytes": 15
+                  }
+                ],
                 "layout": {
                   "indent": 6,
                   "marker": null,
@@ -18048,6 +18480,14 @@
                     "end": 2
                   }
                 },
+                "source_lines": [
+                  {
+                    "row": 0,
+                    "path": "source.rs",
+                    "line": 2,
+                    "bytes": 20
+                  }
+                ],
                 "layout": {
                   "indent": 6,
                   "marker": null,
@@ -18172,6 +18612,14 @@
                     "end": 3
                   }
                 },
+                "source_lines": [
+                  {
+                    "row": 0,
+                    "path": "source.rs",
+                    "line": 3,
+                    "bytes": 1
+                  }
+                ],
                 "layout": {
                   "indent": 6,
                   "marker": null,
@@ -18448,6 +18896,14 @@
                     "end": 1
                   }
                 },
+                "source_lines": [
+                  {
+                    "row": 0,
+                    "path": "source.rs",
+                    "line": 1,
+                    "bytes": 18
+                  }
+                ],
                 "layout": {
                   "indent": 6,
                   "marker": null,
@@ -18579,6 +19035,14 @@
                   },
                   "after": null
                 },
+                "source_lines": [
+                  {
+                    "row": 0,
+                    "path": "source.rs",
+                    "line": 2,
+                    "bytes": 15
+                  }
+                ],
                 "layout": {
                   "indent": 6,
                   "marker": null,
@@ -18700,6 +19164,14 @@
                     "end": 2
                   }
                 },
+                "source_lines": [
+                  {
+                    "row": 0,
+                    "path": "source.rs",
+                    "line": 2,
+                    "bytes": 19
+                  }
+                ],
                 "layout": {
                   "indent": 6,
                   "marker": null,
@@ -18824,6 +19296,14 @@
                     "end": 3
                   }
                 },
+                "source_lines": [
+                  {
+                    "row": 0,
+                    "path": "source.rs",
+                    "line": 3,
+                    "bytes": 1
+                  }
+                ],
                 "layout": {
                   "indent": 6,
                   "marker": null,
@@ -18941,6 +19421,14 @@
                       "end": 4
                     }
                   },
+                  "source_lines": [
+                    {
+                      "row": 0,
+                      "path": "source.rs",
+                      "line": 4,
+                      "bytes": 13
+                    }
+                  ],
                   "capture_table": [
                     "@keyword.function.rust",
                     "@variable.rust",
@@ -19056,6 +19544,14 @@
                     },
                     "after": null
                   },
+                  "source_lines": [
+                    {
+                      "row": 0,
+                      "path": "source.rs",
+                      "line": 5,
+                      "bytes": 18
+                    }
+                  ],
                   "target": [
                     {
                       "id": "file:cb0d1df92d2bca57:source:4:none",
@@ -19185,6 +19681,14 @@
                       "end": 5
                     }
                   },
+                  "source_lines": [
+                    {
+                      "row": 0,
+                      "path": "source.rs",
+                      "line": 5,
+                      "bytes": 17
+                    }
+                  ],
                   "target": [
                     {
                       "id": "file:cb0d1df92d2bca57:source:none:4",
@@ -19317,6 +19821,14 @@
                       "end": 6
                     }
                   },
+                  "source_lines": [
+                    {
+                      "row": 0,
+                      "path": "source.rs",
+                      "line": 6,
+                      "bytes": 1
+                    }
+                  ],
                   "capture_table": [
                     "@punctuation.bracket.rust"
                   ],
@@ -19419,6 +19931,14 @@
                       "end": 4
                     }
                   },
+                  "source_lines": [
+                    {
+                      "row": 0,
+                      "path": "source.rs",
+                      "line": 4,
+                      "bytes": 13
+                    }
+                  ],
                   "layout": {
                     "indent": 6,
                     "marker": null,
@@ -19539,6 +20059,14 @@
                     },
                     "after": null
                   },
+                  "source_lines": [
+                    {
+                      "row": 0,
+                      "path": "source.rs",
+                      "line": 5,
+                      "bytes": 18
+                    }
+                  ],
                   "layout": {
                     "indent": 6,
                     "marker": null,
@@ -19658,6 +20186,14 @@
                       "end": 5
                     }
                   },
+                  "source_lines": [
+                    {
+                      "row": 0,
+                      "path": "source.rs",
+                      "line": 5,
+                      "bytes": 20
+                    }
+                  ],
                   "layout": {
                     "indent": 6,
                     "marker": null,
@@ -19780,6 +20316,14 @@
                       "end": 6
                     }
                   },
+                  "source_lines": [
+                    {
+                      "row": 0,
+                      "path": "source.rs",
+                      "line": 6,
+                      "bytes": 1
+                    }
+                  ],
                   "layout": {
                     "indent": 6,
                     "marker": null,
@@ -19887,6 +20431,14 @@
                       "end": 4
                     }
                   },
+                  "source_lines": [
+                    {
+                      "row": 0,
+                      "path": "source.rs",
+                      "line": 4,
+                      "bytes": 13
+                    }
+                  ],
                   "layout": {
                     "indent": 6,
                     "marker": null,
@@ -20007,6 +20559,14 @@
                     },
                     "after": null
                   },
+                  "source_lines": [
+                    {
+                      "row": 0,
+                      "path": "source.rs",
+                      "line": 5,
+                      "bytes": 18
+                    }
+                  ],
                   "layout": {
                     "indent": 6,
                     "marker": null,
@@ -20126,6 +20686,14 @@
                       "end": 5
                     }
                   },
+                  "source_lines": [
+                    {
+                      "row": 0,
+                      "path": "source.rs",
+                      "line": 5,
+                      "bytes": 21
+                    }
+                  ],
                   "layout": {
                     "indent": 6,
                     "marker": null,
@@ -20248,6 +20816,14 @@
                       "end": 6
                     }
                   },
+                  "source_lines": [
+                    {
+                      "row": 0,
+                      "path": "source.rs",
+                      "line": 6,
+                      "bytes": 1
+                    }
+                  ],
                   "layout": {
                     "indent": 6,
                     "marker": null,
@@ -21529,6 +22105,14 @@
                     "end": 1
                   }
                 },
+                "source_lines": [
+                  {
+                    "row": 0,
+                    "path": "source.rs",
+                    "line": 1,
+                    "bytes": 18
+                  }
+                ],
                 "capture_table": [
                   "@keyword.modifier.rust",
                   "@keyword.function.rust",
@@ -21655,6 +22239,14 @@
                   },
                   "after": null
                 },
+                "source_lines": [
+                  {
+                    "row": 0,
+                    "path": "source.rs",
+                    "line": 2,
+                    "bytes": 15
+                  }
+                ],
                 "target": [
                   {
                     "id": "file:cb0d1df92d2bca57:source:1:none",
@@ -21786,6 +22378,14 @@
                     "end": 2
                   }
                 },
+                "source_lines": [
+                  {
+                    "row": 0,
+                    "path": "source.rs",
+                    "line": 2,
+                    "bytes": 17
+                  }
+                ],
                 "target": [
                   {
                     "id": "file:cb0d1df92d2bca57:source:none:1",
@@ -21920,6 +22520,14 @@
                     "end": 3
                   }
                 },
+                "source_lines": [
+                  {
+                    "row": 0,
+                    "path": "source.rs",
+                    "line": 3,
+                    "bytes": 1
+                  }
+                ],
                 "capture_table": [
                   "@punctuation.bracket.rust"
                 ],
@@ -21988,6 +22596,14 @@
                     "end": 4
                   }
                 },
+                "source_lines": [
+                  {
+                    "row": 0,
+                    "path": "source.rs",
+                    "line": 4,
+                    "bytes": 13
+                  }
+                ],
                 "capture_table": [
                   "@keyword.function.rust",
                   "@variable.rust",
@@ -22105,6 +22721,14 @@
                   },
                   "after": null
                 },
+                "source_lines": [
+                  {
+                    "row": 0,
+                    "path": "source.rs",
+                    "line": 5,
+                    "bytes": 18
+                  }
+                ],
                 "target": [
                   {
                     "id": "file:cb0d1df92d2bca57:source:4:none",
@@ -22236,6 +22860,14 @@
                     "end": 5
                   }
                 },
+                "source_lines": [
+                  {
+                    "row": 0,
+                    "path": "source.rs",
+                    "line": 5,
+                    "bytes": 17
+                  }
+                ],
                 "target": [
                   {
                     "id": "file:cb0d1df92d2bca57:source:none:4",
@@ -22370,6 +23002,14 @@
                     "end": 6
                   }
                 },
+                "source_lines": [
+                  {
+                    "row": 0,
+                    "path": "source.rs",
+                    "line": 6,
+                    "bytes": 1
+                  }
+                ],
                 "capture_table": [
                   "@punctuation.bracket.rust"
                 ],
@@ -22727,6 +23367,14 @@
                     "end": 1
                   }
                 },
+                "source_lines": [
+                  {
+                    "row": 0,
+                    "path": "source.rs",
+                    "line": 1,
+                    "bytes": 18
+                  }
+                ],
                 "layout": {
                   "indent": 6,
                   "marker": null,
@@ -22858,6 +23506,14 @@
                   },
                   "after": null
                 },
+                "source_lines": [
+                  {
+                    "row": 0,
+                    "path": "source.rs",
+                    "line": 2,
+                    "bytes": 15
+                  }
+                ],
                 "layout": {
                   "indent": 6,
                   "marker": null,
@@ -22979,6 +23635,14 @@
                     "end": 2
                   }
                 },
+                "source_lines": [
+                  {
+                    "row": 0,
+                    "path": "source.rs",
+                    "line": 2,
+                    "bytes": 20
+                  }
+                ],
                 "layout": {
                   "indent": 6,
                   "marker": null,
@@ -23103,6 +23767,14 @@
                     "end": 3
                   }
                 },
+                "source_lines": [
+                  {
+                    "row": 0,
+                    "path": "source.rs",
+                    "line": 3,
+                    "bytes": 1
+                  }
+                ],
                 "layout": {
                   "indent": 6,
                   "marker": null,
@@ -23176,6 +23848,14 @@
                     "end": 4
                   }
                 },
+                "source_lines": [
+                  {
+                    "row": 0,
+                    "path": "source.rs",
+                    "line": 4,
+                    "bytes": 13
+                  }
+                ],
                 "layout": {
                   "indent": 6,
                   "marker": null,
@@ -23298,6 +23978,14 @@
                   },
                   "after": null
                 },
+                "source_lines": [
+                  {
+                    "row": 0,
+                    "path": "source.rs",
+                    "line": 5,
+                    "bytes": 18
+                  }
+                ],
                 "layout": {
                   "indent": 6,
                   "marker": null,
@@ -23419,6 +24107,14 @@
                     "end": 5
                   }
                 },
+                "source_lines": [
+                  {
+                    "row": 0,
+                    "path": "source.rs",
+                    "line": 5,
+                    "bytes": 21
+                  }
+                ],
                 "layout": {
                   "indent": 6,
                   "marker": null,
@@ -23543,6 +24239,14 @@
                     "end": 6
                   }
                 },
+                "source_lines": [
+                  {
+                    "row": 0,
+                    "path": "source.rs",
+                    "line": 6,
+                    "bytes": 1
+                  }
+                ],
                 "layout": {
                   "indent": 6,
                   "marker": null,
@@ -23819,6 +24523,14 @@
                     "end": 1
                   }
                 },
+                "source_lines": [
+                  {
+                    "row": 0,
+                    "path": "source.rs",
+                    "line": 1,
+                    "bytes": 18
+                  }
+                ],
                 "layout": {
                   "indent": 6,
                   "marker": null,
@@ -23950,6 +24662,14 @@
                   },
                   "after": null
                 },
+                "source_lines": [
+                  {
+                    "row": 0,
+                    "path": "source.rs",
+                    "line": 2,
+                    "bytes": 15
+                  }
+                ],
                 "layout": {
                   "indent": 6,
                   "marker": null,
@@ -24071,6 +24791,14 @@
                     "end": 2
                   }
                 },
+                "source_lines": [
+                  {
+                    "row": 0,
+                    "path": "source.rs",
+                    "line": 2,
+                    "bytes": 19
+                  }
+                ],
                 "layout": {
                   "indent": 6,
                   "marker": null,
@@ -24195,6 +24923,14 @@
                     "end": 3
                   }
                 },
+                "source_lines": [
+                  {
+                    "row": 0,
+                    "path": "source.rs",
+                    "line": 3,
+                    "bytes": 1
+                  }
+                ],
                 "layout": {
                   "indent": 6,
                   "marker": null,
@@ -24268,6 +25004,14 @@
                     "end": 4
                   }
                 },
+                "source_lines": [
+                  {
+                    "row": 0,
+                    "path": "source.rs",
+                    "line": 4,
+                    "bytes": 13
+                  }
+                ],
                 "layout": {
                   "indent": 6,
                   "marker": null,
@@ -24390,6 +25134,14 @@
                   },
                   "after": null
                 },
+                "source_lines": [
+                  {
+                    "row": 0,
+                    "path": "source.rs",
+                    "line": 5,
+                    "bytes": 18
+                  }
+                ],
                 "layout": {
                   "indent": 6,
                   "marker": null,
@@ -24511,6 +25263,14 @@
                     "end": 5
                   }
                 },
+                "source_lines": [
+                  {
+                    "row": 0,
+                    "path": "source.rs",
+                    "line": 5,
+                    "bytes": 20
+                  }
+                ],
                 "layout": {
                   "indent": 6,
                   "marker": null,
@@ -24635,6 +25395,14 @@
                     "end": 6
                   }
                 },
+                "source_lines": [
+                  {
+                    "row": 0,
+                    "path": "source.rs",
+                    "line": 6,
+                    "bytes": 1
+                  }
+                ],
                 "layout": {
                   "indent": 6,
                   "marker": null,

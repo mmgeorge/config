@@ -20,12 +20,13 @@ use {
     collections::{BTreeSet, HashMap},
     error::Error,
     fmt,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{Arc, Mutex, OnceLock, Weak},
   },
 };
 
 struct CachedSession {
+  // Keep live reads independent of the number of open exchanges.
   awaiting_answer: bool,
   refresh_error: Option<Arc<crate::HarnessError>>,
   exchange: HashMap<String, bool>,
@@ -169,10 +170,18 @@ impl SessionCache {
     task_payload: Option<String>,
     notices: &[forge_exchange::timeline::SessionEventRecord],
     terminal: Option<super::terminal::TerminalNoticeChange>,
+    retired_questions: &BTreeSet<String>,
   ) -> Result<()> {
     let mut state = self.lock()?;
     state.ensure_available()?;
+    let was_waiting = state.awaiting_answer;
+    let task_changed = state.runtime.task_payload.as_deref() != task_payload.as_deref();
     self.advance_task_generation(&mut state, active_task.as_ref())?;
+    for id in retired_questions {
+      if let Some(waiting) = state.exchange.get_mut(id) {
+        *waiting = false;
+      }
+    }
     let plan = plan_for_task(active_task.as_ref(), plans.execution_plan.as_deref());
     let revision_request = plan.and_then(|plan| {
       plans
@@ -217,7 +226,9 @@ impl SessionCache {
       state.apply_terminal_disposition(&self.session_id, &terminal.id, terminal.detail);
     }
     state.refresh_awaiting_answer();
-    self.changed.notify_one();
+    if task_changed || state.awaiting_answer != was_waiting {
+      self.changed.notify_one();
+    }
     Ok(())
   }
 
@@ -305,23 +316,6 @@ impl SessionCache {
     Ok(())
   }
 
-  /// Remove waiting gates cleared by a committed task transition.
-  pub(super) fn retire_task_question_gates(
-    &self,
-    retired: &std::collections::BTreeSet<String>,
-  ) -> Result<()> {
-    if retired.is_empty() {
-      return Ok(());
-    }
-    let mut state = self.lock()?;
-    for id in retired {
-      if let Some(waiting) = state.exchange.get_mut(id) {
-        *waiting = false;
-      }
-    }
-    Ok(())
-  }
-
   /// Share one configuration write lane among all controllers of this session.
   pub(crate) fn configuration_lane(&self) -> Arc<tokio::sync::Mutex<()>> {
     self.configuration_lane.clone()
@@ -377,7 +371,7 @@ impl SessionCache {
     commit()
   }
 
-  /// Change the active task in memory. The next task commit saves the change.
+  /// Record in-memory turn evidence without changing the task's waiting state.
   pub(crate) fn update_active_task(
     &self,
     permit: &TaskPermit,
@@ -497,11 +491,11 @@ impl SessionCache {
       .runtime
       .active_task
       .as_ref()
-      .map(|task| (&task.revision, task.status()))
+      .map(|task| (&task.id, &task.revision, task.status()))
       != runtime
         .active_task
         .as_ref()
-        .map(|task| (&task.revision, task.status()));
+        .map(|task| (&task.id, &task.revision, task.status()));
     state.runtime = Arc::new(runtime);
     Ok(task_changed)
   }
@@ -542,8 +536,12 @@ impl CachedSession {
   }
 
   fn refresh_awaiting_answer(&mut self) {
-    self.awaiting_answer = self.exchange.values().any(|waiting| *waiting)
-      || plan_waits_for_input(self.runtime.active_task.as_ref());
+    self.awaiting_answer = self.derive_awaiting_answer();
+  }
+
+  fn derive_awaiting_answer(&self) -> bool {
+    plan_waits_for_input(self.runtime.active_task.as_ref())
+      || self.exchange.values().any(|waiting| *waiting)
   }
 
   fn insert_task_notice(&mut self, event: forge_exchange::timeline::SessionEventRecord) {
@@ -620,9 +618,8 @@ struct LiveSession {
 }
 
 /// Share the registry for a single state directory.
-pub(crate) fn registry(root: &Path) -> Result<Arc<SessionCacheRegistry>> {
+pub(super) fn registry(root: PathBuf) -> Result<Arc<SessionCacheRegistry>> {
   static REGISTRY: OnceLock<Mutex<HashMap<PathBuf, Weak<SessionCacheRegistry>>>> = OnceLock::new();
-  let root = std::fs::canonicalize(root)?;
   let mut registry = REGISTRY
     .get_or_init(Default::default)
     .lock()
@@ -744,11 +741,11 @@ impl SessionCacheRegistry {
     });
     match snapshot {
       Ok((runtime, retired)) => {
+        let was_waiting = current.awaiting_answer;
         let task_changed = session.replace_runtime(&mut current, runtime)?;
         for id in retired {
           current.exchange.remove(&id);
         }
-        let was_waiting = current.awaiting_answer;
         current.refresh_awaiting_answer();
         let recovered = current.refresh_error.take().is_some();
         if recovered || task_changed || current.awaiting_answer != was_waiting {
@@ -838,9 +835,7 @@ pub(crate) fn update_exchange_cache(
     None => state.exchange.remove(&exchange.id),
   };
   if previous != waiting {
-    if state.refresh_error.is_none() {
-      state.refresh_awaiting_answer();
-    }
+    state.refresh_awaiting_answer();
     cache.changed.notify_one();
   }
   Ok(())
@@ -894,6 +889,61 @@ fn removed_exchanges(
 #[cfg(test)]
 mod tests {
   use {super::*, crate::error::Context};
+
+  /// Check equality across a single cache publication that retires exchange
+  /// waiting while adding plan waiting. The public view exposes only the
+  /// cached value and cannot compare it independently with the source state.
+  #[test]
+  fn cached_waiting_tracks_exchange_and_plan_gates() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut exchange = crate::history::test::running_exchange("catalog");
+    let session = crate::history::test::session(&exchange.session_id, ".");
+    let mut store = HistoryStore::open(root.path())?;
+    store.save_session(&session)?;
+    store.lock_session(&session.id, "owner")?;
+    let cache = store.session_cache(&session.id)?;
+    let publish_task = |task: Option<Task>, retired: &BTreeSet<String>| {
+      let payload = task.as_ref().map(crate::codec::to_string).transpose()?;
+      cache.update_task(
+        task,
+        CommittedPlans {
+          execution_plan: None,
+          committed: &[],
+          lifecycle: &[],
+        },
+        payload,
+        &[],
+        None,
+        retired,
+      )
+    };
+
+    assert_waiting(&cache, false)?;
+    exchange.set_awaiting_input(true);
+    update_exchange_cache(&store, &exchange)?;
+    assert_waiting(&cache, true)?;
+    publish_task(Some(review_task()?), &BTreeSet::from([exchange.id]))?;
+    assert_waiting(&cache, true)?;
+    publish_task(None, &BTreeSet::new())?;
+    assert_waiting(&cache, false)
+  }
+
+  fn review_task() -> Result<Task> {
+    let mut plan = crate::plan::fixture_plan("orchard", "Catalog the seeds.");
+    let digest = String::from("submitted-seed-plan");
+    plan.state = crate::plan::PlanState::AwaitingReview;
+    plan.model_revision = 1;
+    plan.review_digest = Some(digest.clone());
+    plan.review = Some(crate::plan::PlanReview::new(digest, &[crate::session::ApprovalMode::Ask])?);
+    Task::plan(plan, 1)
+  }
+
+  fn assert_waiting(cache: &SessionCache, expected: bool) -> Result<()> {
+    let actual = cache.awaiting_answer()?;
+    assert_eq!(actual, expected);
+    assert_eq!(actual, cache.lock()?.derive_awaiting_answer());
+    Ok(())
+  }
 
   #[test]
   fn session_cache_excludes_abandoned_exchange_rows() -> Result<()> {

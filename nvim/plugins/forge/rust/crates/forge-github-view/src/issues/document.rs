@@ -496,7 +496,7 @@ impl IssueDocument {
     Ok(Some(ReviewMutation::HeaderEdit { edit }))
   }
 
-  pub fn complete_save(&mut self, outcome: SaveOutcome) -> Result<()> {
+  pub(super) fn complete_save(&mut self, outcome: SaveOutcome) -> Result<()> {
     ensure!(!self.pending.is_empty(), "issue has no captured save");
     for submission in &self.pending {
       self.edits.complete_save(submission, outcome)?;

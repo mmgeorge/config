@@ -76,7 +76,7 @@ pub(in crate::session) fn review_approval_record(
     );
     return Ok(());
   }
-  let task = session.tasks.current()?.context("active task missing")?;
+  let task = session.view.get::<crate::session::tasks::SessionTasks>().current()?.context("active task missing")?;
   let (next, records) = session.view.plans().prepare_execution(
     validated,
     session.goal_max_turns,

@@ -11,7 +11,7 @@ use {
   forge_protocol::{
     contract::RequestEventName,
     message::RequestEvent,
-    outbound,
+    RequestContext,
   },
   forge_syntax::syntax::SourceAnalysis,
   serde::{Deserialize, Serialize},
@@ -125,8 +125,7 @@ pub(crate) async fn render(
   previews: &forge_diff_view::view::suggestion::SuggestionStore,
   syntax: &Arc<SourceAnalysis>,
   diff: &Arc<forge_diff::engine::DiffEngine>,
-  sink: &outbound::Sender,
-  request_id: u64,
+  context: &RequestContext,
   request: PreviewRequest,
 ) -> Result<PreviewResult> {
   let PreviewRequest {
@@ -158,11 +157,11 @@ pub(crate) async fn render(
       code: &rendered.code,
     };
     let event = RequestEvent::new(
-      request_id,
+      context.id(),
       RequestEventName::MarkdownPreviewProgress,
       payload,
     )?;
-    sink.send(event).await?;
+    context.sender().send(event).await?;
   }
   let output = markdown_math.resolve(&rendered.math).await;
   if !output.is_empty() {

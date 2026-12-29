@@ -1,10 +1,11 @@
 use crate::session::input::SessionInputQueue;
 use {
   super::super::{HarnessHost, InitializationMode, InitializeRequest, Initialized, SessionHandle},
-  crate::{error::Result, protocol::input::ApplyInput},
+  crate::{error::{Context, Result}, protocol::input::ApplyInput},
   forge_diff::engine::DiffEngine,
   forge_git::store::RepositoryStore,
   forge_protocol::{
+    RequestContext,
     message::{Request, Response},
     outbound,
   },
@@ -13,7 +14,7 @@ use {
 };
 
 /// Drive sessions directly without an editor connection.
-pub(crate) struct SessionFixture(HarnessHost);
+pub(crate) struct SessionFixture(Arc<HarnessHost>);
 
 impl std::ops::Deref for SessionFixture {
   type Target = HarnessHost;
@@ -30,7 +31,7 @@ impl SessionFixture {
     diff: Arc<DiffEngine>,
     syntax: Arc<SourceAnalysis>,
   ) -> Self {
-    Self(HarnessHost::new(providers, repository, diff, syntax))
+    Self(Arc::new(HarnessHost::new(providers, repository, diff, syntax)))
   }
 
   pub(crate) async fn open_session(
@@ -65,7 +66,10 @@ impl SessionFixture {
     sink: &outbound::Sender,
   ) -> Result<()> {
     let method = crate::protocol::RuntimeMethod::decode(&request.method)?;
-    Box::pin(self.0.handle_request(session, method, request, sink)).await
+    let policy = forge_protocol::contract::method_policy(&request.method)
+      .context("unknown Forge method")?;
+    let context = RequestContext::new(request.id, session, sink.clone());
+    self.0.clone().dispatch(context, method, policy, request)?.await
   }
 }
 

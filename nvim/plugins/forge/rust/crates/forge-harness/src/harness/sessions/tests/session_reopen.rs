@@ -28,7 +28,7 @@ async fn a_failed_turn_refuses_steering_captured_while_it_ran() -> Result<()> {
     .await?;
   failure.started.await?;
   let (target, catalog) = {
-    let live = handle.session.lock().await;
+    let live = handle.context.live.lock().await;
     let target = live
       .parent_input
       .capture()
@@ -42,7 +42,7 @@ async fn a_failed_turn_refuses_steering_captured_while_it_ran() -> Result<()> {
     None,
   )?;
   failure.finish.send(()).unwrap();
-  while handle.view.activity.read().unwrap().phase
+  while handle.context.view.activity.read().unwrap().phase
     != crate::session::ActivityPhase::Unavailable
   {
     tokio::time::sleep(Duration::from_secs(1)).await;

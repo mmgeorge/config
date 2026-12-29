@@ -95,7 +95,7 @@ impl RunningInput {
 
   pub(super) fn send_stage(
     &self,
-    timeline: &Arc<std::sync::Mutex<crate::session::timeline::SessionTimeline>>,
+    timeline: &Arc<crate::session::timeline::SharedTimeline>,
   ) -> SendStage {
     if matches!(self.send_result(), Some(Err(_))) {
       return SendStage::Lost;

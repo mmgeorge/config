@@ -200,7 +200,7 @@ pub(crate) struct HarnessInspectionScope {
   active: AtomicBool,
   callback_permit: Option<crate::session::tasks::TaskCallbackPermit>,
   pages: Mutex<HashMap<String, InspectionPage>>,
-  timeline: Option<Arc<Mutex<crate::session::timeline::SessionTimeline>>>,
+  timeline: Option<Arc<crate::session::timeline::SharedTimeline>>,
   trace: Arc<forge_trace::TraceStore>,
   enabled: bool,
 }
@@ -227,7 +227,7 @@ impl HarnessInspectionScope {
     permission_path: String,
     policy: Arc<CompiledPermissionDocument>,
     cancelled: Arc<AtomicBool>,
-    timeline: Option<Arc<Mutex<crate::session::timeline::SessionTimeline>>>,
+    timeline: Option<Arc<crate::session::timeline::SharedTimeline>>,
     trace: Arc<forge_trace::TraceStore>,
     source_locations: crate::session::SourceLocations,
     callback_permit: Option<crate::session::tasks::TaskCallbackPermit>,
@@ -259,8 +259,7 @@ impl HarnessInspectionScope {
       return None;
     }
     let timeline = self.timeline.as_ref()?;
-    let guard = timeline.lock().ok()?;
-    guard.live_exchange(exchange_id).cloned()
+    timeline.read(|timeline| timeline.live_exchange(exchange_id).cloned()).ok().flatten()
   }
 
   pub(crate) fn enabled(&self) -> bool {

@@ -59,7 +59,7 @@ pub(super) async fn apply_native(
   for setting in settings {
     tracing::trace!(
       event_name = "session.configure",
-      session_id = handle.view.session_id(),
+      session_id = handle.context.view.session_id(),
       request_id,
       command_id = command.id.as_str(),
       setting = setting.as_str(),

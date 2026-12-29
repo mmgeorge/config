@@ -23,7 +23,7 @@ use {
   },
 };
 
-pub struct StatusDocument {
+pub(crate) struct StatusDocument {
   pub(crate) id: DocumentId,
   pub(crate) revision: DocumentRevision,
   pub(crate) diff_view: forge_diff_view::view::DiffViewState,
@@ -413,7 +413,7 @@ impl StatusDocument {
         .is_none_or(|request| request.worktree)
   }
 
-  pub fn snapshot(&self) -> StatusSnapshot {
+  pub(crate) fn snapshot(&self) -> StatusSnapshot {
     let view = if let Some(comparison) = &self.comparison {
       StatusView::Comparison {
         title: self

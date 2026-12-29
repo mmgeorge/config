@@ -22,7 +22,7 @@ pub(super) async fn finish(
   waiting_for_state: bool,
 ) -> ControlFlow<()> {
   if runner.queue.drained && scheduling::allowed_work(runner, env).finish_shutdown {
-    runner.queue.commands.close(&env.session_id, step);
+    runner.queue.commands.close(env.session_id(), step);
     return ControlFlow::Break(());
   }
   if runner.running_input.is_none()
@@ -58,7 +58,7 @@ pub(super) async fn show_pending_compaction(
   refresh_idle_status(
     &mut *env.live.lock().await,
     env,
-    &env.session_id,
+    env.session_id(),
     step,
     "compaction_wait",
   );
@@ -72,7 +72,8 @@ pub(super) async fn advance_turn(
   step: u64,
   had_request: bool,
 ) {
-  let SessionContext { live, session_id, .. } = env;
+  let session_id = env.session_id();
+  let live = &env.live;
   if !had_request
     && runner.queued_turn.is_some()
     && scheduling::allowed_work(runner, env).start_turn
@@ -105,7 +106,8 @@ pub(super) async fn retry_configuration(
   step: u64,
   waiting_for_state: &mut bool,
 ) {
-  let SessionContext { live, session_id, .. } = env;
+  let session_id = env.session_id();
+  let live = &env.live;
   let Some(refused) = runner.settings_retry.refused.as_ref()
   else {
     return;
@@ -228,7 +230,7 @@ pub(super) async fn start_command(
   step: u64,
   command_at_entry: bool,
 ) {
-  let SessionContext { session_id, .. } = env;
+  let session_id = env.session_id();
   let Some(selected) = scheduling::select_command(runner, env)
   else {
     return;
@@ -355,7 +357,7 @@ pub(super) async fn restart_provider(runner: &mut SessionLoop, env: &SessionCont
 
 /// Advance question input, editor output, reconnect and pending steering.
 pub(super) async fn deliver_updates(runner: &mut SessionLoop, env: &SessionContext, step: u64) {
-  let SessionContext { session_id, .. } = env;
+  let session_id = env.session_id();
   let steering_status = scheduling::turn_status(runner);
   if !runner.queue.drained && !runner.queue.commands.storage_unavailable() {
     if let Err(error) = runner.questions.inputs.update(env) {
@@ -411,7 +413,7 @@ pub(super) async fn receive_events(
 
 /// Publish session activity, start shutdown, and reconcile question waits.
 pub(super) fn begin(runner: &mut SessionLoop, env: &SessionContext, step: u64) {
-  let SessionContext { session_id, .. } = env;
+  let session_id = env.session_id();
   if runner.queue.commands.storage_unavailable() && !runner.provider.failed() {
     runner.provider.fail(
             env,

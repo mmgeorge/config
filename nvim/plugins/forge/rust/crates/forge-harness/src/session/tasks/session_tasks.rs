@@ -37,7 +37,7 @@ pub(crate) struct TaskCommitContext<'command> {
 pub(crate) struct SessionTasks {
   session_cache: Arc<SessionCache>,
   /// Command records created with this session.
-  commands: CommandRecords,
+  commands: Arc<CommandRecords>,
 }
 
 impl SessionTasks {
@@ -69,7 +69,10 @@ impl SessionTasks {
   }
 
   /// Use the session's task state and live command records.
-  pub(crate) fn new(session_cache: Arc<SessionCache>, commands: CommandRecords) -> Result<Self> {
+  pub(crate) fn new(
+    session_cache: Arc<SessionCache>,
+    commands: Arc<CommandRecords>,
+  ) -> Result<Self> {
     // Fail during opening if the latest history write could not refresh the
     // task.
     session_cache.runtime()?;
@@ -864,21 +867,6 @@ impl SessionTasks {
       },
     }
     Ok(())
-  }
-}
-
-impl crate::session::service::Service for SessionTasks {
-  type Event<'a> = std::convert::Infallible;
-  type Resources<'a> = ();
-
-  fn install(
-    context: &crate::session::service::ServiceContext<'_, Self>,
-    (): (),
-  ) -> Result<Arc<Self>> {
-    Ok(Arc::new(Self::new(
-      context.get::<SessionCache>()?,
-      context.get::<CommandRecords>()?.as_ref().clone(),
-    )?))
   }
 }
 

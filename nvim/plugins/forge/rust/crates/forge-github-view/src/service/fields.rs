@@ -73,7 +73,7 @@ pub(super) async fn save_fields(
   // Read live values before the durable write begins, so a conflict or missing
   // metadata refuses the save while the draft still names every edit.
   let validated = match &mutation {
-    ReviewMutation::HeaderEdit { edit } => owner
+    ReviewMutation::HeaderEdit { edit } => service
       .remote
       .validate_header(resource.repository.clone(), resource.number, edit.clone())
       .await
@@ -95,7 +95,7 @@ pub(super) async fn save_fields(
     Ok(()) => {
       service
         .github
-        .review_mutation(owner.remote.clone(), ReviewMutationRequest {
+        .review_mutation(service.remote.clone(), ReviewMutationRequest {
           parent_node_id: Some(node_id),
           resource: resource.clone(),
           operation_id: operation_id.clone(),
@@ -241,7 +241,7 @@ pub(super) async fn reconcile(
     "PR recovery record belongs to another captured operation"
   );
   let remote_fields = if reviewers {
-    let page = owner
+    let page = service
       .remote
       .read_review(forge_github::review_api::ReviewReadRequest {
         repository: resource.repository.clone(),
@@ -263,7 +263,7 @@ pub(super) async fn reconcile(
     std::collections::BTreeMap::from([("reviewers".into(), reviewer_text)])
   }
   else {
-    let values = owner
+    let values = service
       .remote
       .read_header(target.repository.clone(), target.number, Some(target.node_id.clone()))
       .await?;
@@ -284,7 +284,7 @@ pub(super) async fn reconcile(
       service
         .github
         .recovery_resolve(
-          owner.remote.clone(),
+          service.remote.clone(),
           resource.clone(),
           record.capture.operation_id.clone(),
           forge_github::review_mutation::RecoveryResolution::CloseUnknown,

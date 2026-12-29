@@ -13,7 +13,7 @@ pub use forge_exchange::HostFileChange;
 pub(crate) use {
   forge_tools::lsp::is_tool,
   rename::{allowed_mode, is_mutation},
-  service::{LspLease, LspScope, LspService},
+  service::{LspLease, LspScope, LspSelection, LspService},
   work::MutationWork,
 };
 

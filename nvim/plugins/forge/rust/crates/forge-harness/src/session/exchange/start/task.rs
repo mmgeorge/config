@@ -83,7 +83,7 @@ pub(super) fn admit_task_entry(
   entry: EntrySettings,
 ) -> Result<ExchangeAction> {
   validate_entry(session, &entry)?;
-  session.tasks.apply(
+  session.view.get::<crate::session::tasks::SessionTasks>().apply(
     &mut session.store,
     &entry.permit,
     TaskEvent::EntryReady,
@@ -115,7 +115,7 @@ fn entry_settings(session: &Session, opening: &Opening<'_>) -> Result<Option<Ent
   if opening.draft.prepared_prompt.is_some() {
     return Ok(None);
   }
-  let Some(task) = session.tasks.current()?
+  let Some(task) = session.view.get::<crate::session::tasks::SessionTasks>().current()?
   else {
     return Ok(None);
   };
@@ -145,7 +145,7 @@ fn entry_settings(session: &Session, opening: &Opening<'_>) -> Result<Option<Ent
 /// Reject settings whose task changed while a catalog or permission update was
 /// pending.
 fn validate_entry(session: &Session, entry: &EntrySettings) -> Result<()> {
-  let task = session.tasks.current()?;
+  let task = session.view.get::<crate::session::tasks::SessionTasks>().current()?;
   entry.permit.validate(task.as_ref())?;
   let current = task
     .as_ref()
@@ -221,7 +221,8 @@ pub(super) fn stage_task_input(
     _ => return Ok(None),
   };
   let task = session
-    .tasks
+    .view
+    .get::<crate::session::tasks::SessionTasks>()
     .current()?
     .context("task input was cleared before dispatch")?;
   crate::error::ensure!(&task.revision == revision, "task input was replaced before dispatch");

@@ -19,8 +19,9 @@ use {
   forge_protocol::RpcRequest,
   forge_test::{
     SessionFixture,
+    client::dispatch_request,
     protocol::{
-      session::{RenameSession, SessionPreviewRequest},
+      session::{RenameSession, SessionPreviewRequest, all_sessions},
       settings::{ConfigureSession, OpenPermissions},
     },
     provider::{catalog, recording_provider},
@@ -184,6 +185,82 @@ async fn rename_requires_the_owning_session() -> Result<()> {
     .rpc(Some(source), RenameSession::new(source, "owned rename"))
     .await?;
   assert_eq!(renamed.name, "owned rename");
+  fixture.shutdown().await
+}
+
+#[tokio::test]
+async fn embedded_dispatch_reserves_order_before_polling() -> Result<()> {
+  use forge_harness::{protocol::configuration::ConfigurationReceipt, session::SessionInfo};
+
+  let mut fixture = SessionFixture::builder().open().await?;
+  let other = create_target(&mut fixture).await?;
+  let source = fixture.session.as_str();
+  let client = &mut fixture.client;
+  let rename = |session, id, name| {
+    dispatch_request(
+      &client.service,
+      Some(session),
+      RenameSession::new(session, name).into_request(id)?,
+      &client.sink,
+    )
+  };
+  let first = rename(source, 1, "Amber plum")?;
+  let cancelled = rename(source, 2, "Discarded name")?;
+  let configure = ConfigureSession::default()
+    .approval_mode(ApprovalMode::Allow)
+    .session_policy()
+    .into_request(3)?;
+  let mut last = dispatch_request(&client.service, Some(source), configure, &client.sink)?;
+  let independent = rename(&other, 4, "Juneberry")?;
+  drop(cancelled);
+
+  tokio::select! {
+    biased;
+    result = last.as_mut() => panic!("later request ran before admission was released: {result:?}"),
+    () = std::future::ready(()) => {},
+  }
+  independent.await?;
+  assert_eq!(client.state(&other).await?.session.name, "Juneberry");
+  assert_ne!(client.state(source).await?.session.approval_mode, ApprovalMode::Allow);
+  first.await?;
+  last.await?;
+
+  let renamed = client.response(1).await?.decode_result::<SessionInfo>()?
+    .context("rename reply did not include session info")?;
+  let configured = client.response(3).await?.decode_result::<ConfigurationReceipt>()?
+    .context("configuration reply did not include a receipt")?;
+  assert_eq!(renamed.name, "Amber plum");
+  assert_eq!(configured.state, ConfigurationState::Completed);
+  let session = client.state(source).await?.session;
+  assert_eq!(session.name, "Amber plum");
+  assert_eq!(session.approval_mode, ApprovalMode::Allow);
+  fixture.shutdown().await
+}
+
+#[tokio::test]
+async fn null_command_on_saved_preview_is_rejected() -> Result<()> {
+  let fixture = SessionFixture::builder().open().await?;
+  let mut request = SessionPreviewRequest::new(&fixture.session, 20).into_request(9)?;
+  request.params["_command"] = serde_json::Value::Null;
+  let client = &fixture.client;
+  let error = dispatch_request(&client.service, None, request, &client.sink)?
+    .await
+    .expect_err("explicit null command identity must fail validation");
+  assert!(matches!(error.kind(), HarnessError::Json(_)), "{error:#}");
+  fixture.shutdown().await
+}
+
+#[tokio::test]
+async fn embedded_dispatch_reports_failed_reply_delivery() -> Result<()> {
+  let fixture = SessionFixture::builder().open().await?;
+  let (sink, receiver) = forge_protocol::outbound::channel();
+  drop(receiver);
+  let task = dispatch_request(&fixture.client.service, None, all_sessions().into_request(7)?, &sink)?;
+  let error = task.await.expect_err("closed connection cannot deliver a reply");
+  assert!(
+    matches!(error.kind(), HarnessError::Delivery(forge_protocol::DeliveryError::Send(_))),
+    "{error:#}",
+  );
   fixture.shutdown().await
 }
 

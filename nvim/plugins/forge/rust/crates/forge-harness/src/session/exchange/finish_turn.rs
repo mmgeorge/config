@@ -9,7 +9,7 @@ mod reply;
 use {
   crate::session::checks::CheckSupervisor,
   crate::session::questions::SessionQuestions,
-  crate::session::timeline::SessionTimeline,
+  crate::session::timeline::SharedTimeline,
   super::*,
   crate::session::{
     ExchangeOutcome,
@@ -18,7 +18,6 @@ use {
     },
   },
   forge_exchange::change::PinnedDiffRevisions,
-  std::sync::Mutex,
 };
 
 /// The provider's result while the session applies it.
@@ -608,11 +607,11 @@ fn keep_closing_checkpoint(
 
 /// Restore the answer wait changed by a question while the turn was waiting.
 fn restore_question_state(session: &Session, exchange: &mut Exchange) -> Result<()> {
-  let timeline = SessionTimeline::lock(session.view.get::<Mutex<SessionTimeline>>())?;
-  if let Some(current) = timeline.exchange(&exchange.id) {
-    exchange.set_awaiting_input(current.awaiting_input());
-  }
-  Ok(())
+  session.view.get::<SharedTimeline>().read(|timeline| {
+    if let Some(current) = timeline.exchange(&exchange.id) {
+      exchange.set_awaiting_input(current.awaiting_input());
+    }
+  })
 }
 
 fn turn_report(

@@ -19,7 +19,7 @@ use {
 
 /// Track diagram jobs for one editor connection.
 #[derive(Default)]
-pub(crate) struct Diagrams {
+pub(crate) struct DiagramRenderer {
   jobs: Arc<DiagramJobs>,
 }
 
@@ -27,7 +27,7 @@ pub(crate) struct Diagrams {
 struct Cancelled {}
 
 #[commands]
-impl Diagrams {
+impl DiagramRenderer {
   /// Register a render in wire order so cancellation can reach it before the
   /// worker starts.
   pub(crate) fn prepare(&self, params: RenderRequest) -> Result<DiagramRender> {
@@ -337,13 +337,13 @@ mod tests {
 
   #[tokio::test]
   async fn cancellation_reaches_admitted_render_before_worker_starts() -> Result<()> {
-    let diagrams = Diagrams::default();
-    let render = diagrams.prepare(RenderRequest {
+    let renderer = DiagramRenderer::default();
+    let render = renderer.prepare(RenderRequest {
       id: 7,
       source: "invalid diagram".into(),
       grid: None,
     })?;
-    diagrams.cancel(CancelRequest { id: 7 })?;
+    renderer.cancel(CancelRequest { id: 7 })?;
     let failure = render
       .render()
       .await
@@ -354,17 +354,17 @@ mod tests {
       panic!("Expected cooperative cancellation, got {failure}");
     };
     assert!(source.is::<merman::OperationCancelled>());
-    diagrams.shutdown().await
+    renderer.shutdown().await
   }
 
   #[tokio::test(start_paused = true)]
   async fn shutdown_reports_a_render_that_never_releases_its_job() -> Result<()> {
-    let diagrams = Diagrams::default();
-    let render = diagrams.prepare(RenderRequest { id: 9, source: String::new(), grid: None })?;
-    let error = diagrams.shutdown().await.unwrap_err();
+    let renderer = DiagramRenderer::default();
+    let render = renderer.prepare(RenderRequest { id: 9, source: String::new(), grid: None })?;
+    let error = renderer.shutdown().await.unwrap_err();
     assert!(matches!(error.kind(), crate::HostError::Elapsed(_)));
     drop(render);
-    diagrams.shutdown().await
+    renderer.shutdown().await
   }
 
   #[test]

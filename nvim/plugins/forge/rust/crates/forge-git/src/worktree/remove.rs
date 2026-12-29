@@ -5,10 +5,11 @@ use {
     reader::StatusReader,
     repository::RepositoryState,
     snapshot::{ChangeKind, PathState, WorktreeStamp, read_index_stamp},
-    writer::{GitWriteAction, GitWriteService, fingerprint},
+    store::RepositoryStore,
+    writer::{GitWriteAction, fingerprint},
   },
   serde::{Deserialize, Serialize},
-  std::{path::PathBuf, process::Command},
+  std::{path::PathBuf, process::Command, sync::Arc},
 };
 
 /// Request removal of one linked checkout selected in the worktree picker.
@@ -43,8 +44,7 @@ pub enum Removal {
 impl Remove {
   /// Inspect the selected checkout and reserve its files, index and shared refs
   /// before removal.
-  pub async fn run(self, writer: &GitWriteService) -> Result<Removal> {
-    let store = &writer.store;
+  pub async fn run(self, store: &Arc<RepositoryStore>) -> Result<Removal> {
     let path = self.checkout.path.clone();
     if self.confirmation.is_none() {
       let repository = store
@@ -59,7 +59,7 @@ impl Remove {
         .await?;
       return Ok(preview);
     }
-    write(writer, &path, GitWriteAction::RemoveWorktree(Box::new(self)), || {
+    write(store, &path, GitWriteAction::RemoveWorktree(Box::new(self)), || {
       format!("remove worktree {}", path.display())
     })
     .await?;

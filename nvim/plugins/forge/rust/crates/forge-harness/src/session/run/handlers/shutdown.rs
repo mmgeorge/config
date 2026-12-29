@@ -9,7 +9,8 @@ pub(in crate::session::run) async fn handle(
   input_status: &TurnStatus,
   wake: crate::session::shutdown::ShutdownEvent,
 ) {
-  let SessionContext { live, session_id, .. } = env;
+  let session_id = env.session_id();
+  let live = &env.live;
   let SessionLoop {
     shutdown,
     running_input,
@@ -41,7 +42,7 @@ pub(in crate::session::run) async fn handle(
       shutdown.last_failure = Some(reason.clone());
     }
     let event = forge_protocol::message::SessionEvent::new(
-      session_id.clone(),
+      session_id.to_owned(),
       forge_protocol::contract::SessionEventName::ProviderEvent,
       crate::session::event::ProviderDiagnostic {
         code: Some("shutdown_failed"),

@@ -82,7 +82,7 @@ pub(super) fn next_report_step(
   else {
     return Ok(Some(ReportStep::Seal));
   };
-  let task = session.tasks.current()?.filter(|task| {
+  let task = session.view.get::<crate::session::tasks::SessionTasks>().current()?.filter(|task| {
     task.kind() != TaskKind::Plan
             && permit.validate_turn(Some(task)).is_ok()
             // A newer provider result repeats these steps for the same turn.
@@ -205,7 +205,7 @@ pub(super) fn record_implementation_turn(
   // A task the user replaced while this turn ran no longer owns its evidence,
   // and the turn settles normally without it.
   if permit
-    .validate_turn(session.tasks.current()?.as_ref())
+    .validate_turn(session.view.get::<crate::session::tasks::SessionTasks>().current()?.as_ref())
     .is_err()
   {
     return Ok(None);
@@ -234,7 +234,7 @@ pub(super) fn commit_workspace_progress(
   // The task changed while the workspace was captured; the turn settles without
   // evidence.
   if permit
-    .validate_turn(session.tasks.current()?.as_ref())
+    .validate_turn(session.view.get::<crate::session::tasks::SessionTasks>().current()?.as_ref())
     .is_err()
   {
     return Ok(None);
@@ -272,7 +272,8 @@ fn record_turn(
   let exchange = finishing.active.record();
   let recorded =
     session
-      .tasks
+      .view
+      .get::<crate::session::tasks::SessionTasks>()
       .record_task_turn(permit, &exchange.id, latest_turn(exchange), evidence);
   match recorded {
     Ok(()) => {},

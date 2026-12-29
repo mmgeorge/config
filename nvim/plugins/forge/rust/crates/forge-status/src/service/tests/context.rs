@@ -4,7 +4,7 @@ use {
   forge_git::test_support::{
     add_detached_worktree, commit_index, init_repository, set_config, set_identity, set_reference,
   },
-  forge_status::{
+  crate::{
     StatusService,
     context::{ContextAction, MergeContext, StatusContext},
     error::Result,
@@ -45,7 +45,7 @@ async fn head_and_tracking_subjects_align_by_reference_display_width() -> Result
   let head = context.head.unwrap();
   let upstream = context.upstream.unwrap();
   let short = &head.oid[..7];
-  let text = |reference: &forge_status::context::StatusReference| {
+  let text = |reference: &crate::context::StatusReference| {
     reference
       .summary
       .iter()

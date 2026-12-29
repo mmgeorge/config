@@ -15,7 +15,8 @@ pub(in crate::session::exchange) fn begin_local_turn(
   draft.local_interaction = Some((mode, display, input));
   if matches!(mode, PromptMode::Plan | PromptMode::PlanDiscussion) {
     let task = session
-      .tasks
+      .view
+      .get::<crate::session::tasks::SessionTasks>()
       .current()?
       .context("planning requires an active task")?;
     input_state.planning = super::task::planning_context(session, &task, mode)?;
@@ -73,7 +74,7 @@ async fn indexed_opening_before_turn_request_stays_unchanged_on_restore() -> Res
     PromptMode::Chat,
   )?;
   let submission = live
-    .submission_store
+    .view.get::<crate::session::provider::submission::SubmissionStore>()
     .prepare_input_request(&request, SubmissionPolicy::Editable(input.clone()))?;
   queue.set_status(
     input.as_str(),

@@ -61,10 +61,7 @@ pub(super) async fn materialize(
   id: &DocumentId,
   width: WidthProfile,
 ) -> Result<ReviewMaterialization> {
-  let analysis = reviews
-    .analysis
-    .as_ref()
-    .context("review analysis service is unavailable")?;
+  let analysis = reviews.syntax.pool();
   let owner = reviews.owner(id)?;
   let _section_render = owner.section_render.lock().await;
   let (
@@ -216,11 +213,9 @@ pub(super) async fn materialize(
     section.retain(|kind, _| *kind == super::ReviewSectionKind::Files);
   }
   let syntax_started = std::time::Instant::now();
-  let body_syntax = if let (Some(engine), Some(body)) =
-    (reviews.syntax.as_ref(), region.iter().find(|field| field.region.0 == "body"))
-  {
+  let body_syntax = if let Some(body) = region.iter().find(|field| field.region.0 == "body") {
     Some(forge_syntax::syntax::HighlightedSource::scoped(
-      engine
+      reviews.syntax
         .parse(forge_syntax::syntax::ParseRequest {
           source: forge_syntax::source::SourceVersion::new(
             body.text.as_bytes().to_vec(),

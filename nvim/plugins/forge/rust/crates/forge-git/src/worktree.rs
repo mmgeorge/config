@@ -5,7 +5,7 @@ use {
     identity::discover_repository,
     store::RepositoryStore,
     validate_path,
-    writer::{GitWriteAction, GitWriteService, WriteTargetState},
+    writer::{GitWriteAction, WriteTargetState},
   },
   gix::bstr::ByteSlice,
   serde::{Deserialize, Serialize},
@@ -14,6 +14,7 @@ use {
     fs,
     io::ErrorKind,
     path::{Path, PathBuf},
+    sync::Arc,
   },
 };
 
@@ -201,9 +202,9 @@ impl Create {
   ///
   /// A failure after Git starts can leave a branch or checkout on disk.
   /// Inspect the destination before retrying.
-  pub async fn run(self, writer: &GitWriteService) -> Result<Checkout> {
+  pub async fn run(self, store: &Arc<RepositoryStore>) -> Result<Checkout> {
     write(
-      writer,
+      store,
       &self.workspace,
       GitWriteAction::CreateWorktree(Box::new(self.clone())),
       || format!("create worktree {}", self.root.join(&self.branch).display()),
@@ -218,7 +219,7 @@ impl Create {
       commit: self.base.commit,
     };
     let destination = checkout.path.clone();
-    verify(&writer.store, self.workspace, self.root, self.source, checkout)
+    verify(store, self.workspace, self.root, self.source, checkout)
       .await
       .with_context(|| format!("created {} but verification failed", destination.display()))
   }
@@ -616,18 +617,16 @@ pub async fn verify(
 }
 
 async fn write(
-  writer: &GitWriteService,
+  store: &Arc<RepositoryStore>,
   workspace: &Path,
   action: GitWriteAction,
   diagnostic: impl FnOnce() -> String,
 ) -> Result<()> {
-  let repository = writer
-    .store
+  let repository = store
     .open(workspace.to_owned())
     .await?
     .context("worktree repository disappeared")?;
-  let intent = writer.reserve(repository, action)?;
-  let outcome = writer.submit(intent)?.finish().await?;
+  let outcome = store.reserve(repository, action)?.submit()?.finish().await?;
   if let Some(failure) = outcome.failures.first() {
     return Err(GitError::external(diagnostic(), failure.clone()));
   }

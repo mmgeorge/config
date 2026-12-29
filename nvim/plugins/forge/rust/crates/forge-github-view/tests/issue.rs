@@ -10,13 +10,16 @@ use {
     issue_store::IssueStore,
     metadata::RepositoryUsers,
     model::*,
-    pull_request::*,
     recovery::RecoveryPhase,
     remote::*,
     review_mutation::{ReviewMutation, ReviewMutationOutcome, ReviewMutationRequest},
     service::GithubService,
   },
-  forge_github_view::issues::{document::IssueDocument, editor::IssueDocumentService},
+  forge_github_view::{
+    error::GithubViewError,
+    issues::{document::IssueDocument, editor::IssueDocumentService},
+  },
+  forge_protocol::{Commands, RequestContext, message::Request, outbound},
   std::{
     future::Future,
     pin::Pin,
@@ -27,6 +30,53 @@ use {
     time::Duration,
   },
 };
+
+#[tokio::test]
+async fn issue_project_edit_only_reports_not_started_for_apply() {
+  let remote = Arc::new(GithubClient::new("gh".into()).unwrap());
+  let service = IssueDocumentService::new(
+    GithubService::default(),
+    remote,
+    EditBudget::default(),
+    analysis(),
+  );
+  let mut document = None;
+  Commands::<Box<dyn std::error::Error + Send + Sync>>::register(Arc::new(service), |name, handler| {
+    if name == "github.issue.document" {
+      document = Some(handler);
+    }
+  });
+  let document = document.unwrap();
+  for mode in ["apply", "reconcile"] {
+    let (sender, _receiver) = outbound::channel();
+    let request = Request {
+      id: 1,
+      method: "github.issue.document".into(),
+      session_id: None,
+      params: serde_json::json!({
+        "operation": "project_change",
+        "repository": GithubRepositoryId::new("github.com", "orchard", "calendar").unwrap(),
+        "number": 0,
+        "mode": mode,
+        "change": { "action": "add", "content_id": "ISSUE_A", "project_id": "PROJECT_A" },
+      }),
+    };
+    let failure = document(RequestContext::new(request.id, None, sender), request)
+      .unwrap()
+      .await
+      .unwrap_err()
+      .downcast::<GithubViewError>()
+      .unwrap();
+    assert_eq!(failure.to_string(), "invalid GitHub resource number");
+    if mode == "apply" {
+      assert!(matches!(*failure, GithubViewError::ProjectChangeNotStarted(_)));
+    }
+    else {
+      assert!(matches!(*failure, GithubViewError::Github(_)));
+    }
+  }
+}
+
 #[derive(Default)]
 struct Remote {
   with_comment: bool,
@@ -49,13 +99,6 @@ impl GithubRemote for Remote {
         node_id: "ACTOR".into(),
       })
     })
-  }
-
-  fn read_pull_request(
-    &self,
-    _: PullRequestTarget,
-  ) -> Pin<Box<dyn Future<Output = Result<PullRequestState, RemoteError>> + Send + '_>> {
-    unimplemented!()
   }
 
   fn read_repository_users(
@@ -209,12 +252,15 @@ async fn issue_preview_uses_index_without_replacing_open_editor() {
   let database = directory.path().join("issues.sqlite");
   let store = IssueStore::new(database, "owner/repo", Duration::from_secs(1)).unwrap();
   let repository = GithubRepositoryId::new("github.com", "owner", "repo").unwrap();
-  let remote = Arc::new(Remote::default());
-  let service =
-    IssueDocumentService::new(GithubService::default(), EditBudget::default(), analysis());
+  let service = IssueDocumentService::new(
+    GithubService::default(),
+    Arc::new(Remote::default()),
+    EditBudget::default(),
+    analysis(),
+  );
   let editor = DocumentId("issue-editor".into());
   let opened = service
-    .open(editor.clone(), store.clone(), repository.clone(), 7, remote.clone())
+    .open(editor.clone(), store.clone(), repository.clone(), 7)
     .await
     .unwrap();
   cache_conversation(&store);
@@ -300,7 +346,7 @@ async fn unknown_issue_save_survives_restart_and_requires_explicit_nonreplay_rec
   github
     .configure_recovery(recovery_directory.clone())
     .unwrap();
-  let service = IssueDocumentService::new(github, EditBudget::default(), analysis());
+  let service = IssueDocumentService::new(github, remote.clone(), EditBudget::default(), analysis());
   let id = DocumentId("issue-restart-recovery".into());
   service
     .open(
@@ -308,7 +354,6 @@ async fn unknown_issue_save_survives_restart_and_requires_explicit_nonreplay_rec
       IssueStore::new(database.clone(), "owner/repo", Duration::from_secs(1)).unwrap(),
       repository.clone(),
       7,
-      remote.clone(),
     )
     .await
     .unwrap();
@@ -334,14 +379,14 @@ async fn unknown_issue_save_survives_restart_and_requires_explicit_nonreplay_rec
   restarted_github
     .configure_recovery(recovery_directory)
     .unwrap();
-  let restarted = IssueDocumentService::new(restarted_github, EditBudget::default(), analysis());
+  let restarted =
+    IssueDocumentService::new(restarted_github, remote.clone(), EditBudget::default(), analysis());
   let reopened = restarted
     .open(
       id.clone(),
       IssueStore::new(database, "owner/repo", Duration::from_secs(1)).unwrap(),
       repository,
       7,
-      remote.clone(),
     )
     .await
     .unwrap();
@@ -395,19 +440,19 @@ impl Conversation {
     }
   }
 
-  async fn open(&self) -> IssueDocumentService {
+  async fn open(&self) -> IssueDocumentService<Arc<Remote>> {
     let github = GithubService::default();
     github
       .configure_recovery(self.directory.path().join("forge/recovery/github/v1"))
       .unwrap();
-    let service = IssueDocumentService::new(github, EditBudget::default(), analysis());
+    let service =
+      IssueDocumentService::new(github, self.remote.clone(), EditBudget::default(), analysis());
     service
       .open(
         self.id.clone(),
         self.store.clone(),
         self.repository.clone(),
         7,
-        self.remote.clone(),
       )
       .await
       .unwrap();

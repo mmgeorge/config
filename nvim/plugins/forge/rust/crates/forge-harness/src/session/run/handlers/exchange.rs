@@ -69,7 +69,8 @@ pub(in crate::session::run) async fn handle(
     }
     return;
   };
-  let SessionContext { live, session_id, .. } = env;
+  let session_id = env.session_id();
+  let live = &env.live;
   let progress = match runner.inputs.submissions.record_acceptance(env) {
     Ok(()) => {
       input
@@ -177,7 +178,7 @@ fn collect_failed_turn(
     error,
     end,
     env.get::<Approvals>().clone(),
-    env.session_id.clone(),
+    env.session_id().to_owned(),
   ));
 }
 
@@ -199,7 +200,7 @@ fn resolve_turn(
   if let Ok(result) = outcome
     && let Err(error) = env.output.send_batch(result.events)
   {
-    tracing::warn!(session = %env.session_id, step, %error, "failed to send final editor events");
+    tracing::warn!(session = %env.session_id(), step, %error, "failed to send final editor events");
   }
 }
 
@@ -215,7 +216,7 @@ pub(in crate::session::run) fn reject_queued_turn(
   else {
     return;
   };
-  tracing::debug!(session = %env.session_id, step, %turn.id, reason, "rejecting queued prompt");
+  tracing::debug!(session = %env.session_id(), step, %turn.id, reason, "rejecting queued prompt");
   resolve_turn(
     &mut runner.inputs,
     turn.id,
@@ -278,7 +279,7 @@ fn settle_failed_turn(
   ended: EndedInput,
   finalization: Option<crate::HarnessError>,
 ) {
-  let session_id = &env.session_id;
+  let session_id = env.session_id();
   let EndedInput {
     action,
     input,
@@ -339,7 +340,7 @@ fn lost_cleanup(
   step: u64,
   error: tokio::task::JoinError,
 ) {
-  let session_id = &env.session_id;
+  let session_id = env.session_id();
   tracing::error!(session_id, step, %error, "request collection worker failed");
   if let Some(prompt) = &mut runner.inputs.prompt
     && let Some(id) = prompt.turn_id()
@@ -381,13 +382,13 @@ async fn advance_stopped_close(
   };
   drop(live);
   if let Err(error) = env.output.send_batch(events) {
-    tracing::warn!(session = %env.session_id, %error, "could not send stopped exchange updates");
+    tracing::warn!(session = %env.session_id(), %error, "could not send stopped exchange updates");
   }
   job
 }
 
 fn publish_retirement(env: &SessionContext, step: u64, cleanup: &Result<(), ProviderError>) {
-  let SessionContext { session_id, .. } = env;
+  let session_id = env.session_id();
   let event = match cleanup {
     Ok(()) => SessionUpdate::Terminals {
       inventory: forge_provider_api::terminal::TerminalInventory::complete(Vec::new()),
@@ -395,7 +396,7 @@ fn publish_retirement(env: &SessionContext, step: u64, cleanup: &Result<(), Prov
     .output_update(session_id)
     .expect("terminal event is serializable"),
     Err(error) => forge_protocol::message::SessionEvent::new(
-      session_id.clone(),
+      session_id.to_owned(),
       forge_protocol::contract::SessionEventName::ProviderEvent,
       crate::session::event::ProviderDiagnostic {
         code: Some("stop_cleanup_failed"),

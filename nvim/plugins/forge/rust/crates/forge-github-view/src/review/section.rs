@@ -76,7 +76,7 @@ pub(crate) struct SectionMeasurement {
 }
 
 #[derive(Clone, Debug, Default)]
-pub struct ReviewSectionState {
+pub(crate) struct ReviewSectionState {
   /// Durations in microseconds for the latest section request.
   pub timing: ReviewSectionTiming,
   pub(crate) item: Vec<Arc<ReviewSectionItem>>,
@@ -84,8 +84,6 @@ pub struct ReviewSectionState {
   pub(crate) complete: bool,
   pub(crate) loading: bool,
   pub(crate) diagnostic: Option<String>,
-  /// Encoded size of the loaded records, used to size the render budget.
-  pub(crate) bytes: usize,
 }
 
 impl ReviewSectionKind {
@@ -124,7 +122,6 @@ impl ReviewSectionState {
       complete,
       loading,
       diagnostic,
-      bytes,
     } = self;
     use forge_diff_view::view::grouping::{review_heading, review_sections};
     let place = |item| {
@@ -140,7 +137,6 @@ impl ReviewSectionState {
       complete: true,
       loading: false,
       diagnostic: None,
-      bytes: 0,
     };
     let unviewed = Self {
       timing,
@@ -149,7 +145,6 @@ impl ReviewSectionState {
       complete,
       loading,
       diagnostic,
-      bytes,
     };
     [
       (FileReviewSection::Unviewed, unviewed),

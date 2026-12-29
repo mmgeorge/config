@@ -87,19 +87,6 @@ impl SessionName {
   }
 }
 
-impl crate::session::service::Service for SessionName {
-  type Event<'a> = std::convert::Infallible;
-  type Resources<'a> = (&'a crate::history::HistoryStore, &'a SessionInfo, &'a str);
-
-  fn install(
-    _: &crate::session::service::ServiceContext<'_, Self>,
-    (store, session, client_id): Self::Resources<'_>,
-  ) -> Result<Arc<Self>> {
-    let metadata = crate::history::session_lease::session_metadata_writer(store, &session.id, client_id)?;
-    Ok(Arc::new(Self::new(metadata)))
-  }
-}
-
 /// Root binding that receives committed names for this session.
 struct ThreadNameBinding {
   provider: Weak<Provider>,

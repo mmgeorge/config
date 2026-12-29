@@ -3,7 +3,7 @@
 use {
   super::{
     timeline::{
-      SessionTimeline,
+      SharedTimeline,
       exchange_status::ExchangeStatus,
       snapshot::{attach_plans, build_entries, load_exchanges, status_root},
     },
@@ -17,10 +17,10 @@ use {
       input::{InputReadiness, SessionInputQueue},
       provider::approval::Approvals,
       questions::SessionQuestions,
-      tools::lsp::LspService,
+      tools::lsp::LspSelection,
     },
   },
-  std::{borrow::Cow, collections::BTreeSet, sync::Mutex},
+  std::{borrow::Cow, collections::BTreeSet},
 };
 
 /// Select the exchange that supplies a session snapshot's status.
@@ -65,13 +65,8 @@ pub(crate) struct SessionView {
 
 impl SessionView {
   /// Borrow the service installed for this session.
-  pub(crate) fn get<T: super::service::Service>(&self) -> &Arc<T> {
+  pub(crate) fn get<T: Send + Sync + 'static>(&self) -> &Arc<T> {
     self.services.get::<T>()
-  }
-
-  /// Create an emitter for a service's typed session events.
-  pub(crate) fn events<S: super::service::Service>(&self) -> super::service::EventEmitter<S> {
-    self.services.events::<S>()
   }
 
   /// Check that Stop still refers to the work selected by the editor.
@@ -248,12 +243,11 @@ impl SessionView {
     let questions = self.get::<SessionQuestions>();
     let task_successor = crate::session::input::task_successor_pending(
       task,
-      &input,
       questions,
       gates,
       |turn| self.get::<SessionCache>().task_source_complete(turn),
     )?;
-    if task_successor || crate::session::input::successor_turn_pending(input, questions, gates)? {
+    if task_successor || crate::session::input::successor_turn_pending(&input, gates) {
       return Ok(hand_off());
     }
     Ok(status)
@@ -325,7 +319,7 @@ impl SessionView {
     let runtime = session_cache.runtime()?;
     let questions = self.get::<SessionQuestions>().snapshot();
     let checks = self.get::<CheckSupervisor>().snapshot(true)?;
-    let timeline = self.get::<Mutex<SessionTimeline>>();
+    let timeline = self.get::<SharedTimeline>();
     let mut exchanges = load_exchanges(store, &session.id, retained, timeline, &questions)?;
     let plans = store.list_plan(&session.id)?;
     let exchange_status = ExchangeStatus::retained(timeline, runtime.active_plan(), &exchanges)?;
@@ -375,12 +369,11 @@ impl SessionView {
   pub(crate) fn live_thread_exchange(
     &self,
   ) -> Result<Option<(String, crate::session::ExchangeState)>> {
-    let timeline = SessionTimeline::lock(self.get::<Mutex<SessionTimeline>>())?;
-    Ok(
+    self.get::<SharedTimeline>().read(|timeline| {
       timeline
         .unfinished_exchange()
-        .map(|exchange| (exchange.id.clone(), exchange.state())),
-    )
+        .map(|exchange| (exchange.id.clone(), exchange.state()))
+    })
   }
 
   /// Read inline status directly from the live timeline.
@@ -388,7 +381,7 @@ impl SessionView {
     &self,
     width: &forge_buffer::width::WidthProfile,
   ) -> Result<Option<crate::protocol::thread::InlineThreadStatus>> {
-    SessionTimeline::lock(self.get::<Mutex<SessionTimeline>>())?.inline_thread_status(width)
+    self.get::<SharedTimeline>().read(|timeline| timeline.inline_thread_status(width))?
   }
 
   /// Read the last exchange ID used to capture rollback authority.
@@ -472,7 +465,7 @@ impl SessionView {
       (status_root(store, &session.id)?, store.list_plan(&session.id)?)
     };
     let plan = runtime.active_plan();
-    let timeline = self.get::<Mutex<SessionTimeline>>();
+    let timeline = self.get::<SharedTimeline>();
     let exchange_status = match source {
       SnapshotSource::Opening(exchange) => ExchangeStatus::of(plan, Some(exchange)),
       SnapshotSource::Live => ExchangeStatus::live(timeline, plan)?,
@@ -514,7 +507,7 @@ impl SessionView {
       &session,
       &settings,
       self.subagent_tools.load(Ordering::Relaxed),
-      self.get::<LspService>().enabled(&session.id),
+      self.get::<LspSelection>().enabled(),
     );
     Ok(LiveSessionSnapshot {
       activity: self
@@ -676,11 +669,13 @@ impl SessionView {
 
   /// List live children in creation and storage ID order.
   fn children(&self) -> Result<Vec<Arc<agents::Agent>>> {
-    let mut children: Vec<_> = SessionTimeline::lock(self.get::<Mutex<SessionTimeline>>())?
+    let mut children: Vec<_> = self.get::<SharedTimeline>().read(|timeline| {
+      timeline
       .agent_records()
       .values()
       .cloned()
-      .collect();
+      .collect()
+    })?;
     children.sort_by_cached_key(|agent| (agent.created_at_ms(), agent.storage_id()));
     Ok(children)
   }

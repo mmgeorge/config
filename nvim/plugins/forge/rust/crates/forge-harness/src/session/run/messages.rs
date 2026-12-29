@@ -8,7 +8,6 @@ use {
       input::{InputKind, InputMessage, InputRoute, SessionInputQueue, can_send},
       provider::{SessionProvider, submission::SubmissionStore},
       provider_slot::ProviderPermit,
-      questions::SessionQuestions,
     },
   },
   forge_exchange::input::SteeringPriority,
@@ -32,9 +31,10 @@ pub(super) async fn schedule_next_message(
   env: &SessionContext,
   step: u64,
 ) -> Result<InputDelivery, ScheduleError> {
-  let SessionContext { live, session_id: session, .. } = env;
+  let session = env.session_id();
+  let live = &env.live;
   let view = &env.view;
-  use crate::session::input::{InputQueuePolicy, PendingInput, select_pending_input};
+  use crate::session::input::{InputQueuePolicy, PendingInput};
   // Accept queued commands before claiming input.
   if input_blocked(runner, env) || !accepts_steering(runner) {
     return Ok(InputDelivery::WaitForChange);
@@ -87,8 +87,7 @@ pub(super) async fn schedule_next_message(
   else {
     None
   };
-  let snapshot = env.get::<SessionInputQueue>().snapshot().map_err(ScheduleError::Queue)?;
-  let queued = select_pending_input(&snapshot, env.get::<SessionQuestions>(), policy)?;
+  let queued = env.get::<SessionInputQueue>().select(policy).map_err(ScheduleError::Queue)?;
   let queued = match queued {
     PendingInput::Ready(message) => Some(message),
     PendingInput::Empty | PendingInput::Waiting => None,
@@ -104,7 +103,7 @@ pub(super) async fn schedule_next_message(
     PendingInput::WaitExecution => return Ok(InputDelivery::WaitForTurn),
   };
   let after_steers =
-    queued.is_none_or(|message| message.kind.is_composer_input() && !message.is_direct_prompt());
+    queued.as_ref().is_none_or(|message| !message.is_direct_prompt());
   let reply_turn_available = !checks_running && env.provider_slot.available_permits() > 0;
   let reply = if after_steers && (reply_scope.is_some() || reply_turn_available) {
     let reply = crate::session::question_input::pending_reply(env, reply_scope, |id| {
@@ -131,12 +130,12 @@ pub(super) async fn schedule_next_message(
   }
   else if at_task_boundary && after_steers {
     let runtime = view.get::<SessionCache>().runtime().map_err(ScheduleError::Queue)?;
-    crate::session::task_input::pending(env, runtime.active_task.as_ref(), &snapshot)?
+    crate::session::task_input::pending(env, runtime.active_task.as_ref())?
   }
   else {
     None
   };
-  let Some(message) = direct.as_ref().or(queued)
+  let Some(message) = direct.as_ref().or(queued.as_ref())
   else {
     return Ok(InputDelivery::WaitForChange);
   };
@@ -244,24 +243,21 @@ async fn claim_queued_message(
   env: &SessionContext,
   step: u64,
 ) -> Result<Option<(InputMessage, Option<crate::session::provider::ExchangeId>)>, ScheduleError> {
-  let SessionContext { live, session_id: session, .. } = env;
+  let session = env.session_id();
+  let live = &env.live;
   let queue = env.get::<SessionInputQueue>();
-  let snapshot = queue.snapshot().map_err(ScheduleError::Queue)?;
-  let Some(message) = snapshot
-    .messages
-    .iter()
-    .find(|message| message.id == input.id && message.revision == input.revision)
-  else {
+  let (message, _) = queue.message(&input.id, input.revision).map_err(ScheduleError::Queue)?;
+  let Some(message) = message else {
     return Ok(None);
   };
-  if !can_send(&env.view, message, false).map_err(ScheduleError::Input)? {
+  if !can_send(&env.view, &message, false).map_err(ScheduleError::Input)? {
     return Ok(None);
   }
   let ready = env
     .view
     .input_readiness()
     .map_err(ScheduleError::Queue)?;
-  if !ready.can_start_turn(message) {
+  if !ready.can_start_turn(&message) {
     return Ok(None);
   }
   let check_scope_id = if message.kind.is_composer_input() {
@@ -300,7 +296,7 @@ async fn claim_queued_message(
     return Ok(None);
   };
   if let Some(update) = claim.update {
-    if let Err(error) = env.view.events::<SessionInputQueue>().emit(&update) {
+    if let Err(error) = env.output.input_changed(&update) {
       tracing::warn!(session, step, %error, "could not send input queue change");
     }
   }
@@ -315,7 +311,8 @@ async fn current_direct_message(
   step: u64,
 ) -> Result<Option<InputMessage>, ScheduleError> {
   use crate::session::question_input;
-  let SessionContext { live, session_id: session, .. } = env;
+  let session = env.session_id();
+  let live = &env.live;
   let mut live = live.lock().await;
   let events = crate::session::provider_events::drain_session_events(&mut live)
     .map_err(ScheduleError::Queue)?;
@@ -359,8 +356,7 @@ async fn current_direct_message(
         .get::<SessionCache>()
         .runtime()
         .map_err(ScheduleError::Queue)?;
-      let snapshot = env.get::<SessionInputQueue>().snapshot().map_err(ScheduleError::Queue)?;
-      crate::session::task_input::pending(env, runtime.active_task.as_ref(), &snapshot)?
+      crate::session::task_input::pending(env, runtime.active_task.as_ref())?
     },
   };
   let Some(current) = current.filter(|current| current.id == selected.id)
@@ -406,7 +402,8 @@ pub(super) async fn steer_turn(
   env: &SessionContext,
   step: u64,
 ) -> Result<bool, ScheduleError> {
-  let SessionContext { live, session_id: session, .. } = env;
+  let session = env.session_id();
+  let live = &env.live;
   let SelectedMessage {
     input,
     direct,
@@ -420,21 +417,16 @@ pub(super) async fn steer_turn(
     return Ok(false);
   };
   let store = env.get::<SessionInputQueue>();
-  let snapshot = store.snapshot().map_err(ScheduleError::Queue)?;
   let outbox_reply = direct.is_some();
-  let Some(message) = direct.or_else(|| {
-    snapshot
-      .messages
-      .into_iter()
-      .find(|message| message.id == input.id && message.revision == input.revision)
-  })
-  else {
+  let (message, suspended) = match direct {
+    Some(message) => (Some(message), false),
+    None => store.message(&input.id, input.revision).map_err(ScheduleError::Queue)?,
+  };
+  let Some(message) = message else {
     return Ok(false);
   };
   if !steering_input_eligible(&message, env, outbox_reply)?
-    || snapshot.suspended
-      && !outbox_reply
-      && !matches!(message.kind, InputKind::Question { .. } | InputKind::Clarification { .. })
+    || suspended
     || *env.cancellation.subscribe().borrow()
   {
     return Ok(false);
@@ -469,7 +461,7 @@ pub(super) async fn steer_turn(
     InputSend::start_steering(message, command_permit, order, target, env),
   );
   if let Some(update) = update {
-    if let Err(error) = env.view.events::<SessionInputQueue>().emit(&update) {
+    if let Err(error) = env.output.input_changed(&update) {
       tracing::warn!(session, step, %error, "could not send input queue change");
     }
   }

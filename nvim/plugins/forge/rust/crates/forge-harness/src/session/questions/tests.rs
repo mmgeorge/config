@@ -181,6 +181,51 @@ fn batch_rejection_preserves_questions_and_pending_replies() -> Result<()> {
   Ok(())
 }
 
+// A public batch resolves its questions and cannot then revise them. Seed a
+// queued bundle which mentions a pending question to exercise invalidation of
+// every reply in that bundle when a non-leading question changes.
+#[test]
+fn revising_any_question_invalidates_its_whole_pending_batch() -> Result<()> {
+  let root = question_fixture(&["1"])?;
+  let questions = SessionQuestions::open(root.path(), "session")?;
+  let ids = questions.ask("choices", "1", QuestionOrigin::Tool(None), vec![
+    draft(QuestionRequirement::Optional),
+    draft(QuestionRequirement::Optional),
+  ])?;
+  stage_pending_bundle(&questions, &ids)?;
+  questions.apply(command(&ids[1], "revise-layout", QuestionAction::Revise {
+    draft: draft(QuestionRequirement::Optional),
+  }))?;
+  assert!(questions.pending_replies()?.is_empty());
+  Ok(())
+}
+
+fn stage_pending_bundle(questions: &SessionQuestions, ids: &[QuestionId]) -> Result<()> {
+  let mut state = questions.load_state();
+  let mut replies = ids.iter().enumerate().map(|(index, id)| forge_provider_api::QuestionReply {
+    question_id: id.as_str().into(),
+    revision: 1,
+    message_id: format!("layout-choice-{index}"),
+    question: "Which layout?".into(),
+    response: forge_provider_api::QuestionReplyResponse::Answer {
+      answer: "Tabs".into(),
+      required_questions_remain: false,
+    },
+  });
+  state.new_replies.push(PendingQuestionReply {
+    id: "layout:delivery:0".into(),
+    question_id: ids[0].clone(),
+    task_id: None,
+    kind: QuestionMessageKind::Answer,
+    text: "Layout: Tabs".into(),
+    reply: replies.next().context("missing first layout")?,
+    additional_replies: replies.collect(),
+  });
+  pending_replies::pending_changes(questions, &mut state)?.publish(&questions.pending_inputs);
+  assert_eq!(questions.pending_replies()?.len(), 1);
+  Ok(())
+}
+
 fn draft(requirement: QuestionRequirement) -> QuestionDraft {
   QuestionDraft {
     header: "Layout".into(),

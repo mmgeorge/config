@@ -2,5 +2,5 @@
 
 pub mod source_document;
 
-pub mod error;
+mod error;
 pub use error::SourceViewError;

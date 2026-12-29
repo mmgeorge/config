@@ -26,7 +26,7 @@ fn record_plan_progress(
   exchange: &Exchange,
 ) -> Result<()> {
   let turn = goal::latest_turn(exchange);
-  let Some(current) = session.tasks.current()?
+  let Some(current) = session.view.get::<crate::session::tasks::SessionTasks>().current()?
   else {
     return Ok(());
   };
@@ -55,7 +55,7 @@ fn record_plan_progress(
   let configured = context.configures_checks
     && (crate::session::project_checks::advance_configured_plan_now(session, Some(turn.clone()))?
       || !crate::session::project_checks::plan_is_configuring_checks(session)?);
-  let Some(current) = session.tasks.current()?
+  let Some(current) = session.view.get::<crate::session::tasks::SessionTasks>().current()?
   else {
     return Ok(());
   };
@@ -64,7 +64,7 @@ fn record_plan_progress(
   let progressed =
     configured || (!context.configures_checks && document.version != context.before_version);
   let (draft_changed, _) = plan_file.authoring_progress(&session.info.id, &document)?;
-  match session.tasks.record_task_turn(
+  match session.view.get::<crate::session::tasks::SessionTasks>().record_task_turn(
     &current.permit(),
     &exchange.id,
     turn,

@@ -2,13 +2,13 @@ use {
   crate::{
     error::Result,
     session::{
-      ActiveExchange, Session, SessionTimeline, SessionUpdate,
+      ActiveExchange, Session, SessionUpdate,
       provider::{EventScope, NativeBindingStatus, ThreadScope},
+      timeline::SharedTimeline,
     },
   },
   forge_exchange::metrics::context::ContextSample,
   forge_provider_api::{BindingId, ThreadId},
-  std::sync::Mutex,
 };
 
 /// Apply a thread reading once, independently of whether a turn can claim it.
@@ -48,25 +48,28 @@ pub(in crate::session) fn apply_context_report(
     return Ok((update, None));
   };
 
-  let mut timeline = SessionTimeline::lock(live.view.get::<Mutex<SessionTimeline>>())?;
-  let before = active.record().context_endpoints();
-  let changed = active.update(&mut timeline, |exchange| {
-    Ok(exchange.record_context_sample(
-      invocation,
-      thread,
-      &mut live.context_growth,
-      ContextSample::Measured(used),
-    ))
-  })?;
-  if !changed {
+  let Some(patch) = live.view.get::<SharedTimeline>().update(|timeline| {
+    let before = active.record().context_endpoints();
+    let changed = active.update(timeline, |exchange| {
+      Ok(exchange.record_context_sample(
+        invocation,
+        thread,
+        &mut live.context_growth,
+        ContextSample::Measured(used),
+      ))
+    })?;
+    if !changed {
+      return Ok(None);
+    }
+    let exchange = active.record();
+    let change = crate::session::ExchangeChange::Usage {
+      totals_changed: before != exchange.context_endpoints(),
+    };
+    Ok(Some(timeline.update(exchange, change, None)?))
+  })?
+  else {
     return Ok((update, None));
-  }
-  let exchange = active.record();
-  let change = crate::session::ExchangeChange::Usage {
-    totals_changed: before != exchange.context_endpoints(),
   };
-  let patch = timeline.update(exchange, change, None)?;
-  drop(timeline);
   let patch = match patch {
     Some(patch) => patch,
     None => {

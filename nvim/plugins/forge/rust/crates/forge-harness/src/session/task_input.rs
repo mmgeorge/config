@@ -9,7 +9,7 @@ use {
   super::context::SessionContext,
   crate::{
     session::input::{
-      InputKind, InputMessage, InputSnapshot, InputUpdate, ScheduleError, questions_block_task_work,
+      InputKind, InputMessage, InputUpdate, ScheduleError,
     },
     task::{Task, TaskStatus},
   },
@@ -20,13 +20,12 @@ use {
 pub(super) fn pending(
   services: &SessionContext,
   task: Option<&Task>,
-  input: &InputSnapshot,
 ) -> Result<Option<InputMessage>, ScheduleError> {
   let Some(task) = task.filter(|task| task.status() == TaskStatus::Running)
   else {
     return Ok(None);
   };
-  if questions_block_task_work(input, services.get::<SessionQuestions>())? {
+  if services.get::<SessionQuestions>().blocks_task_work().map_err(ScheduleError::Queue)? {
     return Ok(None);
   }
   let (id, instruction, display, kind) = if let Some(entry) = task.pending_entry() {

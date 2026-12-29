@@ -31,11 +31,11 @@ pub enum SourceViewError {
 }
 
 /// Use the boundary error unless the operation has a narrower failure contract.
-pub type Result<T, E = SourceViewError> = std::result::Result<T, E>;
+pub(crate) type Result<T, E = SourceViewError> = std::result::Result<T, E>;
 
 impl SourceViewError {
   /// Attach diagnostic context without changing the recovery decision.
-  pub fn context(self, message: impl Into<String>) -> Self {
+  fn context(self, message: impl Into<String>) -> Self {
     Self::Context {
       message: message.into(),
       source: Box::new(self),
@@ -50,7 +50,7 @@ impl From<forge_git::GitError> for SourceViewError {
 }
 
 /// Record the operation that failed or the required value that was absent.
-pub trait Context<T> {
+pub(crate) trait Context<T> {
   /// Describe the failed operation.
   fn context(self, message: impl Into<String>) -> Result<T>
   where

@@ -14,7 +14,7 @@ use {
       check as check_history, pending_messages::PendingInputs, preferences::WorkspaceExclusion, saved_timeline,
       writer::HistoryWriter,
     },
-    session::{service::EventEmitter, timeline::SessionTimeline},
+    session::{output::SessionOutput, timeline::{SessionTimeline, SharedTimeline}},
     workspace_lock::RepositoryAccess,
   },
   forge_exchange::checks::now_ms,
@@ -52,10 +52,10 @@ pub struct CheckSupervisor {
   pub(crate) session_id: String,
   pub(crate) data_root: PathBuf,
   pub(crate) workspace: PathBuf,
-  timeline: Arc<Mutex<SessionTimeline>>,
+  timeline: Arc<SharedTimeline>,
   state: Mutex<CheckStateStore>,
   pending_inputs: Arc<PendingInputs>,
-  events: EventEmitter<super::CheckSupervisor>,
+  output: Arc<SessionOutput>,
   routes: OnceLock<CheckRoutes>,
   changed: tokio::sync::Notify,
 }
@@ -65,9 +65,9 @@ impl CheckSupervisor {
   /// work.
   pub(crate) fn open(
     scope: CheckSupervisorContext,
-    timeline: Arc<Mutex<SessionTimeline>>,
+    timeline: Arc<SharedTimeline>,
     pending_inputs: Arc<PendingInputs>,
-    events: EventEmitter<super::CheckSupervisor>,
+    output: Arc<SessionOutput>,
   ) -> Result<Arc<Self>> {
     let CheckSupervisorContext {
       executor,
@@ -91,7 +91,7 @@ impl CheckSupervisor {
       timeline,
       state: Mutex::new(state),
       pending_inputs,
-      events,
+      output,
       routes: OnceLock::new(),
       changed: Default::default(),
     }))
@@ -116,9 +116,7 @@ impl CheckSupervisor {
       .map_err(|_| crate::error::HarnessError::Poisoned("check state lock poisoned"))?;
     let revision = self
       .timeline
-      .lock()
-      .map_err(|_| crate::error::HarnessError::Poisoned("session timeline lock poisoned"))?
-      .revision();
+      .read(SessionTimeline::revision)?;
     Ok(CheckSnapshot {
       history: if include_history {
         state.history()
@@ -154,9 +152,7 @@ impl CheckSupervisor {
     ensure!(placement.session_id() == self.session_id, "check placement crosses sessions");
     let live_exchange = self
       .timeline
-      .lock()
-      .map_err(|_| crate::error::HarnessError::Poisoned("session timeline lock poisoned"))?
-      .validate_live_check_position(placement)?;
+      .read(|timeline| timeline.validate_live_check_position(placement))??;
     if live_exchange {
       return Ok(());
     }
@@ -357,16 +353,11 @@ impl CheckSupervisor {
   /// ended cancelled or finished before its cancellation landed. A run still
   /// executing without a cancellation request keeps its claim.
   pub(crate) fn exchange_owes_only_retired_checks(&self, exchange_id: &str) -> Result<bool> {
-    let owed = self.pending_exchange_check_ids(exchange_id)?;
     let state = self
       .state
       .lock()
       .map_err(|_| crate::error::HarnessError::Poisoned("check state lock poisoned"))?;
-    Ok(owed.iter().all(|id| {
-      state
-        .active(id)
-        .is_none_or(|active| active.cancellation.is_requested())
-    }))
+    Ok(state.exchange_checks(exchange_id).all(|active| active.cancellation.is_requested()))
   }
 
   /// Cancel all currently owned workers and capture the IDs to wait for during
@@ -437,8 +428,7 @@ impl CheckSupervisor {
     let (command, bound) =
       Self::bind_command(workspace, definition, invocation, format!("{}:0", run.id))?;
     run.commands.push(command);
-    run.record(CheckEventKind::Started, None, "Checks started · 1 selected".into());
-    Ok(PreparedCheck { run, bound })
+    Ok(PreparedCheck { run: Arc::new(run), bound })
   }
 
   /// Create the record for a new invocation or configuration change.
@@ -459,7 +449,7 @@ impl CheckSupervisor {
       workspace: workspace.to_string_lossy().into_owned(),
       started_at_ms: now_ms(),
       completed_at_ms: None,
-      state: CheckState::Running,
+      state: CheckState::Pending,
       commands: Vec::new(),
     })
   }
@@ -504,13 +494,8 @@ impl CheckSupervisor {
   }
 
   /// Record a tool check as queued.
-  pub(super) fn queue_tool(&self, run: &CheckRun) -> Result<Arc<CheckCancellation>> {
+  pub(super) fn queue_tool(&self, run: &Arc<CheckRun>) -> Result<Arc<CheckCancellation>> {
     self.validate_placement(&run.placement)?;
-    let mut pending = run.clone();
-    pending.state = CheckState::Pending;
-    pending
-      .lifecycle
-      .retain(|event| !matches!(event.kind, CheckEventKind::Started));
     let mut state = self
       .state
       .lock()
@@ -523,8 +508,8 @@ impl CheckSupervisor {
         .is_none_or(|id| !state.stopped_exchanges.contains(id)),
       "check exchange was stopped before admission"
     );
-    check_history::admit(&mut *HistoryWriter::lease_for(&self.data_root)?, &pending)?;
-    state.record(Arc::new(pending));
+    check_history::admit(&mut *HistoryWriter::lease_for(&self.data_root)?, run)?;
+    state.record(Arc::clone(run));
     let cancellation = Arc::default();
     state.active.push(ActiveCheck {
       run_id: run.id.clone(),
@@ -544,9 +529,7 @@ impl CheckSupervisor {
       .map_err(|_| crate::error::HarnessError::Poisoned("check state lock poisoned"))?;
     let change = self
       .timeline
-      .lock()
-      .map_err(|_| crate::error::HarnessError::Poisoned("session timeline lock poisoned"))?
-      .update_check_queue(state.check_status())?;
+      .update(|timeline| timeline.update_check_queue(state.check_status()))?;
     self.refresh_progress(change);
     Ok(())
   }
@@ -564,9 +547,10 @@ impl CheckSupervisor {
   /// Persist and publish a queued check's outcome when it cannot start.
   pub(super) fn finish_queued(
     &self,
-    mut run: CheckRun,
+    pending: &CheckRun,
     error: Option<crate::error::HarnessError>,
   ) -> Result<()> {
+    let mut run = pending.clone();
     run.state = if error.is_some() {
       CheckState::ExecutionError
     }
@@ -587,9 +571,6 @@ impl CheckSupervisor {
         command.error = Some(message.clone());
       }
     }
-    run
-      .lifecycle
-      .retain(|event| !matches!(event.kind, CheckEventKind::Started));
     run.record(kind, None, message);
     let cancellation = self
       .state
@@ -667,7 +648,7 @@ impl CheckSupervisor {
       .routes
       .set(CheckRoutes {
         requests,
-        progress: CheckProgressUpdates::new(self.events.clone()),
+        progress: CheckProgressUpdates::new(self.output.clone()),
       })
       .map_err(|_| {
         crate::error::HarnessError::Rejected("check routes already installed".to_owned())
@@ -687,12 +668,14 @@ impl CheckSupervisor {
   /// Launch a queued tool check once its repository access is available.
   pub(super) fn launch_tool(
     self: &Arc<Self>,
-    run: CheckRun,
+    run: &CheckRun,
     bound: BoundInvocation,
     external_cancelled: tokio::sync::watch::Receiver<bool>,
     ticket: Option<super::serial_group::Ticket>,
-  ) -> Result<tokio::task::JoinHandle<Result<()>>> {
-    let admitted = self.admit(run)?;
+  ) -> Result<Option<tokio::task::JoinHandle<Result<()>>>> {
+    let Some(admitted) = self.admit(run, &external_cancelled)? else {
+      return Ok(None);
+    };
     let id = admitted.run.id.clone();
     if let Err(error) = self.update(&Arc::new(admitted.run.clone())) {
       let cleanup = self
@@ -708,11 +691,11 @@ impl CheckSupervisor {
       });
     }
     let supervisor = Arc::clone(self);
-    Ok(tokio::spawn(async move {
+    Ok(Some(tokio::spawn(async move {
       supervisor
         .run_admitted(admitted, bound, ticket, external_cancelled)
         .await
-    }))
+    })))
   }
 
   /// Get admitted checks whose complete results have not reached their
@@ -828,7 +811,11 @@ impl CheckSupervisor {
       .context("unknown check run")
   }
 
-  fn admit(&self, mut run: CheckRun) -> Result<AdmittedCheckRun> {
+  fn admit(
+    &self,
+    run: &CheckRun,
+    external_cancelled: &tokio::sync::watch::Receiver<bool>,
+  ) -> Result<Option<AdmittedCheckRun>> {
     self.validate_placement(&run.placement)?;
     let [command] = run.commands.as_slice()
     else {
@@ -846,7 +833,7 @@ impl CheckSupervisor {
       target,
       repository_access(&command.context),
     )?;
-    self.validate_configuration(&run)?;
+    self.validate_configuration(run)?;
     let mut state = self
       .state
       .lock()
@@ -869,22 +856,20 @@ impl CheckSupervisor {
     let active = state
       .active(&run.id)
       .context("queued check lost ownership")?;
-    ensure!(!active.cancellation.is_retired(), "queued check was retired before launch");
-    let cancellation = Arc::clone(&active.cancellation);
-    if let Some(started) = run
-      .lifecycle
-      .iter_mut()
-      .find(|event| matches!(event.kind, CheckEventKind::Started))
-    {
-      started.created_at_ms = now_ms();
+    if active.cancellation.is_requested() || *external_cancelled.borrow() {
+      return Ok(None);
     }
-    check_history::start(&mut *HistoryWriter::lease_for(&self.data_root)?, &run)?;
+    let cancellation = Arc::clone(&active.cancellation);
+    check_history::start(&mut *HistoryWriter::lease_for(&self.data_root)?, run)?;
+    let mut run = run.clone();
+    run.state = CheckState::Running;
+    run.record(CheckEventKind::Started, None, "Checks started · 1 selected".into());
     state.record(Arc::new(run.clone()));
-    Ok(AdmittedCheckRun {
+    Ok(Some(AdmittedCheckRun {
       run,
       cancellation,
       _workspace: workspace,
-    })
+    }))
   }
 
   fn validate_configuration(&self, run: &CheckRun) -> Result<()> {
@@ -1028,9 +1013,7 @@ impl CheckSupervisor {
       .context("check has no exchange")?;
     let live_exchange = self
       .timeline
-      .lock()
-      .map_err(|_| crate::error::HarnessError::Poisoned("session timeline lock poisoned"))?
-      .owns_live_exchange(exchange_id);
+      .read(|timeline| timeline.owns_live_exchange(exchange_id))?;
     let _state = self
       .state
       .lock()
@@ -1313,23 +1296,21 @@ impl CheckSupervisor {
     run: &Arc<CheckRun>,
     activity: Option<super::CheckStatus>,
   ) -> Result<crate::session::timeline::TimelineChange> {
-    let mut timeline = self
-      .timeline
-      .lock()
-      .map_err(|_| crate::error::HarnessError::Poisoned("session timeline lock poisoned"))?;
-    if run.completed_at_ms.is_some() && run.placement.exchange_id().is_some() {
-      timeline.remember_check_output(run);
-    }
-    let needs_saved_exchange = run.state != CheckState::Running
-      && run
-        .placement
-        .exchange_id()
-        .is_some_and(|id| !timeline.owns_live_exchange(id));
-    if needs_saved_exchange {
-      let store = crate::history::ReadStore::current(&self.data_root)?;
-      return timeline.update_committed_checks(&store, run, activity);
-    }
-    timeline.update_checks(run, activity)
+    self.timeline.update(|timeline| {
+      if run.completed_at_ms.is_some() && run.placement.exchange_id().is_some() {
+        timeline.remember_check_output(run);
+      }
+      let needs_saved_exchange = run.state != CheckState::Running
+        && run
+          .placement
+          .exchange_id()
+          .is_some_and(|id| !timeline.owns_live_exchange(id));
+      if needs_saved_exchange {
+        let store = crate::history::ReadStore::current(&self.data_root)?;
+        return timeline.update_committed_checks(&store, run, activity);
+      }
+      timeline.update_checks(run, activity)
+    })
   }
 
   fn refresh_progress(&self, patch: crate::session::timeline::TimelineChange) {
@@ -1344,23 +1325,6 @@ impl CheckSupervisor {
     if let Some(routes) = self.routes.get() {
       routes.progress.error(run_id.to_owned(), error);
     }
-  }
-}
-
-impl crate::session::service::Service for CheckSupervisor {
-  type Event<'a> = super::CheckEvent;
-  type Resources<'a> = CheckSupervisorContext;
-
-  fn install(
-    context: &crate::session::service::ServiceContext<'_, Self>,
-    resources: CheckSupervisorContext,
-  ) -> Result<Arc<Self>> {
-    Self::open(
-      resources,
-      context.get::<Mutex<SessionTimeline>>()?,
-      context.get::<PendingInputs>()?,
-      context.events(),
-    )
   }
 }
 
@@ -1455,7 +1419,7 @@ impl CheckStateStore {
 /// Keep the executable selection with its review and history record until
 /// launch.
 pub(super) struct PreparedCheck {
-  pub(super) run: CheckRun,
+  pub(super) run: Arc<CheckRun>,
   pub(super) bound: BoundInvocation,
 }
 
@@ -1541,7 +1505,7 @@ pub(super) mod test_support {
     )?;
 
     run.id = run_id.to_owned();
-    let cancellation = runner.queue_tool(&run)?;
+    let cancellation = runner.queue_tool(&Arc::new(run.clone()))?;
     Ok(move || {
       let mut result = run;
       result.state = CheckState::Passed;

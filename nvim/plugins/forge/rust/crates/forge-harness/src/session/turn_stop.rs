@@ -45,7 +45,7 @@ pub(super) struct StopResources {
 impl StopResources {
   pub(super) fn new(context: &SessionContext) -> Self {
     Self {
-      session_id: context.session_id.clone(),
+      session_id: context.session_id().to_owned(),
       provider: Arc::clone(context.get()),
       permissions: Arc::clone(context.get()),
       checks: Arc::clone(context.get()),
@@ -706,7 +706,7 @@ impl StopScope<'_> {
       .services.get::<SessionInputQueue>()
       .suspend(true, command)
       .map_err(stop_error)?;
-    let event = update.event(&self.services.session_id);
+    let event = update.event(self.services.session_id());
     self.events.push(
       event
         .map_err(|error| StopError::Domain(error.into()))?

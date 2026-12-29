@@ -3,12 +3,15 @@ mod ignored;
 mod mutation;
 mod navigation;
 pub(crate) use mutation::StatusOperationTicket;
-pub use mutation::{StatusActionAccepted, StatusUpdate};
+pub use mutation::StatusUpdate;
+pub(crate) use mutation::StatusActionAccepted;
 pub mod protocol;
+pub mod rpc;
 pub use protocol::{StatusDelta, StatusInput, StatusLocation, StatusSelection, StatusSnapshot};
 use serde::{Deserialize, Serialize};
 
-pub mod context;
+mod context;
+pub use context::ContextAction;
 mod document;
 mod reconcile;
 mod restore_index;
@@ -26,8 +29,8 @@ pub use {
     DiscussionPlacement, DiscussionSource, FileBodyUpdate, SourceLineReply,
     StatusOpenTarget, StatusService,
   },
-  write_selection::StatusAction,
 };
+pub(crate) use write_selection::StatusAction;
 
 #[cfg(test)]
 mod tests;

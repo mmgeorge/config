@@ -130,10 +130,10 @@ pub(in crate::session) fn prepare_thread_rewind(
     session_id: session.info.id.clone(),
     expected_latest: expected_latest.to_owned(),
     exchanges: ids,
-    expected_task: session.tasks.current()?,
+    expected_task: session.view.get::<crate::session::tasks::SessionTasks>().current()?,
     provider: session.provider_runtime.provider.clone(),
-    provider_events: session.binding.events.current(),
-    tasks: session.tasks.clone(),
+    provider_events: session.view.get::<crate::session::provider::SessionProvider>().events.current(),
+    tasks: session.view.get::<crate::session::tasks::SessionTasks>().clone(),
     native,
   })
 }
@@ -147,9 +147,12 @@ pub(in crate::session) fn apply_thread_rewind(
   crate::error::ensure!(
     live.info.id == rewind.session_id
       && Arc::ptr_eq(&live.provider_runtime.provider, &rewind.provider)
-      && Arc::ptr_eq(&live.binding.events.current(), &rewind.provider_events)
+      && Arc::ptr_eq(
+        &live.view.get::<crate::session::provider::SessionProvider>().events.current(),
+        &rewind.provider_events,
+      )
       && crate::task::Task::matches_snapshot(
-        live.tasks.current()?.as_ref(),
+        live.view.get::<crate::session::tasks::SessionTasks>().current()?.as_ref(),
         rewind.expected_task.as_ref()
       ),
     "rollback owner changed during conversation rewind"
@@ -175,7 +178,7 @@ pub(in crate::session) fn apply_thread_rewind(
   session.context_usage = None;
   session.acquire_lease(&live.client_id)?;
   session.updated_at_ms = live.clock.now_ms();
-  live.tasks.commit_rollback(
+  live.view.get::<crate::session::tasks::SessionTasks>().commit_rollback(
     &mut live.store,
     rewind.expected_task.as_ref().map(|task| &task.revision),
     &session,

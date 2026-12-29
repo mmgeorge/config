@@ -173,7 +173,7 @@ impl RunningToolCheck {
 struct QueuedToolCheck {
   ticket: Option<super::serial_group::Ticket>,
   check: RunningToolCheck,
-  run: CheckRun,
+  run: Arc<CheckRun>,
   bound: super::explicit::BoundInvocation,
   cancelled: tokio::sync::watch::Receiver<bool>,
 }
@@ -328,20 +328,19 @@ impl ToolCheckRuns {
     } = queued;
     let run_id = run.id.clone();
     let started = if cancelled {
-      Err(None)
+      Ok(None)
     }
     else {
       self
         .runner
-        .launch_tool(run.clone(), bound, invocation_cancelled, ticket)
-        .map_err(Some)
+        .launch_tool(&run, bound, invocation_cancelled, ticket)
     };
-    let worker_result = started.map_err(|error| {
-      self
-        .runner
-        .finish_queued(run, error)
-        .map_err(CheckRequestError::Worker)
-    });
+    let worker_result = match started {
+      Ok(Some(worker)) => Ok(worker),
+      outcome => Err(
+        self.runner.finish_queued(&run, outcome.err()).map_err(CheckRequestError::Worker),
+      ),
+    };
     self.running.insert(run_id.clone(), check);
     self
       .workers
@@ -456,6 +455,9 @@ mod tests {
     assert_eq!(result.run_id, fix.run_id);
     let record = runs.runner.status(&fix.run_id, 0).await?;
     assert_eq!(record.state, super::super::CheckState::Interrupted);
+    assert!(!record.lifecycle.iter().any(|event| {
+      matches!(event.kind, super::super::CheckEventKind::Started)
+    }));
     assert!(
       record
         .commands
@@ -487,7 +489,7 @@ mod tests {
     assert!(!runs.settle(&lost));
 
     let error = crate::error::HarnessError::Rejected("verification worker failed".into());
-    assert!(runner.finish_queued(queued.run, Some(error)).is_err());
+    assert!(runner.finish_queued(&queued.run, Some(error)).is_err());
     assert!(runs.settle(&lost));
     assert!(runs.is_empty());
     Ok(())
@@ -561,7 +563,7 @@ mod tests {
     let check = ToolCheckRequest {
       scope,
       callback_permit: None,
-      prepared: PreparedCheck { run, bound },
+      prepared: PreparedCheck { run: Arc::new(run), bound },
       cancelled: tokio::sync::watch::channel(false).1,
     };
     Ok((

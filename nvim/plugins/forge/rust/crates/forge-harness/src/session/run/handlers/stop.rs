@@ -41,7 +41,7 @@ pub(in crate::session::run) async fn finish_stopped_input(
   step: u64,
   finished: Result<StoppedInput, tokio::task::JoinError>,
 ) {
-  let SessionContext { session_id, .. } = env;
+  let session_id = env.session_id();
   match finished {
     Ok(StoppedInput { mut input, result }) => {
       let collection = apply_provider_stop(runner, env, step, &mut input.work, result, input.stops_request)

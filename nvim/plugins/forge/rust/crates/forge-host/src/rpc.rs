@@ -1,7 +1,5 @@
 //! Typed requests and responses owned by the executable's host connection.
 
-/// Translate Git requests, progress and receipts.
-pub mod git;
 pub(crate) mod status;
 
 /// Preview document requests and progress events.

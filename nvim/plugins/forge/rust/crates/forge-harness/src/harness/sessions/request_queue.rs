@@ -15,9 +15,9 @@ pub(super) struct RequestQueue {
 
 impl RequestQueue {
   /// Reserve a FIFO turn for ordered requests with a session ID.
-  pub(super) fn enqueue(&self, session_id: Option<&str>, method: &str) -> Option<RequestTurn> {
+  pub(super) fn enqueue(&self, session_id: Option<&str>, ordered: bool) -> Option<RequestTurn> {
     session_id
-      .filter(|_| forge_protocol::contract::method_policy(method).is_some_and(|p| p.ordered))
+      .filter(|_| ordered)
       .map(|id| self.reserve(id))
   }
 
@@ -46,15 +46,13 @@ mod tests {
   #[tokio::test]
   async fn cancellation_preserves_request_order_without_blocking_reads_or_other_sessions() {
     let queue = RequestQueue::default();
-    let enqueue = |session: &str, method: &str| {
-      queue.enqueue(Some(session), method)
-    };
-    let first = enqueue("orchard", "session.active.question.answer").unwrap();
-    let cancelled = enqueue("orchard", "session.active.command.apply").unwrap();
-    let mut last = enqueue("orchard", "session.active.command.apply").unwrap();
+    let first = queue.enqueue(Some("orchard"), true).unwrap();
+    let cancelled = queue.enqueue(Some("orchard"), true).unwrap();
+    let mut last = queue.enqueue(Some("orchard"), true).unwrap();
     assert!(last.as_mut().now_or_never().is_none());
-    assert!(enqueue("orchard", "session.active.input.get").is_none());
-    assert!(enqueue("pond", "session.active.command.apply").unwrap().now_or_never().is_some());
+    assert!(queue.enqueue(Some("orchard"), false).is_none());
+    assert!(queue.enqueue(None, true).is_none());
+    assert!(queue.enqueue(Some("pond"), true).unwrap().now_or_never().is_some());
     drop(cancelled);
     assert!(last.as_mut().now_or_never().is_none());
     drop(first);
