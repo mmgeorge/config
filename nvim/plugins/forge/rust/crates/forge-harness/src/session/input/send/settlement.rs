@@ -2,16 +2,16 @@
 
 use {
   crate::session::{
-    OutputUpdate, SessionRuntime, event::ProviderDiagnostic, provider::ProviderError,
-    context::SessionContext,
+    OutputUpdate, Execution, event::ProviderDiagnostic, provider::ProviderError,
+    SessionState,
   },
   forge_protocol::{contract::SessionEventName, message::SessionEvent},
 };
 
 /// Tell the editor that a steer never reached the provider.
-pub(super) fn steering_failed(services: &SessionContext, error: &ProviderError) -> OutputUpdate {
+pub(super) fn steering_failed(shared: &SessionState, error: &ProviderError) -> OutputUpdate {
   SessionEvent::new(
-    services.view.session_id().into(),
+    shared.session_id().into(),
     SessionEventName::ProviderEvent,
     ProviderDiagnostic {
       code: Some("input_steering_failed"),
@@ -24,7 +24,7 @@ pub(super) fn steering_failed(services: &SessionContext, error: &ProviderError) 
 }
 
 /// Publish the task state after the provider accepts its input.
-pub(super) fn task_accepted(session: &SessionRuntime, services: &SessionContext) -> Option<OutputUpdate> {
+pub(super) fn task_accepted(session: &Execution, shared: &SessionState) -> Option<OutputUpdate> {
   let snapshot = match session.live_snapshot() {
     Ok(snapshot) => snapshot,
     Err(error) => {
@@ -34,7 +34,7 @@ pub(super) fn task_accepted(session: &SessionRuntime, services: &SessionContext)
   };
   Some(
     SessionEvent::new(
-      services.view.session_id().into(),
+      shared.session_id().into(),
       SessionEventName::SessionChanged,
       crate::session::event::EventDetails::Session {
         snapshot: &snapshot,

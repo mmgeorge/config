@@ -1,23 +1,18 @@
-use crate::session::timeline::SharedTimeline;
-use {
-  crate::session::questions::SessionQuestions,
-
-};
 use super::*;
 
 /// Start a session that can process questions without a native provider.
-pub(super) async fn question_session() -> Result<(tempfile::TempDir, Arc<SessionHandle>)> {
+pub(super) async fn question_session() -> Result<(tempfile::TempDir, Arc<Session>)> {
   let root = tempfile::tempdir()?;
   let live = crate::session::test::initialize(mock_session(root.path(), "question-events"))?;
-  let handle = SessionHandle::start(live);
+  let handle = Session::start(live)?;
   Ok((root, handle))
 }
 
 /// Admit an unfinished root exchange to the session timeline used by question
 /// intake.
-pub(super) async fn fixture() -> Result<(tempfile::TempDir, Arc<SessionHandle>, String)> {
+pub(super) async fn fixture() -> Result<(tempfile::TempDir, Arc<Session>, String)> {
   let (root, handle) = question_session().await?;
-  let session = handle.context.view.session_id();
+  let session = handle.state.session_id();
   let exchange = crate::session::Exchange {
     finalization_error: None,
     collection: None,
@@ -55,11 +50,10 @@ pub(super) async fn fixture() -> Result<(tempfile::TempDir, Arc<SessionHandle>, 
     awaiting_input: false,
     clock: crate::session::ExchangeClock::Paused { elapsed_ms: 0 },
   };
-  let mut store = HistoryStore::open(&handle.context.view.data_root)?;
+  let mut store = HistoryStore::open(&handle.state.data_root)?;
   store.save_exchange_opening(&exchange)?;
   let id = exchange.id.clone();
-  handle
-    .get::<SharedTimeline>()
+  handle.state.timeline
     .update(|timeline| {
       timeline.update_live_with_questions(
         Some(&mut Arc::new(exchange)),
@@ -74,17 +68,17 @@ pub(super) async fn fixture() -> Result<(tempfile::TempDir, Arc<SessionHandle>, 
 /// Build a tool context with the session's questions, event sender and task
 /// access.
 pub(super) fn context(
-  handle: &Arc<SessionHandle>,
+  handle: &Arc<Session>,
   exchange: &str,
 ) -> crate::session::tools::ToolContext {
   let mut context =
     crate::session::tools::ToolContext::inactive(crate::session::provider::PromptMode::Chat);
   context.bind_test_session(
-    handle.context.view.session.clone(),
-    handle.get::<crate::session::command_records::CommandRecords>(),
+    handle.state.committed.clone(),
+    &handle.state.commands,
   );
-  context.questions = Some(handle.get::<SessionQuestions>().clone());
-  context.question_events = Some(handle.sender.question_events());
+  context.questions = Some(handle.state.questions.clone());
+  context.question_events = Some(handle.question_events());
   context.question_exchange_id = Some(exchange.into());
   context
 }
@@ -118,9 +112,9 @@ async fn question_intake_rejects_a_callback_from_another_opening() -> Result<()>
   let (_root, handle, exchange) = fixture().await?;
   let earlier_opening = Arc::default();
   let mut context = context(&handle, &exchange);
-  context.bind_test_session(handle.context.view.session.clone(), &earlier_opening);
+  context.bind_test_session(handle.state.committed.clone(), &earlier_opening);
   let result = handle
-    .sender
+
     .question_events()
     .begin_wait(creation(&context, &exchange, "earlier-wait")?)
     .await;

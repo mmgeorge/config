@@ -1,10 +1,4 @@
 use {
-  crate::session::checks::CheckSupervisor,
-  crate::history::pending::PendingInputs,
-  crate::session::input::SessionInputQueue,
-  crate::session::timeline::SharedTimeline,
-};
-use {
   super::{
     super::*,
     input::{
@@ -44,7 +38,7 @@ fn completed_check_fixture(session: &str, id: &str) -> crate::session::checks::C
 
 /// Submit a finished check run through the same session queue as check
 /// collection.
-fn submit_check_result(handle: &SessionHandle, exchange_id: &str, run: &str) -> Result<()> {
+fn submit_check_result(handle: &Session, exchange_id: &str, run: &str) -> Result<()> {
   let result = forge_provider_api::forge::CheckResult {
     run_id: run.into(),
     exchange_id: exchange_id.into(),
@@ -55,18 +49,18 @@ fn submit_check_result(handle: &SessionHandle, exchange_id: &str, run: &str) -> 
 }
 
 fn enqueue_check_result(
-  handle: &SessionHandle,
+  handle: &Session,
   result: forge_provider_api::forge::CheckResult,
 ) -> Result<()> {
   use {crate::history::pending, forge_provider_api::forge::TurnKind};
   let id = forge_exchange::checks::result::result_message_id(&result.run_id);
-  let session_id = handle.context.view.session_id();
+  let session_id = handle.state.session_id();
   let message = pending::PendingMessage::prepare(
     id,
     session_id.to_owned(),
     &crate::session::provider::ProviderInput::kind(TurnKind::CheckResult { result }),
   )?;
-  handle.get::<PendingInputs>().publish(message);
+  handle.state.inputs.pending.publish(message);
   Ok(())
 }
 
@@ -77,17 +71,17 @@ async fn failed_stop_keeps_the_check_result_for_the_waiting_exchange() -> Result
 
   let root = tempfile::tempdir()?;
   let handle = start_fixture_session(root.path(), "waiting-check", None)?;
-  let session = handle.context.view.snapshot()?.session.details;
+  let session = handle.state.snapshot()?.session.details;
   let mut exchange = crate::history::test::running_exchange("waiting-for-check");
   exchange.session_id = session.id;
   exchange.agent_id = session.primary_agent_id;
-  let mut store = HistoryStore::open(&handle.context.view.data_root)?;
+  let mut store = HistoryStore::open(&handle.state.data_root)?;
   store.save_allocated_exchange_opening(&mut exchange, None, None)?;
-  let scope = admit_fixture_turn(&mut store, &*handle.context.live.lock().await, &exchange, 0)?;
+  let scope = admit_fixture_turn(&handle, &mut store, &exchange, 0).await?;
   let address = native_fixture_address(scope);
   apply_fixture_turn_start(&mut store, &mut exchange, &address, 1)?;
   let run = "collected-before-stop";
-  let checks_root = handle.context.view.data_root.clone();
+  let checks_root = handle.state.data_root.clone();
   let collected = completed_check_fixture(&exchange.session_id, run);
   retain_completed_check_fixture(&mut store, &checks_root, &exchange, collected)?;
   let result = forge_provider_api::TurnResult::new(
@@ -107,26 +101,24 @@ async fn failed_stop_keeps_the_check_result_for_the_waiting_exchange() -> Result
     .context("provider turn result")?;
   exchange.apply_terminal_turn(&terminal);
   exchange.pause(100);
-  let writer = crate::history::writer::HistoryWriter::for_root(&handle.context.view.data_root)?;
-  {
-    let mut live = handle.context.live.lock().await;
-    crate::session::test::wait_for_input(&mut live, &exchange)?;
-    writer.exclusive(|store| {
-      crate::history::test::execute_fixture_sql(
-        store,
-        &format!(
-          "CREATE TEMP TRIGGER reject_waiting_stop BEFORE UPDATE OF close_cause ON exchange
-             WHEN NEW.close_cause='stopped' AND OLD.id={}
-             BEGIN SELECT RAISE(ABORT,'mock waiting Stop commit failure'); END;",
-          exchange.id
-        ),
-      )
-    })??;
-  }
+  let writer = crate::history::writer::HistoryWriter::for_root(&handle.state.data_root)?;
+  writer.exclusive(|store| {
+    crate::history::test::execute_fixture_sql(
+      store,
+      &format!(
+        "CREATE TEMP TRIGGER reject_waiting_stop BEFORE UPDATE OF close_cause ON exchange
+           WHEN NEW.close_cause='stopped' AND OLD.id={}
+           BEGIN SELECT RAISE(ABORT,'mock waiting Stop commit failure'); END;",
+        exchange.id
+      ),
+    )
+  })??;
+  let waiting = exchange.clone();
+  handle.inspect(move |live| crate::session::test::wait_for_input(live, &waiting)).await?;
 
   let (sink, _output) = forge_protocol::outbound::channel();
   let stopped = handle
-    .sender
+
     .execute_identified(
       CommandRequest {
         id: CommandId::new("stop-with-uncommitted-close")?,
@@ -144,8 +136,7 @@ async fn failed_stop_keeps_the_check_result_for_the_waiting_exchange() -> Result
     .context("retained check exchange")?;
   assert!(retained.is_waiting());
   assert!(
-    handle
-      .get::<PendingInputs>()
+    handle.state.inputs.pending
       .contains(&forge_exchange::checks::result::result_message_id(run)),
     "the failed Stop retired the pending result"
   );
@@ -180,8 +171,8 @@ async fn check_follow_up_finishes_before_the_next_exchange_opens() -> Result<()>
   };
   let fixture = InputSession::start("check-before-next-exchange").await?;
   let handle = &fixture.handle;
-  let history = crate::history::ReadStore::current(&handle.context.view.data_root)?;
-  let timeline = handle.get::<SharedTimeline>();
+  let history = crate::history::ReadStore::current(&handle.state.data_root)?;
+  let timeline = &handle.state.timeline;
   let document = DocumentId("check-response-document".into());
   timeline.update(|timeline| {
     timeline.open(document.clone(), ViewId("check-response-view".into()), WidthProfile::default())
@@ -200,7 +191,7 @@ async fn check_follow_up_finishes_before_the_next_exchange_opens() -> Result<()>
   let original = fixture.started_exchange(&history).await?;
   let check = "verify-first-exchange";
   let finish_check = crate::session::checks::hold_tool_check(
-    handle.get::<CheckSupervisor>().clone(),
+    handle.state.checks.clone(),
     &original,
     check,
   )?;
@@ -226,7 +217,7 @@ async fn check_follow_up_finishes_before_the_next_exchange_opens() -> Result<()>
   assert!(!live.block.iter().any(final_response), "interim reply presented as final");
 
   // The provider finished its turn. Also wait for the input receipt to retire.
-  let submissions = handle.get::<SessionInputQueue>();
+  let submissions = &handle.state.inputs;
   loop {
     let changed = submissions.changed.notified();
     if submissions
@@ -269,7 +260,6 @@ async fn check_follow_up_finishes_before_the_next_exchange_opens() -> Result<()>
   );
   // Wait for the provider turn to start, then read the pending document update.
   let live = loop {
-    let live = handle.context.live.lock().await;
     let started = fixture.live_exchange(&original.id).is_some_and(|exchange| {
       exchange.turn.len() == 2
         && exchange.turn[1].state() == forge_exchange::turn::TurnState::Running
@@ -301,7 +291,6 @@ async fn check_follow_up_finishes_before_the_next_exchange_opens() -> Result<()>
         timeline.snapshot(&document)
       })?;
     }
-    drop(live);
     tokio::task::yield_now().await;
   };
   assert_eq!(steer_count(&live.block), 1, "the live steer should appear once");
@@ -334,7 +323,7 @@ async fn check_follow_up_finishes_before_the_next_exchange_opens() -> Result<()>
   assert_eq!(live_exchange.id, original.id);
   assert_eq!(live_exchange.turn.len(), 3, "the result did not continue its original exchange");
   assert_eq!(live_exchange.state(), ExchangeState::Running);
-  let queued = handle.get::<SessionInputQueue>().snapshot()?;
+  let queued = handle.state.inputs.snapshot()?;
   let next = queued
     .messages
     .iter()
@@ -345,8 +334,7 @@ async fn check_follow_up_finishes_before_the_next_exchange_opens() -> Result<()>
   // The provider barrier confirms the send. Wait for the session to accept it
   // before releasing the reply that this case expects to follow the check
   // result.
-  while !handle
-    .get::<PendingInputs>()
+  while !handle.state.inputs.pending
     .finished_check_ids(&original.id)
     .is_empty()
   {
@@ -439,9 +427,9 @@ async fn check_result_waits_for_its_own_exchange() -> Result<()> {
   fixture.submit("question", "What command ran?")?;
   fixture.wait(&barrier).await?;
   let handle = &fixture.handle;
-  let control = handle.context.command_lock.clone().acquire_owned().await?;
+  let control = handle.state.command_lock.clone().acquire_owned().await?;
   submit_check_result(handle, &origin, "deferred")?;
-  let pending_inputs = handle.get::<PendingInputs>();
+  let pending_inputs = &handle.state.inputs.pending;
   drop(control);
   fixture.release(&barrier).await?;
   let exchanges = fixture.settled_exchanges(2).await?;

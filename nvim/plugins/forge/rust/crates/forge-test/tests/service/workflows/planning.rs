@@ -199,6 +199,7 @@ async fn a_failed_closing_checkpoint_does_not_stall_plan_implementation() -> Res
     tokio::task::yield_now().await;
   }
   failure.restore()?;
+  client.wait(session, &next).await?;
   assert_eq!(active_status(&client.state(session).await?)?, TaskStatus::Running);
   client.provider(session).cancel_hold(&next).await?;
   host.shutdown(Duration::from_secs(5)).await
@@ -654,7 +655,7 @@ async fn revised_plan(automatic: bool) -> Result<()> {
   let revised = store.load_plan(&plan.id)?.context("plan missing")?;
   assert!(revised.review_questions().is_none());
   assert_eq!(revised.accepted_revision, Some(2));
-  assert_eq!(store.load_session(session)?.unwrap().details.approval_mode, mode);
+  assert_eq!(store.load_session(session)?.unwrap().details.settings.approval_mode, mode);
   client.provider(session).cancel_hold(&hold).await?;
   test.shutdown().await
 }
@@ -1106,7 +1107,7 @@ async fn restart_plan_turn(revision: bool) -> Result<()> {
     assert!(resumed.contains(feedback), "{resumed}");
   }
   else {
-    assert_eq!(client.state(session).await?.session.details.effort, "high");
+    assert_eq!(client.state(session).await?.session.details.settings.effort, "high");
   }
   test.shutdown().await
 }

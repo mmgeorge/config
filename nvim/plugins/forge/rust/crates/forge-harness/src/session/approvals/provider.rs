@@ -782,7 +782,7 @@ mod tests {
   }
 
   async fn terminal_seal_permission_case(approval_wait: bool) -> crate::error::Result<()> {
-    let (root, _store, tasks) = crate::history::live_session::Session::test_goal();
+    let (root, _store, tasks) = crate::history::live_session::CommittedSession::test_goal();
     let approvals = crate::session::provider::test_support::load_approvals(
       root.path().join("permissions.toml"),
       root.path(),

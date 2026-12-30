@@ -18,11 +18,11 @@ async fn shutdown_rejects_late_model_discovery() -> crate::error::Result<()> {
   service
     .open_session(1, initialize(&fixture, "mock"))
     .await?;
-  let registry = service.registry().await?;
-  let handle = registry.resolve(registry.initial_session_id()).await?;
+  let handle = service.resolve(service.initial_session_id()).await?;
 
   let catalog =
-    crate::session::provider_settings::inherited_model_catalog(&*handle.context.live.lock().await)?
+    handle.inspect(|live| crate::session::provider_settings::inherited_model_catalog(live))
+      .await?
       .expect("the opening session still needs its model list");
   service.shutdown(Duration::from_secs(5)).await?;
   handle.resolve_inherited_model_settings(Ok(catalog));
@@ -41,8 +41,7 @@ async fn failed_deletion_evicts_the_stopping_session()
   service
     .open_session(1, initialize(&fixture, "mock"))
     .await?;
-  let registry = service.registry().await?;
-  let source = registry.initial_session_id().to_owned();
+  let source = service.initial_session_id().to_owned();
   let (sink, mut output) = forge_protocol::outbound::channel();
   let create = crate::protocol::session::NewSessionRequest {
     name: Some("deletion target".into()),
@@ -58,7 +57,7 @@ async fn failed_deletion_evicts_the_stopping_session()
     .session
     .details
     .id;
-  let handle = registry.resolve(&target).await?;
+  let handle = service.resolve(&target).await?;
   // A session loop that ended in a panic fails deletion after its input is
   // marked stopping.
   let failed_loop = tokio::spawn(async { panic!("fixture session failure") });
@@ -86,7 +85,7 @@ async fn failed_deletion_evicts_the_stopping_session()
     "{error:#}"
   );
   assert!(
-    registry.get(&target).await.is_none(),
+    service.find_session(&target).await.is_none(),
     "a stopping handle must not keep answering for its session"
   );
 

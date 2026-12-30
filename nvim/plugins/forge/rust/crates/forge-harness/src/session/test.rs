@@ -16,6 +16,7 @@ use {
 };
 
 mod input;
+mod isolation;
 mod opening;
 mod test_support;
 mod turn_start;
@@ -31,7 +32,7 @@ impl Clock for FixedClock {
   }
 }
 
-pub(crate) fn wait_for_input(live: &mut SessionRuntime, exchange: &Exchange) -> Result<()> {
+pub(crate) fn wait_for_input(live: &mut Execution, exchange: &Exchange) -> Result<()> {
   let mut active = super::exchange::open_exchange::new_active_exchange(live, exchange)?;
   active.attach(Arc::new(exchange.clone()));
   super::exchange::timeline_updates::update_shared_exchange(live, active.shared_mut())?;
@@ -41,7 +42,7 @@ pub(crate) fn wait_for_input(live: &mut SessionRuntime, exchange: &Exchange) -> 
 }
 
 /// Borrow the session's connection for connection-local SQL instrumentation.
-pub(crate) fn fixture_connection(live: &SessionRuntime) -> &rusqlite::Connection {
+pub(crate) fn fixture_connection(live: &Execution) -> &rusqlite::Connection {
   crate::history::test::fixture_connection(&live.store)
 }
 
@@ -242,8 +243,7 @@ fn live_exchange_performs_zero_mid_exchange_sqlite_commits_and_flushes_at_settle
   let view = ViewId("trail-map".into());
   let mut width = WidthProfile::default();
   live
-    .view
-    .get::<SharedTimeline>()
+    .state.timeline
     .update(|timeline| timeline.open(document.clone(), view.clone(), width.clone()))?;
 
   let native =
@@ -321,7 +321,7 @@ fn live_exchange_performs_zero_mid_exchange_sqlite_commits_and_flushes_at_settle
         .filter(|update| matches!(update, SessionUpdate::TurnStatus { .. })),
     );
   }
-  expand_live_tool(live.view.get::<SharedTimeline>(), &document, &view, &width)?;
+  expand_live_tool(&live.state.timeline, &document, &view, &width)?;
   let tool_output = |update| {
     item(&tool_id, ItemEvent::Tool {
       event: ToolItemEvent::Output(update),
@@ -335,7 +335,7 @@ fn live_exchange_performs_zero_mid_exchange_sqlite_commits_and_flushes_at_settle
     &[],
   )?;
   {
-    let timeline = live.view.get::<SharedTimeline>();
+    let timeline = &live.state.timeline;
     let text = timeline.update(|timeline| live_transcript_text(timeline, &document))?;
     assert_eq!(text.matches("prefix λ").count(), 1, "{text}");
 
@@ -363,7 +363,7 @@ fn live_exchange_performs_zero_mid_exchange_sqlite_commits_and_flushes_at_settle
     None,
     &[],
   )?;
-  let timeline = live.view.get::<SharedTimeline>();
+  let timeline = &live.state.timeline;
   timeline.update(|timeline| {
     let text = live_transcript_text(timeline, &document)?;
     assert_eq!(text.matches("replacement").count(), 1, "{text}");
@@ -383,7 +383,7 @@ fn live_exchange_performs_zero_mid_exchange_sqlite_commits_and_flushes_at_settle
     &mut live,
     QueueItem::Event(tool_output(TextUpdate::Append(" suffix".into()))),
   )?;
-  let text = live.view.get::<SharedTimeline>()
+  let text = live.state.timeline
     .update(|timeline| live_transcript_text(timeline, &document))?;
   assert_eq!(text.matches("replacement suffix").count(), 1, "{text}");
   assert_eq!(text.matches("suffix").count(), 1, "{text}");
@@ -460,7 +460,7 @@ fn live_exchange_performs_zero_mid_exchange_sqlite_commits_and_flushes_at_settle
     None,
     &[],
   )?;
-  let text = live.view.get::<SharedTimeline>()
+  let text = live.state.timeline
     .update(|timeline| live_transcript_text(timeline, &document))?;
   assert_eq!(text.matches(native_input).count(), 1, "{text}");
   super::provider_events::apply_exchange_content(
@@ -501,7 +501,7 @@ fn live_exchange_performs_zero_mid_exchange_sqlite_commits_and_flushes_at_settle
       &[],
     )?;
     let ptr = *message_exchange_ptr.get_or_insert_with(|| std::ptr::from_ref(active.record()));
-    assert!(live.view.get::<SharedTimeline>().read(|timeline| {
+    assert!(live.state.timeline.read(|timeline| {
       timeline.exchange(&active.record().id).is_some_and(|exchange| std::ptr::eq(exchange, ptr))
     })?);
     assert!(std::ptr::eq(active.record(), ptr));
@@ -714,8 +714,8 @@ async fn an_echo_of_input_forge_did_not_send_leaves_the_exchange_unchanged() -> 
     super::provider_request::input_submission_request(&state, input, provider::PromptMode::Chat)?;
   let mut other_thread = own_thread.clone();
   other_thread.harness_session_id = "plum-session".into();
-  use crate::session::provider::submission::{SubmissionPolicy, SubmissionStore};
-  let submissions = state.view.get::<SubmissionStore>();
+  use crate::session::provider::submission::SubmissionPolicy;
+  let submissions = &state.state.submissions;
   let other_thread = submissions.prepare(&other_thread, SubmissionPolicy::UnkeyedPrompt)?;
   let other_turn = submissions.prepare(&own_thread, SubmissionPolicy::UnkeyedPrompt)?;
   other_turn.bind_steering_scope(

@@ -3,9 +3,8 @@ mod turn_plan;
 pub(crate) use callbacks::{PlanToolOperation, PlanToolReply, PlanToolRequest, PlanToolSender};
 pub(in crate::session) use turn_plan::{PromptTask, TurnPlan};
 
-use crate::plan::PlanFileStore;
 use {
-  super::SessionRuntime,
+  super::Execution,
   crate::{
     error::{Context, Result},
     plan::{
@@ -324,10 +323,10 @@ impl ExecutionConformanceJob {
 }
 
 /// Capture the resources and timestamp needed by an unlocked workspace scan.
-pub(super) fn prepare_workspace_capture(session: &SessionRuntime) -> WorkspaceCaptureJob {
+pub(super) fn prepare_workspace_capture(session: &Execution) -> WorkspaceCaptureJob {
   WorkspaceCaptureJob {
     workspace: PathBuf::from(&session.info.workspace),
-    data_root: session.view.data_root.clone(),
+    data_root: session.state.data_root.clone(),
     objects: session.store.objects.clone(),
     repositories: session.runtime.repositories.clone(),
     session_id: session.info.id.clone(),
@@ -337,7 +336,7 @@ pub(super) fn prepare_workspace_capture(session: &SessionRuntime) -> WorkspaceCa
 
 /// Borrow the execution record from this session's task.
 pub(super) fn execution_record<'task>(
-  session: &SessionRuntime,
+  session: &Execution,
   task: &'task crate::task::Task,
 ) -> Result<Option<&'task PlanExecutionRecord>> {
   let crate::task::WorkflowSnapshot::Implement { execution } = &task.workflow
@@ -354,35 +353,35 @@ pub(super) fn execution_record<'task>(
 /// Capture conformance inputs for a scan that runs outside session state
 /// ownership.
 fn prepare_execution_conformance(
-  session: &SessionRuntime,
+  session: &Execution,
   execution: &PlanExecutionRecord,
   design: crate::plan::DeclarationDesign,
 ) -> Result<ExecutionConformanceJob> {
   let initial = execution_baseline(session, execution)?.cloned();
   Ok(ExecutionConformanceJob {
-    analysis: session.view.get::<PlanFileStore>().analysis.clone(),
+    analysis: session.state.files.analysis.clone(),
     design,
     initial,
     workspace: PathBuf::from(&session.info.workspace),
-    data_root: session.view.data_root.clone(),
+    data_root: session.state.data_root.clone(),
     objects: session.store.objects.clone(),
   })
 }
 
-/// Capture the inputs for a plan tool before releasing the session lock.
+/// Capture the inputs for a plan tool before starting its worker.
 pub(super) fn plan_tool_job(
-  session: &SessionRuntime,
+  session: &Execution,
   task_permit: &crate::task::TaskPermit,
   operation: PlanToolOperation,
   interaction: &Exchange,
   scope: &crate::session::provider::InvocationScope,
 ) -> Result<PlanToolJob> {
-  let runtime = session.view.session.runtime()?;
+  let runtime = session.state.committed.task_state()?;
   let (execution, plan) = validate_execution_plan(session, &runtime, task_permit)?;
-  crate::error::ensure!(!session.turn_cancellation.is_requested(), "execution interrupted");
+  crate::error::ensure!(!session.state.cancellation.is_requested(), "execution interrupted");
   let evidence = if matches!(&operation, PlanToolOperation::Complete { .. }) {
     execution.require_completion(plan.state)?;
-    let document = session.view.get::<PlanFileStore>().read_submitted_document(
+    let document = session.state.files.read_submitted_document(
       &session.info.id,
       &plan.id,
       execution.revision,
@@ -408,7 +407,7 @@ pub(super) fn plan_tool_job(
 }
 
 pub(super) fn apply_plan_tool(
-  session: &mut SessionRuntime,
+  session: &mut Execution,
   evidence: PlanToolEvidence,
   current_interaction: &mut Exchange,
 ) -> Result<PlanToolStage> {
@@ -429,14 +428,14 @@ pub(super) fn apply_plan_tool(
     exchange.still_current(current_interaction),
     "exchange changed while the plan tool was running"
   );
-  let runtime = session.view.session.runtime()?;
+  let runtime = session.state.committed.task_state()?;
   let (current, current_plan) = validate_execution_plan(session, &runtime, &permit)?;
   crate::error::ensure!(
     forge_plan::digest_serialized(current)? == execution_digest
       && forge_plan::digest_serialized(current_plan)? == plan_digest,
     "execution or accepted plan changed while validating the plan tool request"
   );
-  crate::error::ensure!(!session.turn_cancellation.is_requested(), "execution interrupted");
+  crate::error::ensure!(!session.state.cancellation.is_requested(), "execution interrupted");
   let now_ms = session.clock.now_ms();
   let mut proposal = PlanToolProposal {
     permit,
@@ -460,21 +459,20 @@ pub(super) fn apply_plan_tool(
       reason,
       resolution_remaining,
     } => {
-      let previous = session.view.get::<PlanFileStore>().read_submitted_document(
+      let previous = session.state.files.read_submitted_document(
         &session.info.id,
         &plan.id,
         execution.revision,
       )?;
       execution.validate_amendment(plan.state, &reason, &baseline, &previous)?;
       let current = session
-        .view
-        .get::<PlanFileStore>()
+        .state.files
         .read_working_document(&session.info.id, &plan.id)?;
       let revision = plan.model_revision + 1;
       let deadline =
         crate::plan::resolution_deadline::ResolutionDeadline::new(resolution_remaining);
       let mut submitted = deadline.scope(|| {
-        session.view.get::<PlanFileStore>().submit_execution_revision(
+        session.state.files.submit_execution_revision(
           &session.info.id,
           revision,
           &current,
@@ -524,7 +522,7 @@ pub(super) fn apply_plan_tool(
       proposal.files = evidence.files;
       let comparison = evidence.comparison;
       if let Err(error) = execution.stage_completion(comparison.progress, now_ms) {
-        session.view.session.apply(
+        session.state.committed.apply(
           &mut session.store,
           &proposal.permit,
           crate::task::TaskEvent::ExecutionUpdated(Box::new(proposal.execution)),
@@ -552,7 +550,7 @@ pub(super) fn apply_plan_tool(
 /// Check the requested result and prepare its report without changing task
 /// state.
 pub(super) fn validate_phase_report(
-  session: &SessionRuntime,
+  session: &Execution,
   pending: &PendingExecutionPhase,
   interaction: &Exchange,
 ) -> Result<(
@@ -562,23 +560,23 @@ pub(super) fn validate_phase_report(
   let proposal = &pending.proposal;
   let workspace = Path::new(&session.info.workspace);
   let reservation = crate::session::checks::CheckReservation::acquire(
-    &session.view.data_root,
+    &session.state.data_root,
     workspace,
     crate::workspace_lock::RepositoryAccess::Read,
   )?;
   let current =
-    FileVersions::read(proposal.baseline.as_deref(), workspace, &session.view.data_root)?;
+    FileVersions::read(proposal.baseline.as_deref(), workspace, &session.state.data_root)?;
   if proposal.files != current {
     return Err(PlanVerificationError(proposal.files.changed_since(&current)).into());
   }
-  let runtime = session.view.session.runtime()?;
+  let runtime = session.state.committed.task_state()?;
   let (current, plan) = validate_execution_plan(session, &runtime, &proposal.permit)?;
   let invalid =
     || PlanVerificationError("The implementation changed before exchange close.".into());
   if plan.accepted_revision != Some(current.revision)
     || forge_plan::digest_serialized(current)? != proposal.execution_digest
     || forge_plan::digest_serialized(plan)? != proposal.plan_digest
-    || session.turn_cancellation.is_requested()
+    || session.state.cancellation.is_requested()
     || !interaction.turn.iter().any(|turn| {
       turn.provider().scope == proposal.exchange.scope
         && crate::session::tasks::turn_completed_normally(turn)
@@ -588,8 +586,7 @@ pub(super) fn validate_phase_report(
   }
   let document =
     session
-      .view
-      .get::<PlanFileStore>()
+      .state.files
       .read_submitted_document(&session.info.id, &plan.id, current.revision)?;
   if !plan.matches_accepted(current.revision, &document)? {
     return Err(invalid().into());
@@ -613,7 +610,7 @@ pub(super) fn validate_phase_report(
 
 /// Commit the amendment and its review row under the captured execution permit.
 fn commit_execution_amendment(
-  session: &mut SessionRuntime,
+  session: &mut Execution,
   proposal: PlanToolProposal,
   current_interaction: &mut Exchange,
   artifact: crate::session::ArtifactChange,
@@ -630,13 +627,13 @@ fn commit_execution_amendment(
   } = proposal;
   // A Stop can arrive while the revision is validated.
   crate::error::ensure!(
-    !session.turn_cancellation.is_requested(),
+    !session.state.cancellation.is_requested(),
     "execution interrupted during validation"
   );
   let revision = plan.model_revision;
   let (execution, approved_for_close) =
     current_interaction.commit_amendment(artifact, |record, change| {
-      session.view.session.submit_execution_amendment(
+      session.state.committed.submit_execution_amendment(
         &mut session.store,
         &permit,
         crate::session::tasks::ExecutionAmendment {
@@ -667,8 +664,8 @@ fn commit_execution_amendment(
 /// Validate execution and accepted plan ownership against one published task
 /// revision.
 fn validate_execution_plan<'snapshot>(
-  session: &SessionRuntime,
-  runtime: &'snapshot crate::history::live_session::RuntimeSnapshot,
+  session: &Execution,
+  runtime: &'snapshot crate::history::live_session::TaskState,
   permit: &crate::task::TaskPermit,
 ) -> Result<(&'snapshot PlanExecutionRecord, &'snapshot crate::plan::PlanRecord)> {
   permit.validate(runtime.task.as_ref())?;
@@ -686,13 +683,13 @@ fn validate_execution_plan<'snapshot>(
 
 /// Validate and store captured content before staging its exchange reference.
 fn prepare_implementation_report_node(
-  session: &SessionRuntime,
+  session: &Execution,
   execution: &mut PlanExecutionRecord,
   exchange_id: &str,
   mut report: ImplementationReport,
 ) -> Result<ExchangeNode> {
   crate::error::ensure!(
-    execution.state != PlanExecutionState::Complete || !session.turn_cancellation.is_requested(),
+    execution.state != PlanExecutionState::Complete || !session.state.cancellation.is_requested(),
     "execution interrupted while capturing implementation report"
   );
   let runs = crate::history::check::for_execution(
@@ -721,24 +718,24 @@ fn prepare_implementation_report_node(
 
 /// Restrict plan edits to the amendment directory for the accepted revision.
 pub(super) fn amendment_scope(
-  session: &SessionRuntime,
+  session: &Execution,
   execution: &PlanExecutionRecord,
 ) -> Result<crate::plan::PlanAuthoringScope> {
   let baseline = execution_baseline(session, execution)?
     .map(|checkpoint| (checkpoint.as_ref().clone(), session.store.objects.clone()));
   crate::plan::PlanAuthoringScope::amendment(
-    session.view.get::<PlanFileStore>().clone(),
+    session.state.files.clone(),
     &session.info.id,
     &execution.plan_id,
     execution.revision,
     &execution.id,
     baseline,
-    session.info.access.write_access,
+    session.info.settings.access.write_access,
   )
 }
 
 pub(super) fn execution_baseline<'session>(
-  session: &'session SessionRuntime,
+  session: &'session Execution,
   execution: &PlanExecutionRecord,
 ) -> Result<Option<&'session Arc<crate::session::checkpoints::CheckpointRecord>>> {
   execution
@@ -756,8 +753,8 @@ pub(super) fn execution_baseline<'session>(
 
 /// Build the standing task from the accepted revision.
 pub(super) fn execution_task(
-  session: &SessionRuntime,
-  runtime: &crate::history::live_session::RuntimeSnapshot,
+  session: &Execution,
+  runtime: &crate::history::live_session::TaskState,
 ) -> Result<Option<forge_provider_api::forge::ExecuteTask>> {
   let Some(crate::task::WorkflowSnapshot::Implement { execution }) =
     runtime.task.as_ref().map(|task| &task.workflow)
@@ -772,7 +769,7 @@ pub(super) fn execution_task(
   let accepted_revision = plan
     .accepted_revision
     .context("accepted plan revision is missing")?;
-  let accepted = session.view.get::<PlanFileStore>().read_submitted_document(
+  let accepted = session.state.files.read_submitted_document(
     &session.info.id,
     &plan.id,
     accepted_revision,
@@ -786,8 +783,7 @@ pub(super) fn execution_task(
     execution_id: execution.id.clone(),
     plan_id: execution.plan_id.clone(),
     directory: session
-      .view
-      .get::<PlanFileStore>()
+      .state.files
       .authoring_directory(
         &format!("{}/amendments/{}", session.info.id, accepted_revision),
         &plan.id,
@@ -799,8 +795,7 @@ pub(super) fn execution_task(
       "{}\nWrite the editable Markdown execution report to {}. Describe what changed, important decisions, manual verification and limitations. Harness adds recorded checks and the plan deviations. End with a brief completion notice.",
       execution.instructions(),
       session
-        .view
-        .get::<PlanFileStore>()
+        .state.files
         .report_directory(&session.info.id, &execution.id)
         .join("implementation.md")
         .display()

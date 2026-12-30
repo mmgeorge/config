@@ -13,7 +13,6 @@ mod steering;
 mod storage_failure;
 mod task_state;
 
-use crate::session::provider::SessionProvider;
 use {
   super::*,
   crate::session::timeline::TimelineChange,
@@ -46,14 +45,14 @@ async fn direct_document_changes_share_the_idle_session_batch() -> Result<()> {
     .decode_result::<crate::protocol::session::SessionSnapshot>()?
     .context("session response missing")?;
   let session = opened.session.details.id.as_str();
-  let handle = service.registry().await?.resolve(session).await?;
+  let handle = service.resolve(session).await?;
   let (sink, mut output) = forge_protocol::outbound::channel();
   handle.attach_editor(&sink)?;
 
   tokio::time::pause();
   let started = tokio::time::Instant::now();
   for revision in [4, 5] {
-    handle.context.output
+    handle.state.output
       .send(TimelineChange::status_changed(session.to_owned(), revision))?;
     if revision == 4 {
       tokio::time::advance(Duration::from_millis(40)).await;
@@ -119,9 +118,8 @@ async fn context_inspection_server_catalog_requires_sampled_binding()
   service
     .open_session(1, initialize(&fixture, "mock"))
     .await?;
-  let registry = service.registry().await?;
-  let session_id = registry.initial_session_id().to_owned();
-  let handle = registry.resolve(&session_id).await?;
+  let session_id = service.initial_session_id().to_owned();
+  let handle = service.resolve(&session_id).await?;
   let detail_count = Arc::new(AtomicUsize::new(0));
   let reading = Arc::new(tokio::sync::Notify::new());
   let answer = Arc::new(tokio::sync::Notify::new());
@@ -177,16 +175,16 @@ async fn context_inspection_server_catalog_requires_sampled_binding()
       }
     }
   });
-  let provider = host_fixture_provider(&handle.context.view.data_root, native);
-  handle.context.live
-    .lock()
-    .await
-    .set_provider_for_test(provider.clone());
-  let request = crate::session::provider_request::provider_request(
-    &*handle.context.live.lock().await,
-    crate::session::provider::ProviderInput::from_user_text(""),
-    crate::session::provider::PromptMode::Chat,
-  )?;
+  let provider = host_fixture_provider(&handle.state.data_root, native);
+  let fixture_provider = provider.clone();
+  let request = handle.inspect(move |live| {
+    live.set_provider_for_test(fixture_provider);
+    crate::session::provider_request::provider_request(
+      live,
+      crate::session::provider::ProviderInput::from_user_text(""),
+      crate::session::provider::PromptMode::Chat,
+    )
+  }).await?;
   assert!(provider.thread_open(request).await?.is_some());
   let (sink, mut output) = forge_protocol::outbound::channel();
   let query = |id, params| {
@@ -259,7 +257,7 @@ async fn context_inspection_server_catalog_requires_sampled_binding()
     .unwrap_err();
   assert!(stale.to_string().contains("changed"), "{stale}");
 
-  let catalog_request = handle.get::<SessionProvider>().catalog.read().await.clone();
+  let catalog_request = handle.state.provider.catalog.read().await.clone();
   let inspection_thread = catalog_request.inspection_thread()?;
   assert_eq!(detail_count.load(Ordering::Acquire), 2);
   let retire = async {

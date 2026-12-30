@@ -3,12 +3,12 @@
 use {
   super::queued_input::QueuedInput,
   crate::session::{
-    OutputUpdate, InputRequest, SessionRuntime,
+    OutputUpdate, InputRequest, Execution,
     command::SessionConfigurationPatch,
     error::OperationError,
     input::{InputKind, submissions::InputAbandonment},
     provider::ProviderReadGuard,
-    context::SessionContext,
+    SessionState,
     settings::settings_error,
     turn_change::{Change, Changed, TurnChange},
     turn_stop::{PAUSE, StopEvent, TurnStatus, TurnStop},
@@ -67,8 +67,8 @@ impl Preparation {
     input: &QueuedInput,
     event: StopEvent,
     status: TurnStatus,
-    live: &mut SessionRuntime,
-    services: &SessionContext,
+    live: &mut Execution,
+    shared: &SessionState,
     events: &mut Vec<OutputUpdate>,
     closing: bool,
   ) -> Result<Option<PreparedInput>, OperationError> {
@@ -77,7 +77,7 @@ impl Preparation {
     }
     match self
       .change
-      .update(event, status, live, services, events, closing)?
+      .update(event, status, live, shared, events, closing)?
     {
       None => {},
       Some(Changed::Closing) => {
@@ -96,7 +96,7 @@ impl Preparation {
   fn after_settings(
     &mut self,
     input: &QueuedInput,
-    live: &mut SessionRuntime,
+    live: &mut Execution,
   ) -> Result<(), OperationError> {
     self.change.stop.remove_limit();
     let mut updates = Vec::new();
@@ -120,7 +120,7 @@ impl Preparation {
 
   fn continue_exchange(
     &mut self,
-    live: &mut SessionRuntime,
+    live: &mut Execution,
     closing: bool,
   ) -> Result<PreparedInput, OperationError> {
     let exchange = self.change.exchange.as_ref();

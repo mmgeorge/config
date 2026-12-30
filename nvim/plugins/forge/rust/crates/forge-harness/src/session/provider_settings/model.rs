@@ -1,7 +1,7 @@
 use crate::{
   error::{Context, Result},
   session::{
-    PlanExecutor, SessionRuntime, SessionDetails,
+    EffectiveSettings, Execution, PlanExecutor,
     command::{ConfigurationError, SelectionChange, SettingsFields},
     provider::{ProviderModel, ServiceTier},
   },
@@ -9,7 +9,7 @@ use crate::{
 
 /// Check provider support before resolving model selections against the
 /// catalog.
-pub(super) fn check_model_capabilities(session: &SessionRuntime, params: &SettingsFields) -> Result<()> {
+pub(super) fn check_model_capabilities(session: &Execution, params: &SettingsFields) -> Result<()> {
   if let Some(tier) = params.service_tier {
     tier
       .validate(&session.capability)
@@ -19,13 +19,13 @@ pub(super) fn check_model_capabilities(session: &SessionRuntime, params: &Settin
     !params
       .model
       .as_ref()
-      .is_some_and(|model| model.0.as_str() != session.info.model)
+      .is_some_and(|model| model.0.as_str() != session.info.settings.model)
       || session.capability.model_selection,
     ConfigurationError::ModelUnavailable,
   );
   crate::error::ensure!(
     !params.effort.as_ref().is_some_and(
-      |effort| effort.0.as_str() != "default" && effort.0.as_str() != session.info.effort
+      |effort| effort.0.as_str() != "default" && effort.0.as_str() != session.info.settings.effort
     ) || session.capability.effort_selection,
     ConfigurationError::EffortUnavailable,
   );
@@ -35,8 +35,8 @@ pub(super) fn check_model_capabilities(session: &SessionRuntime, params: &Settin
 /// Apply catalog-validated model tuning and report whether the edit changes
 /// remembered tuning.
 pub(super) fn validate_primary_model(
-  session: &SessionRuntime,
-  configured: &mut SessionDetails,
+  session: &Execution,
+  configured: &mut EffectiveSettings,
   params: &SettingsFields,
   models: &[ProviderModel],
 ) -> Result<bool> {
@@ -48,7 +48,7 @@ pub(super) fn validate_primary_model(
     SelectionChange::Clear | SelectionChange::Keep => None,
   };
   let context_changed = !matches!(params.context_window, SelectionChange::Keep);
-  let mut selected_tier = requested_service_tier.unwrap_or(session.info.service_tier);
+  let mut selected_tier = requested_service_tier.unwrap_or(session.info.settings.service_tier);
   let validate_tier = selected_tier != ServiceTier::Standard
     && (requested_service_tier.is_some() || requested_model.is_some());
   if requested_model.is_some()
@@ -56,7 +56,7 @@ pub(super) fn validate_primary_model(
     || requested_effort.is_some()
     || requested_context_window.is_some()
   {
-    let selected_model = requested_model.unwrap_or(&session.info.model);
+    let selected_model = requested_model.unwrap_or(&session.info.settings.model);
     let model = ProviderModel::resolve_model(models, selected_model)
       .context(ConfigurationError::ModelUnavailable)?;
     if model.id != configured.model {
@@ -126,11 +126,11 @@ pub(super) fn validate_primary_model(
 /// Validate the plan executor selection independently of the primary model
 /// edit.
 pub(super) fn resolve_executor(
-  session: &SessionRuntime,
+  session: &Execution,
   params: &SettingsFields,
   models: &[ProviderModel],
 ) -> Result<PlanExecutor> {
-  let mut plan_executor = session.info.plan_executor.clone();
+  let mut plan_executor = session.info.settings.plan_executor.clone();
   if let Some(enabled) = params.plan_executor_enabled {
     if enabled {
       crate::error::ensure!(
@@ -138,8 +138,8 @@ pub(super) fn resolve_executor(
         ConfigurationError::PlanExecutorUnavailable
       );
       if plan_executor.model.is_none() {
-        plan_executor.model = Some(session.info.model.clone());
-        plan_executor.effort = Some(session.info.effort.clone());
+        plan_executor.model = Some(session.info.settings.model.clone());
+        plan_executor.effort = Some(session.info.settings.effort.clone());
       }
     }
     plan_executor.enabled = enabled;
@@ -175,8 +175,8 @@ pub(super) fn resolve_executor(
 
 /// Validate an explicit utility model or clear its override.
 pub(super) fn resolve_question_model(
-  session: &SessionRuntime,
-  configured: &SessionDetails,
+  session: &Execution,
+  configured: &EffectiveSettings,
   params: &SettingsFields,
   models: &[ProviderModel],
 ) -> Result<Option<crate::settings::AskModel>> {

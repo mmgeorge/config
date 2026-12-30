@@ -1,355 +1,106 @@
-//! Queue commands, provider events, and output requests for one running
-//! session.
+//! Carry command admissions and control events into a session loop.
 
 #[cfg(test)]
-use super::command::CommandId;
-#[cfg(test)]
-use super::command_records::CommandRecord;
+use super::{
+  command::CommandId,
+  command_records::CommandRecord,
+};
 use {
   super::{
-    command::{CommandRequest, CommandResult, ExecuteCommandError},
-    command_queue::{CommandQueue, CommandReply, QueueAvailability},
-    command_records::{CommandRecordError, CommandRecords},
+    command::{CommandRequest, ExecuteCommandError},
+    command_queue::CommandReply,
+    command_records::{Admission, CommandRecordError},
     question_event::{QuestionEventError, QuestionEvents, QuestionRequest},
+    SessionState,
   },
   crate::error::Result,
-  forge_protocol::outbound,
   std::sync::Arc,
   tokio::sync::{mpsc, oneshot},
 };
 
 /// Maximum number of events waiting for the session.
-pub(super) const SESSION_QUEUE_CAPACITY: usize = forge_protocol::MAX_PENDING_FRAMES;
+pub(crate) const SESSION_QUEUE_CAPACITY: usize = forge_protocol::MAX_PENDING_FRAMES;
 
-/// Receive session commands, internal events, and shutdown retries.
-pub(crate) struct SessionQueue {
-  pub(super) receiver: mpsc::Receiver<SessionEvent>,
-  /// True after the receiver confirms no buffered events or outstanding permits
-  /// remain.
-  pub(super) drained: bool,
-  pub(super) shutdown_retry: Arc<tokio::sync::Notify>,
-  pub(super) commands: CommandQueue,
-  pub(super) intake: Arc<CommandIntake>,
-}
-
-impl SessionQueue {
-  /// Open a session queue and its sender using the session's command records.
-  pub(crate) fn open(
-    records: Arc<CommandRecords>,
-    output: Arc<super::SessionOutput>,
-  ) -> (SessionSender, Self) {
-    let session_id = output.session_id().to_owned();
-    let commands = CommandQueue::new(records.clone(), output);
-    let (sender, receiver) = mpsc::channel(SESSION_QUEUE_CAPACITY);
-    let intake = Arc::new(CommandIntake {
-      records: std::sync::Mutex::new(Some(records)),
-      sender: sender.downgrade(),
-      availability: commands.admission_state(),
-      session_id,
-    });
-    let queue = sender.downgrade();
-    // Keep question callbacks ordered with commands without keeping the queue
-    // alive.
-    let question_events = QuestionEvents::new(move |request| {
-      let sender = queue.upgrade().ok_or(QuestionEventError::SessionClosed)?;
-      sender
-        .try_send(SessionEvent::Question(request))
-        .map_err(|error| match error {
-          mpsc::error::TrySendError::Full(_) => QuestionEventError::QueueFull,
-          mpsc::error::TrySendError::Closed(_) => QuestionEventError::SessionClosed,
-        })?;
-      drop(sender);
-      Ok(())
-    });
-    let shutdown_retry = Arc::new(tokio::sync::Notify::new());
-    (
-      SessionSender {
-        sender,
-        question_events,
-        intake: intake.clone(),
-        shutdown_retry: shutdown_retry.clone(),
-      },
-      SessionQueue {
-        receiver,
-        drained: false,
-        shutdown_retry,
-        commands,
-        intake,
-      },
-    )
-  }
-}
-
-/// Submit commands and provider events to the session.
-/// Admitted work continues if a caller stops waiting for its response.
-pub(crate) struct SessionSender {
-  sender: mpsc::Sender<SessionEvent>,
-  question_events: QuestionEvents,
-  intake: Arc<CommandIntake>,
-  shutdown_retry: Arc<tokio::sync::Notify>,
-}
-
-/// Serialize command admission and queue insertion with the same lock.
-pub(super) struct CommandIntake {
-  records: std::sync::Mutex<Option<Arc<CommandRecords>>>,
-  sender: mpsc::WeakSender<SessionEvent>,
-  availability: tokio::sync::watch::Receiver<QueueAvailability>,
-  session_id: String,
-}
-
-impl CommandIntake {
-  pub(super) fn submit(
+impl SessionState {
+  /// Reserve inbox space and assign the command sequence under the same lock.
+  pub(crate) fn enqueue_command(
     &self,
+    inbox: &mpsc::Sender<SessionEvent>,
     request: Arc<CommandRequest>,
     send_receipt: bool,
-    reply: CommandReply,
+    reply: Option<CommandReply>,
   ) -> Result<Option<forge_protocol::message::SessionEvent>, ExecuteCommandError> {
     let mut records = self
-      .records
-      .lock()
+      .commands
+      .lock_admission()
       .map_err(|_| ExecuteCommandError::OutcomeUncommitted)?;
-    match *self.availability.borrow() {
-      QueueAvailability::Open => {},
-      QueueAvailability::Closing => return Err(ExecuteCommandError::SessionClosed),
-      QueueAvailability::StorageUnavailable => {
-        return Err(ExecuteCommandError::OutcomeUncommitted);
-      },
+    match records.admission {
+      Admission::Open => {},
+      Admission::Closing => return Err(ExecuteCommandError::SessionClosed),
+      Admission::StorageUnavailable => return Err(ExecuteCommandError::OutcomeUncommitted),
     }
-    let sender = self
-      .sender
-      .upgrade()
-      .ok_or(ExecuteCommandError::SessionClosed)?;
-    let permit = sender.try_reserve().map_err(|error| match error {
-      mpsc::error::TrySendError::Full(_) => ExecuteCommandError::QueueFull,
-      mpsc::error::TrySendError::Closed(_) => ExecuteCommandError::SessionClosed,
-    })?;
-    let admission = match records
-      .as_ref()
-      .ok_or(ExecuteCommandError::OutcomeUncommitted)?
-      .admit(&request)
-    {
-      Ok(admission) => admission,
-      Err(CommandRecordError::IdentityConflict) => {
-        return Err(ExecuteCommandError::IdentityConflict);
-      },
+    let permit = inbox.try_reserve().map_err(inbox_error)?;
+    let admitted = match records.admit(&request) {
+      Ok(admitted) => admitted,
+      Err(CommandRecordError::IdentityConflict) => return Err(ExecuteCommandError::IdentityConflict),
       Err(error) => {
-        *records = None;
+        records.admission = Admission::StorageUnavailable;
         permit.send(SessionEvent::CommandStorageFailed(error.to_string()));
         return Err(ExecuteCommandError::OutcomeUncommitted);
       },
     };
-    let receipt = match request.command.submission() {
-      Some(input) if send_receipt && !admission.finished => Some(
-        forge_protocol::message::SessionEvent::new(
-          self.session_id.clone(),
-          forge_protocol::contract::SessionEventName::InputReceived,
-          crate::session::event::EventDetails::Input {
-            operation_id: request.id.as_str(),
-            id: input.id.as_str(),
-            sequence: admission.sequence,
-          },
-        )
-        .expect("session event is serializable"),
-      ),
-      _ => None,
-    };
+    let receipt = (send_receipt && !admitted.finished)
+      .then(|| self.input_received(&request, admitted.sequence))
+      .flatten();
     permit.send(SessionEvent::Command { request, reply });
     Ok(receipt)
   }
-}
 
-impl SessionSender {
-  /// Read an admitted command without waiting for the session loop.
-  #[cfg(test)]
-  pub(crate) fn retained_command(
+  fn input_received(
     &self,
-    id: &CommandId,
-  ) -> Result<Option<CommandRecord>, CommandRecordError> {
-    let records = self
-      .intake
-      .records
-      .lock()
-      .map_err(|_| CommandRecordError::IntakeUnavailable)?;
-    Ok(records.as_ref().and_then(|records| records.lookup(id)))
-  }
-
-  /// Read composer prompts that still need their input changes applied.
-  pub(crate) fn admitted_prompts(
-    &self,
-  ) -> Result<Vec<super::command::AdmittedPrompt>, CommandRecordError> {
-    if !matches!(*self.intake.availability.borrow(), QueueAvailability::Open) {
-      return Ok(Vec::new());
-    }
-    let records = self
-      .intake
-      .records
-      .lock()
-      .map_err(|_| CommandRecordError::IntakeUnavailable)?;
-    Ok(
-      records
-        .as_ref()
-        .map_or_else(Vec::new, |records| records.admitted_prompts()),
+    request: &CommandRequest,
+    sequence: u64,
+  ) -> Option<forge_protocol::message::SessionEvent> {
+    let input = request.command.submission()?;
+    Some(
+      forge_protocol::message::SessionEvent::new(
+        self.session_id().to_owned(),
+        forge_protocol::contract::SessionEventName::InputReceived,
+        super::event::EventDetails::Input {
+          operation_id: request.id.as_str(),
+          id: input.id.as_str(),
+          sequence,
+        },
+      )
+      .expect("session event is serializable"),
     )
   }
+}
 
-  /// Settle initialization through the owner and attach output for either
-  /// outcome.
-  pub(crate) async fn initialize_provider(
-    &self,
-    initialized: Result<
-      super::provider_lifecycle::ProviderInitialization,
-      super::provider_lifecycle::ProviderLifecycleError,
-    >,
-  ) -> Result<(), super::provider_lifecycle::ProviderLifecycleError> {
-    let (reply, response) = oneshot::channel();
-    self
-      .sender
-      .send(SessionEvent::ProviderInitialized { initialized, reply })
-      .await
-      .map_err(|_| super::provider_lifecycle::ProviderLifecycleError::SessionClosed)?;
-    response
-      .await
-      .map_err(|_| super::provider_lifecycle::ProviderLifecycleError::SessionClosed)?
+pub(crate) fn inbox_error<T>(error: mpsc::error::TrySendError<T>) -> ExecuteCommandError {
+  match error {
+    mpsc::error::TrySendError::Full(_) => ExecuteCommandError::QueueFull,
+    mpsc::error::TrySendError::Closed(_) => ExecuteCommandError::SessionClosed,
   }
+}
 
-  /// Capture a coherent reconnect response while reserving its ordered output
-  /// boundary.
-  pub(crate) async fn reconnect_snapshot(
-    &self,
-  ) -> Result<super::ReconnectSnapshot, super::ReconnectError> {
-    let (reply, response) = oneshot::channel();
-    self
-      .sender
-      .try_send(SessionEvent::ReconnectSnapshot { reply })
+/// Keep question callbacks ordered with commands without keeping the inbox alive.
+pub(crate) fn question_events(inbox: &mpsc::Sender<SessionEvent>) -> QuestionEvents {
+  let inbox = inbox.downgrade();
+  QuestionEvents::new(move |request| {
+    let inbox = inbox.upgrade().ok_or(QuestionEventError::SessionClosed)?;
+    inbox
+      .try_send(SessionEvent::Question(request))
       .map_err(|error| match error {
-        mpsc::error::TrySendError::Full(_) => super::ReconnectError::QueueFull,
-        mpsc::error::TrySendError::Closed(_) => super::ReconnectError::SessionClosed,
-      })?;
-    response
-      .await
-      .map_err(|_| super::ReconnectError::ReplyLost)?
-  }
-
-  /// Get a non-owning event handle for scoped tool callbacks and user question
-  /// decisions.
-  pub(crate) fn question_events(&self) -> QuestionEvents {
-    self.question_events.clone()
-  }
-
-  /// Queue a typed command and wait for its committed result.
-  /// Dropping the caller's wait does not cancel an admitted command.
-  #[cfg(test)]
-  pub(crate) async fn execute_command(
-    &self,
-    command: super::command::Command,
-  ) -> Result<CommandResult, ExecuteCommandError> {
-    let id =
-      CommandId::new(uuid::Uuid::new_v4().to_string()).expect("generated command UUID is nonempty");
-    self
-      .submit_command(Arc::new(CommandRequest { id, command }), None, None)
-      .await
-  }
-
-  /// Queue an output command with its original ID so retries reuse the recorded
-  /// result.
-  #[cfg(test)]
-  pub(crate) async fn execute_identified(
-    &self,
-    request: impl Into<Arc<CommandRequest>>,
-    messages: outbound::Sender,
-  ) -> Result<CommandResult, ExecuteCommandError> {
-    self.submit_command(request.into(), Some(messages), None).await
-  }
-
-  pub(crate) async fn execute_ordered(
-    &self,
-    request: impl Into<Arc<CommandRequest>>,
-    messages: outbound::Sender,
-    turn: crate::session::RequestTurn,
-  ) -> Result<CommandResult, ExecuteCommandError> {
-    self.submit_command(request.into(), Some(messages), turn).await
-  }
-
-  /// Read a command after the session loop has handled every earlier event.
-  #[cfg(test)]
-  pub(crate) async fn command_status(
-    &self,
-    id: CommandId,
-  ) -> Result<Option<CommandRecord>, ExecuteCommandError> {
-    let (reply, response) = oneshot::channel();
-    self
-      .sender
-      .try_send(SessionEvent::Status { id, reply })
-      .map_err(|error| match error {
-        mpsc::error::TrySendError::Full(_) => ExecuteCommandError::QueueFull,
-        mpsc::error::TrySendError::Closed(_) => ExecuteCommandError::SessionClosed,
-      })?;
-    response.await.map_err(|_| ExecuteCommandError::ReplyLost)?
-  }
-
-  /// Release the next mutation before waiting for delivery or execution.
-  async fn submit_command(
-    &self,
-    request: Arc<CommandRequest>,
-    messages: Option<outbound::Sender>,
-    turn: crate::session::RequestTurn,
-  ) -> Result<CommandResult, ExecuteCommandError> {
-    let (reply, response) = oneshot::channel();
-    let receipt = self.intake.submit(request, messages.is_some(), reply)?;
-    drop(turn);
-    if let (Some(output), Some(receipt)) = (messages, receipt) {
-      // Losing a transport view never withdraws a durable command.
-      let _ = output.send(receipt).await;
-    }
-    response.await.map_err(|_| ExecuteCommandError::ReplyLost)?
-  }
-
-  /// Recover only the selected observation generation through owner-retained
-  /// stages.
-  pub(crate) async fn recover_listener(
-    &self,
-    queue: Arc<crate::session::provider::threads::EventQueue>,
-  ) -> Result<(), super::provider_lifecycle::ProviderLifecycleError> {
-    self.recover_provider_events(queue).await?.await
-  }
-
-  /// Enqueue a recovery of the selected observation generation and return its
-  /// pending result.
-  ///
-  /// The session has queued the request when this returns, ahead of any event
-  /// the caller sends afterwards, so a caller that must not wait for the
-  /// recovery can still order its own command behind it.
-  pub(crate) async fn recover_provider_events(
-    &self,
-    queue: Arc<crate::session::provider::threads::EventQueue>,
-  ) -> Result<
-    impl std::future::Future<Output = Result<(), super::provider_lifecycle::ProviderLifecycleError>>
-    + Send
-    + 'static,
-    super::provider_lifecycle::ProviderLifecycleError,
-  > {
-    let (reply, response) = oneshot::channel();
-    self
-      .sender
-      .send(SessionEvent::RecoverListener { queue, reply })
-      .await
-      .map_err(|_| super::provider_lifecycle::ProviderLifecycleError::SessionClosed)?;
-    Ok(async move {
-      response
-        .await
-        .map_err(|_| super::provider_lifecycle::ProviderLifecycleError::ListenerUnavailable)?
-    })
-  }
-
-  /// Close intake and let admitted work settle before the driver ends.
-  pub(crate) async fn close(&self) {
-    self.shutdown_retry.notify_one();
-    let _ = self.sender.send(SessionEvent::Close).await;
-  }
+        mpsc::error::TrySendError::Full(_) => QuestionEventError::QueueFull,
+        mpsc::error::TrySendError::Closed(_) => QuestionEventError::SessionClosed,
+      })
+  })
 }
 
 /// Carry one request or internal event into the session loop.
-pub(super) enum SessionEvent {
+pub(crate) enum SessionEvent {
+  Control(super::Control),
   RecoverListener {
     queue: Arc<crate::session::provider::threads::EventQueue>,
     reply: oneshot::Sender<Result<(), super::provider_lifecycle::ProviderLifecycleError>>,
@@ -361,14 +112,12 @@ pub(super) enum SessionEvent {
     >,
     reply: oneshot::Sender<Result<(), super::provider_lifecycle::ProviderLifecycleError>>,
   },
-  ReconnectSnapshot {
-    reply: oneshot::Sender<Result<super::ReconnectSnapshot, super::ReconnectError>>,
-  },
+  Reconnect(super::reconnect::ReconnectRequest),
   Question(QuestionRequest),
   CommandStorageFailed(String),
   Command {
     request: Arc<CommandRequest>,
-    reply: CommandReply,
+    reply: Option<CommandReply>,
   },
   #[cfg(test)]
   Status {

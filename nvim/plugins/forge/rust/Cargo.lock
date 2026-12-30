@@ -1020,9 +1020,11 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "forge-buffer",
+ "forge-diagram",
  "forge-git",
  "forge-harness",
  "forge-host",
+ "forge-markdown",
  "forge-protocol",
  "forge-provider-api",
  "forge-test",
@@ -1105,6 +1107,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "forge-diagram"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "forge-protocol",
+ "merman",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tiny-skia",
+ "tokio",
+]
+
+[[package]]
 name = "forge-diff"
 version = "0.1.0"
 dependencies = [
@@ -1125,7 +1141,6 @@ version = "0.1.0"
 dependencies = [
  "forge-buffer",
  "forge-diff",
- "forge-markdown",
  "forge-syntax",
  "memchr",
  "serde",
@@ -1289,10 +1304,9 @@ dependencies = [
 name = "forge-host"
 version = "0.1.0"
 dependencies = [
- "base64 0.22.1",
  "forge-buffer",
+ "forge-diagram",
  "forge-diff",
- "forge-diff-view",
  "forge-git",
  "forge-github",
  "forge-harness",
@@ -1306,12 +1320,10 @@ dependencies = [
  "forge-syntax",
  "forge-test-support",
  "forge-trace",
- "merman",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror",
- "tiny-skia",
  "tokio",
  "tokio-stream",
  "tokio-util",
@@ -1323,9 +1335,21 @@ name = "forge-markdown"
 version = "0.1.0"
 dependencies = [
  "forge-buffer",
+ "forge-diff",
+ "forge-diff-view",
+ "forge-git",
+ "forge-protocol",
+ "forge-rpc-macros",
+ "forge-syntax",
+ "futures-util",
  "pulldown-cmark",
  "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tracing",
  "unicode-segmentation",
+ "windows",
 ]
 
 [[package]]

@@ -9,9 +9,6 @@ mod settlement;
 mod steering;
 
 use {
-  crate::session::input::SessionInputQueue,
-  crate::session::provider::SessionProvider,
-  crate::session::provider::submission::SubmissionStore,
   super::{
     InputKind, InputKindExt as _, InputMatch, InputMessage, InputStatus, InputTransition, InputUpdate,
     submissions::{
@@ -19,7 +16,7 @@ use {
     },
   },
   crate::session::{
-    OutputUpdate, ExchangeResult, InputRequest, SessionRuntime,
+    OutputUpdate, ExchangeResult, InputRequest, Execution,
     command::{InputRevision, SessionConfigurationPatch, normalize_model},
     error::OperationError,
     exchange::{PromptFailure, QueuedTurn},
@@ -28,7 +25,7 @@ use {
       submission::{Submission, SubmissionStatus},
     },
     provider_slot::ProviderPermit,
-    context::SessionContext,
+    SessionState,
     turn_stop::{StopEvent, StoppedWork, TurnStatus},
     updates::{self, SessionUpdateStream},
   },
@@ -70,13 +67,13 @@ impl InputSend {
     provider_permit: ProviderPermit,
     command_permit: OwnedSemaphorePermit,
     check_scope_id: Option<crate::session::provider::ExchangeId>,
-    services: &SessionContext,
+    shared: &SessionState,
   ) -> Self {
     Self::start_with_destination(
       message,
       Some(provider_permit),
       command_permit,
-      services,
+      shared,
       InputDestination::Prompt { check_scope_id },
     )
   }
@@ -87,13 +84,13 @@ impl InputSend {
     command_permit: OwnedSemaphorePermit,
     order: OwnedSemaphorePermit,
     target: SteeringRoute,
-    services: &SessionContext,
+    shared: &SessionState,
   ) -> Self {
     Self::start_with_destination(
       message,
       None,
       command_permit,
-      services,
+      shared,
       InputDestination::Steering {
         target,
         order: Some(order),
@@ -106,11 +103,11 @@ impl InputSend {
     message: InputMessage,
     provider_permit: Option<ProviderPermit>,
     command_permit: OwnedSemaphorePermit,
-    services: &SessionContext,
+    shared: &SessionState,
     destination: InputDestination,
   ) -> Self {
     let pending = if message.kind != InputKind::Compact && message.route().is_none() {
-      services.get::<SessionInputQueue>().pending.get(message.id.as_str())
+      shared.inputs.pending.get(message.id.as_str())
     }
     else {
       None
@@ -122,7 +119,7 @@ impl InputSend {
       pending,
       steering: matches!(destination, InputDestination::Steering { .. }),
     };
-    let provider = services.get::<SessionProvider>().clone();
+    let provider = shared.provider.clone();
     let claim = Box::pin(async move {
       Ok(InputClaim {
         settings: settings?,
@@ -236,8 +233,8 @@ impl InputSend {
     &mut self,
     event: InputSendEvent,
     status: TurnStatus,
-    session: &mut SessionRuntime,
-    services: &SessionContext,
+    session: &mut Execution,
+    shared: &SessionState,
     submissions: &mut InputSubmissions,
     admission: InputPermissions,
   ) -> Result<InputSendProgress, OperationError> {
@@ -249,32 +246,32 @@ impl InputSend {
         let claim = claim?;
         if let Some(reason) = self
           .queued
-          .interruption(services, admission.session_closing)?
+          .interruption(shared, admission.session_closing)?
         {
-          return self.finish_interrupted(reason, services);
+          return self.finish_interrupted(reason, shared);
         }
-        self.dispatch(claim, status, session, services, submissions)
+        self.dispatch(claim, status, session, shared, submissions)
       },
       InputSendEvent::Prepared(event) => {
-        self.update_preparation(event, status, session, services, submissions, admission)
+        self.update_preparation(event, status, session, shared, submissions, admission)
       },
       InputSendEvent::Prompt(result) => {
-        self.finish_turn(result, session, services, submissions, admission.storage_available)
+        self.finish_turn(result, session, shared, submissions, admission.storage_available)
       },
       InputSendEvent::SteeringQueued(result) => {
         if result.is_ok() {
-          self.release_steering_order(services);
+          self.release_steering_order(shared);
         }
         Ok(InputSendProgress::waiting())
       },
       InputSendEvent::Steered(result) => {
-        self.finish_steering(result, session, services, submissions, admission)
+        self.finish_steering(result, session, shared, submissions, admission)
       },
       InputSendEvent::ContinuationSent => {
         if !admission.storage_available {
           return Err(OperationError::StorageUncommitted);
         }
-        self.finish_local(services)
+        self.finish_local(shared)
       },
     }
   }
@@ -317,15 +314,15 @@ impl InputSend {
     &mut self,
     claim: InputClaim,
     status: TurnStatus,
-    session: &mut SessionRuntime,
-    services: &SessionContext,
+    session: &mut Execution,
+    shared: &SessionState,
     submissions: &mut InputSubmissions,
   ) -> Result<InputSendProgress, OperationError> {
     let input = &self.queued;
     let changes_session =
       claim.settings.is_some() || matches!(input.message.kind, InputKind::Compact);
     if !changes_session && !input.has_content() {
-      return self.finish_local(services);
+      return self.finish_local(shared);
     }
     if !changes_session
       && (input.steering
@@ -334,7 +331,7 @@ impl InputSend {
             .map_err(OperationError::Domain)?
             .is_none())
     {
-      return self.prepare_submission(&claim.provider, session, services, submissions);
+      return self.prepare_submission(&claim.provider, session, shared, submissions);
     }
     self.stage = SendStage::Preparing(Box::new(Preparation::start(input, claim)));
     Ok(InputSendProgress::waiting())
@@ -344,8 +341,8 @@ impl InputSend {
     &mut self,
     event: StopEvent,
     status: TurnStatus,
-    session: &mut SessionRuntime,
-    services: &SessionContext,
+    session: &mut Execution,
+    shared: &SessionState,
     submissions: &mut InputSubmissions,
     admission: InputPermissions,
   ) -> Result<InputSendProgress, OperationError> {
@@ -362,7 +359,7 @@ impl InputSend {
       event,
       status,
       session,
-      services,
+      shared,
       &mut events,
       admission.session_closing,
     )?;
@@ -375,8 +372,8 @@ impl InputSend {
       });
     };
     match prepared {
-      PreparedInput::Abandon(reason) => self.finish_interrupted(reason, services),
-      PreparedInput::Applied => self.finish_local(services),
+      PreparedInput::Abandon(reason) => self.finish_interrupted(reason, shared),
+      PreparedInput::Applied => self.finish_local(shared),
       PreparedInput::Resume(request, updates) => {
         Ok(self.handoff_turn(*request, updates, None, None))
       },
@@ -389,11 +386,11 @@ impl InputSend {
         let _permit = preparation.change.permit.take();
         if let Some(reason) = self
           .queued
-          .interruption(services, admission.session_closing)?
+          .interruption(shared, admission.session_closing)?
         {
-          return self.finish_interrupted(reason, services);
+          return self.finish_interrupted(reason, shared);
         }
-        self.prepare_submission(&provider, session, services, submissions)
+        self.prepare_submission(&provider, session, shared, submissions)
       },
     }
   }
@@ -401,15 +398,15 @@ impl InputSend {
   fn prepare_submission(
     &mut self,
     provider: &ProviderReadGuard,
-    session: &mut SessionRuntime,
-    services: &SessionContext,
+    session: &mut Execution,
+    shared: &SessionState,
     submissions: &mut InputSubmissions,
   ) -> Result<InputSendProgress, OperationError> {
-    let queue = services.get::<SessionInputQueue>();
+    let queue = &shared.inputs;
     if let Some(pending) = &self.queued.pending
       && !queue.pending.contains(&pending.id)
     {
-      return self.finish_interrupted(InputAbandonment::Superseded, services);
+      return self.finish_interrupted(InputAbandonment::Superseded, shared);
     }
     let input = payload::provider_input(
       &self.queued.message,
@@ -430,18 +427,18 @@ impl InputSend {
       .message
       .kind
       .submission_policy(queued.input.id.clone());
-    let submission = services.get::<SubmissionStore>()
+    let submission = shared.submissions
       .prepare(&request, policy)
       .map_err(crate::session::provider::submission::submission_error);
-    self.send_input(submission, provider, session, services, submissions)
+    self.send_input(submission, provider, session, shared, submissions)
   }
 
   fn send_input(
     &mut self,
     submission: Result<Arc<Submission>, crate::session::provider::ProviderError>,
     provider: &ProviderReadGuard,
-    session: &mut SessionRuntime,
-    services: &SessionContext,
+    session: &mut Execution,
+    shared: &SessionState,
     submissions: &mut InputSubmissions,
   ) -> Result<InputSendProgress, OperationError> {
     let submission = submission.map_err(|error| {
@@ -454,7 +451,7 @@ impl InputSend {
     if matches!(record.send_state, SubmissionStatus::Accepted) {
       // The send this input retried arrived after all.
       self.provider_permit = None;
-      return self.finish_local(services);
+      return self.finish_local(shared);
     }
     let direct = self.queued.direct_source().then(|| {
       let route = match self.destination {
@@ -464,10 +461,10 @@ impl InputSend {
       (self.queued.message.clone(), route)
     });
     let input = submissions
-      .register(self.queued.input.clone(), submission.clone(), direct, services)
+      .register(self.queued.input.clone(), submission.clone(), direct, shared)
       .map_err(|error| OperationError::Domain(error.into()))?;
     let message = submissions
-      .message_for_send(&self.queued.input, submission.receipt_id(), services)
+      .message_for_send(&self.queued.input, submission.receipt_id(), shared)
       .map_err(|error| OperationError::Domain(error.into()))?;
     if let InputDestination::Steering { target, .. } = &self.destination {
       let send = SteeringSend::start(target, provider, submission, message.text);
@@ -493,15 +490,15 @@ impl InputSend {
     )
     .map_err(OperationError::Domain)?;
     let progress = self.handoff_turn(request, stream, Some(submission), input);
-    services.cancellation.arm();
+    shared.cancellation.arm();
     Ok(progress)
   }
 
   fn finish_turn(
     &mut self,
     result: crate::error::Result<Box<ExchangeResult>>,
-    session: &SessionRuntime,
-    services: &SessionContext,
+    session: &Execution,
+    shared: &SessionState,
     submissions: &mut InputSubmissions,
     storage_available: bool,
   ) -> Result<InputSendProgress, OperationError> {
@@ -526,7 +523,7 @@ impl InputSend {
               .apply(
                 submission.receipt_id(),
                 InputOutcome::Abandoned(InputAbandonment::ReturnToQueue),
-                services,
+                shared,
               )
               .map_err(|error| OperationError::Domain(error.into()))?;
             return Ok(InputSendProgress::Finished {
@@ -545,14 +542,14 @@ impl InputSend {
       },
       Err(error) => (InputSendResult::Failed(error.to_string()), Vec::new()),
     };
-    self.settle(&submission, send_result, events, None, session, services, submissions)
+    self.settle(&submission, send_result, events, None, session, shared, submissions)
   }
 
   fn finish_steering(
     &mut self,
     result: SteeringResult,
-    session: &SessionRuntime,
-    services: &SessionContext,
+    session: &Execution,
+    shared: &SessionState,
     submissions: &mut InputSubmissions,
     admission: InputPermissions,
   ) -> Result<InputSendProgress, OperationError> {
@@ -565,14 +562,14 @@ impl InputSend {
     if !storage_available {
       return Err(OperationError::StorageUncommitted);
     }
-    self.release_steering_order(services);
+    self.release_steering_order(shared);
     let send_state = &send
       .submission
       .record()
       .map_err(OperationError::Domain)?
       .send_state;
     let retired_parent = !send.target_is_open();
-    let user_cancelled = *services.cancellation.subscribe().borrow();
+    let user_cancelled = *shared.cancellation.subscribe().borrow();
     let returned_follow_up = matches!(
       (&outcome, send_state),
       (
@@ -585,7 +582,7 @@ impl InputSend {
     // lane. The suspended queue preserves the text while that stop finishes.
     let collecting = !user_cancelled
       && (admission.session_closing
-        || services.get::<SessionInputQueue>()
+        || shared.inputs
           .is_suspended()
           .map_err(OperationError::Domain)?);
     let unsent = match send_state {
@@ -605,7 +602,7 @@ impl InputSend {
           else {
             InputAbandonment::ReturnToQueue
           }),
-          services,
+          shared,
         )
         .map_err(|error| OperationError::Domain(error.into()))?;
       return Ok(InputSendProgress::Finished {
@@ -624,7 +621,7 @@ impl InputSend {
       Vec::new(),
       failure,
       session,
-      services,
+      shared,
       submissions,
     )
   }
@@ -637,8 +634,8 @@ impl InputSend {
     result: InputSendResult,
     mut events: Vec<OutputUpdate>,
     steering_failure: Option<crate::session::provider::ProviderError>,
-    session: &SessionRuntime,
-    services: &SessionContext,
+    session: &Execution,
+    shared: &SessionState,
     submissions: &mut InputSubmissions,
   ) -> Result<InputSendProgress, OperationError> {
     let record = submission.record().map_err(OperationError::Domain)?;
@@ -649,7 +646,7 @@ impl InputSend {
       && !record.retired_for_stop()
       && !unsent_steer
     {
-      events.push(settlement::steering_failed(services, &error));
+      events.push(settlement::steering_failed(shared, &error));
     }
     let input = submissions
       .apply(
@@ -658,12 +655,12 @@ impl InputSend {
           result,
           unsent_steer,
         },
-        services,
+        shared,
       )
       .map_err(|error| OperationError::Domain(error.into()))?;
     if matches!(record.send_state, SubmissionStatus::Accepted)
       && self.queued.message.kind.task_input().is_some()
-      && let Some(event) = settlement::task_accepted(session, services)
+      && let Some(event) = settlement::task_accepted(session, shared)
     {
       events.push(event);
     }
@@ -672,9 +669,9 @@ impl InputSend {
 
   fn finish_local(
     &mut self,
-    services: &SessionContext,
+    shared: &SessionState,
   ) -> Result<InputSendProgress, OperationError> {
-    let input = services.get::<SessionInputQueue>()
+    let input = shared.inputs
       .transition(
         self.queued.input.id.as_str(),
         InputMatch::Claimed(self.queued.input.revision),
@@ -724,13 +721,13 @@ impl InputSend {
   fn finish_interrupted(
     &mut self,
     reason: InputAbandonment,
-    services: &SessionContext,
+    shared: &SessionState,
   ) -> Result<InputSendProgress, OperationError> {
     let input = if self.queued.direct_source() {
       None
     }
     else {
-      let store = services.get::<SessionInputQueue>();
+      let store = &shared.inputs;
       let guard = InputMatch::Claimed(self.queued.input.revision);
       match reason {
         InputAbandonment::Cancelled => {
@@ -754,7 +751,7 @@ impl InputSend {
       }
       .map_err(OperationError::Domain)?
     };
-    self.release_steering_order(services);
+    self.release_steering_order(shared);
     Ok(InputSendProgress::Finished {
       events: Vec::new(),
       input,
@@ -763,11 +760,11 @@ impl InputSend {
 
   /// Release ordering at queue handoff while retaining native receipt and
   /// transport ownership.
-  fn release_steering_order(&mut self, services: &SessionContext) {
+  fn release_steering_order(&mut self, shared: &SessionState) {
     if let InputDestination::Steering { order, .. } = &mut self.destination
       && order.take().is_some()
     {
-      services.get::<SessionInputQueue>().changed.notify_one();
+      shared.inputs.changed.notify_one();
     }
   }
 }

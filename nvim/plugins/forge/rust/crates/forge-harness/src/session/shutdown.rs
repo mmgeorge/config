@@ -1,10 +1,9 @@
 //! Keep the session alive during provider timeouts and failed history writes.
 
-use crate::session::provider::SessionProvider;
 use {
   super::{
     error::OperationError,
-    context::SessionContext,
+    SessionState,
     turn_stop::StopResources,
     turn_stop::{StopEvent, StopProgress, StoppedWork, TurnStatus, TurnStop},
   },
@@ -23,27 +22,27 @@ pub(super) struct SessionShutdown {
 impl SessionShutdown {
   /// Start internal cancellation after the admitted command has reached its
   /// finite result.
-  pub(super) fn start(services: &SessionContext) -> Self {
+  pub(super) fn start(shared: &SessionState) -> Self {
     Self {
-      state: ShutdownState::Collecting(TurnStop::for_shutdown(services)),
+      state: ShutdownState::Collecting(TurnStop::for_shutdown(shared)),
       attempt_count: 1,
       last_failure: None,
     }
   }
 
   /// Retry a failed shutdown after a new explicit close request.
-  pub(super) fn retry(&mut self, services: &SessionContext) {
+  pub(super) fn retry(&mut self, shared: &SessionState) {
     self.state = match std::mem::replace(&mut self.state, ShutdownState::Consumed) {
       ShutdownState::RetirementFailed(retirement) => {
         ShutdownState::Retiring(Self::retire(retirement))
       },
       ShutdownState::Blocked(work) => {
         self.attempt_count = 1;
-        ShutdownState::Recovering(Self::collect(work, StopResources::new(services)))
+        ShutdownState::Recovering(Self::collect(work, StopResources::new(shared)))
       },
       ShutdownState::AttemptsExhausted => {
         self.attempt_count = 1;
-        ShutdownState::Collecting(TurnStop::for_shutdown(services))
+        ShutdownState::Collecting(TurnStop::for_shutdown(shared))
       },
       state => state,
     };
@@ -87,13 +86,13 @@ impl SessionShutdown {
     &mut self,
     event: ShutdownEvent,
     status: TurnStatus,
-    live: &mut crate::session::SessionRuntime,
-    services: &SessionContext,
+    live: &mut crate::session::Execution,
+    shared: &SessionState,
   ) -> ShutdownProgress {
     match event {
-      ShutdownEvent::Stop(event) => self.apply_stop(event, status, live, services),
+      ShutdownEvent::Stop(event) => self.apply_stop(event, status, live, shared),
       ShutdownEvent::Recovered(result) => ShutdownProgress {
-        failure: self.apply_recovery(*result, services),
+        failure: self.apply_recovery(*result, shared),
         ..Default::default()
       },
       ShutdownEvent::Retired(result) => ShutdownProgress {
@@ -109,14 +108,14 @@ impl SessionShutdown {
     &mut self,
     event: StopEvent,
     status: TurnStatus,
-    live: &mut crate::session::SessionRuntime,
-    services: &SessionContext,
+    live: &mut crate::session::Execution,
+    shared: &SessionState,
   ) -> ShutdownProgress {
     let ShutdownState::Collecting(stop) = &mut self.state
     else {
       unreachable!("shutdown is waiting for Stop")
     };
-    let result = stop.update(event, status, live, services);
+    let result = stop.update(event, status, live, shared);
     let mut progress = ShutdownProgress {
       stop_events: std::iter::from_fn(|| stop.take_turn_event()).collect(),
       ..Default::default()
@@ -128,8 +127,8 @@ impl SessionShutdown {
         // installs a replacement, whose view must also be retired here.
         let retirement = ShutdownRetirement {
           registry: live.provider_threads(),
-          session_id: crate::session::provider::SessionId::from(services.view.session_id()),
-          event_queue: services.get::<SessionProvider>().events.current(),
+          session_id: crate::session::provider::SessionId::from(shared.session_id()),
+          event_queue: shared.provider.events.current(),
         };
         self.state = ShutdownState::Retiring(Self::retire(retirement));
       },
@@ -141,7 +140,7 @@ impl SessionShutdown {
         };
         self.state = ShutdownState::Recovering(Self::collect(
           StoppedWork::from(stop),
-          StopResources::new(services),
+          StopResources::new(shared),
         ));
         progress.failure = Some(failure);
       },
@@ -154,7 +153,7 @@ impl SessionShutdown {
   fn apply_recovery(
     &mut self,
     (work, result): ShutdownCollection,
-    services: &SessionContext,
+    shared: &SessionState,
   ) -> Option<OperationError> {
     if let Err(error) = result {
       tracing::warn!(error = %error, "shutdown recovery could not collect retained work");
@@ -166,7 +165,7 @@ impl SessionShutdown {
     }
     self.state = if self.attempt_count < 2 {
       self.attempt_count += 1;
-      ShutdownState::Collecting(TurnStop::for_shutdown(services))
+      ShutdownState::Collecting(TurnStop::for_shutdown(shared))
     }
     else {
       ShutdownState::AttemptsExhausted

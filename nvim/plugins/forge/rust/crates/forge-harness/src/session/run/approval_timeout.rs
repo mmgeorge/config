@@ -1,23 +1,19 @@
 //! Start a turn when an approval expires and no other input can carry the
 //! feedback.
 
-use {
-  super::{editor_updates::send_updates, *},
-  crate::session::provider::approval::Approvals,
-};
+use super::{editor_updates::send_updates, *};
 
 /// Check whether an expired approval may start its own turn now.
-pub(super) fn ready(runner: &SessionLoop, services: &SessionContext) -> Result<bool> {
-  Ok(scheduling::allowed_work(runner, services).start_approval_timeout && waiting(services)?)
+pub(super) fn ready(runner: &SessionLoop, env: &SessionState) -> Result<bool> {
+  Ok(scheduling::allowed_work(runner, env).start_approval_timeout && waiting(env)?)
 }
 
 /// Start a feedback turn only if the provider is available and the approval
 /// still needs one.
 pub(super) async fn start(
   runner: &mut SessionLoop,
-  env: &SessionContext,
+  env: &SessionState,
   step: u64,
-  waiting_for_state: &mut bool,
 ) -> Result<()> {
   if !ready(runner, env)? {
     return Ok(());
@@ -27,17 +23,11 @@ pub(super) async fn start(
   else {
     return Ok(());
   };
-  let Ok(mut session) = env.live.try_lock()
-  else {
-    *waiting_for_state = true;
-    return Ok(());
-  };
   let (sink, updates) = crate::session::updates::channel();
-  let (request, pending) = session.with_update_sink(&sink, |session| {
+  let (request, pending) = runner.live.with_update_sink(&sink, |session| {
     crate::session::exchange::start::approval_timeout::begin_timeout_turn(session, sink.clone())
   })?;
-  drop(session);
-  send_updates(&mut runner.queue.commands, pending.into_updates(), env, step).await;
+  send_updates(&mut runner.commands, pending.into_updates(), env, step).await;
   if let Some(request) = request {
     runner.queued_turn = Some(QueuedTurn {
       id: uuid::Uuid::new_v4(),
@@ -51,13 +41,12 @@ pub(super) async fn start(
 
 /// Check for expired approvals that neither Stop nor an open plan question
 /// holds back.
-pub(super) fn waiting(services: &SessionContext) -> Result<bool> {
-  let view = &services.view;
-  let root = crate::session::provider::ThreadIdentity::root(view.session_id());
-  if services.cancellation.is_requested() || !view.get::<Approvals>().has_timeout_feedback(&root)? {
+pub(super) fn waiting(env: &SessionState) -> Result<bool> {
+  let root = crate::session::provider::ThreadIdentity::root(env.session_id());
+  if env.cancellation.is_requested() || !env.approvals.has_timeout_feedback(&root)? {
     return Ok(false);
   }
-  let cache = view.session.runtime()?;
+  let cache = env.committed.task_state()?;
   let plan = cache.active_plan();
   Ok(!plan.is_some_and(|plan| plan.review_questions().is_some()))
 }

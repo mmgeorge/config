@@ -1002,7 +1002,7 @@ async fn write_scope_restart_does_not_wait_for_check_collection() -> Result<()> 
   let replay = client.wait(session, &replacement).await?;
   assert!(replay.contains("Inspect startup"), "{replay}");
   let snapshot = client.state(session).await?;
-  assert_eq!(snapshot.session.details.access.write_access, forge_harness::session::WriteScope::Off);
+  assert_eq!(snapshot.session.details.settings.access.write_access, forge_harness::session::WriteScope::Off);
   check.exit(0)?;
   client.cancel_turn(session).await?;
   test.shutdown().await

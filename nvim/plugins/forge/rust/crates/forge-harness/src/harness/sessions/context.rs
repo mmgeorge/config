@@ -1,6 +1,5 @@
-use crate::session::provider::SessionProvider;
 use {
-  super::SessionHandle,
+  super::Session,
   crate::{
     clock::{Clock, SystemClock},
     error::{Context, Result, ensure},
@@ -117,7 +116,7 @@ pub(super) struct ContextMcpServer {
 }
 
 /// Collect context or catalog detail outside prompt admission.
-pub(super) async fn respond(handle: &SessionHandle, request: Request) -> Result<CommandOutput> {
+pub(super) async fn respond(handle: &Session, request: Request) -> Result<CommandOutput> {
   let output = match request.decode_params()? {
     ContextRequest::Snapshot => CommandOutput::encode(inspect(handle).await?)?,
     ContextRequest::McpServer { target, name } => {
@@ -128,12 +127,12 @@ pub(super) async fn respond(handle: &SessionHandle, request: Request) -> Result<
 }
 
 /// Read the current binding's accounting and retained transcript evidence.
-pub(super) async fn inspect(handle: &SessionHandle) -> crate::error::Result<ContextSnapshot> {
+pub(super) async fn inspect(handle: &Session) -> crate::error::Result<ContextSnapshot> {
   let provider = handle.provider_handle();
-  let request = handle.get::<SessionProvider>().catalog.read().await.clone();
-  let last_usage = handle.context.view.context_usage()?;
+  let request = handle.state.provider.catalog.read().await.clone();
+  let last_usage = handle.state.context_usage()?;
   let session_id = request.harness_session_id.clone();
-  let root = handle.context.view.data_root.clone();
+  let root = handle.state.data_root.clone();
   let reads = tokio::task::spawn_blocking(move || {
     let store = ReadStore::current(&root)?;
     store.read_snapshot(|| store.context_reads(&session_id))
@@ -152,7 +151,7 @@ pub(super) async fn inspect(handle: &SessionHandle) -> crate::error::Result<Cont
   };
 
   // Sample the applied selection before issuing any native reads.
-  let revision = handle.get::<SessionProvider>().revision.load(Ordering::Acquire);
+  let revision = handle.state.provider.revision.load(Ordering::Acquire);
   let binding = match provider.context_target(&request).await {
     Ok(Some(target)) => target,
     Ok(None) => {
@@ -202,12 +201,12 @@ pub(super) async fn inspect(handle: &SessionHandle) -> crate::error::Result<Cont
 
 /// Inspect one server's catalog against the binding that supplied the panel.
 pub(super) async fn inspect_mcp_server(
-  handle: &SessionHandle,
+  handle: &Session,
   catalog: ContextCatalogTarget,
   name: String,
 ) -> crate::error::Result<ContextMcpServer> {
   let provider = handle.provider_handle();
-  let request = handle.get::<SessionProvider>().catalog.read().await.clone();
+  let request = handle.state.provider.catalog.read().await.clone();
   verify_current_target(handle, &provider, &request, &catalog).await?;
   let binding = provider
     .context_target(&request)
@@ -239,7 +238,7 @@ pub(super) async fn inspect_mcp_server(
 }
 
 async fn verify_current_target(
-  handle: &SessionHandle,
+  handle: &Session,
   provider: &Arc<Provider>,
   request: &ProviderSessionSettings,
   catalog: &ContextCatalogTarget,
@@ -247,7 +246,7 @@ async fn verify_current_target(
   ensure!(
     provider.query_context(request).await? == QueryContext::Binding(catalog.binding.clone())
       && Arc::ptr_eq(provider, &handle.provider_handle())
-      && catalog.resource_revision == handle.get::<SessionProvider>().revision.load(Ordering::Acquire),
+      && catalog.resource_revision == handle.state.provider.revision.load(Ordering::Acquire),
     "Provider or MCP selection changed while inspecting context"
   );
   Ok(())

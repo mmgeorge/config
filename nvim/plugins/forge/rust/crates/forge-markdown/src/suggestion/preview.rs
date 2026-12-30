@@ -1,17 +1,15 @@
 //! Compare a verified selection against its proposed replacement without
 //! granting Git actions.
 use {
-  super::paging::ComparisonPager,
+  super::{SuggestionEdit, SuggestionTarget},
+  crate::markdown::RenderedMarkdown,
   forge_buffer::{
     ContractError,
     block::{BlockAnchor, BufferBlock, FoldRange, TextPosition},
     identity::{BlockId, FoldId, TargetId},
   },
   forge_diff::{engine::DiffEngine, source::DocumentPair},
-  forge_markdown::{
-    markdown::RenderedMarkdown,
-    suggestion::{SuggestionEdit, SuggestionTarget},
-  },
+  forge_diff_view::view::{page_limits, paging::ComparisonPager},
   forge_syntax::{
     source::{Representation, SourceVersion},
     syntax::{ParseRequest, SourceAnalysis, SyntaxLanguage},
@@ -34,7 +32,7 @@ pub enum Preview {
 impl Preview {
   /// Compare the entire current document while keeping the captured edit for
   /// application.
-  pub async fn resolve(
+  pub(super) async fn resolve(
     edit: &SuggestionEdit,
     id: &TargetId,
     text: &str,
@@ -157,7 +155,7 @@ impl Preview {
     rendered
       .code
       .retain(|code| !code.row.iter().any(|row| range.contains(&row.position.row)));
-    forge_markdown::suggestion::replace_rows(rendered, range, vec![status.to_owned()])?;
+    super::replace_rows(rendered, range, vec![status.to_owned()])?;
     Ok(None)
   }
 }
@@ -189,7 +187,7 @@ pub fn embed_preview(
 ) -> Result<Option<SuggestionPages>, ContractError> {
   let mut prepared = None;
   let mut headings = Vec::new();
-  forge_markdown::suggestion::embed_preview(rendered, target, |edit, id| {
+  super::embed_preview(rendered, target, |edit, id| {
     let mut stream = match retained {
       Some(stream) if stream.id == *id && *stream.edit == *edit => stream.clone(),
       Some(_) => return Err(ContractError("suggestion evidence changed")),
@@ -311,9 +309,9 @@ impl SuggestionPages {
 
   /// Advance only the private successor, preserving the last published extent
   /// on failure.
-  pub(crate) fn extend(&mut self, pages: usize) -> Result<(), ContractError> {
+  fn extend(&mut self, pages: usize) -> Result<(), ContractError> {
     while self.pages() < pages && self.pager.more() {
-      if let Some(blocks) = self.pager.prepare(super::page_limits())? {
+      if let Some(blocks) = self.pager.prepare(page_limits())? {
         self.blocks.push(blocks.into());
       }
     }
@@ -324,12 +322,12 @@ impl SuggestionPages {
 /// Retain partial comparisons by block and generation until their next page or
 /// release.
 #[derive(Default)]
-pub struct SuggestionStore(Mutex<HashMap<(BlockId, u64), SuggestionPages>>);
+pub(crate) struct SuggestionStore(Mutex<HashMap<(BlockId, u64), SuggestionPages>>);
 
 impl SuggestionStore {
   /// Clone the page state for rendering without holding the map lock across
   /// asynchronous work.
-  pub fn snapshot(&self, id: &BlockId, base: u64) -> Option<SuggestionPages> {
+  pub(crate) fn snapshot(&self, id: &BlockId, base: u64) -> Option<SuggestionPages> {
     self
       .0
       .lock()
@@ -340,7 +338,7 @@ impl SuggestionStore {
 
   /// Consume the parent once and publish any remaining pages under the new
   /// generation.
-  pub fn publish(
+  pub(crate) fn publish(
     &self,
     id: BlockId,
     base: Option<u64>,
@@ -360,7 +358,7 @@ impl SuggestionStore {
   }
 
   /// Retire retained pages for a released generation.
-  pub fn release(&self, id: BlockId, generation: u64) {
+  pub(crate) fn release(&self, id: BlockId, generation: u64) {
     self
       .0
       .lock()

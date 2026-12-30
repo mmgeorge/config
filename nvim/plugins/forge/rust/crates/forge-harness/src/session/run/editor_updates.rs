@@ -5,36 +5,33 @@ use {
   crate::{
     error::Result,
     session::{
-      OutputUpdate, SessionRuntime, command::CommandId, command_queue::CommandQueue,
-      context::SessionContext, input::SessionInputQueue, provider::SessionProvider,
-      timeline::SharedTimeline,
+      OutputUpdate, Execution, command::CommandId, command_queue::CommandQueue,
+      SessionState,
     },
   },
   forge_protocol::{contract::SessionEventName, message::SessionEvent},
 };
 
 /// Send task changes even if the client that requested them disconnected.
-pub(super) async fn send_task_state(
-  services: &SessionContext,
+pub(super) fn send_task_state(
+  live: &Execution,
+  env: &SessionState,
   command: Option<&CommandId>,
   step: u64,
 ) {
-  if let Err(error) = send_session_snapshot(services).await {
+  if let Err(error) = send_session_snapshot(live, env) {
     tracing::warn!(step, command = command.map(CommandId::as_str), %error, "task state update failed");
   }
 }
 
 /// Send the committed session snapshot with any timeline patch it implies.
-async fn send_session_snapshot(services: &SessionContext) -> Result<()> {
-  let view = &services.view;
+fn send_session_snapshot(live: &Execution, env: &SessionState) -> Result<()> {
   let (snapshot, patch) = {
-    let live = services.live.lock().await;
     let mut snapshot = live.live_snapshot()?;
-    let patch = view
-      .get::<SharedTimeline>()
+    let patch = env.timeline
       .update(|timeline| {
         timeline.refresh_task_notices(
-          &view.session,
+          &env.committed,
           snapshot.status.clone(),
           snapshot.check_status.take(),
           snapshot.status_thoughts,
@@ -44,7 +41,7 @@ async fn send_session_snapshot(services: &SessionContext) -> Result<()> {
   };
   let mut events: Vec<OutputUpdate> = vec![
     SessionEvent::new(
-      view.session_id().to_owned(),
+      env.session_id().to_owned(),
       SessionEventName::SessionChanged,
       crate::session::event::EventDetails::Session {
         snapshot: &snapshot,
@@ -54,7 +51,7 @@ async fn send_session_snapshot(services: &SessionContext) -> Result<()> {
     .into(),
   ];
   events.extend(patch.into_update());
-  services.output.send_batch(events)?;
+  env.output.send_batch(events)?;
   Ok(())
 }
 
@@ -65,8 +62,8 @@ async fn send_session_snapshot(services: &SessionContext) -> Result<()> {
 /// such as an input command or a turn that failed before it started, leaves the
 /// prediction standing unless the status is rendered again.
 pub(super) fn refresh_idle_status(
-  live: &mut SessionRuntime,
-  services: &SessionContext,
+  live: &mut Execution,
+  env: &SessionState,
   session: &str,
   step: u64,
   source: &str,
@@ -74,7 +71,7 @@ pub(super) fn refresh_idle_status(
   let result =
     crate::session::exchange::timeline_updates::refresh_idle_status(live).and_then(|events| {
       if !events.is_empty() {
-        services.output.send_batch(events)?;
+        env.output.send_batch(events)?;
       }
       Ok(())
     });
@@ -84,7 +81,7 @@ pub(super) fn refresh_idle_status(
 }
 
 /// Publish the session's current activity, including immediately after Stop.
-pub(super) fn publish_activity(runner: &SessionLoop, services: &SessionContext) {
+pub(super) fn publish_activity(runner: &SessionLoop, env: &SessionState) {
   use crate::session::ActivityPhase;
 
   let phase = match runner.provider.state {
@@ -95,7 +92,7 @@ pub(super) fn publish_activity(runner: &SessionLoop, services: &SessionContext) 
       if runner.running_input.is_some()
         || runner.command.is_some()
         || runner.queued_turn.is_some()
-        || runner.queue.commands.has_pending()
+        || runner.commands.has_pending()
         || runner.inputs.active()
         || !scheduling::background_idle(runner) =>
     {
@@ -104,9 +101,8 @@ pub(super) fn publish_activity(runner: &SessionLoop, services: &SessionContext) 
     ProviderState::Ready => ActivityPhase::Idle,
   };
   let operation_id = runner.running_input.as_ref().map(|turn| turn.id);
-  let view = &services.view;
-  let session = view.session_id();
-  let activity = view
+  let session = env.session_id();
+  let activity = env
     .activity
     .read()
     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -119,30 +115,29 @@ pub(super) fn publish_activity(runner: &SessionLoop, services: &SessionContext) 
     session.into(),
     SessionEventName::ActivityChanged,
     crate::session::event::EventDetails::Activity {
-      runtime_epoch: view.runtime_epoch(),
+      runtime_epoch: env.runtime_epoch(),
       activity: &activity,
     },
   )
   .expect("session event is serializable");
-  *view
+  *env
     .activity
     .write()
     .unwrap_or_else(std::sync::PoisonError::into_inner) = activity;
-  services.output.refresh(event);
+  env.output.refresh(event);
 }
 
 /// Flush transcript edits whose batching deadline has passed.
-pub(super) fn flush_visual_batch(services: &SessionContext, session: &str, step: u64) {
-  if !services
+pub(super) fn flush_visual_batch(env: &SessionState, session: &str, step: u64) {
+  if !env
     .output
     .document_deadline()
     .is_some_and(|deadline| deadline <= tokio::time::Instant::now())
   {
     return;
   }
-  let result = services
-    .get::<SharedTimeline>()
-    .update(|timeline| services.output.flush_document(timeline, false));
+  let result = env.timeline
+    .update(|timeline| env.output.flush_document(timeline, false));
   if let Err(error) = result {
     tracing::warn!(session, step, %error, "document flush failed");
   }
@@ -151,12 +146,12 @@ pub(super) fn flush_visual_batch(services: &SessionContext, session: &str, step:
 /// Send a command's events in one batch.
 pub(super) fn send_command_events(
   events: Vec<OutputUpdate>,
-  services: &SessionContext,
+  env: &SessionState,
   step: u64,
   command: &CommandId,
 ) {
-  let session = services.view.session_id();
-  if let Err(error) = services.output.send_batch(events) {
+  let session = env.session_id();
+  if let Err(error) = env.output.send_batch(events) {
     tracing::warn!(session, step, command = command.as_str(), %error, "command update failed");
   }
 }
@@ -166,21 +161,21 @@ pub(super) fn send_command_events(
 pub(super) async fn send_updates(
   commands: &mut CommandQueue,
   updates: impl IntoIterator<Item = crate::session::updates::SessionUpdate>,
-  services: &SessionContext,
+  env: &SessionState,
   step: u64,
 ) {
-  let session = services.view.session_id();
+  let session = env.session_id();
   for update in updates {
     if update.changes_input_readiness() {
-      services.get::<SessionInputQueue>().changed.notify_one();
+      env.inputs.changed.notify_one();
     }
     if let crate::session::updates::SessionUpdate::Configuration { catalog, .. } = &update {
-      services.get::<SessionProvider>().publish(catalog.as_ref().clone()).await;
+      env.provider.publish(catalog.as_ref().clone()).await;
     }
-    if let Err(error) = services.output.send_update(update) {
+    if let Err(error) = env.output.send_update(update) {
       tracing::error!(session, step, %error, "could not send required editor event");
       commands.retention_failed(session, step);
-      services.provider_slot.close();
+      env.provider_slot.close();
       return;
     }
   }

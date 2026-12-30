@@ -1,8 +1,4 @@
 use {
-  crate::session::checks::CheckSupervisor,
-  crate::session::input::SessionInputQueue,
-};
-use {
   super::*,
   crate::protocol::session::{DeleteSession, DeletedSession},
   forge_protocol::CommandOutput,
@@ -10,78 +6,73 @@ use {
 
 /// Close the idle session before deleting its saved records.
 pub(super) async fn delete_session(
-  registry: Arc<SessionRegistry>,
+  host: &HarnessService,
   source_session_id: &str,
   DeleteSession { session_id: target }: DeleteSession,
 ) -> Result<CommandOutput> {
   ensure!(target != source_session_id, "cannot delete the active session");
-  let selected = registry.get(&target).await;
+  let workspace = host.workspace().await?;
+  let _opening = host.openings.for_session(&target).lock_owned().await;
+  let (selected, stopping) = {
+    let sessions = host.sessions.read().await;
+    (
+      sessions.handles.get(&target).cloned(),
+      sessions.stopped_epochs.contains_key(&target),
+    )
+  };
   let _stop = selected
     .as_ref()
     .map(|handle| handle.stop_request.try_lock())
     .transpose()
     .context("cannot delete a session while its stop is in progress")?;
-  if let Some(handle) = &selected {
-    ensure!(
-      !handle.input_stopping.load(Ordering::Acquire),
-      "cannot delete a session while its stop is incomplete"
-    );
+  ensure!(
+    selected.is_none() || !stopping,
+    "cannot delete a session while its stop is incomplete"
+  );
+  if let Some(handle) = &selected
+    && !handle.input_stopping.load(Ordering::Acquire)
+  {
     require_idle_deletion(handle)?;
     handle.begin_shutdown();
   }
-  let deleted = delete_stopping_session(&registry, &target, selected.as_ref()).await;
-  if let Err(error) = deleted {
-    // Evict the closed handle so a later deletion or explicit resume can take
-    // its lease.
-    if let Some(handle) = &selected {
-      registry.remove_if_current(&target, handle).await;
-    }
-    return Err(error);
-  }
+  delete_stopping_session(
+    host,
+    Path::new(&workspace.initialize.data_root),
+    &target,
+    selected.as_ref(),
+  )
+  .await?;
   Ok(CommandOutput::encode(DeletedSession { deleted: target })?)
 }
 
 /// Quiesce a handle already marked stopping, then delete the session's durable
 /// records.
 async fn delete_stopping_session(
-  registry: &SessionRegistry,
+  host: &HarnessService,
+  data_root: &Path,
   target: &str,
-  selected: Option<&Arc<SessionHandle>>,
+  selected: Option<&Arc<Session>>,
 ) -> Result<()> {
   if let Some(handle) = selected {
     // The session continues settling accepted commands if the deletion wait
     // ends early.
-    tokio::time::timeout(Duration::from_secs(60), super::stop_session::collect(handle, target))
+    tokio::time::timeout(Duration::from_secs(60), super::stop_session::collect(host, handle, target))
       .await
       .context("session did not stop before deletion")??;
-  }
-  let mut sessions = registry.sessions.write().await;
-  ensure!(
-    match (selected, sessions.handles.get(target)) {
-      (Some(selected), Some(current)) => Arc::ptr_eq(selected, current),
-      (None, None) => true,
-      _ => false,
-    },
-    "session handle changed during deletion"
-  );
-  if let Some(handle) = selected {
     require_idle_deletion(handle)?;
-    handle.context.live.lock().await.release_lease()?;
+    handle.release_lease();
+    handle.state.provider_slot.close();
+    handle.state.command_lock.close();
+    host.remove_if_current(target, handle).await;
   }
-  crate::history::writer::HistoryWriter::lease_for(Path::new(&registry.initialize.data_root))?
-    .delete_session(target)?;
-  if let Some(handle) = selected {
-    handle.context.provider_slot.close();
-    handle.context.command_lock.close();
-    sessions.handles.remove(target);
-  }
-  sessions.stopped_epochs.remove(target);
+  crate::history::writer::HistoryWriter::lease_for(data_root)?.delete_session(target)?;
+  host.sessions.write().await.stopped_epochs.remove(target);
   Ok(())
 }
 
 /// Reject deletion while any local execution, input, or check still owns
 /// session work.
-fn require_idle_deletion(handle: &SessionHandle) -> Result<()> {
+fn require_idle_deletion(handle: &Session) -> Result<()> {
   // A closed semaphore means a failed collection fenced the session, not that
   // work is running.
   let blocked = |error: tokio::sync::TryAcquireError, work: &str| {
@@ -93,22 +84,22 @@ fn require_idle_deletion(handle: &SessionHandle) -> Result<()> {
     }
   };
   let _control = handle
-    .context
+    .state
     .command_lock
     .clone()
     .try_acquire_owned()
     .map_err(|error| blocked(error, "control work"))?;
   let _execution = handle
-    .context
+    .state
     .provider_slot
     .try_acquire()
     .map_err(|error| blocked(error, "execution"))?;
   ensure!(
-    handle.get::<SessionInputQueue>().snapshot()?.messages.is_empty(),
+    handle.state.inputs.snapshot()?.messages.is_empty(),
     "cannot delete a session with queued input"
   );
   ensure!(
-    handle.get::<CheckSupervisor>().active()?.is_none(),
+    handle.state.checks.active()?.is_none(),
     "cannot delete a session with active checks"
   );
   Ok(())

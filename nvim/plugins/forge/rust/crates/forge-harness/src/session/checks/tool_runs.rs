@@ -417,7 +417,7 @@ mod tests {
   async fn queued_fix_preserves_start_order() -> crate::error::Result<()> {
     let root = tempfile::tempdir()?;
     let (live, scope) = session(root.path())?;
-    let mut runs = ToolCheckRuns::new(live.view.get::<CheckSupervisor>().clone());
+    let mut runs = ToolCheckRuns::new(live.state.checks.clone());
     let command = |operation, id| check_request(&live, scope.clone(), operation, id);
     let (active, mut active_reply) = command(Operation::Check, "active")?;
     runs.accept(active);
@@ -474,7 +474,7 @@ mod tests {
   {
     let root = tempfile::tempdir()?;
     let (live, scope) = session(root.path())?;
-    let runner = live.view.get::<CheckSupervisor>().clone();
+    let runner = live.state.checks.clone();
     let mut runs = ToolCheckRuns::new(Arc::clone(&runner));
     let (request, mut response) = check_request(&live, scope, Operation::Check, "verify-chart")?;
     runs.accept(request);
@@ -497,7 +497,7 @@ mod tests {
 
   fn session(
     root: &std::path::Path,
-  ) -> crate::error::Result<(crate::session::SessionRuntime, InvocationScope)> {
+  ) -> crate::error::Result<(crate::session::Execution, InvocationScope)> {
     let directory = root.join(".forge");
     std::fs::create_dir_all(&directory)?;
     let definitions = ["active", "fix", "last", "verify-chart"]
@@ -528,13 +528,13 @@ mod tests {
   }
 
   fn check_request(
-    session: &crate::session::SessionRuntime,
+    session: &crate::session::Execution,
     scope: InvocationScope,
     operation: Operation,
     id: &str,
   ) -> crate::error::Result<(CheckRequest, oneshot::Receiver<Result<CheckRunIds, CheckRequestError>>)>
   {
-    let runner = session.view.get::<CheckSupervisor>();
+    let runner = &session.state.checks;
     let prepared = runner.prepare_invocation(
       &runner.workspace,
       scope.exchange_id.as_str(),

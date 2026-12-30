@@ -7,22 +7,18 @@ use {
     scheduling::CommandStart,
     *,
   },
-  crate::session::{
-    input::SessionInputQueue, provider::SessionProvider, questions::SessionQuestions,
-    turn_stop::StopResources,
-  },
+  crate::session::turn_stop::StopResources,
 };
 
 /// Exit after shutdown, admit an idle command immediately or wait for a new
 /// event.
 pub(super) async fn finish(
   runner: &mut SessionLoop,
-  env: &SessionContext,
+  env: &SessionState,
   step: u64,
-  waiting_for_state: bool,
 ) -> ControlFlow<()> {
-  if runner.queue.drained && scheduling::allowed_work(runner, env).finish_shutdown {
-    runner.queue.commands.close(env.session_id(), step);
+  if runner.drained && scheduling::allowed_work(runner, env).finish_shutdown {
+    runner.commands.close(env.session_id(), step);
     return ControlFlow::Break(());
   }
   if runner.running_input.is_none()
@@ -31,24 +27,23 @@ pub(super) async fn finish(
   {
     return ControlFlow::Continue(());
   }
-  wake::wait(runner, env, step, waiting_for_state).await;
+  wake::wait(runner, env, step).await;
   ControlFlow::Continue(())
 }
 
 /// Refresh idle status when a manual compaction starts or stops waiting for
 /// session access.
-pub(super) async fn show_pending_compaction(
+pub(super) fn show_pending_compaction(
   runner: &mut SessionLoop,
-  env: &SessionContext,
+  env: &SessionState,
   step: u64,
 ) {
   let waiting = runner
     .command
     .as_ref()
     .is_some_and(ActiveCommand::compaction_waiting)
-    || runner.queue.commands.has_pending_compaction();
-  let view = &env.view;
-  if view
+    || runner.commands.has_pending_compaction();
+  if env
     .compaction_waiting
     .swap(waiting, std::sync::atomic::Ordering::AcqRel)
     == waiting
@@ -56,7 +51,7 @@ pub(super) async fn show_pending_compaction(
     return;
   }
   refresh_idle_status(
-    &mut *env.live.lock().await,
+    &mut runner.live,
     env,
     env.session_id(),
     step,
@@ -66,14 +61,13 @@ pub(super) async fn show_pending_compaction(
 
 /// Start the next queued turn and run any jobs allowed after processing
 /// commands.
-pub(super) async fn advance_turn(
+pub(super) fn advance_turn(
   runner: &mut SessionLoop,
-  env: &SessionContext,
+  env: &SessionState,
   step: u64,
   had_request: bool,
 ) {
   let session_id = env.session_id();
-  let live = &env.live;
   if !had_request
     && runner.queued_turn.is_some()
     && scheduling::allowed_work(runner, env).start_turn
@@ -81,7 +75,7 @@ pub(super) async fn advance_turn(
   {
     tracing::debug!(session_id, step, "starting queued turn");
     let mut input = RunningInput::start(queued, StopResources::new(env));
-    if runner.queue.drained {
+    if runner.drained {
       input
         .stop_events
         .push_back(ExchangeEvent::JobFailed(CommandError::SessionClosing.into()));
@@ -92,22 +86,17 @@ pub(super) async fn advance_turn(
   let allow_jobs =
     runner.running_input.is_some() && scheduling::allowed_work(runner, env).start_turn_jobs;
   if let Some(input) = runner.running_input.as_mut() {
-    input
-      .apply_pending_callback(live, allow_jobs && !env.get::<SessionProvider>().binding_lost())
-      .await;
+    input.apply_pending_callback(
+      &mut runner.live,
+      allow_jobs && !env.provider.binding_lost(),
+    );
     input.start_jobs(allow_jobs);
   }
 }
 
 /// Requeue a deferred settings change when its provider becomes available.
-pub(super) async fn retry_configuration(
-  runner: &mut SessionLoop,
-  env: &SessionContext,
-  step: u64,
-  waiting_for_state: &mut bool,
-) {
+pub(super) fn retry_configuration(runner: &mut SessionLoop, env: &SessionState, step: u64) {
   let session_id = env.session_id();
-  let live = &env.live;
   let Some(refused) = runner.settings_retry.refused.as_ref()
   else {
     return;
@@ -115,20 +104,14 @@ pub(super) async fn retry_configuration(
   if !scheduling::allowed_work(runner, env).retry_deferred_configuration {
     return;
   }
-  let availability = env
-    .get::<SessionProvider>()
+  let availability = env.provider
     .events
     .current()
     .configuration_availability();
   if availability.is_none_or(|receipt| Some(receipt) == refused.after) {
     return;
   }
-  let Ok(live) = live.try_lock()
-  else {
-    *waiting_for_state = true;
-    return;
-  };
-  let patch = match crate::session::provider_settings::retry_patch(&live, &refused.patch) {
+  let patch = match crate::session::provider_settings::retry_patch(&runner.live, &refused.patch) {
     Ok(Some(patch)) => patch,
     Ok(None) => {
       runner.settings_retry.refused = None;
@@ -136,11 +119,10 @@ pub(super) async fn retry_configuration(
     },
     Err(error) => {
       tracing::error!(session_id, step, %error, "deferred configuration retention failed");
-      runner.queue.commands.retention_failed(session_id, step);
+      runner.commands.retention_failed(session_id, step);
       return;
     },
   };
-  let (reply, _response) = oneshot::channel();
   let request = CommandRequest {
     id: CommandId::new(uuid::Uuid::new_v4().to_string())
       .expect("generated retry command identity is nonempty"),
@@ -148,7 +130,12 @@ pub(super) async fn retry_configuration(
       patch,
     )),
   };
-  match runner.queue.intake.submit(Arc::new(request), false, reply) {
+  let Some(inbox) = runner.inbox.upgrade()
+  else {
+    runner.settings_retry.refused = None;
+    return;
+  };
+  match env.enqueue_command(&inbox, Arc::new(request), false, None) {
     Ok(_) => runner.settings_retry.refused = None,
     Err(ExecuteCommandError::QueueFull) => {},
     Err(error) => {
@@ -160,9 +147,9 @@ pub(super) async fn retry_configuration(
 
 /// Close a waiting exchange once the command that planned to restart it has
 /// failed.
-pub(super) async fn close_interrupted_turn(
+pub(super) fn close_interrupted_turn(
   runner: &mut SessionLoop,
-  env: &SessionContext,
+  env: &SessionState,
   step: u64,
 ) {
   if runner.running_input.is_some()
@@ -184,7 +171,7 @@ pub(super) async fn close_interrupted_turn(
     "The turn was stopped to apply a change that then failed, so it did not run again.".into()
   });
   let result = crate::session::stop::fail_waiting_exchange(
-    &mut *env.live.lock().await,
+    &mut runner.live,
     &reason,
     exchange.as_ref(),
   );
@@ -196,7 +183,7 @@ pub(super) async fn close_interrupted_turn(
 
 /// Start the first question tool with capacity, or reject the first callback
 /// after closure.
-pub(super) fn start_question_tools(runner: &mut SessionLoop, env: &SessionContext) {
+pub(super) fn start_question_tools(runner: &mut SessionLoop, env: &SessionState) {
   use crate::session::questions::QuestionToolAdmission;
 
   let open = scheduling::allowed_work(runner, env).open_question_tools;
@@ -219,14 +206,14 @@ pub(super) fn start_question_tools(runner: &mut SessionLoop, env: &SessionContex
   };
   if admission.apply(request, env, &mut runner.questions.waits) {
     runner.questions.inputs.request();
-    env.get::<SessionInputQueue>().changed.notify_one();
+    env.inputs.changed.notify_one();
   }
 }
 
 /// Start one queued command, giving a selected Stop priority over the head.
 pub(super) async fn start_command(
   runner: &mut SessionLoop,
-  env: &SessionContext,
+  env: &SessionState,
   step: u64,
   command_at_entry: bool,
 ) {
@@ -244,7 +231,7 @@ pub(super) async fn start_command(
   {
     return;
   }
-  let Some(queued) = runner.queue.commands.start(stop, session_id, step)
+  let Some(queued) = runner.commands.start(stop, session_id, step)
   else {
     return;
   };
@@ -256,7 +243,6 @@ pub(super) async fn start_command(
       CommandError::SessionUnavailable(reason.to_owned())
     };
     runner
-      .queue
       .commands
       .finish(queued, Err(failure), session_id, step);
     return;
@@ -266,8 +252,7 @@ pub(super) async fn start_command(
     Command::ConfigureSession(crate::session::command::ConfigurationChange::Settings(_))
   ) {
     runner.settings_retry = SettingsRetry {
-      attempted: env
-        .get::<SessionProvider>()
+      attempted: env.provider
         .events
         .current()
         .configuration_availability(),
@@ -275,7 +260,7 @@ pub(super) async fn start_command(
     };
   }
   if !stop::stop_target_matches(runner, &queued, env) {
-    runner.queue.commands.finish(
+    runner.commands.finish(
       queued,
       Ok(CommandOutcome::Cancelled(crate::session::command::CancellationOutcome::NoWork)),
       session_id,
@@ -296,12 +281,11 @@ pub(super) async fn start_command(
 }
 
 /// Advance a provider restart once the session is idle.
-pub(super) async fn restart_provider(runner: &mut SessionLoop, env: &SessionContext, step: u64) {
-  let SessionContext { live, .. } = env;
+pub(super) fn restart_provider(runner: &mut SessionLoop, env: &SessionState, step: u64) {
   let allowed = scheduling::allowed_work(runner, env);
   // A closed event stream cannot accept another prompt.
   if allowed.request_restart {
-    if env.get::<SessionProvider>().events.current().binding_lost() {
+    if env.provider.events.current().binding_lost() {
       handlers::restart::recover_after_binding_loss(runner, env, step);
     }
     else {
@@ -320,7 +304,7 @@ pub(super) async fn restart_provider(runner: &mut SessionLoop, env: &SessionCont
     }
     return;
   }
-  if runner.queue.commands.storage_unavailable() {
+  if runner.commands.storage_unavailable() {
     runner
       .provider
       .restart
@@ -331,13 +315,10 @@ pub(super) async fn restart_provider(runner: &mut SessionLoop, env: &SessionCont
   if !allowed.restart_idle && !runner.provider.restart.started() {
     return;
   }
-  let progress = {
-    let mut live = live.lock().await;
-    runner
-      .provider
-      .restart
-      .advance(allowed.restart_idle, &mut live, env)
-  };
+  let progress = runner
+    .provider
+    .restart
+    .advance(allowed.restart_idle, &mut runner.live, env);
   match progress {
     // Another restart may already have replaced the failed provider.
     Ok(true)
@@ -346,7 +327,7 @@ pub(super) async fn restart_provider(runner: &mut SessionLoop, env: &SessionCont
       handlers::restart::restart_succeeded(&mut runner.provider, env, step);
     },
     Ok(false)
-      if runner.provider.restart.started() && !runner.queue.commands.storage_unavailable() =>
+      if runner.provider.restart.started() && !runner.commands.storage_unavailable() =>
     {
       runner.provider.begin_restart(env);
     },
@@ -356,18 +337,18 @@ pub(super) async fn restart_provider(runner: &mut SessionLoop, env: &SessionCont
 }
 
 /// Advance question input, editor output, reconnect and pending steering.
-pub(super) async fn deliver_updates(runner: &mut SessionLoop, env: &SessionContext, step: u64) {
+pub(super) fn deliver_updates(runner: &mut SessionLoop, env: &SessionState, step: u64) {
   let session_id = env.session_id();
   let steering_status = scheduling::turn_status(runner);
-  if !runner.queue.drained && !runner.queue.commands.storage_unavailable() {
+  if !runner.drained && !runner.commands.storage_unavailable() {
     if let Err(error) = runner.questions.inputs.update(env) {
       tracing::warn!(session_id, step, %error, "question update failed");
     }
   }
+  runner.advance_reconnect(env);
   if let Err(error) = env.output.drive(runner.reconnect_requests.is_empty()) {
     tracing::warn!(session_id, step, %error, "editor output failed");
   }
-  runner.advance_reconnect(env, step).await;
   if runner.inputs.steering_ready.is_none()
     && !matches!(&runner.pending_wake, Some(Wake::InputSend(InputSendTarget::Steering(_), _)))
   {
@@ -376,7 +357,7 @@ pub(super) async fn deliver_updates(runner: &mut SessionLoop, env: &SessionConte
   }
   // A cancelled restart cannot open the provider again. Mark it failed so
   // shutdown can finish.
-  if runner.queue.drained
+  if runner.drained
     && runner.provider.restart.close_pending()
     && matches!(runner.provider.state, ProviderState::Restarting | ProviderState::Retiring)
   {
@@ -387,7 +368,7 @@ pub(super) async fn deliver_updates(runner: &mut SessionLoop, env: &SessionConte
 /// Drain a bounded batch unless an already selected wake needs to run first.
 pub(super) async fn receive_events(
   runner: &mut SessionLoop,
-  env: &SessionContext,
+  env: &SessionState,
   step: u64,
   continuing_ready_events: bool,
 ) -> bool {
@@ -396,14 +377,14 @@ pub(super) async fn receive_events(
   }
   let mut received = false;
   for _ in 0..EVENT_BUDGET {
-    match runner.queue.receiver.try_recv() {
+    match runner.receiver.try_recv() {
       Ok(event) => {
         received = true;
         events::handle_event(runner, event, env, step).await;
       },
       Err(mpsc::error::TryRecvError::Empty) => break,
       Err(mpsc::error::TryRecvError::Disconnected) => {
-        runner.queue.drained = true;
+        runner.drained = true;
         break;
       },
     }
@@ -412,16 +393,16 @@ pub(super) async fn receive_events(
 }
 
 /// Publish session activity, start shutdown, and reconcile question waits.
-pub(super) fn begin(runner: &mut SessionLoop, env: &SessionContext, step: u64) {
+pub(super) fn begin(runner: &mut SessionLoop, env: &SessionState, step: u64) {
   let session_id = env.session_id();
-  if runner.queue.commands.storage_unavailable() && !runner.provider.failed() {
+  if runner.commands.storage_unavailable() && !runner.provider.failed() {
     runner.provider.fail(
             env,
             "Session state could not be committed. Select the session in /sessions and press Enter to reopen it.",
         );
   }
   editor_updates::publish_activity(runner, env);
-  if runner.queue.drained {
+  if runner.drained {
     // Explicit Stop can still be saving the closing checkpoint after its reply.
     if runner.command.is_none()
       && runner.shutdown.is_none()
@@ -433,10 +414,10 @@ pub(super) fn begin(runner: &mut SessionLoop, env: &SessionContext, step: u64) {
     runner.questions.waits.close();
     let _ = runner.checks.runs.cancel_all();
   }
-  if let Err(error) = runner.questions.waits.update(env.get::<SessionQuestions>())
+  if let Err(error) = runner.questions.waits.update(&env.questions)
     && error.error().requires_storage_fence()
   {
-    runner.queue.commands.retention_failed(session_id, step);
+    runner.commands.retention_failed(session_id, step);
     env.provider_slot.close();
   }
 }

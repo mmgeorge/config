@@ -1,6 +1,5 @@
 //! Apply provider tool updates and acknowledge them after the editor receives
 //! the changes.
-use crate::session::questions::SessionQuestions;
 use {
   super::{exchange::jobs::ExchangeJob, *},
   crate::session::provider::CallbackReply,
@@ -65,7 +64,7 @@ pub(super) struct TurnToolLeases {
 impl TurnToolLeases {
   /// Bind tools to one exchange and retain their access until turn collection.
   pub(super) fn bind(
-    live: &SessionRuntime,
+    live: &Execution,
     session: SessionRecord,
     exchange_id: &forge_provider_api::ExchangeId,
     tools: &mut tools::ToolContext,
@@ -76,7 +75,7 @@ impl TurnToolLeases {
     let exchange_id = exchange_id.to_string();
     let workspace = std::path::PathBuf::from(&session.details.workspace);
     let callback_permit = tools.callback_permit();
-    let cancellation = live.turn_cancellation.requested_flag();
+    let cancellation = live.state.cancellation.requested_flag();
     let (repository, repository_lease) = tools::repository::RepositoryToolScope::open(
       session_id.clone(),
       exchange_id.clone(),
@@ -89,23 +88,23 @@ impl TurnToolLeases {
     )?;
     let (inspection, inspection_lease) = tools::session::HarnessInspectionScope::open(
       session,
-      live.view.data_root.clone(),
+      live.state.data_root.clone(),
       policy_path,
       policy.clone(),
       cancellation,
-      Some(live.view.get::<timeline::SharedTimeline>().clone()),
+      Some(live.state.timeline.clone()),
       live.runtime.trace.clone(),
       live.source_locations.clone(),
       callback_permit.clone(),
     )?;
     let (lsp, lsp_lease) = live.runtime.lsp.scope(
-      live.view.get::<tools::lsp::LspSelection>().clone(),
+      live.state.lsp.clone(),
       session_id,
       exchange_id,
-      live.view.data_root.clone(),
+      live.state.data_root.clone(),
       workspace,
       policy,
-      live.turn_cancellation.subscribe(),
+      live.state.cancellation.subscribe(),
       callback_permit,
     );
     tools.repository = Some(repository);
@@ -217,7 +216,7 @@ impl PendingCallback {
 }
 
 pub(super) fn apply_callback(
-  session: &mut SessionRuntime,
+  session: &mut Execution,
   active: &mut ActiveExchange,
   running: &mut RunningTurn,
   request: crate::session::provider::CallbackRequest,
@@ -250,7 +249,7 @@ pub(super) fn apply_callback(
         running.turn.settlement(),
       )?;
       let changed = {
-        session.view.get::<SharedTimeline>().update(|timeline| {
+        session.state.timeline.update(|timeline| {
           active.update(timeline, |exchange| Ok(exchange.record_host_file_change(change)?))
         })?
       };
@@ -294,7 +293,7 @@ pub(super) fn apply_callback(
   let prepared = (|| -> Result<_> {
     crate::error::ensure!(running.tools.callback.is_none(), ToolRejectedError::Busy);
     let task = session
-      .view.session.task()?
+      .state.committed.task()?
       .ok_or(ToolRejectedError::TaskMissing)?;
     running
       .plan
@@ -320,7 +319,7 @@ pub(super) fn apply_callback(
     };
     let job =
       ExchangeJob::LivePlanSubmission(Box::new(exchange::plan_submission::PlanSubmissionJob {
-        store: session.view.get::<PlanFileStore>().clone(),
+        store: session.state.files.clone(),
         session_id: session.info.id.clone(),
         plan,
         request: submit,
@@ -349,7 +348,7 @@ pub(super) fn apply_callback(
 
 /// Validate a goal request and refuse later task changes from this turn.
 fn validate_goal_request(
-  session: &SessionRuntime,
+  session: &Execution,
   running: &RunningTurn,
   request: &crate::session::provider::CallbackRequest,
 ) -> Result<()> {
@@ -360,7 +359,7 @@ fn validate_goal_request(
     .as_ref()
     .context("the goal request is missing")?;
   let task = session
-    .view.session.task()?
+    .state.committed.task()?
     .context("live goal task disappeared")?;
   running
     .plan
@@ -374,7 +373,7 @@ fn validate_goal_request(
     .permit
     .validate_goal_callback(&task, completing)?;
   crate::error::ensure!(
-    !session.view.get::<SessionQuestions>().snapshot().required_pending(),
+    !session.state.questions.snapshot().required_pending(),
     "answer all required questions before closing the goal"
   );
   crate::error::ensure!(
@@ -391,7 +390,7 @@ fn validate_goal_request(
 }
 
 pub(super) fn complete_live_plan_submission(
-  session: &mut SessionRuntime,
+  session: &mut Execution,
   active: &mut ActiveExchange,
   running: &mut RunningTurn,
   result: Result<Box<exchange::plan_submission::PlanSubmissionWrite>>,
@@ -427,7 +426,7 @@ pub(super) fn complete_live_plan_submission(
   )?;
   live.applied = Some(CallbackReply::Applied);
   let task = session
-    .view.session.task()?
+    .state.committed.task()?
     .context("live plan task disappeared")?;
   permit.validate_turn(Some(&task))?;
   live.permit = None;

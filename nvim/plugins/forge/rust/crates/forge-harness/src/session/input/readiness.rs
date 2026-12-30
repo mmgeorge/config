@@ -1,12 +1,9 @@
 //! Select editable drafts and validate direct input without acquiring transport resources.
 
-use crate::{
-  history::pending::PendingInputs,
-  session::{
+use crate::session::{
     input::{InputKind, InputMessage, InputSnapshot, InputStatus},
     questions::SessionQuestions,
-  },
-};
+  };
 
 /// Report why a session could not process its next message.
 #[derive(Debug, thiserror::Error)]
@@ -59,7 +56,7 @@ impl InputReadiness {
 /// Recheck replies and task inputs that could have changed while waiting to
 /// send.
 pub(in crate::session) fn can_send(
-  view: &crate::session::SessionView,
+  view: &crate::session::SessionState,
   message: &InputMessage,
   direct: bool,
 ) -> crate::error::Result<bool> {
@@ -68,7 +65,7 @@ pub(in crate::session) fn can_send(
     task::{TaskInputStatus, TaskStatus},
   };
 
-  let inputs = view.get::<PendingInputs>();
+  let inputs = &view.inputs.pending;
   let pending = direct && inputs.contains(message.id.as_str());
   match &message.kind {
     InputKind::Question {
@@ -80,7 +77,7 @@ pub(in crate::session) fn can_send(
       ..
     } => {
       if direct && !pending {
-        return view.get::<SessionQuestions>().has_pending_reply(message.id.as_str());
+        return view.questions.has_pending_reply(message.id.as_str());
       }
       if pending && inputs.awaits_tool_confirmation(message.id.as_str()) {
         return Ok(false);
@@ -91,7 +88,7 @@ pub(in crate::session) fn can_send(
       {
         return Ok(false);
       }
-      let runtime = view.session.runtime()?;
+      let runtime = view.committed.task_state()?;
       let task = runtime.task.as_ref();
       let (context, required) = if pending {
         (ReplyContext::Claimed { task }, ReplyAction::IncludeWithTurn)
@@ -107,8 +104,7 @@ pub(in crate::session) fn can_send(
       };
       let replies = std::iter::once(reply).chain(additional_replies);
       Ok(
-        view
-          .get::<SessionQuestions>()
+        view.questions
           .reply_disposition(task_id.as_deref(), replies, context)?
           == required,
       )
@@ -121,8 +117,8 @@ pub(in crate::session) fn can_send(
       crate::session::input_target::is_current(&view.data_root, view.session_id(), target)
     },
     InputKind::GoalChanged { revision } | InputKind::TaskEntry { revision, .. } => Ok(
-      view.session
-        .runtime()?.task
+      view.committed
+        .task_state()?.task
         .as_ref()
         .is_some_and(|task| {
           &task.revision == revision
@@ -135,8 +131,8 @@ pub(in crate::session) fn can_send(
       completed_turn_id,
       ..
     } => Ok(
-      view.session
-        .runtime()?.task
+      view.committed
+        .task_state()?.task
         .as_ref()
         .is_some_and(|task| {
           &task.revision == revision

@@ -411,6 +411,7 @@ async fn stop_supersedes_a_write_scope_change_before_the_replacement_turn() -> R
       .load_session(session)?
       .context("missing session")?
       .details
+      .settings
       .access
       .write_access,
     WriteScope::Workspace
@@ -709,8 +710,8 @@ async fn stopping_yolo_during_collection_preserves_the_other_session() -> Result
   assert_eq!(history[0].state(), ExchangeState::Cancelled);
   assert_eq!(history[0].turn.len(), 1);
   let current = client.state(second).await?.session.details;
-  assert_eq!(current.approval_mode, policy.approval_mode);
-  assert_eq!(current.access, policy.access);
+  assert_eq!(current.settings.approval_mode, policy.settings.approval_mode);
+  assert_eq!(current.settings.access, policy.settings.access);
   notes.finish(normal_turn_outcome())?;
   assert_eq!(settled(&test.store, second, 1).await?[0].state(), ExchangeState::Complete);
   client.submit(first, "summary", "Summarize records").await?;
@@ -729,7 +730,7 @@ async fn stopping_yolo_during_collection_preserves_the_other_session() -> Result
 async fn permission_replays_are_idempotent() -> Result<()> {
   let mut test = SessionFixture::builder().open().await?;
   let before = test.client.state(&test.session).await?;
-  let initial = before.session.details.access.write_access;
+  let initial = before.session.details.settings.access.write_access;
   for (operation, changed) in [("first", true), ("second", false), ("first", false)] {
     test
       .client
@@ -739,7 +740,7 @@ async fn permission_replays_are_idempotent() -> Result<()> {
       )
       .await?;
     let current = test.client.state(&test.session).await?;
-    let write = current.session.details.access.write_access;
+    let write = current.session.details.settings.access.write_access;
     assert_eq!(write != initial, changed, "operation {operation}");
   }
   test.shutdown().await

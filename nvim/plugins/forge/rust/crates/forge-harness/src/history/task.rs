@@ -1,7 +1,7 @@
 use {
   super::{
     HistoryStore,
-    live_session::Session,
+    live_session::{CommittedSession, TaskPublication, TaskState},
     pending::{PendingRemoval, PendingSource},
     question_cache,
   },
@@ -42,6 +42,72 @@ pub(crate) struct TaskRecords<'exchange> {
   /// retains it.
   pub(crate) exchange: Option<Cow<'exchange, forge_exchange::Exchange>>,
   pub(crate) checkpoint: Vec<forge_checkpoint::CheckpointRecord>,
+}
+
+impl TaskRecords<'_> {
+  fn is_empty(&self) -> bool {
+    let Self {
+      plan_acceptance,
+      answered_questions,
+      rollback,
+      source_plan,
+      plan,
+      plan_files,
+      execution,
+      lifecycle,
+      plan_submission,
+      plan_amendment,
+      implementation_report,
+      event,
+      exchange,
+      checkpoint,
+    } = self;
+    plan_acceptance.is_none()
+      && answered_questions.is_none()
+      && rollback.is_none()
+      && source_plan.is_none()
+      && plan.is_empty()
+      && plan_files.is_none()
+      && execution.is_empty()
+      && lifecycle.is_empty()
+      && plan_submission.is_none()
+      && plan_amendment.is_none()
+      && implementation_report.is_none()
+      && event.is_empty()
+      && exchange.is_none()
+      && checkpoint.is_empty()
+  }
+
+  fn include_task_artifacts(&mut self, active: &mut Option<Task>, previous: &TaskState) {
+    let Some(task) = active else {
+      return;
+    };
+    // Retain the live task's unsaved checkpoint until the commit succeeds.
+    if let Some(checkpoint) = task.take_unsaved_checkpoint() {
+      self.checkpoint.push(checkpoint.as_ref().clone());
+    }
+    match &task.workflow {
+      WorkflowSnapshot::Goal { .. } => {},
+      WorkflowSnapshot::Plan { plan } => {
+        let count = self.plan.len();
+        self.plan.retain(|record| record.id != plan.artifact.id);
+        if count != self.plan.len() || previous.active_plan() != Some(&plan.artifact) {
+          self.plan.push(plan.artifact.clone());
+        }
+      },
+      WorkflowSnapshot::Implement { execution } => {
+        let count = self.execution.len();
+        self.execution.retain(|record| record.id != execution.record.id);
+        let predecessor = previous.task.as_ref().and_then(|task| match &task.workflow {
+          WorkflowSnapshot::Implement { execution } => Some(&execution.record),
+          _ => None,
+        });
+        if count != self.execution.len() || predecessor != Some(&execution.record) {
+          self.execution.push(execution.record.clone());
+        }
+      },
+    }
+  }
 }
 
 /// Retain the checkpoint that closes this exchange.
@@ -122,37 +188,38 @@ pub(crate) fn close_exchange<'exchange>(
   };
   let session = store.live_session(&exchange.session_id)?;
   let output = session.with_task_mutation(|| {
-    write_task(
+    let output = write_task(
       &session,
       store,
       TaskFence::Close(close),
       now_ms,
       |active| change(active, workspace_changed),
       std::convert::identity,
-    )
-  })?;
-  store.pending_settlements.remove(&exchange.id);
-  if matches!(exchange.state(), ExchangeState::Failed | ExchangeState::Cancelled)
-    && let Some(pending) = store.root.started()
-      .and_then(|writer| writer.pending(&exchange.session_id))
-  {
-    for id in pending.steering_ids(&exchange.id) {
-      pending.remove(&id, PendingRemoval::Input);
+    )?;
+    store.pending_settlements.remove(&exchange.id);
+    if matches!(exchange.state(), ExchangeState::Failed | ExchangeState::Cancelled)
+      && let Some(pending) = store.root.started()
+        .and_then(|writer| writer.pending(&exchange.session_id))
+    {
+      for id in pending.steering_ids(&exchange.id) {
+        pending.remove(&id, PendingRemoval::Input);
+      }
     }
-  }
-  if output.is_none() {
-    // A prior commit can survive a lost acknowledgement. Reload its committed
-    // task state.
-    session.refresh(store, false)?;
-  }
-  session.update_exchange(exchange)?;
+    if output.is_none() {
+      // A completed close may have lost its acknowledgement. Keep the reload
+      // ordered with other task mutations.
+      session.refresh(store, false)?;
+    }
+    session.update_exchange(exchange)?;
+    Ok(output)
+  })?;
   Ok(output.flatten())
 }
 
 /// Commit under the task mutation gate. A repeated exchange close may reuse its
 /// saved result.
 pub(super) fn write_task<'exchange, Staged, Output>(
-  session: &Session,
+  session: &CommittedSession,
   store: &mut HistoryStore,
   fence: TaskFence<'_>,
   now_ms: i64,
@@ -163,7 +230,7 @@ pub(super) fn write_task<'exchange, Staged, Output>(
   if let Some(failure) = store.history_write_failure(session_id) {
     return Err(failure.into());
   }
-  let runtime = session.runtime()?;
+  let runtime = session.task_state()?;
   fence.validate(runtime.task.as_ref())?;
   let close = match &fence {
     TaskFence::Close(close) => Some(close),
@@ -171,48 +238,8 @@ pub(super) fn write_task<'exchange, Staged, Output>(
   };
   let mut active = runtime.task.clone();
   let (output, mut records) = change(&mut active)?;
-  // The live task keeps the checkpoint until this commit succeeds.
-  if let Some(checkpoint) = active
-    .as_mut()
-    .and_then(|task| task.take_unsaved_checkpoint())
-  {
-    records.checkpoint.push(checkpoint.as_ref().clone());
-  }
+  records.include_task_artifacts(&mut active, &runtime);
   let previous = &runtime.task;
-  if let Some(rollback) = &records.rollback {
-    rollback.validate_lease(store, session_id)?;
-  }
-  if let Some(task) = &active {
-    match &task.workflow {
-      WorkflowSnapshot::Goal { .. } => {},
-      WorkflowSnapshot::Plan { plan } => {
-        let selected = records
-          .plan
-          .iter()
-          .any(|record| record.id == plan.artifact.id);
-        records.plan.retain(|record| record.id != plan.artifact.id);
-        if selected || runtime.active_plan() != Some(&plan.artifact) {
-          records.plan.push(plan.artifact.clone());
-        }
-      },
-      WorkflowSnapshot::Implement { execution } => {
-        let selected = records
-          .execution
-          .iter()
-          .any(|record| record.id == execution.record.id);
-        records
-          .execution
-          .retain(|record| record.id != execution.record.id);
-        let predecessor = previous.as_ref().and_then(|task| match &task.workflow {
-          WorkflowSnapshot::Implement { execution } => Some(&execution.record),
-          _ => None,
-        });
-        if selected || predecessor != Some(&execution.record) {
-          records.execution.push(execution.record.clone());
-        }
-      },
-    }
-  }
   let retiring_task = previous.as_ref().filter(|previous| {
     active.as_ref().is_none_or(|task| {
       previous.id != task.id
@@ -221,6 +248,37 @@ pub(super) fn write_task<'exchange, Staged, Output>(
           != task.entry.as_ref().map(|entry| &entry.id)
     })
   });
+  if close.is_none() && retiring_task.is_none() && records.is_empty() {
+    // An unchanged restored task can still differ from its persisted payload.
+    // Only an actual task change should write the pause back.
+    if unchanged_task(previous.as_ref(), active.as_ref()) {
+      return Ok(Some(publish(output)));
+    }
+    let plan_id = match active.as_ref().map(|task| &task.workflow) {
+      Some(WorkflowSnapshot::Implement { execution }) => Some(&execution.record.plan_id),
+      _ => None,
+    };
+    let execution_plan = plan_id.and_then(|id| runtime.retain_execution_plan(id));
+    if plan_id.is_none() || execution_plan.is_some() {
+      let payload = super::plan::write_task_row(
+        &store.connection,
+        session_id,
+        runtime.task_payload.as_deref(),
+        active.as_ref(),
+        now_ms,
+      )?;
+      session.publish_task(TaskPublication {
+        active,
+        payload,
+        execution_plan,
+        ..Default::default()
+      })?;
+      return Ok(Some(publish(output)));
+    }
+  }
+  if let Some(rollback) = &records.rollback {
+    rollback.validate_lease(store, session_id)?;
+  }
   // A resume can retire unanswered questions, while committed replies still
   // belong to the task.
   let retiring_inputs = retiring_task
@@ -517,32 +575,40 @@ pub(super) fn write_task<'exchange, Staged, Output>(
       pending_inputs.remove(&id, PendingRemoval::Input);
     }
   }
-  if let Some(changes) = rollback_changes {
+  let (retired_exchanges, retired_notices) = if let Some(changes) = rollback_changes {
     super::rollback::remove_queued_inputs(changes.removed_inputs);
-    session.retire_task_notices(changes.retired_notices)?;
+    (changes.retired_exchanges, changes.retired_notices)
   }
+  else {
+    (Vec::new(), Vec::new())
+  };
   for refresh in question_refreshes {
     refresh.publish();
-  }
-  if records.rollback.is_some() {
-    session.refresh(store, true)?;
   }
   if let Some(exchange) = records.exchange.as_deref() {
     session.update_exchange(exchange)?;
   }
-  session.update_task(
+  session.publish_task(TaskPublication {
     active,
-    super::live_session::CommittedPlans {
-      execution_plan,
-      committed: &committed_plans,
-      lifecycle: &records.lifecycle,
-    },
-    task_payload,
-    &records.event,
+    payload: task_payload,
+    execution_plan,
+    plans: &committed_plans,
+    lifecycle: &records.lifecycle,
+    notices: &records.event,
     terminal,
-    &retired_questions,
-  )?;
+    retired_questions,
+    retired_exchanges,
+    retired_notices,
+  })?;
   Ok(Some(publish(output)))
+}
+
+fn unchanged_task(previous: Option<&Task>, active: Option<&Task>) -> bool {
+  match (previous, active) {
+    (None, None) => true,
+    (Some(previous), Some(active)) => std::ptr::eq(&**previous, &**active),
+    _ => false,
+  }
 }
 
 #[cfg(test)]
@@ -640,14 +706,14 @@ mod tests {
       *active = Some(goal.clone());
       Ok(((), TaskRecords::default()))
     })?;
-    assert_eq!(live.runtime()?.task.as_ref().unwrap().revision, goal.revision);
+    assert_eq!(live.task_state()?.task.as_ref().unwrap().revision, goal.revision);
     drop(live);
     drop(store);
     let mut store = HistoryStore::open(root.path())?;
     store.lock_session(&session.details.id, "replacement-owner")?;
     let live = store.live_session(&session.details.id)?;
     let recovered = live
-      .runtime()?
+      .task_state()?
       .task
       .clone()
       .context("committed goal was lost")?;
@@ -658,6 +724,9 @@ mod tests {
     );
     assert_ne!(recovered.revision, goal.revision);
     assert_eq!(recovered.status(), crate::task::TaskStatus::Paused);
+    live.commit_task(&mut store, TaskFence::Revision(Some(&recovered.revision)), 2, |_| {
+      Ok(((), TaskRecords::default()))
+    })?;
     let stored = forge_history::session::task::<crate::task::Task>(&store.connection, &session.details.id)?
       .context("stored goal was lost")?;
     assert_eq!(stored.revision, goal.revision);

@@ -1,10 +1,5 @@
 //! Handle host requests that do not need an open session.
 use {
-  crate::session::checks::CheckSupervisor,
-  crate::session::input::SessionInputQueue,
-  crate::session::provider::SessionProvider,
-};
-use {
   super::*,
   crate::{
     history::session::repository as session_history,
@@ -80,31 +75,31 @@ enum PickerPreference {
 }
 
 pub(super) async fn handle_host_request(
-  runtime: &HarnessHost,
+  host: &HarnessService,
   session_id: Option<String>,
   mut request: Request,
   message_sink: &outbound::Sender,
   method: RuntimeMethod,
   turn: crate::session::RequestTurn,
 ) -> Result<Option<CommandOutput>> {
-  let (activity, registry) = runtime.admit_initialized(message_sink).await?;
+  let (activity, initialized) = host.admit_initialized(message_sink).await?;
   ensure!(request.take_command::<CommandIdentity>()?.is_none(), "command requires a local session");
   // Opening a session must queue its snapshot before releasing live events.
   match method {
     RuntimeMethod::SessionNew => {
-      validate_session(&registry, session_id.as_deref())?;
-      create_session(registry, session_id, request, message_sink).await?;
+      validate_session(&initialized, session_id.as_deref())?;
+      create_session(host, &initialized, session_id, request, message_sink).await?;
       return Ok(None);
     }
     RuntimeMethod::SessionResume | RuntimeMethod::SessionFork => {
-      registry.retain_client_sink(message_sink);
+      host.retain_client_sink(message_sink);
       let session_id = session_id.context("an explicit session_id is required")?;
       if method == RuntimeMethod::SessionResume {
-        resume_session(registry, request, message_sink).await?;
+        resume_session(host, request, message_sink).await?;
         return Ok(None);
       }
       start_session_fork(
-        registry,
+        host,
         session_id,
         request.decode_params::<Option<ForkSession>>()?.unwrap_or_default(),
         Some(request.id),
@@ -116,14 +111,14 @@ pub(super) async fn handle_host_request(
     }
     _ => {}
   }
-  let output = shared_request(runtime, registry, session_id, request, message_sink, method, turn).await?;
+  let output = shared_request(host, &initialized, session_id, request, message_sink, method, turn).await?;
   drop(activity);
   Ok(Some(output))
 }
 
 async fn shared_request(
-  runtime: &HarnessHost,
-  registry: Arc<SessionRegistry>,
+  host: &HarnessService,
+  initialized: &InitializedWorkspace,
   session_id: Option<String>,
   request: Request,
   message_sink: &outbound::Sender,
@@ -131,58 +126,58 @@ async fn shared_request(
   turn: crate::session::RequestTurn,
 ) -> Result<CommandOutput> {
   if matches!(method, RuntimeMethod::SessionStop | RuntimeMethod::SessionDelete) {
-    registry.retain_client_sink(message_sink);
+    host.retain_client_sink(message_sink);
     let session_id = session_id.context("an explicit session_id is required")?;
     if method == RuntimeMethod::SessionStop {
-      return Box::pin(stop_session::stop_session(&registry, session_id)).await;
+      return Box::pin(stop_session::stop_session(host, session_id)).await;
     }
     let params = request.decode_params().context("session.delete requires session_id")?;
-    return delete_session(registry, &session_id, params).await;
+    return delete_session(host, &session_id, params).await;
   }
   match method {
     RuntimeMethod::ReviewThreadList => {
       let params = request.decode_params()?;
-      let root = PathBuf::from(&registry.initialize.data_root);
+      let root = PathBuf::from(&initialized.initialize.data_root);
       let threads = tokio::task::spawn_blocking(move || review_thread::list(&root, params)).await??;
       return Ok(CommandOutput::encode(threads)?);
     },
     RuntimeMethod::ReviewThreadUpdate => {
       let params = request.decode_params()?;
-      let root = PathBuf::from(&registry.initialize.data_root);
+      let root = PathBuf::from(&initialized.initialize.data_root);
       let thread = tokio::task::spawn_blocking(move || review_thread::update(&root, params)).await??;
       return Ok(CommandOutput::encode(thread)?);
     },
     _ => {},
   }
   if method == RuntimeMethod::ThreadOpen {
-    return Box::pin(open_thread(registry, session_id, request, message_sink)).await;
+    return Box::pin(open_thread(host, initialized, session_id, request, message_sink)).await;
   }
   if method == RuntimeMethod::ThreadStatusGet {
     let params: GetThreadStatus = request.decode_params()?;
     let id = session_id.as_deref().context("discussion status requires a fork ID")?;
-    let handle = registry.get(id).await;
+    let handle = host.find_session(id).await;
     let status = match handle {
-      Some(handle) => handle.context.view.inline_thread_status(&params.width)?,
+      Some(handle) => handle.state.inline_thread_status(&params.width)?,
       None => None,
     };
     return Ok(CommandOutput::encode(status)?);
   }
   let active = if method == RuntimeMethod::ThreadExchangeList
     && let Some(id) = session_id.as_deref()
-    && let Some(handle) = registry.get(id).await
+    && let Some(handle) = host.find_session(id).await
   {
-    handle.context.view.live_thread_exchange()?
+    handle.state.live_thread_exchange()?
   }
   else {
     None
   };
   if let Some(params) = saved::saved_request(method, &request)? {
-    let root = PathBuf::from(&registry.initialize.data_root);
-    let workspace = match registry.runtime.workspace_kind() {
+    let root = PathBuf::from(&initialized.initialize.data_root);
+    let workspace = match initialized.runtime.workspace_kind() {
       crate::workspace::WorkspaceKind::Git(path)
       | crate::workspace::WorkspaceKind::Untracked(path) => path.clone(),
     };
-    let providers = registry.runtime.providers;
+    let providers = initialized.runtime.providers;
     let result = tokio::task::spawn_blocking(move || {
       saved::read(
         providers,
@@ -198,52 +193,52 @@ async fn shared_request(
   }
   if method == RuntimeMethod::SessionUsageBreakdownGet {
     let session_id = session_id.context("usage breakdown requires a session")?;
-    registry.saved_root(&session_id)?;
-    let root = PathBuf::from(&registry.initialize.data_root);
+    host.saved_root(initialized, &session_id)?;
+    let root = PathBuf::from(&initialized.initialize.data_root);
     let params = request.decode_params()?;
     let usage = usage_breakdown::saved(root, session_id, params).await?;
     return Ok(CommandOutput::encode(usage)?);
   }
-  validate_session(&registry, session_id.as_deref())?;
+  validate_session(initialized, session_id.as_deref())?;
   match method {
     RuntimeMethod::SettingsProviderSet => {
-      let root = PathBuf::from(&registry.initialize.data_root);
+      let root = PathBuf::from(&initialized.initialize.data_root);
       let params = request.decode_params()?;
-      let provider = runtime.provider_preference(&root, Some(params))?;
+      let provider = host.provider_preference(&root, Some(params))?;
       Ok(CommandOutput::encode(ProviderPreference { provider })?)
     },
     RuntimeMethod::SettingsGet
     | RuntimeMethod::SettingsUpdate
     | RuntimeMethod::SettingsSkillSetEnabled
     | RuntimeMethod::SettingsMcpSetEnabled => {
-      settings(registry, session_id, request, message_sink, method, turn).await
+      settings(host, initialized, session_id, request, message_sink, method, turn).await
     },
     RuntimeMethod::AgentProfileGet | RuntimeMethod::AgentProfileSave => {
-      profiles(registry, method, session_id, request).await
+      profiles(host, initialized, method, session_id, request).await
     },
     RuntimeMethod::ProviderModelPinList | RuntimeMethod::ProviderModelPinSet => {
-      pins(registry, method, request).await
+      pins(initialized, method, request).await
     },
     RuntimeMethod::ProviderModelJumplistGet | RuntimeMethod::ProviderModelJumplistSet => {
-      model_jumplist(&registry, method, request).await
+      model_jumplist(initialized, method, request).await
     },
     RuntimeMethod::HostTraceStatus
     | RuntimeMethod::HostTraceConfigure
     | RuntimeMethod::SessionTraceClear => {
-      trace(registry, method, session_id, request).await
+      trace(initialized, method, session_id, request).await
     },
     RuntimeMethod::PermissionsDocumentOpen | RuntimeMethod::PermissionsDocumentSave => {
       let edit = PermissionEdit::decode(method, &request)?;
-      permissions(&registry, edit)
+      permissions(initialized, edit)
     },
     RuntimeMethod::SessionList => {
       let params: Option<ListSessions> = request.decode_params()?;
-      let sessions = list_sessions(registry, params.unwrap_or_default()).await?;
+      let sessions = list_sessions(host, initialized, params.unwrap_or_default()).await?;
       Ok(CommandOutput::encode(sessions)?)
     },
     RuntimeMethod::SessionPerformanceGet => {
       let session_id = session_id.context("performance requires a session")?;
-      let root = PathBuf::from(&registry.initialize.data_root);
+      let root = PathBuf::from(&initialized.initialize.data_root);
       let result = tokio::task::spawn_blocking(move || {
         let now_ms = crate::clock::Clock::now_ms(&crate::clock::SystemClock);
         crate::history::ReadStore::current(&root)?.model_performance(&session_id, now_ms)
@@ -252,22 +247,22 @@ async fn shared_request(
     },
     RuntimeMethod::SessionPinSet => {
       let PinSession { session_id, pinned } = request.decode_params()?;
-      set_session_preference(&registry, session_id, PickerPreference::Pin, pinned).await?;
+      set_session_preference(initialized, session_id, PickerPreference::Pin, pinned).await?;
       Ok(CommandOutput::encode(SessionPin { pinned })?)
     },
     RuntimeMethod::SessionArchiveSet => {
       let ArchiveSession { session_id, archived } = request.decode_params()?;
-      set_session_preference(&registry, session_id, PickerPreference::Archive, archived).await?;
+      set_session_preference(initialized, session_id, PickerPreference::Archive, archived).await?;
       Ok(CommandOutput::encode(SessionArchive { archived })?)
     },
     _ => crate::error::bail!("request is not owned by shared services"),
   }
 }
 
-fn validate_session(registry: &SessionRegistry, session_id: Option<&str>) -> Result<()> {
+fn validate_session(initialized: &InitializedWorkspace, session_id: Option<&str>) -> Result<()> {
   if let Some(id) = session_id {
     ensure!(
-      crate::history::ReadStore::current(PathBuf::from(&registry.initialize.data_root).as_path())?
+      crate::history::ReadStore::current(Path::new(&initialized.initialize.data_root))?
         .load_session(id)?
         .is_some(),
       "session context does not exist"
@@ -277,14 +272,14 @@ fn validate_session(registry: &SessionRegistry, session_id: Option<&str>) -> Res
 }
 
 async fn set_session_preference(
-  registry: &SessionRegistry,
+  initialized: &InitializedWorkspace,
   session_id: String,
   preference: PickerPreference,
   included: bool,
 ) -> Result<()> {
   use crate::history::preferences::SessionListPreference;
 
-  let root = PathBuf::from(&registry.initialize.data_root);
+  let root = PathBuf::from(&initialized.initialize.data_root);
   tokio::task::spawn_blocking(move || {
     let (operation, setting) = match preference {
       PickerPreference::Pin => ("pin", SessionListPreference::Pinned),
@@ -310,19 +305,19 @@ async fn set_session_preference(
 /// Apply the same provider and model defaults to fresh chats and standalone
 /// discussions.
 fn new_session_request(
-  registry: &SessionRegistry,
+  initialized: &InitializedWorkspace,
   provider: Option<&str>,
   workspace: Option<&str>,
 ) -> Result<InitializeRequest> {
-  let mut initialize = registry.initialize.clone();
+  let mut initialize = initialized.initialize.clone();
   initialize.session_id = None;
   if let Some(workspace) = workspace {
     initialize.workspace = workspace.to_owned();
   }
   if let Some(provider) = provider {
-    let launch = registry.runtime.provider_launch(provider)?;
+    let launch = initialized.runtime.provider_launch(provider)?;
     ensure!(
-      registry.runtime.providers.resolve(&launch.kind)?.selectable,
+      initialized.runtime.providers.resolve(&launch.kind)?.selectable,
       "provider is not selectable"
     );
     (initialize.model, initialize.effort) = initialize.model_defaults(launch.kind.as_str());
@@ -333,7 +328,8 @@ fn new_session_request(
 
 /// Reserve a discussion or reopen its previously reserved session.
 async fn open_thread(
-  registry: Arc<SessionRegistry>,
+  host: &HarnessService,
+  initialized: &InitializedWorkspace,
   origin_session_id: Option<String>,
   request: Request,
   message_sink: &outbound::Sender,
@@ -345,8 +341,8 @@ async fn open_thread(
   );
   ensure!(!opening.source_label.trim().is_empty(), "missing discussion source label");
   let fork_session_id = opening.fork_session_id.to_string();
-  let root = PathBuf::from(&registry.initialize.data_root);
-  let admission = registry.thread_open.lock().await;
+  let root = PathBuf::from(&initialized.initialize.data_root);
+  let admission = host.thread_open.lock().await;
   let existing = {
     let store = crate::history::ReadStore::current(&root)?;
     let existing = store.load_session(&fork_session_id)?.map(|record| record.details);
@@ -371,11 +367,11 @@ async fn open_thread(
 
   if existing {
     drop(admission);
-    registry.resolve_reopening(&fork_session_id, false).await?;
+    host.resolve_reopening(&fork_session_id, false).await?;
   }
   else if let Some(origin_session_id) = origin_session_id {
     super::start_session_fork(
-      Arc::clone(&registry),
+      host,
       origin_session_id,
       ForkSession {
         name: Some(opening.source_label),
@@ -397,25 +393,21 @@ async fn open_thread(
       crate::protocol::thread::SourceScope::Status { workspace, .. } => Some(workspace.as_str()),
       _ => None,
     };
-    let initialize = new_session_request(&registry, opening.provider.as_deref(), workspace)?;
-    let runtime = Arc::clone(&registry.runtime);
+    let _opening = host.openings.for_session(&fork_session_id).lock_owned().await;
+    let initialize = new_session_request(initialized, opening.provider.as_deref(), workspace)?;
+    let runtime = Arc::clone(&initialized.runtime);
     let live = tokio::task::spawn_blocking(move || {
       let discussion = SessionOpening::InlineDiscussion {
         id: opening.fork_session_id,
         name: opening.source_label,
         reservation: &opening.reservation,
       };
-      SessionRuntime::open(initialize, runtime, discussion)
+      Execution::open(initialize, runtime, discussion)
     })
     .await
     .context("standalone discussion initialization worker failed")??;
-    let child = SessionHandle::start(live);
-    registry
-      .sessions
-      .write()
-      .await
-      .handles
-      .insert(fork_session_id.clone(), Arc::clone(&child));
+    let child = host.publish_session(live).await?;
+    drop(_opening);
     drop(admission);
     child.start_provider(message_sink).await;
   }
@@ -438,7 +430,8 @@ struct CatalogResponse<'a> {
 }
 
 async fn settings(
-  registry: Arc<SessionRegistry>,
+  host: &HarnessService,
+  initialized: &InitializedWorkspace,
   session_id: Option<String>,
   request: Request,
   message_sink: &outbound::Sender,
@@ -459,12 +452,11 @@ async fn settings(
   }
   let query = GetSettings::deserialize(&request.params).unwrap_or_default();
   let handle = match &session_id {
-    Some(id) => Some(registry.open_session(id).await?),
+    Some(id) => Some(host.open_session(id).await?),
     None => None,
   };
   let workspace = if let Some(handle) = &handle {
-    handle
-      .get::<SessionProvider>()
+    handle.state.provider
       .catalog
       .read()
       .await
@@ -476,7 +468,7 @@ async fn settings(
       .target
       .workspace
       .as_deref()
-      .unwrap_or_else(|| Path::new(&registry.initialize.workspace));
+      .unwrap_or_else(|| Path::new(&initialized.initialize.workspace));
     match crate::workspace::resolve(path)? {
       crate::workspace::WorkspaceKind::Git(path)
       | crate::workspace::WorkspaceKind::Untracked(path) => path.to_string_lossy().into_owned(),
@@ -493,18 +485,18 @@ async fn settings(
     .provider
     .as_deref()
     .or_else(|| session_provider.as_ref().map(|provider| provider.as_str()))
-    .unwrap_or(registry.initialize.provider.kind.as_str());
-  let provider_id = registry.runtime.providers.select(provider)?;
+    .unwrap_or(initialized.initialize.provider.kind.as_str());
+  let provider_id = initialized.runtime.providers.select(provider)?;
   let provider = provider_id.as_str();
   let mut settings =
-    crate::settings::SettingsStore::open(PathBuf::from(&registry.initialize.data_root).as_path())?;
+    crate::settings::SettingsStore::open(Path::new(&initialized.initialize.data_root))?;
   if method == RuntimeMethod::SettingsGet {
     if query.provider_features_only {
       let (revision, saved) = crate::settings::ProviderFeatures::read_workspace(
-        Path::new(&registry.initialize.data_root),
+        Path::new(&initialized.initialize.data_root),
         &workspace,
       )?;
-      let features = saved.rows(registry.runtime.providers, &registry.runtime.provider_features);
+      let features = saved.rows(initialized.runtime.providers, &initialized.runtime.provider_features);
       return Ok(CommandOutput::encode(FeatureReport {
         revision,
         provider_features: features,
@@ -522,15 +514,15 @@ async fn settings(
     };
     if query.include_models {
       ensure!(session_id.is_none(), "defaults catalog does not accept a session");
-      let (model, effort) = registry.initialize.model_defaults(provider);
+      let (model, effort) = initialized.initialize.model_defaults(provider);
       let initial = crate::settings::InitialModel::inherit(model, effort, snapshot.choice.as_ref());
       value.model_catalog =
-        Some(settings_defaults::catalog(&registry, provider, &workspace, initial).await?);
+        Some(settings_defaults::catalog(&initialized.runtime, provider, &workspace, initial).await?);
     }
     if query.include_mcp {
       ensure!(session_id.is_none(), "workspace MCP catalog does not accept a session");
       value.mcp_catalog = Some(
-        query_catalog(&registry, None, provider, &workspace, |adapter, query| async move {
+        query_catalog(initialized, None, provider, &workspace, |adapter, query| async move {
           crate::session::provider::mcp::snapshot(&adapter, query, None, None).await
         })
         .await?,
@@ -538,7 +530,7 @@ async fn settings(
     }
     if query.include_skills {
       ensure!(session_id.is_none(), "workspace skill catalog does not accept a session");
-      value.skill_catalog = Some(settings_defaults::skills(&registry, provider, &workspace).await?);
+      value.skill_catalog = Some(settings_defaults::skills(initialized, provider, &workspace).await?);
     }
     return Ok(CommandOutput::encode(value)?);
   }
@@ -564,18 +556,18 @@ async fn settings(
             .as_ref()
             .is_some_and(|selection| selection.model.is_some())
           {
-            let snapshot = registry
+            let snapshot = initialized
               .runtime
               .settings_cache
               .workspace(&workspace, provider)?;
-            let (model, effort) = registry.initialize.model_defaults(provider);
+            let (model, effort) = initialized.initialize.model_defaults(provider);
             let initial =
               crate::settings::InitialModel::inherit(model, effort, snapshot.choice.as_ref());
-            settings_defaults::resolve(&registry, provider, &workspace, initial, &mut defaults)
+            settings_defaults::resolve(&initialized.runtime, provider, &workspace, initial, &mut defaults)
               .await?;
           }
           settings_defaults::save(
-            registry.runtime.providers,
+            initialized.runtime.providers,
             &mut settings,
             update.expected_revision,
             update.scope,
@@ -646,13 +638,13 @@ async fn settings(
         "Select one resource from the current provider catalog"
       );
       let workspace_read_only = method == RuntimeMethod::SettingsMcpSetEnabled
-        && registry
+        && initialized
           .runtime
           .providers
           .native_sources(provider, Path::new(&workspace))
           .workspace_mcp_read_only;
       query_catalog(
-                &registry,
+                initialized,
                 handle.as_deref(),
                 provider,
                 &workspace,
@@ -715,12 +707,12 @@ async fn settings(
 /// Protect a session edit before saving. Detached requests save defaults for
 /// future opens.
 async fn commit_resource_settings<T>(
-  handle: Option<&SessionHandle>,
+  handle: Option<&Session>,
   changes: Vec<CapabilityId>,
   commit: impl FnOnce() -> Result<T>,
 ) -> Result<T> {
   if let Some(handle) = handle.filter(|_| !changes.is_empty()) {
-    let request = handle.get::<SessionProvider>().catalog.read().await.clone();
+    let request = handle.state.provider.catalog.read().await.clone();
     return handle
       .provider_handle()
       .commit_resource_settings(request, &changes, commit)
@@ -731,8 +723,8 @@ async fn commit_resource_settings<T>(
 
 /// Keep workspace probes disposable and reject replies from a replaced binding.
 pub(super) async fn query_catalog<T, F>(
-  registry: &SessionRegistry,
-  handle: Option<&SessionHandle>,
+  initialized: &InitializedWorkspace,
+  handle: Option<&Session>,
   provider: &str,
   workspace: &str,
   read: impl FnOnce(Arc<crate::session::provider::Provider>, forge_provider_api::QueryContext) -> F,
@@ -743,13 +735,13 @@ where
   let (adapter, query) = if let Some(handle) = handle {
     let adapter = handle.provider_handle();
     ensure!(adapter.descriptor().kind.as_str() == provider, "session provider changed");
-    let request = handle.get::<SessionProvider>().catalog.read().await.clone();
+    let request = handle.state.provider.catalog.read().await.clone();
     let query = adapter.query_context(&request).await?;
     (adapter, query)
   }
   else {
     (
-      settings_defaults::workspace_adapter(registry, provider, workspace)?,
+      settings_defaults::workspace_adapter(initialized, provider, workspace)?,
       settings_defaults::workspace_context(workspace),
     )
   };
@@ -757,7 +749,7 @@ where
     .await
     .context("provider discovery exceeded 30 seconds");
   if let Some(handle) = handle {
-    let request = handle.get::<SessionProvider>().catalog.read().await.clone();
+    let request = handle.state.provider.catalog.read().await.clone();
     ensure!(
       Arc::ptr_eq(&adapter, &handle.provider_handle())
         && adapter.query_context(&request).await? == query,
@@ -773,35 +765,35 @@ where
 }
 
 async fn profiles(
-  registry: Arc<SessionRegistry>,
+  host: &HarnessService,
+  initialized: &InitializedWorkspace,
   method: RuntimeMethod,
   session_id: Option<String>,
   request: Request,
 ) -> Result<CommandOutput> {
   let handle = match &session_id {
-    Some(id) => Some(registry.open_session(id).await?),
+    Some(id) => Some(host.open_session(id).await?),
     None => None,
   };
   let provider = handle
     .as_ref()
     .map(|handle| handle.provider_handle().descriptor().kind.clone())
-    .unwrap_or_else(|| registry.initialize.provider.kind.clone());
+    .unwrap_or_else(|| initialized.initialize.provider.kind.clone());
   let workspace = match &handle {
-    Some(handle) => handle
-      .get::<SessionProvider>()
+    Some(handle) => handle.state.provider
       .catalog
       .read()
       .await
       .workspace
       .clone(),
-    None => registry.initialize.workspace.clone(),
+    None => initialized.initialize.workspace.clone(),
   };
   let change = (method == RuntimeMethod::AgentProfileSave)
     .then(|| request.decode_params::<crate::session::agents::preferences::Change>())
     .transpose()?;
   let needs_models = change.as_ref().is_some_and(|edit| edit.needs_models());
   let (mut roles, models) = query_catalog(
-    &registry,
+    initialized,
     handle.as_deref(),
     provider.as_str(),
     &workspace,
@@ -817,7 +809,7 @@ async fn profiles(
     },
   )
   .await?;
-  if !registry
+  if !initialized
     .runtime
     .providers
     .resolve(&provider)?
@@ -830,14 +822,14 @@ async fn profiles(
     }
   }
   let parent_model = if needs_models && let Some(handle) = &handle {
-    let session = handle.context.view.snapshot()?.session.details;
-    Some(session.resolved_model.unwrap_or(session.model))
+    let session = handle.state.snapshot()?.session.details;
+    Some(session.settings.resolved_model.unwrap_or(session.settings.model))
   }
   else {
     None
   };
   let catalog = crate::session::agents::preferences::catalog(
-    Path::new(&registry.initialize.data_root),
+    Path::new(&initialized.initialize.data_root),
     &workspace,
     provider.as_str(),
     roles,
@@ -849,13 +841,13 @@ async fn profiles(
 }
 
 async fn model_jumplist(
-  registry: &SessionRegistry,
+  initialized: &InitializedWorkspace,
   method: RuntimeMethod,
   request: Request,
 ) -> Result<CommandOutput> {
   use crate::history::model_jumplist::{ModelJumplist, Replacement};
 
-  let root = PathBuf::from(&registry.initialize.data_root);
+  let root = PathBuf::from(&initialized.initialize.data_root);
   let ProviderSelection { provider } = request.decode_params().context("model jumplist requires provider")?;
   let replacement = (method == RuntimeMethod::ProviderModelJumplistSet)
     .then(|| request.decode_params::<Replacement>())
@@ -872,7 +864,7 @@ async fn model_jumplist(
 }
 
 async fn pins(
-  registry: Arc<SessionRegistry>,
+  initialized: &InitializedWorkspace,
   method: RuntimeMethod,
   request: Request,
 ) -> Result<CommandOutput> {
@@ -882,7 +874,7 @@ async fn pins(
     pinned: bool,
   }
 
-  let data_root = PathBuf::from(&registry.initialize.data_root);
+  let data_root = PathBuf::from(&initialized.initialize.data_root);
   let ProviderSelection { provider } = request.decode_params().context("model pin request requires provider")?;
   let provider = provider.to_owned();
   let pin = (method == RuntimeMethod::ProviderModelPinSet)
@@ -901,13 +893,13 @@ async fn pins(
 }
 
 async fn trace(
-  registry: Arc<SessionRegistry>,
+  initialized: &InitializedWorkspace,
   method: RuntimeMethod,
   session_id: Option<String>,
   request: Request,
 ) -> Result<CommandOutput> {
   let params = TraceRequest::decode(method, &request)?;
-  let trace = registry.runtime.trace();
+  let trace = initialized.runtime.trace();
   match params {
     TraceRequest::Status => {},
     TraceRequest::Configure(level) => {
@@ -929,18 +921,18 @@ async fn trace(
 }
 
 fn permissions(
-  registry: &SessionRegistry,
+  initialized: &InitializedWorkspace,
   edit: PermissionEdit,
 ) -> Result<CommandOutput> {
   if let PermissionEdit::Save(source) = edit {
-    registry
+    initialized
       .runtime
       .permission_store
       .write()
       .map_err(|_| crate::error::HarnessError::Poisoned("permission store lock poisoned"))?
       .save(&source)?;
   }
-  let (path, source) = registry
+  let (path, source) = initialized
     .runtime
     .permission_store
     .read()
@@ -953,23 +945,24 @@ fn permissions(
 }
 
 async fn list_sessions(
-  registry: Arc<SessionRegistry>,
+  host: &HarnessService,
+  initialized: &InitializedWorkspace,
   params: ListSessions,
 ) -> Result<Vec<SessionListEntry>> {
   let workspace = params
     .workspace
     .as_deref()
-    .unwrap_or_else(|| Path::new(&registry.initialize.workspace));
+    .unwrap_or_else(|| Path::new(&initialized.initialize.workspace));
   let store =
-    crate::history::ReadStore::current(PathBuf::from(&registry.initialize.data_root).as_path())?;
-  let live_queue_by_session = registry
+    crate::history::ReadStore::current(Path::new(&initialized.initialize.data_root))?;
+  let live_queue_by_session = host
     .sessions
     .read()
     .await
     .handles
     .iter()
     .map(|(session_id, handle)| {
-      let queue = handle.get::<SessionInputQueue>().snapshot()?;
+      let queue = handle.state.inputs.snapshot()?;
       Ok((session_id.clone(), !queue.messages.is_empty()))
     })
     .collect::<Result<std::collections::HashMap<_, _>>>()?;
@@ -995,25 +988,25 @@ async fn list_sessions(
 /// source, the storage transaction checks its saved exchanges and checks. The
 /// returned permit keeps a turn from starting until creation commits.
 async fn require_idle_source(
-  registry: &SessionRegistry,
+  host: &HarnessService,
   source_id: &str,
 ) -> Result<Option<crate::session::provider_slot::ProviderPermit>> {
-  let Some(handle) = registry.get(source_id).await
+  let Some(handle) = host.find_session(source_id).await
   else {
     return Ok(None);
   };
-  let permit = handle.context.provider_slot.try_acquire().map_err(|_| {
+  let permit = handle.state.provider_slot.try_acquire().map_err(|_| {
     crate::error::HarnessError::Rejected(
       "cannot fork to another provider while the chat is working; wait for it to finish or stop it"
         .to_string(),
     )
   })?;
   ensure!(
-    !handle.get::<SessionInputQueue>().has_pending()?.1,
+    !handle.state.inputs.has_pending()?.1,
     "cannot fork to another provider while the chat has queued input; send or clear it first"
   );
   ensure!(
-    handle.get::<CheckSupervisor>().active()?.is_none(),
+    handle.state.checks.active()?.is_none(),
     "cannot fork to another provider while checks are running; wait for them to finish or cancel them"
   );
   Ok(Some(permit))
@@ -1032,7 +1025,8 @@ async fn require_idle_source(
 /// catalog before creation. The selection belongs to the new conversation, not
 /// its workspace defaults.
 async fn create_session(
-  registry: Arc<SessionRegistry>,
+  host: &HarnessService,
+  initialized: &InitializedWorkspace,
   session_id: Option<String>,
   request: Request,
   message_sink: &outbound::Sender,
@@ -1047,7 +1041,7 @@ async fn create_session(
   let selected = params.provider.as_deref();
   let source = source
     .or(session_id.as_deref())
-    .map(|source| registry.saved_root(source))
+    .map(|source| host.saved_root(initialized, source))
     .transpose()?;
   let workspace = params.workspace.as_deref();
   ensure!(
@@ -1069,18 +1063,18 @@ async fn create_session(
     .as_ref()
     .filter(|source| selected.is_none_or(|provider| provider == source.provider));
   let mut initialize =
-    new_session_request(&registry, selected.filter(|_| inherited.is_none()), workspace)?;
+    new_session_request(initialized, selected.filter(|_| inherited.is_none()), workspace)?;
   // Validate before allocating a session or holding the source's idle permit.
   let provider = selected
     .or_else(|| source.as_ref().map(|source| source.provider.as_str()))
-    .unwrap_or(registry.initialize.provider.kind.as_str());
-  let catalog_workspace = match registry.runtime.workspace_kind() {
+    .unwrap_or(initialized.initialize.provider.kind.as_str());
+  let catalog_workspace = match initialized.runtime.workspace_kind() {
     crate::workspace::WorkspaceKind::Git(path)
     | crate::workspace::WorkspaceKind::Untracked(path) => path.to_string_lossy(),
   };
   let model = crate::session::NewSessionModel::resolve(
     || {
-      registry
+      initialized
         .runtime
         .discovery_provider(provider, &catalog_workspace)
     },
@@ -1089,16 +1083,16 @@ async fn create_session(
   )
   .await?;
   if let Some(source) = inherited {
-    initialize.provider = registry.runtime.provider_launch(&source.provider)?;
+    initialize.provider = initialized.runtime.provider_launch(&source.provider)?;
   }
   initialize.new_session_name = Some(params.name.unwrap_or_default());
   // Hold the source's idle permit through creation so no turn can start in
   // between.
   let idle = match (&source, forking) {
-    (Some(source), true) => require_idle_source(&registry, &source.id).await?,
+    (Some(source), true) => require_idle_source(host, &source.id).await?,
     _ => None,
   };
-  let runtime = registry.runtime.clone();
+  let runtime = initialized.runtime.clone();
   let attachment = attachment::requested(&request)?;
   let interactive = attachment.is_some();
   let live = tokio::task::spawn_blocking(move || {
@@ -1111,20 +1105,13 @@ async fn create_session(
         attached: interactive,
       },
     };
-    SessionRuntime::open(initialize, runtime, opening)
+    Execution::open(initialize, runtime, opening)
   })
   .await
   .context("new session initialization worker failed")??;
   drop(idle);
-  let handle = SessionHandle::start(live);
-  let session_id = handle.context.view.session_id().to_owned();
-  registry
-    .sessions
-    .write()
-    .await
-    .handles
-    .insert(session_id, handle.clone());
-  let event_cursor = handle.context.output.event_cursor();
+  let handle = host.publish_session(live).await?;
+  let event_cursor = handle.state.output.event_cursor();
   let snapshot = handle.attachment_snapshot()?;
   attachment::send_attached(&handle, request.id, message_sink, event_cursor, snapshot, attachment)
     .await?;

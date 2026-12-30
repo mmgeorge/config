@@ -3,7 +3,7 @@
 
 pub(crate) mod record;
 use crate::history::session::repository as session_history;
-pub use crate::session::record::{HarnessPreference, SessionDetails, SessionPurpose, SessionRecord};
+pub use crate::session::record::{EffectiveSettings, HarnessPreference, SessionDetails, SessionPurpose, SessionRecord};
 pub(crate) use crate::{
   error::SessionUnavailableError,
   session::record::{AsideOrigin, ContextUsage, ForkCreation, ModelSetting, PlanExecutor},
@@ -105,9 +105,18 @@ pub use forge_exchange::{ExchangeChange, ToolEdit};
 
 pub(crate) mod provider_lifecycle;
 
-/// Resources retained by a running session.
-mod context;
-pub(crate) mod service;
+/// Run a short state transition on the owning loop.
+pub(crate) struct Control(Box<dyn FnOnce(&mut Execution) + Send>);
+
+impl Control {
+  pub(crate) fn new(apply: Box<dyn FnOnce(&mut Execution) + Send>) -> Self {
+    Self(apply)
+  }
+
+  fn apply(self, execution: &mut Execution) {
+    (self.0)(execution);
+  }
+}
 
 mod task_command;
 
@@ -116,7 +125,6 @@ mod task_input;
 mod turn_interrupt;
 mod turn_stop;
 
-pub(crate) use context::SessionContext;
 
 pub(crate) mod run;
 
@@ -127,7 +135,7 @@ mod turn_command;
 
 use forge_exchange::node;
 
-mod session_queue;
+pub(crate) mod session_queue;
 
 /// Hold a mutation's place until its command or question enters the session queue.
 pub(crate) type RequestTurn = Option<tokio::sync::OwnedMutexGuard<()>>;
@@ -147,13 +155,13 @@ pub(crate) use {
   questions::{QuestionChange, QuestionCreation, QuestionCreationOrigin, QuestionToolCall},
 };
 
-mod command_queue;
+pub(crate) mod command_queue;
 
 mod reconnect;
 
 pub mod rollback;
 
-pub(crate) use reconnect::{ReconnectError, ReconnectSnapshot};
+pub(crate) use reconnect::{ReconnectError, ReconnectRequest};
 
 mod settings;
 
@@ -180,7 +188,6 @@ pub use {
 pub(crate) use {
   forge_exchange::{ExchangeEntry, TerminalCompactionPolicy, tool_event},
   node::DeclarationRevision,
-  session_queue::{SessionQueue, SessionSender},
 };
 mod agent_events;
 use {
@@ -225,11 +232,11 @@ mod open;
 pub(crate) mod plan_entry;
 mod project_checks;
 mod stop;
-pub(crate) mod view;
+pub(crate) mod state;
 pub use fork::ForkTarget;
 pub(crate) use {
   self::plan_execution::PlanToolReply, new_session::NewSessionModel, open::SessionOpening,
-  view::SessionView,
+  state::SessionState,
 };
 use {
   crate::{
@@ -309,7 +316,7 @@ pub(crate) struct ProvisionalFork {
 
 /// Coordinates provider turns, durable state, plan review, goals, and
 /// interaction checkpoints.
-pub struct SessionRuntime {
+pub(crate) struct Execution {
   source_locations: SourceLocations,
   pub(crate) runtime: Arc<WorkspaceRuntime>,
   /// The model answering a question about the plan or a choice, until that
@@ -337,8 +344,7 @@ pub struct SessionRuntime {
   /// When saved history's latest exchange opened, if it was still setting up
   /// checks.
   cold_check_setup: Option<i64>,
-  pub(crate) output: Arc<SessionOutput>,
-  view: Arc<SessionView>,
+  pub(crate) state: Arc<SessionState>,
   store: HistoryStore,
   /// The session is a chat forked to another provider, so its turns ask storage
   /// whether the source conversation's `<handoff>` is still owed.
@@ -352,7 +358,6 @@ pub struct SessionRuntime {
   /// cannot confirm cancellation.
   removed_exchange_id: Option<forge_provider_api::ExchangeId>,
   client_id: String,
-  provider_runtime: Arc<ProviderRuntime>,
   info: SessionDetails,
   capability: ProviderCapability,
   latest_manifest: Option<forge_provider_api::CapabilityManifest>,
@@ -372,10 +377,9 @@ pub struct SessionRuntime {
   pub(crate) session_updates: Option<updates::SessionUpdateSink>,
   submitted_attachments: Vec<crate::attachment::InputAttachment>,
   pub(crate) parent_input: crate::session::provider::SteeringLane,
-  turn_cancellation: Arc<TurnCancellation>,
 }
 
-impl SessionRuntime {
+impl Execution {
   /// Acquire the session lease and create the state the session loop needs.
   pub(crate) fn open(
     request: InitializeRequest,
@@ -437,7 +441,7 @@ impl SessionRuntime {
       fork
         .source_provider
         .clone()
-        .unwrap_or_else(|| self.provider_runtime.provider.clone()),
+        .unwrap_or_else(|| self.provider_handle()),
       request,
     ))
   }
@@ -466,8 +470,7 @@ impl SessionRuntime {
       return Ok(());
     };
     self
-      .provider_runtime
-      .provider
+      .provider_handle()
       .check_startup_resources(&crate::session::provider::ThreadIdentity::root(&self.info.id))?;
     if let Some(identity) = identity {
       self.info.provider_session_id = Some(identity.as_str().to_owned());
@@ -480,7 +483,7 @@ impl SessionRuntime {
         &self.info,
         &self.client_id,
       )?;
-      self.view.get::<timeline::SharedTimeline>().update(|timeline| {
+      self.state.timeline.update(|timeline| {
         timeline.commit_fork_lineage();
         Ok(())
       })?;
@@ -490,12 +493,11 @@ impl SessionRuntime {
     }
     let seed_preference = creation.seed_preference;
     self.provisional = None;
-    self.view.creation_committed()?;
+    self.state.creation_committed()?;
     if seed_preference {
       self
-        .provider_runtime
-        .provider
-        .seed_startup_preference(&self.info, &preference_for_session(&self.info, None))?;
+        .provider_handle()
+        .seed_startup_preference(&self.info, &preference_for_session(&self.info.settings, None))?;
     }
     Ok(())
   }
@@ -506,10 +508,9 @@ impl SessionRuntime {
     let runtime = ProviderRuntime::new(provider, self.runtime.trace.clone());
     runtime.install_test_event_queue(
       &provider::SessionId::from(self.info.id.as_str()),
-      self.view.get::<provider::SessionProvider>().events.current(),
+      self.state.provider.events.current(),
     );
-    self.view.get::<provider::SessionProvider>().replace(runtime.provider.clone());
-    self.provider_runtime = Arc::new(runtime);
+    self.state.provider.replace(Arc::new(runtime));
   }
 
   /// Reacquire the configured runtime only after the old session's observations
@@ -521,37 +522,21 @@ impl SessionRuntime {
     let runtime = self.runtime.provider_runtime(
       &launch,
       &self.info.id,
-      Some(&self.provider_runtime.provider),
+      Some(&self.provider_handle()),
     )?;
     let events = runtime.event_queue(&provider::SessionId::from(self.info.id.as_str()))?;
-    self.provider_runtime = runtime;
+    self.state.provider.replace(runtime);
     Ok(events)
   }
 
-  /// Capture this generation so cleanup can run after the caller releases the
-  /// session state.
-  pub(crate) fn drain_provider(
-    &self,
-  ) -> impl std::future::Future<Output = Result<()>> + Send + 'static {
-    let host = self.runtime.clone();
-    let runtime = self.provider_runtime.clone();
-    async move { host.release_session_provider(runtime).await }
-  }
-
   /// Get the registry paired with the session's current provider.
-  pub(crate) fn provider_threads(&self) -> Arc<crate::session::provider::ProviderRuntime> {
-    Arc::clone(&self.provider_runtime)
-  }
-
-  /// Share the out-of-band cancellation signal with the session state transport
-  /// loop.
-  pub(crate) fn turn_cancellation(&self) -> Arc<TurnCancellation> {
-    Arc::clone(&self.turn_cancellation)
+  pub(crate) fn provider_threads(&self) -> Arc<ProviderRuntime> {
+    self.state.provider.threads()
   }
 
   /// Get the provider paired with the current runtime generation.
   pub(crate) fn provider_handle(&self) -> Arc<Provider> {
-    Arc::clone(&self.provider_runtime.provider)
+    self.state.provider.snapshot()
   }
 
   /// Get the settings used to look up this session in the provider catalog.
@@ -574,49 +559,45 @@ impl SessionRuntime {
   }
 
   /// Read committed client state and cache its metadata.
-  pub fn snapshot(&self) -> Result<LiveSessionSnapshot> {
-    self.snapshot_and_cache_metadata(view::SnapshotSource::ClientState)
+  pub(crate) fn snapshot(&self) -> Result<LiveSessionSnapshot> {
+    self.snapshot_and_cache_metadata(state::SnapshotSource::ClientState)
   }
 
   /// Read current state and cache its metadata without loading the saved
   /// transcript.
   pub(crate) fn live_snapshot(&self) -> Result<LiveSessionSnapshot> {
-    self.snapshot_and_cache_metadata(view::SnapshotSource::Live)
+    self.snapshot_and_cache_metadata(state::SnapshotSource::Live)
   }
 
   fn snapshot_and_cache_metadata(
     &self,
-    source: view::SnapshotSource<'_>,
+    source: state::SnapshotSource<'_>,
   ) -> Result<LiveSessionSnapshot> {
     let metadata = exchange::timeline_updates::snapshot_metadata(self);
     let mut session = self.info.clone();
-    if let Some(name) = self.view.get::<crate::session::name::SessionName>().cached_name() {
+    if let Some(name) = self.state.name.cached_name() {
       session.name = name;
     }
     let mut snapshot =
       self
-        .view
+        .state
         .build_snapshot(&self.store, session, &metadata, metadata.revision, source)?;
     // Opening and live snapshots leave the child destinations to the session.
     if snapshot.agent.children.is_empty() {
       snapshot.agent.children = agent_events::child_destinations(self)?;
     }
-    self.view.cache_metadata(metadata)?;
+    self.state.cache_metadata(metadata)?;
     Ok(snapshot)
   }
 
   fn session_view(&self) -> Result<SessionRecord> {
     let mut session = self.info.clone();
-    if let Some(name) = self.view.get::<crate::session::name::SessionName>().cached_name() {
+    if let Some(name) = self.state.name.cached_name() {
       session.name = name;
     }
-    self.view.session.to_record(session)
+    Ok(session.with_task(self.state.committed.task()?))
   }
 
-  /// Share session data that callers can read while the session is busy.
-  pub(crate) fn view(&self) -> Arc<SessionView> {
-    Arc::clone(&self.view)
-  }
 
   /// List the session's live and saved native agents without repeating active
   /// entries.
@@ -635,16 +616,16 @@ impl SessionRuntime {
   }
 
   fn agent_snapshot(&self) -> Result<AgentSnapshot> {
-    let revision = self.view.snapshot_revision.fetch_add(1, Ordering::Relaxed) + 1;
+    let revision = self.state.snapshot_revision.fetch_add(1, Ordering::Relaxed) + 1;
     Ok(AgentSnapshot {
       children: agent_events::child_destinations(self)?,
       revision,
-      runtime_epoch: self.view.runtime_epoch().to_owned(),
+      runtime_epoch: self.state.runtime_epoch().to_owned(),
     })
   }
 
   fn task_prompt_mode(&self) -> Result<PromptMode> {
-    let Some(task) = self.view.session.task()?
+    let Some(task) = self.state.committed.task()?
     else {
       return Ok(PromptMode::Chat);
     };
@@ -667,7 +648,7 @@ impl SessionRuntime {
 
   #[cfg(test)]
   fn current_execution(&self) -> Result<Option<PlanExecutionRecord>> {
-    let Some(task) = self.view.session.task()?
+    let Some(task) = self.state.committed.task()?
     else {
       return Ok(None);
     };
@@ -699,7 +680,7 @@ impl SessionRuntime {
   fn clear_name_for_removed_prompt(&mut self, removed: &Exchange) -> Result<()> {
     if self.following_usage.is_some()
       || self
-        .view.session
+        .state.committed
         .has_open_exchange(Some(&removed.id))?
     {
       return Ok(());
@@ -718,7 +699,7 @@ impl SessionRuntime {
     )? {
       self.info.name.clear();
       self.info.updated_at_ms = updated_at_ms;
-      self.view.get::<crate::session::name::SessionName>().update_provider_thread(&self.info.id, None);
+      self.state.name.update_provider_thread(&self.info.id, None);
     }
     Ok(())
   }
@@ -728,7 +709,7 @@ impl SessionRuntime {
     // as a model change or a rewind, so the next turn cannot start from the
     // last one.
     self
-      .view
+      .state
       .record_context_usage(&self.info.id, usage.as_ref())?;
     if usage.is_none() {
       self.context_growth.invalidate();
@@ -739,10 +720,10 @@ impl SessionRuntime {
 
   fn retain_resolved_model(&mut self, model: Option<String>) -> Result<()> {
     if self.is_provisional() {
-      self.info.resolved_model = model;
+      self.info.settings.resolved_model = model;
       return Ok(());
     }
-    if self.info.resolved_model == model {
+    if self.info.settings.resolved_model == model {
       return Ok(());
     }
     let updated_at_ms = self.clock.now_ms();
@@ -753,29 +734,29 @@ impl SessionRuntime {
       model.as_deref(),
       updated_at_ms,
     )?;
-    self.info.resolved_model = model;
+    self.info.settings.resolved_model = model;
     self.info.updated_at_ms = updated_at_ms;
     Ok(())
   }
 
   fn save_turn_metadata(&mut self) -> Result<()> {
-    let approval_timeout = self.view.get::<Approvals>().approval_timeout()?;
+    let approval_timeout = self.state.approvals.approval_timeout()?;
     let (name, updated_at_ms) = session_history::save_completed_session_metadata(
       &self.store,
       &self.info.id,
       &self.client_id,
-      &self.info.provider_label,
+      &self.info.settings.provider_label,
       approval_timeout,
       self.clock.now_ms(),
     )?;
-    self.info.approval_timeout = approval_timeout;
+    self.info.settings.approval_timeout = approval_timeout;
     self.info.name = name;
     self.info.updated_at_ms = updated_at_ms;
     Ok(())
   }
 
   fn save_session(&mut self) -> Result<()> {
-    self.info.approval_timeout = self.view.get::<Approvals>().approval_timeout()?;
+    self.info.settings.approval_timeout = self.state.approvals.approval_timeout()?;
     let now_ms = self.clock.now_ms();
     self.info.acquire_lease(&self.client_id)?;
     self.info.updated_at_ms = now_ms;
@@ -784,48 +765,44 @@ impl SessionRuntime {
     Ok(())
   }
 
-  pub(crate) fn release_lease(&mut self) -> Result<()> {
-    self
-      .store
-      .release_session_lease(&self.info.id, &self.client_id)
-  }
-}
-
-impl Drop for SessionRuntime {
-  fn drop(&mut self) {
-    let _ = self.release_lease();
+  /// Keep the history lease with the session until shutdown collection ends.
+  pub(crate) fn lease(&self) -> Arc<crate::history::session_lease::SessionLease> {
+    Arc::clone(
+      self.store.session_lease(&self.info.id, &self.client_id)
+        .expect("opened session owns its history lease"),
+    )
   }
 }
 
 fn preference_for_session(
-  session: &SessionDetails,
+  settings: &EffectiveSettings,
   previous: Option<HarnessPreference>,
 ) -> HarnessPreference {
   let mut model_setting = previous
     .map(|preference| preference.model_setting)
     .unwrap_or_default();
   // Keep a catalog label learned by an earlier session if this one has none.
-  let label = session.model_label.clone().or_else(|| {
+  let label = settings.model_label.clone().or_else(|| {
     model_setting
-      .get(&session.model)
+      .get(&settings.model)
       .and_then(|setting| setting.label.clone())
   });
-  model_setting.insert(session.model.clone(), ModelSetting {
-    reasoning: (session.effort != "default").then(|| session.effort.clone()),
-    context_window: session.context_window.clone(),
+  model_setting.insert(settings.model.clone(), ModelSetting {
+    reasoning: (settings.effort != "default").then(|| settings.effort.clone()),
+    context_window: settings.context_window.clone(),
     label,
   });
   HarnessPreference {
-    access: session.access.clone(),
-    shell: session.shell,
+    access: settings.access.clone(),
+    shell: settings.shell,
 
-    model: session.model.clone(),
-    effort: session.effort.clone(),
+    model: settings.model.clone(),
+    effort: settings.effort.clone(),
     model_setting,
-    service_tier: session.service_tier,
-    plan_executor: session.plan_executor.clone(),
-    approval_timeout: session.approval_timeout,
-    tool_timeout: session.tool_timeout,
+    service_tier: settings.service_tier,
+    plan_executor: settings.plan_executor.clone(),
+    approval_timeout: settings.approval_timeout,
+    tool_timeout: settings.tool_timeout,
   }
 }
 

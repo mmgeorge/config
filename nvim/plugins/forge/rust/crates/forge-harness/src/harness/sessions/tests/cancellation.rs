@@ -2,11 +2,6 @@
 //! session.
 
 use {
-  crate::session::input::SessionInputQueue,
-  crate::session::provider::SessionProvider,
-
-};
-use {
   super::input::InputSession,
   crate::error::{Context, Result},
   forge_protocol::message::Request,
@@ -26,7 +21,7 @@ async fn stop_revokes_task_creation_while_control_is_held() -> Result<()> {
   let fixture = InputSession::start("stop-waiting-task").await?;
   let gate = fixture
     .handle
-    .context
+    .state
     .command_lock
     .clone()
     .acquire_owned()
@@ -38,11 +33,11 @@ async fn stop_revokes_task_creation_while_control_is_held() -> Result<()> {
   };
   let handle = fixture.handle.clone();
   let sink = fixture.sink.clone();
-  let creation = tokio::spawn(async move { handle.sender.execute_identified(request, sink).await });
+  let creation = tokio::spawn(async move { handle.execute_identified(request, sink).await });
   loop {
     let record = fixture
       .handle
-      .sender
+
       .command_status(operation.clone())
       .await?;
     if record.is_some_and(|record| matches!(record.state, CommandState::Active { .. })) {
@@ -73,7 +68,7 @@ async fn stop_revokes_task_creation_while_control_is_held() -> Result<()> {
   assert!(creation.await?.is_err());
   let receipt = fixture
     .handle
-    .sender
+
     .command_status(operation)
     .await?
     .context("missing goal command receipt")?;
@@ -81,7 +76,7 @@ async fn stop_revokes_task_creation_while_control_is_held() -> Result<()> {
     receipt.into_result(),
     Some(Err(CommandError::Task(TaskCommandError::CommandStopped)))
   ));
-  assert!(fixture.handle.context.view.session.task()?.is_none());
+  assert!(fixture.handle.task()?.is_none());
   assert!(fixture.exchanges()?.is_empty());
   drop(gate);
   fixture.finish().await
@@ -94,7 +89,7 @@ async fn stop_matches_only_the_selected_idle_session_or_terminal_operation() -> 
   use crate::session::command::StopTarget;
 
   let fixture = InputSession::start("stop-target").await?;
-  let view = &fixture.handle.context.view;
+  let view = &fixture.handle.state;
   let epoch = view.runtime_epoch().to_owned();
   let previous = view
     .activity
@@ -152,16 +147,16 @@ fn write_scope_command(operation_id: &str) -> Result<crate::session::command::Co
 #[tokio::test]
 async fn write_scope_leaves_old_policy_on_commit_failure() -> Result<()> {
   let fixture = InputSession::start("write-scope-commit-failure").await?;
-  {
-    let live = fixture.handle.context.live.lock().await;
-    crate::session::test::fixture_connection(&live).execute_batch(
+  fixture.handle.inspect(|live| {
+    crate::session::test::fixture_connection(live).execute_batch(
       "CREATE TEMP TRIGGER reject_write_scope
              BEFORE UPDATE OF settings ON session
              WHEN json_extract(OLD.settings,'$.applied.access.write_access')
                IS NOT json_extract(NEW.settings,'$.applied.access.write_access')
              BEGIN SELECT RAISE(ABORT,'mock configuration commit failure'); END;",
     )?;
-  }
+    Ok(())
+  }).await?;
   let hold = fixture.hold().await?;
   fixture.submit("prompt", "Inspect the sources")?;
   fixture.wait(&hold).await?;
@@ -183,7 +178,7 @@ async fn write_scope_leaves_old_policy_on_commit_failure() -> Result<()> {
     Duration::from_secs(3),
     fixture
       .handle
-      .sender
+
       .execute_identified(write_scope_command("reject-write-scope")?, fixture.sink.clone()),
   )
   .await
@@ -192,11 +187,11 @@ async fn write_scope_leaves_old_policy_on_commit_failure() -> Result<()> {
   assert_eq!(
     fixture
       .handle
-      .context
-      .view
+      .state
       .snapshot()?
       .session
       .details
+      .settings
       .access
       .write_access,
     crate::session::WriteScope::Workspace
@@ -229,9 +224,9 @@ async fn write_scope_leaves_old_policy_on_commit_failure() -> Result<()> {
 #[tokio::test]
 async fn shutdown_before_provider_send_keeps_the_prompt_queued() -> Result<()> {
   let fixture = InputSession::start("shutdown-before-send").await?;
-  let generation = fixture.handle.get::<SessionProvider>().lane.write().await;
+  let generation = fixture.handle.state.provider.lane.write().await;
   fixture.submit("prompt", "Keep this unsent prompt")?;
-  let queue = fixture.handle.get::<SessionInputQueue>();
+  let queue = &fixture.handle.state.inputs;
   while !queue
     .snapshot()?
     .messages
@@ -240,11 +235,11 @@ async fn shutdown_before_provider_send_keeps_the_prompt_queued() -> Result<()> {
   {
     tokio::task::yield_now().await;
   }
-  fixture.handle.sender.close().await;
+  fixture.handle.close_intake().await;
   let closed = crate::session::command::CommandId::new("closed")?;
   while fixture
     .handle
-    .sender
+
     .command_status(closed.clone())
     .await
     .is_ok()

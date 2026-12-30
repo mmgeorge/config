@@ -8,7 +8,7 @@ Harness selects a working plan, frozen revision or completed report. `forge-plan
 
 The review store runs refresh analysis outside its document lock. Harness checks that the selected plan is still current during analysis and before publication. The store checks the document's admission and displayed version under its lock before publishing the result. Neovim applies document patches only when their base matches the local revision. A fenced block whose parser fails keeps plain styling, and the reply carries the reason for the editor to show as a notice.
 
-Neovim sends Mermaid blocks to the host for rendering. It supplies terminal grid dimensions for inline images and requests natural dimensions for browser previews. The host reserves each render in request order so a cancellation can reach it before the blocking worker starts. The worker returns PNG data through the editor connection. Closing the view cancels its outstanding render and discards late results. [Editor diagrams](../../lua/forge/views/plan_review/diagrams.lua) · [Host renderer](../../rust/crates/forge-host/src/diagram.rs)
+Neovim sends Mermaid blocks to the diagram service. It supplies terminal grid dimensions for inline images and requests natural dimensions for browser previews. The service reserves each render in request order so a cancellation can reach it before the blocking worker starts. The worker returns PNG data through the editor connection. Closing the view cancels its outstanding render and discards late results. [Editor diagrams](../../lua/forge/views/plan_review/diagrams.lua) · [Diagram service](../../rust/crates/forge-diagram/src/lib.rs)
 
 ## File comparisons
 

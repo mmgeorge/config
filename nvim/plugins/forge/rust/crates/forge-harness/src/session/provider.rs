@@ -78,7 +78,7 @@ pub(crate) use {
 pub(crate) mod tool_admission;
 use std::sync::{
   Arc,
-  atomic::{AtomicU64, Ordering},
+  atomic::{AtomicBool, AtomicU64, Ordering},
 };
 pub(crate) use {
   forge_provider_api::error::ProviderError, forge_thread_identity::ThreadIdentityError,
@@ -123,27 +123,33 @@ impl SessionEvents {
 
 /// Share the live provider, its event queue, and catalog with the session loop.
 pub(crate) struct SessionProvider {
-  pub(crate) current: std::sync::RwLock<Arc<crate::session::provider::Provider>>,
+  current: std::sync::RwLock<Arc<ProviderRuntime>>,
   pub(crate) events: SessionEvents,
   pub(crate) lane: Arc<tokio::sync::RwLock<()>>,
   pub(crate) catalog: tokio::sync::RwLock<crate::session::provider::ProviderSessionSettings>,
   pub(crate) revision: AtomicU64,
+  pub(super) configuration_lane: Arc<tokio::sync::Mutex<()>>,
+  pub(super) configuration_changed: tokio::sync::Notify,
+  configuration_uncertain: AtomicBool,
 }
 
 impl SessionProvider {
   /// Bind the provider runtime and event queue to this session.
   pub(super) fn new(
-    runtime: &ProviderRuntime,
+    runtime: Arc<ProviderRuntime>,
     session: &super::SessionDetails,
   ) -> crate::error::Result<Self> {
     let events = runtime.event_queue(&SessionId::from(session.id.as_str()))?;
     let catalog = ProviderSessionSettings::from_session(session)?;
     Ok(Self {
-      current: std::sync::RwLock::new(runtime.provider.clone()),
+      current: std::sync::RwLock::new(runtime),
       events: SessionEvents::new(events),
       lane: Arc::new(tokio::sync::RwLock::new(())),
       catalog: tokio::sync::RwLock::new(catalog),
       revision: AtomicU64::new(0),
+      configuration_lane: Arc::new(tokio::sync::Mutex::new(())),
+      configuration_changed: tokio::sync::Notify::new(),
+      configuration_uncertain: AtomicBool::new(false),
     })
   }
 
@@ -155,11 +161,22 @@ impl SessionProvider {
     }
   }
 
-  pub(crate) fn snapshot(&self) -> Arc<crate::session::provider::Provider> {
+  /// Snapshot the native generation that owns this session's thread.
+  pub(crate) fn threads(&self) -> Arc<ProviderRuntime> {
     self
       .current
       .read()
       .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .clone()
+  }
+
+  /// Snapshot the provider paired with the current runtime generation.
+  pub(crate) fn snapshot(&self) -> Arc<Provider> {
+    self
+      .current
+      .read()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .provider
       .clone()
   }
 
@@ -168,12 +185,43 @@ impl SessionProvider {
     self.snapshot().session_lost()
   }
 
-  pub(super) fn replace(&self, provider: Arc<crate::session::provider::Provider>) {
+  /// Block further writes until recovery replaces the uncertain binding.
+  pub(super) fn mark_configuration_uncertain(&self) {
+    self.configuration_uncertain.store(true, Ordering::Release);
+    self.configuration_changed.notify_one();
+  }
+
+  /// Reject writes while a previous mutation has an unknown outcome.
+  pub(super) fn ensure_configuration_certain(&self) -> crate::error::Result<()> {
+    crate::error::ensure!(
+      !self.configuration_is_uncertain(),
+      ProviderError::MutationUnconfirmed
+    );
+    Ok(())
+  }
+
+  pub(crate) fn configuration_is_uncertain(&self) -> bool {
+    self.configuration_uncertain.load(Ordering::Acquire)
+  }
+
+  /// Allow writes to the replacement binding.
+  pub(super) fn clear_configuration_uncertainty(&self) {
+    self.configuration_uncertain.store(false, Ordering::Release);
+    self.configuration_changed.notify_one();
+  }
+
+  /// Install a replacement generation and invalidate previous observations.
+  pub(super) fn replace(&self, runtime: Arc<ProviderRuntime>) {
     let mut current = self
       .current
       .write()
       .unwrap_or_else(std::sync::PoisonError::into_inner);
-    *current = provider;
+    *current = runtime;
+    self.invalidate_reads();
+  }
+
+  /// Invalidate observations after an in-place conversation rewind.
+  pub(super) fn invalidate_reads(&self) {
     self.revision.fetch_add(1, Ordering::AcqRel);
   }
 

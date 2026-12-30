@@ -10,7 +10,7 @@ use {
   crate::{
     error::Result,
     session::{
-      SessionRuntime, SessionDetails, command::ConfigurationError, provider::Provider, timeline::SharedTimeline,
+      EffectiveSettings, Execution, command::ConfigurationError, provider::Provider,
       updates::SessionUpdate,
     },
   },
@@ -19,7 +19,7 @@ use {
 pub(crate) use {
   application::retry_patch,
   catalog::{
-    ConfigurationCatalogResult, InheritedModelCatalog, ModelCatalogResult,
+    ConfigurationCatalogResult, InheritedModelCatalog, ModelCatalogResult, StartupCatalog,
     apply_inherited_model_settings, apply_startup_catalog, configuration_catalog,
     inherited_model_catalog, validate_configuration_catalog,
   },
@@ -45,7 +45,11 @@ pub(super) use {
 struct SettingsBaseline {
   /// Keep startup catalog corrections paused while this edit is active.
   _catalog_guard: tokio::sync::watch::Receiver<()>,
-  session: SessionDetails,
+  settings: EffectiveSettings,
+  session_id: String,
+  workspace: String,
+  provider_name: String,
+  provider_session_id: Option<String>,
   task: Option<crate::task::Task>,
   provider: Arc<Provider>,
   /// The settings revision a `settings_revision` application command must still
@@ -58,42 +62,47 @@ struct SettingsBaseline {
 }
 
 impl SettingsBaseline {
-  fn capture(session: &SessionRuntime, required_revision: Option<u64>) -> Result<Arc<Self>> {
+  fn capture(session: &Execution, required_revision: Option<u64>) -> Result<Arc<Self>> {
     Ok(Arc::new(Self {
       _catalog_guard: session.configuration_readers.subscribe(),
-      session: session.info.clone(),
-      task: session.view.session.task()?,
-      provider: Arc::clone(&session.provider_runtime.provider),
+      settings: session.info.settings.clone(),
+      session_id: session.info.id.clone(),
+      workspace: session.info.workspace.clone(),
+      provider_name: session.info.provider.clone(),
+      provider_session_id: session.info.provider_session_id.clone(),
+      task: session.state.committed.task()?,
+      provider: session.provider_handle(),
       required_revision,
     }))
   }
 
-  fn validate(&self, session: &SessionRuntime) -> Result<()> {
-    let expected = &self.session;
+  fn validate(&self, session: &Execution) -> Result<()> {
+    let expected = &self.settings;
     let current = &session.info;
+    let settings = &current.settings;
     crate::error::ensure!(
-      current.id == expected.id
-        && Arc::ptr_eq(&session.provider_runtime.provider, &self.provider)
-        && current.workspace == expected.workspace
-        && current.provider == expected.provider
-        && current.model == expected.model
-        && current.effort == expected.effort
-        && current.context_window == expected.context_window
-        && current.service_tier == expected.service_tier
-        && current.access == expected.access
-        && current.approval_mode == expected.approval_mode
-        && current.plan_executor == expected.plan_executor
-        && current.shell == expected.shell
-        && current.approval_timeout == expected.approval_timeout
-        && current.tool_timeout == expected.tool_timeout
+      current.id == self.session_id
+        && Arc::ptr_eq(&session.provider_handle(), &self.provider)
+        && current.workspace == self.workspace
+        && current.provider == self.provider_name
+        && settings.model == expected.model
+        && settings.effort == expected.effort
+        && settings.context_window == expected.context_window
+        && settings.service_tier == expected.service_tier
+        && settings.access == expected.access
+        && settings.approval_mode == expected.approval_mode
+        && settings.plan_executor == expected.plan_executor
+        && settings.shell == expected.shell
+        && settings.approval_timeout == expected.approval_timeout
+        && settings.tool_timeout == expected.tool_timeout
         && crate::task::Task::matches_snapshot(
-          session.view.session.task()?.as_ref(),
+          session.state.committed.task()?.as_ref(),
           self.task.as_ref()
         ),
       "session settings changed during provider work"
     );
     if let Some(expected) = self.required_revision {
-      let revision = crate::settings::SettingsStore::read_only(&session.view.data_root)?
+      let revision = crate::settings::SettingsStore::read_only(&session.state.data_root)?
         .get(&current.workspace, &current.id, &current.provider)?
         .revision;
       crate::error::ensure!(revision == expected, ConfigurationError::SettingsChanged);
@@ -105,7 +114,7 @@ impl SettingsBaseline {
 /// Append committed settings changes and get input to resume the selected
 /// exchange, if eligible.
 pub(crate) fn finish_configuration(
-  session: &mut SessionRuntime,
+  session: &mut Execution,
   command: Option<&crate::session::command::CommandId>,
   target: Option<&crate::session::provider::ExchangeId>,
   policy_baseline: Option<&PolicyBaseline>,
@@ -116,7 +125,7 @@ pub(crate) fn finish_configuration(
   let resume = match target {
         Some(target) if super::exchange::open_exchange::can_resume_exchange(session, target)? => Some(policy_baseline.map_or_else(
             || "Continue the interrupted request using the committed session configuration and completed tool results. Do not repeat completed actions.".to_owned(),
-            |baseline| baseline.resume_notice(session.info.access.abbreviation(), session.info.approval_mode),
+            |baseline| baseline.resume_notice(session.info.settings.access.abbreviation(), session.info.settings.approval_mode),
         )),
         Some(_) | None => None,
     };
@@ -126,10 +135,10 @@ pub(crate) fn finish_configuration(
       snapshot.show_token_usage,
       snapshot.show_context_growth,
     );
-    session.view.get::<SharedTimeline>().with_display(display, None, |timeline| {
+    session.state.timeline.with_display(display, None, |timeline| {
       timeline.set_status_thoughts(
         session
-          .view
+          .state
           .status_thoughts
           .load(std::sync::atomic::Ordering::Relaxed),
       )

@@ -10,7 +10,6 @@ use {
     output::SessionOutput,
     provider::submission::SubmissionStore,
     questions::SessionQuestions,
-    service::ServiceRegistry,
     timeline::SharedTimeline,
     tools::lsp::LspSelection,
   },
@@ -66,7 +65,7 @@ pub(super) fn open_with_clock(
   runtime: Arc<WorkspaceRuntime>,
   clock: Arc<dyn Clock>,
   mut opening: SessionOpening<'_>,
-) -> Result<SessionRuntime> {
+) -> Result<Execution> {
   edit_request(&mut request, &mut opening, &runtime)?;
   let interactive = matches!(
     opening,
@@ -179,7 +178,6 @@ pub(super) fn open_with_clock(
         .to_string();
       let mut session = SessionDetails {
         aside: None,
-        git_checkpoints_disabled: false,
         purpose: if discussion.is_some() {
           crate::session::SessionPurpose::InlineDiscussion
         }
@@ -193,28 +191,31 @@ pub(super) fn open_with_clock(
         provider: request.provider.kind.to_string(),
         provider_session_id: None,
         provider_checkpoint_id: None,
-        model: selection.model,
-        model_label: selection.model_label,
-        provider_label: provider_descriptor.label.clone(),
-        resolved_model: None,
-        effort: selection.effort,
-        plan_executor: preference
-          .as_ref()
-          .map_or_else(Default::default, |value| value.plan_executor.clone()),
-        approval_timeout: Default::default(),
-        tool_timeout: Default::default(),
-        context_window: selection.context_window,
-        service_tier: selection.service_tier,
-        access: Default::default(),
-        shell: preference
-          .as_ref()
-          .map_or(Default::default(), |preference| preference.shell),
-        approval_mode: ApprovalMode::Ask,
+        settings: crate::session::EffectiveSettings {
+          git_checkpoints_disabled: false,
+          model: selection.model,
+          model_label: selection.model_label,
+          provider_label: provider_descriptor.label.clone(),
+          resolved_model: None,
+          effort: selection.effort,
+          plan_executor: preference
+            .as_ref()
+            .map_or_else(Default::default, |value| value.plan_executor.clone()),
+          approval_timeout: Default::default(),
+          tool_timeout: Default::default(),
+          context_window: selection.context_window,
+          service_tier: selection.service_tier,
+          access: Default::default(),
+          shell: preference
+            .as_ref()
+            .map_or(Default::default(), |preference| preference.shell),
+          approval_mode: ApprovalMode::Ask,
+          native_fork: false,
+          native_compact: provider_descriptor.capability.native_compact,
+        },
         created_at_ms: now_ms,
         updated_at_ms: now_ms,
         lease_owner: None,
-        native_fork: false,
-        native_compact: provider_descriptor.capability.native_compact,
         context_usage: None,
       };
       session.acquire_lease(&request.client_id)?;
@@ -247,20 +248,20 @@ pub(super) fn open_with_clock(
     }
     session.workspace.clone_from(&workspace);
     let preference = workspace_settings.choice.as_ref();
-    session.shell = preference
+    session.settings.shell = preference
       .as_ref()
       .map(|value| value.shell)
       .unwrap_or_default();
     overrides =
       overrides.map(|settings| crate::settings::SessionOverrides::read(settings).for_destination());
   }
-  if session.provider_label.is_empty() {
-    session.provider_label = provider_descriptor.label.clone();
+  if session.settings.provider_label.is_empty() {
+    session.settings.provider_label = provider_descriptor.label.clone();
   }
   session.updated_at_ms = now_ms;
   let mut shared = workspace_settings.settings.clone();
   shared.desired.apply_session(
-    &mut session,
+    &mut session.settings,
     &provider_descriptor.capability,
     overrides,
     if created_session || moved {
@@ -271,7 +272,7 @@ pub(super) fn open_with_clock(
     },
   )?;
   if created_session && native_fork.is_none() {
-    shared.apply_provider_defaults(&mut session)?;
+    shared.apply_provider_defaults(&mut session.settings)?;
   }
   let new_session_model_verified = new_session_model.is_some();
   if let Some(model) = new_session_model {
@@ -280,28 +281,24 @@ pub(super) fn open_with_clock(
   let new_discussion =
     created_session && session.purpose == crate::session::SessionPurpose::InlineDiscussion;
   if new_discussion {
-    session.access.write_access = crate::session::WriteScope::Off;
+    session.settings.access.write_access = crate::session::WriteScope::Off;
   }
   if session.purpose == crate::session::SessionPurpose::InlineDiscussion
-    && session.access.write_access == crate::session::WriteScope::Off
+    && session.settings.access.write_access == crate::session::WriteScope::Off
   {
-    session.access.writable_directory.clear();
+    session.settings.access.writable_directory.clear();
   }
   if new_discussion {
     provider_descriptor
       .capability
-      .validate_access(&session.access)
+      .validate_access(&session.settings.access)
       .context("provider cannot enforce read-only discussion access")?;
   }
   let output = Arc::new(SessionOutput::new(&session.id)?);
-  let mut registry = ServiceRegistry::default();
-  let approvals = registry.register(|| {
-    let approvals = Approvals::new(runtime.permission_store.clone());
-    approvals.configure_timeout(session.approval_timeout)?;
-    Ok(Arc::new(approvals))
-  })?;
+  let approvals = Arc::new(Approvals::new(runtime.permission_store.clone()));
+  approvals.configure_timeout(session.settings.approval_timeout)?;
   store.lock_session(&session.id, &request.client_id)?;
-  let submission_store = registry.register(|| SubmissionStore::open(&data_root))?;
+  let submission_store = SubmissionStore::open(&data_root)?;
   let provisional = interactive && created_session;
   if moved {
     session_history::resume_workspace(
@@ -337,7 +334,7 @@ pub(super) fn open_with_clock(
       &data_root,
       &session.workspace,
       &session.provider,
-      &preference_for_session(&session, None),
+      &preference_for_session(&session.settings, None),
     )?;
   }
   let provider_runtime = runtime.provider_runtime(&request.provider, &session.id, None)?;
@@ -354,8 +351,8 @@ pub(super) fn open_with_clock(
     );
   }
   let mut capability = provider_descriptor.capability.clone();
-  capability.native_fork = session.native_fork || capability.native_fork;
-  capability.native_compact = session.native_compact || capability.native_compact;
+  capability.native_fork = session.settings.native_fork || capability.native_fork;
+  capability.native_compact = session.settings.native_compact || capability.native_compact;
   let task_checkpoint = match active_task.as_ref().map(|task| &task.workflow) {
     Some(crate::task::WorkflowSnapshot::Goal { goal }) => goal.workspace_checkpoint.as_ref(),
     Some(crate::task::WorkflowSnapshot::Implement { execution }) => {
@@ -381,14 +378,12 @@ pub(super) fn open_with_clock(
       store.follow_up_check_setup(&session.id)?,
     )
   };
-  approvals.apply_write_scope(session.access.write_access);
-  registry.register(|| Ok(LspSelection::new(shared.desired.lsp_tools.unwrap_or(true))))?;
-  let timeline = registry.register(|| {
-    Ok(Arc::new(SharedTimeline::new(SessionTimeline::with_clock(
-      session.id.clone(),
-      Arc::clone(&clock),
-    ))))
-  })?;
+  approvals.apply_write_scope(session.settings.access.write_access);
+  let lsp = LspSelection::new(shared.desired.lsp_tools.unwrap_or(true));
+  let timeline = Arc::new(SharedTimeline::new(SessionTimeline::with_clock(
+    session.id.clone(),
+    Arc::clone(&clock),
+  )));
   if let Some(lineage) = native_fork
     .as_ref()
     .and_then(|fork| fork.pending.record.lineage(fork.pending.notice.clone()))
@@ -400,63 +395,67 @@ pub(super) fn open_with_clock(
   }
   let heading_display = shared.desired.heading_display();
   let workspace = Path::new(&session.workspace);
-  let commands = registry.register::<CommandRecords>(|| Ok(Arc::default()))?;
-  let history_writer = registry.register(|| Ok(Arc::new(HistoryWriter::for_root(&data_root)?)))?;
-  let pending = registry.register::<PendingInputs>(|| Ok(Arc::default()))?;
-  registry.register(|| {
-    Ok(Arc::new(SessionInputQueue::open(
-      history_writer.as_ref().clone(),
-      &session.id,
-      session.purpose == crate::session::SessionPurpose::InlineDiscussion,
-      &submission_store,
-      workspace,
-      commands,
-      pending.clone(),
-    )?))
-  })?;
-  registry.register(|| {
-    CheckSupervisor::open(
-      CheckSupervisorContext {
-        executor: runtime.check_commands.clone(),
-        session_id: session.id.clone(),
-        data_root: data_root.clone(),
-        workspace: workspace.to_path_buf(),
-      },
-      timeline.clone(),
-      pending.clone(),
-      output.clone(),
-    )
-  })?;
-  registry.register(|| {
-    Ok(Arc::new(PlanFileStore::with_syntax(&data_root, workspace, runtime.syntax.clone())?))
-  })?;
-  registry.register(|| {
-    Ok(Arc::new(SessionQuestions::open_session(
-      &session.id,
-      workspace,
-      Some(question_revision),
-      history_writer.as_ref().clone(),
-      pending.clone(),
-    )?))
-  })?;
+  let commands = Arc::new(CommandRecords::default());
+  let history_writer = HistoryWriter::for_root(&data_root)?;
+  let pending = Arc::new(PendingInputs::default());
+  let inputs = Arc::new(SessionInputQueue::open(
+    history_writer.clone(),
+    &session.id,
+    session.purpose == crate::session::SessionPurpose::InlineDiscussion,
+    &submission_store,
+    workspace,
+    commands.clone(),
+    pending.clone(),
+  )?);
+  let checks = CheckSupervisor::open(
+    CheckSupervisorContext {
+      executor: runtime.check_commands.clone(),
+      session_id: session.id.clone(),
+      data_root: data_root.clone(),
+      workspace: workspace.to_path_buf(),
+    },
+    timeline.clone(),
+    pending.clone(),
+    output.clone(),
+  )?;
+  let files = Arc::new(PlanFileStore::with_syntax(&data_root, workspace, runtime.syntax.clone())?);
+  let questions = Arc::new(SessionQuestions::open_session(
+    &session.id,
+    workspace,
+    Some(question_revision),
+    history_writer.clone(),
+    pending.clone(),
+  )?);
   history_writer.attach_pending(&session.id, &pending)?;
-  registry.register(|| {
-    let metadata = crate::history::session_lease::session_metadata_writer(
-      &store,
-      &session.id,
-      &request.client_id,
-    )?;
-    Ok(Arc::new(name::SessionName::new(metadata)))
-  })?;
-  registry.register(|| {
-    Ok(Arc::new(provider::SessionProvider::new(&provider_runtime, &session)?))
-  })?;
+  let metadata = crate::history::session_lease::session_metadata_writer(
+    &store,
+    &session.id,
+    &request.client_id,
+  )?;
+  let name = name::SessionName::new(metadata);
+  let binding = Arc::new(provider::SessionProvider::new(provider_runtime, &session)?);
   let live_session = store.open_session(&session.id, active_task, task_payload)?;
-  live_session.runtime()?;
-  registry.register::<PlanReviewStore>(|| Ok(Arc::default()))?;
-  let view = Arc::new(SessionView {
-    session: live_session,
-    services: registry,
+  live_session.task_state()?;
+  let state = Arc::new(SessionState {
+    committed: live_session,
+    approvals,
+    submissions: submission_store,
+    lsp,
+    timeline,
+    commands,
+    history: history_writer,
+    inputs,
+    checks,
+    files,
+    questions,
+    name,
+    provider: binding,
+    reviews: PlanReviewStore::default(),
+    output,
+    cancellation: Arc::new(TurnCancellation::new()),
+    provider_slot: Arc::new(provider_slot::ProviderSlot::new()),
+    command_lock: Arc::new(tokio::sync::Semaphore::new(1)),
+    shutdown_failure: tokio::sync::watch::Sender::new(None),
     activity: RwLock::new(Default::default()),
     status_thoughts: AtomicBool::new(shared.desired.status_thoughts.unwrap_or(true)),
     subagent_tools: AtomicBool::new(shared.desired.subagent_tools.unwrap_or(true)),
@@ -466,13 +465,13 @@ pub(super) fn open_with_clock(
     runtime_epoch: Uuid::new_v4().to_string(),
     snapshot_revision: AtomicU64::new(0),
     opening_state: RwLock::new(if created_session && (root_history || provisional) {
-      Some(Arc::new(view::OpeningState::fresh(shared.desired.clone(), shared.ask_model()?)))
+      Some(Arc::new(state::OpeningState::fresh(shared.desired.clone(), shared.ask_model()?)))
     }
     else {
       None
     }),
     reserved_session: RwLock::new(provisional.then(|| session.clone())),
-    metadata: RwLock::new(view::SessionMetadata {
+    metadata: RwLock::new(state::SessionMetadata {
       revision: 0,
       capability: capability.clone(),
       manifest: None,
@@ -493,7 +492,7 @@ pub(super) fn open_with_clock(
   else {
     crate::history::fork_handoff::is_cross_provider_fork(&store, &session.id)?
   };
-  let live = SessionRuntime {
+  let live = Execution {
     source_locations: request.source_locations,
     runtime,
     provider_fork,
@@ -513,10 +512,9 @@ pub(super) fn open_with_clock(
     },
     question_model: None,
     question_events: None,
-    output,
     context_growth: Default::default(),
     compactions: Default::default(),
-    view,
+    state,
     checkpoint: match &workspace_kind {
       WorkspaceKind::Git(workspace) if session.git_checkpoints_enabled() => {
         Some(GitCheckpoint::new(workspace))
@@ -526,7 +524,6 @@ pub(super) fn open_with_clock(
     store,
     removed_exchange_id: None,
     client_id: request.client_id,
-    provider_runtime,
     info: session,
     capability,
     latest_manifest: None,
@@ -550,7 +547,6 @@ pub(super) fn open_with_clock(
     session_updates: None,
     parent_input: Default::default(),
     submitted_attachments: Vec::new(),
-    turn_cancellation: Arc::new(TurnCancellation::new()),
   };
   let (initial_timeline, initial_status) =
     if created_session && (root_history || live.is_provisional()) {
@@ -558,7 +554,7 @@ pub(super) fn open_with_clock(
       (Vec::new(), None)
     }
     else {
-      let snapshot = live.view.reconcile(
+      let snapshot = live.state.reconcile(
         &live.store,
         &live.info,
         super::exchange::timeline_updates::snapshot_metadata(&live),
@@ -567,12 +563,12 @@ pub(super) fn open_with_clock(
       (snapshot.entries, Some(snapshot.status))
     };
   {
-    timeline.with_display(heading_display, None, |timeline| {
+    live.state.timeline.with_display(heading_display, None, |timeline| {
       if root_history {
         timeline.mark_root_history();
       }
       if created_session && root_history {
-        timeline.stage_empty_history(live.view.data_root.clone());
+        timeline.stage_empty_history(live.state.data_root.clone());
       }
       timeline.initialize_with_status(initial_timeline, initial_status)
     })?;

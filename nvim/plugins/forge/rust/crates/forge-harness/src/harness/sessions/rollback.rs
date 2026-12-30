@@ -2,14 +2,16 @@
 use {
   super::*,
   crate::{
+    history::{HistoryStore, ReadStore},
     protocol::rollback::{ApplyRollback, PrepareRollback, RestorePreview, RestoreResult},
     session::{
       command::{Command, CommandId, CommandOutcome, CommandRequest},
       rollback::{PreparedRollbackToken, RollbackCommand, RollbackOutcome, RollbackSelection},
+      rollback_job::{capture_selection, restore_revision, rollback_token},
     },
   },
-  serde::Deserialize,
   forge_protocol::CommandOutput,
+  serde::Deserialize,
 };
 
 pub(super) struct RollbackRequest {
@@ -20,7 +22,7 @@ pub(super) struct RollbackRequest {
 enum RollbackAction {
   Prepare(PrepareRollback),
   Workspace(String),
-  Conversation(PreparedRollbackToken),
+  Conversation(RollbackSelection),
   Recover { preview_id: Option<String>, undo: bool },
 }
 
@@ -41,7 +43,7 @@ impl RollbackRequest {
           "unknown rollback scope"
         );
         if target.scope.as_deref() == Some("conversation") {
-          RollbackAction::Conversation(target.thread_token()?)
+          RollbackAction::Conversation(target.thread_selection()?)
         }
         else {
           let input = ApplyRollback::deserialize(&request.params)?;
@@ -64,16 +66,19 @@ impl RollbackRequest {
 
 /// Queue a rollback command and reply with its result.
 pub(super) async fn apply(
-  handle: &SessionHandle,
+  handle: &Session,
   RollbackRequest { id, target }: RollbackRequest,
   sender: &outbound::Sender,
   turn: crate::session::RequestTurn,
 ) -> Result<CommandOutput> {
-  let selected = capture_rollback(handle, target).await?;
-  let command = Command::Rollback(crate::session::rollback_job::capture_rollback(
-    &*handle.context.live.lock().await,
-    &selected,
-  )?);
+  let data_root = handle.state.data_root.clone();
+  let session_id = handle.state.session_id().to_owned();
+  let selected = tokio::task::spawn_blocking(move || {
+    let store = ReadStore::current(&data_root)?;
+    capture_rollback(&store, &session_id, target)
+  })
+  .await??;
+  let command = Command::Rollback(selected);
   match handle.execute_command(CommandRequest { id, command }, sender, turn).await {
     Ok(result) => {
       let CommandOutcome::Rollback(outcome) = &result.outcome
@@ -94,22 +99,35 @@ fn rollback_command_id(request: &Request) -> Result<CommandId> {
   )?)
 }
 
-async fn capture_rollback(handle: &SessionHandle, target: RollbackAction) -> Result<RollbackCommand> {
+fn capture_rollback(store: &HistoryStore, session_id: &str, target: RollbackAction) -> Result<RollbackCommand> {
   match target {
-    RollbackAction::Prepare(input) => {
+    RollbackAction::Prepare(input) => store.read_snapshot(|| {
       let latest = match input.latest_exchange_id {
         Some(latest) => latest,
-        None => handle.context.view.latest_rollback_exchange_id()?,
+        None => {
+          store
+            .load_session(session_id)?
+            .context("session context does not exist")?;
+          store
+            .latest_exchange_id(session_id)?
+            .context("exchange history is empty")?
+        },
       };
-      Ok(RollbackCommand::Prepare(RollbackSelection::new(input.exchange_id, latest)))
-    },
+      let selection = RollbackSelection::new(input.exchange_id, latest);
+      Ok(RollbackCommand::Prepare(capture_selection(
+        store, session_id, selection,
+      )?))
+    }),
     RollbackAction::Workspace(preview_id) => {
-      let token = crate::session::rollback_job::rollback_token(&*handle.context.live.lock().await, &preview_id)?;
+      let token = rollback_token(&store.objects, session_id, &preview_id)?;
       Ok(RollbackCommand::Apply(token))
     },
-    RollbackAction::Conversation(token) => Ok(RollbackCommand::Apply(token)),
+    RollbackAction::Conversation(selection) => {
+      let selection = capture_selection(store, session_id, selection)?;
+      Ok(RollbackCommand::Apply(PreparedRollbackToken::Thread { selection }))
+    },
     RollbackAction::Recover { preview_id, undo } => {
-      let revision = crate::session::rollback_job::restore_revision(&*handle.context.live.lock().await)?;
+      let revision = restore_revision(&store.objects, session_id)?;
       if let Some(expected) = preview_id {
         ensure!(expected == revision.preview_id, "restore journal changed");
       }
@@ -135,17 +153,15 @@ struct RollbackTarget {
 }
 
 impl RollbackTarget {
-  fn thread_token(self) -> Result<PreparedRollbackToken> {
+  fn thread_selection(self) -> Result<RollbackSelection> {
     ensure!(
       self.scope.as_deref() == Some("conversation"),
       "undo requires conversation rollback scope"
     );
-    Ok(PreparedRollbackToken::Thread {
-      selection: RollbackSelection::new(
-        text(self.exchange_id, "exchange_id")?,
-        text(self.latest_exchange_id, "latest_exchange_id")?,
-      ),
-    })
+    Ok(RollbackSelection::new(
+      text(self.exchange_id, "exchange_id")?,
+      text(self.latest_exchange_id, "latest_exchange_id")?,
+    ))
   }
 }
 

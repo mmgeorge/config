@@ -10,7 +10,23 @@ pub(super) type RequestTurn = BoxFuture<'static, OwnedMutexGuard<()>>;
 
 #[derive(Default)]
 pub(super) struct RequestQueue {
-  sessions: std::sync::Mutex<HashMap<String, Weak<Mutex<()>>>>,
+  sessions: SessionLocks,
+}
+
+/// Keep a lock for each session with work in flight.
+#[derive(Default)]
+pub(super) struct SessionLocks(std::sync::Mutex<HashMap<String, Weak<Mutex<()>>>>);
+
+impl SessionLocks {
+  pub(super) fn for_session(&self, id: &str) -> Arc<Mutex<()>> {
+    let mut sessions = self.0.lock().expect("session locks poisoned");
+    sessions.get(id).and_then(Weak::upgrade).unwrap_or_else(|| {
+      sessions.retain(|_, queue| queue.strong_count() > 0);
+      let queue = Arc::new(Mutex::new(()));
+      sessions.insert(id.to_owned(), Arc::downgrade(&queue));
+      queue
+    })
+  }
 }
 
 impl RequestQueue {
@@ -22,13 +38,7 @@ impl RequestQueue {
   }
 
   fn reserve(&self, id: &str) -> RequestTurn {
-    let mut sessions = self.sessions.lock().expect("session request queue");
-    let queue = sessions.get(id).and_then(Weak::upgrade).unwrap_or_else(|| {
-      sessions.retain(|_, queue| queue.strong_count() > 0);
-      let queue = Arc::new(Mutex::new(()));
-      sessions.insert(id.to_owned(), Arc::downgrade(&queue));
-      queue
-    });
+    let queue = self.sessions.for_session(id);
     // Tokio establishes FIFO order on first poll. Register now, even if the
     // reader has exhausted its cooperative budget, before tasks can race.
     let mut wait = tokio::task::unconstrained(queue.lock_owned()).boxed();

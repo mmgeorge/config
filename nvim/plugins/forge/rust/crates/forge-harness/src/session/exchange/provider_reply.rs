@@ -1,5 +1,4 @@
 use {
-  crate::history::pending::PendingInputs,
   super::{
     finish_turn::{FinishStep, FinishedTurn},
     *,
@@ -9,7 +8,7 @@ use {
 
 /// Apply a provider reply once earlier events and steering have settled.
 pub(super) fn apply_provider_reply(
-  session: &mut SessionRuntime,
+  session: &mut Execution,
   active: &mut ActiveExchange,
   input_request: &mut InputRequest,
 ) -> Result<ExchangeAction> {
@@ -41,7 +40,7 @@ pub(super) fn apply_provider_reply(
 }
 
 fn finish_provider_turn(
-  session: &mut SessionRuntime,
+  session: &mut Execution,
   active: &mut ActiveExchange,
   input_request: &mut InputRequest,
   reply: Result<TurnReport, ProviderError>,
@@ -55,14 +54,14 @@ fn finish_provider_turn(
     Err(error)
       if error.is_clean_cancellation()
         || matches!(error, ProviderError::Interrupted)
-        || (session.provider_runtime.provider.session_lost()
+        || (session.provider_handle().session_lost()
           && matches!(error.outcome(), ProviderError::InputNotConsumed(None))) =>
     {
       let stopped = if running.turn.stopping() || error.is_clean_cancellation() {
         ProviderError::Cancelled
       }
       else {
-        if session.provider_runtime.provider.session_lost() {
+        if session.provider_handle().session_lost() {
           crate::session::plan_review::approval::review_approval_reject(
             session,
             &active.record().id,
@@ -116,7 +115,7 @@ fn finish_provider_turn(
 }
 
 fn continue_steering(
-  session: &SessionRuntime,
+  session: &Execution,
   exchange: &Exchange,
   running: &mut RunningTurn,
   report: &TurnReport,
@@ -129,7 +128,7 @@ fn continue_steering(
   {
     return Ok(false);
   }
-  let queued = session.view.get::<PendingInputs>();
+  let queued = &session.state.inputs.pending;
   let continued = running
     .turn
     .continue_with_steering(report, |id| queued.contains(id))?;

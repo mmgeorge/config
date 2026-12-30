@@ -66,7 +66,7 @@ pub struct StatusUpdate {
 }
 
 #[derive(Clone, Debug, Serialize)]
-pub struct StatusActionAccepted {
+pub(crate) struct StatusActionAccepted {
   pub operation_id: u64,
   pub update: Arc<StatusUpdate>,
 }

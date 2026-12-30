@@ -1,5 +1,4 @@
 //! Attach one editor view to the live handle and its original provider startup.
-use crate::session::input::SessionInputQueue;
 use {super::*, crate::protocol::session::Attachment};
 
 /// Decode the view that a request asks to attach, if it names one.
@@ -35,7 +34,7 @@ struct Baseline {
 /// startup attempt, including when that attempt fails while the transcript is
 /// being prepared.
 pub(super) async fn send_attached<S: serde::Serialize>(
-  handle: &Arc<SessionHandle>,
+  handle: &Arc<Session>,
   id: u64,
   sink: &outbound::Sender,
   event_cursor: crate::protocol::input::EventCursor<uuid::Uuid>,
@@ -70,8 +69,8 @@ pub(super) async fn send_attached<S: serde::Serialize>(
     return Ok(());
   }
   let sink = sink.clone();
-  let session = handle.context.view.session_id().to_owned();
-  let runtime_epoch = handle.context.view.runtime_epoch().to_owned();
+  let session = handle.state.session_id().to_owned();
+  let runtime_epoch = handle.state.runtime_epoch().to_owned();
   // The startup watch closes with the session. Never reopen it on behalf of
   // this view.
   tokio::spawn(async move {
@@ -101,12 +100,12 @@ pub(super) async fn send_attached<S: serde::Serialize>(
 }
 
 fn open_attachment(
-  handle: &SessionHandle,
+  handle: &Session,
   request: Attachment,
   event_cursor: crate::protocol::input::EventCursor<uuid::Uuid>,
 ) -> Result<Baseline> {
-  let view = &handle.context.view;
-  view.get::<SharedTimeline>().with_attachment(
+  let view = &handle.state;
+  view.timeline.with_attachment(
     request.width,
     request.viewport_rows,
     || {
@@ -137,11 +136,11 @@ fn open_attachment(
 /// Call under the document lock so a concurrent sync cannot overwrite newer
 /// queue state.
 pub(super) fn sync_pending_input(
-  handle: &SessionHandle,
+  handle: &Session,
   timeline: &mut SessionTimeline,
 ) -> Result<crate::session::input::InputSnapshot> {
-  let admitted = handle.sender.admitted_prompts()?;
-  let input = handle.get::<SessionInputQueue>().snapshot()?;
+  let admitted = handle.state.commands.admitted_prompts()?;
+  let input = handle.state.inputs.snapshot()?;
   let route = handle.automatic_prompt_status_route()?;
   let steering = handle
     .parent_input

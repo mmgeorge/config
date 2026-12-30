@@ -4,12 +4,13 @@ use {
     error::{Context, Result},
     history::session::repository as session_history,
     session::{
-      OutputUpdate, SessionRuntime, SessionDetails,
+      EffectiveSettings, Execution, OutputUpdate,
       provider::{Provider, ProviderModel, ProviderSessionSettings},
       updates::SessionUpdate,
     },
   },
   std::sync::Arc,
+  tokio::sync::watch,
 };
 
 /// Capture provider catalog work without retaining the session state across
@@ -60,7 +61,7 @@ pub(crate) struct InheritedModelSettings {
 }
 
 impl InheritedModelSettings {
-  fn of(session: &SessionDetails) -> Self {
+  fn of(session: &EffectiveSettings) -> Self {
     Self {
       model: session.model.clone(),
       effort: session.effort.clone(),
@@ -85,6 +86,15 @@ pub(crate) struct ModelCatalogResult {
   pub(crate) models: Option<Vec<ProviderModel>>,
 }
 
+/// A catalog either produces a change or waits for the current edit to finish.
+pub(crate) enum StartupCatalog {
+  Deferred {
+    catalog: ModelCatalogResult,
+    readers: watch::Sender<()>,
+  },
+  Applied(Option<OutputUpdate>),
+}
+
 impl InheritedModelCatalog {
   /// Distinguish unsupported discovery from an advertised catalog with no
   /// concrete models.
@@ -103,7 +113,7 @@ impl InheritedModelCatalog {
 }
 
 /// Capture the settings to use for the catalog query.
-pub(crate) fn configuration_catalog(session: &SessionRuntime) -> Result<SettingsModelQuery> {
+pub(crate) fn configuration_catalog(session: &Execution) -> Result<SettingsModelQuery> {
   Ok(SettingsModelQuery {
     deadline: None,
     request: session.provider_session_settings()?,
@@ -114,7 +124,7 @@ pub(crate) fn configuration_catalog(session: &SessionRuntime) -> Result<Settings
 /// Reject a catalog result if its session, provider, task, or selected model
 /// changed.
 pub(crate) fn validate_configuration_catalog(
-  session: &SessionRuntime,
+  session: &Execution,
   result: ConfigurationCatalogResult,
 ) -> Result<Vec<crate::session::provider::ProviderModel>> {
   result.baseline.validate(session)?;
@@ -124,7 +134,7 @@ pub(crate) fn validate_configuration_catalog(
 /// Capture the catalog query that validates inherited tuning, so discovery runs
 /// without the session state: a provider whose model list answers late must not
 /// hold the session's open.
-pub(crate) fn inherited_model_catalog(session: &SessionRuntime) -> Result<Option<InheritedModelCatalog>> {
+pub(crate) fn inherited_model_catalog(session: &Execution) -> Result<Option<InheritedModelCatalog>> {
   if session.new_session_model_verified {
     return Ok(None);
   }
@@ -133,36 +143,29 @@ pub(crate) fn inherited_model_catalog(session: &SessionRuntime) -> Result<Option
 
 /// Capture a model catalog read for request admission or startup.
 pub(in crate::session) fn prepare_model_catalog(
-  session: &SessionRuntime,
+  session: &Execution,
 ) -> Result<InheritedModelCatalog> {
   Ok(InheritedModelCatalog {
-    provider: Arc::clone(&session.provider_runtime.provider),
+    provider: session.provider_handle(),
     request: session.provider_session_settings()?,
-    inherited: InheritedModelSettings::of(&session.info),
+    inherited: InheritedModelSettings::of(&session.info.settings),
   })
 }
 
-/// Let an in-flight edit finish before correcting its model. Recheck under the
-/// session state lock because another edit can start while the catalog task
-/// wakes.
-pub(crate) async fn apply_startup_catalog(
-  live: &tokio::sync::Mutex<SessionRuntime>,
+/// Correct the inherited model once configuration edits have released their
+/// snapshots. Retry through the session loop if an edit is still in flight.
+pub(crate) fn apply_startup_catalog(
+  live: &mut Execution,
   catalog: ModelCatalogResult,
-) -> Result<Option<OutputUpdate>> {
-  loop {
-    let readers = {
-      let mut live = live.lock().await;
-      if live.configuration_readers.is_closed() {
-        return apply_inherited_model_settings(
-          &mut live,
-          &catalog.inherited,
-          catalog.models.as_deref(),
-        );
-      }
-      live.configuration_readers.clone()
-    };
-    readers.closed().await;
+) -> Result<StartupCatalog> {
+  if !live.configuration_readers.is_closed() {
+    return Ok(StartupCatalog::Deferred {
+      catalog,
+      readers: live.configuration_readers.clone(),
+    });
   }
+  apply_inherited_model_settings(live, &catalog.inherited, catalog.models.as_deref())
+    .map(StartupCatalog::Applied)
 }
 
 /// Correct inherited tuning that `models` does not offer, unless a
@@ -170,11 +173,11 @@ pub(crate) async fn apply_startup_catalog(
 /// began. Returns the event that publishes a correction, or none when the
 /// settings stand.
 pub(crate) fn apply_inherited_model_settings(
-  session: &mut SessionRuntime,
+  session: &mut Execution,
   inherited: &InheritedModelSettings,
   models: Option<&[ProviderModel]>,
 ) -> Result<Option<OutputUpdate>> {
-  if session.new_session_model_verified || InheritedModelSettings::of(&session.info) != *inherited {
+  if session.new_session_model_verified || InheritedModelSettings::of(&session.info.settings) != *inherited {
     return Ok(None);
   }
   let Some(models) = models
@@ -182,27 +185,27 @@ pub(crate) fn apply_inherited_model_settings(
     session.new_session_model_verified = true;
     return Ok(None);
   };
-  let model = ProviderModel::resolve_model(models, &session.info.model)
+  let model = ProviderModel::resolve_model(models, &session.info.settings.model)
     .or_else(|| ProviderModel::default_model(models))
     .context("provider offers no concrete model")?;
   let mut selected = session.info.clone();
-  if selected.model != model.id {
-    selected.select_model(model.id.clone(), model.label.clone());
+  if selected.settings.model != model.id {
+    selected.settings.select_model(model.id.clone(), model.label.clone());
     selected.context_usage = None;
   }
   else {
-    selected.refresh_model_label(models);
+    selected.settings.refresh_model_label(models);
   }
-  if selected.effort == "default" || !model.reasoning.contains(&selected.effort) {
-    selected.effort = model.default_effort().unwrap_or("default").to_owned();
+  if selected.settings.effort == "default" || !model.reasoning.contains(&selected.settings.effort) {
+    selected.settings.effort = model.default_effort().unwrap_or("default").to_owned();
   }
-  if selected.context_window.as_ref().is_some_and(|choice| {
+  if selected.settings.context_window.as_ref().is_some_and(|choice| {
     !model
       .context_window
       .iter()
       .any(|window| &window.id == choice)
   }) {
-    selected.context_window = model
+    selected.settings.context_window = model
       .default_context_window
       .as_ref()
       .filter(|choice| {
@@ -213,41 +216,41 @@ pub(crate) fn apply_inherited_model_settings(
       })
       .cloned();
   }
-  if selected.service_tier.validate(&session.capability).is_err()
-    || selected.service_tier.validate_model(model).is_err()
+  if selected.settings.service_tier.validate(&session.capability).is_err()
+    || selected.settings.service_tier.validate_model(model).is_err()
   {
-    selected.service_tier = crate::session::provider::ServiceTier::Standard;
+    selected.settings.service_tier = crate::session::provider::ServiceTier::Standard;
   }
-  if selected.model == session.info.model
-    && selected.model_label == session.info.model_label
-    && selected.effort == session.info.effort
-    && selected.context_window == session.info.context_window
-    && selected.service_tier == session.info.service_tier
+  if selected.settings.model == session.info.settings.model
+    && selected.settings.model_label == session.info.settings.model_label
+    && selected.settings.effort == session.info.settings.effort
+    && selected.settings.context_window == session.info.settings.context_window
+    && selected.settings.service_tier == session.info.settings.service_tier
   {
     session.new_session_model_verified = true;
     return Ok(None);
   }
-  if selected.context_window != session.info.context_window {
+  if selected.settings.context_window != session.info.settings.context_window {
     selected.context_usage = None;
   }
   // Correct a remembered choice only if it still matches the model we tried to
   // open.
   if selected.purpose == crate::session::SessionPurpose::Chat
-    && (selected.model != inherited.model || selected.effort != inherited.effort)
+    && (selected.settings.model != inherited.model || selected.settings.effort != inherited.effort)
     && let Some(mut preference) = session
       .store
       .load_preference(&selected.workspace, &selected.provider)?
     && preference.model == inherited.model
     && preference.effort == inherited.effort
   {
-    preference.model.clone_from(&selected.model);
-    preference.effort.clone_from(&selected.effort);
+    preference.model.clone_from(&selected.settings.model);
+    preference.effort.clone_from(&selected.settings.effort);
     let setting = preference
       .model_setting
-      .entry(selected.model.clone())
+      .entry(selected.settings.model.clone())
       .or_default();
-    setting.reasoning = (selected.effort != "default").then(|| selected.effort.clone());
-    setting.label.clone_from(&selected.model_label);
+    setting.reasoning = (selected.settings.effort != "default").then(|| selected.settings.effort.clone());
+    setting.label.clone_from(&selected.settings.model_label);
     session
       .store
       .save_preference(&selected.workspace, &selected.provider, &preference)?;
@@ -257,7 +260,7 @@ pub(crate) fn apply_inherited_model_settings(
   session.new_session_model_verified = true;
   session.info = selected;
   session
-    .view
+    .state
     .record_context_usage(&session.info.id, session.info.context_usage.as_ref())?;
   let update = SessionUpdate::Configuration {
     snapshot: Box::new(session.live_snapshot()?),
@@ -272,7 +275,7 @@ mod tests {
   use {
     super::{
       super::{draft_settings, save_settings, tests::effort_catalog, validate_settings},
-      InheritedModelSettings, ModelCatalogResult, Result, apply_startup_catalog,
+      InheritedModelSettings, ModelCatalogResult, Result, StartupCatalog, apply_startup_catalog,
     },
     crate::session::command::SettingsFields,
   };
@@ -283,9 +286,9 @@ mod tests {
     let data = tempfile::tempdir()?;
     let mut live = crate::session::test::fixture_state(workspace.path(), data.path());
     live.new_session_model_verified = false;
-    live.info.model = "retired".into();
+    live.info.settings.model = "retired".into();
     let catalog = ModelCatalogResult {
-      inherited: InheritedModelSettings::of(&live.info),
+      inherited: InheritedModelSettings::of(&live.info.settings),
       models: Some(effort_catalog()),
     };
     let draft = draft_settings(&live, SettingsFields {
@@ -293,12 +296,19 @@ mod tests {
       ..Default::default()
     })?;
     let validated = validate_settings(&live, draft, &[])?;
-    let live = tokio::sync::Mutex::new(live);
-    let mut correction = std::pin::pin!(apply_startup_catalog(&live, catalog));
-    assert!(futures_util::poll!(correction.as_mut()).is_pending());
-    save_settings(&mut *live.lock().await, validated)?;
-    assert!(correction.await?.is_some());
-    assert_eq!(live.lock().await.info.model, "mock-model");
+    let StartupCatalog::Deferred { catalog, readers } = apply_startup_catalog(&mut live, catalog)?
+    else {
+      panic!("catalog correction must wait for the validated edit");
+    };
+    let mut correction_ready = std::pin::pin!(readers.closed());
+    assert!(futures_util::poll!(correction_ready.as_mut()).is_pending());
+    save_settings(&mut live, validated)?;
+    assert!(futures_util::poll!(correction_ready.as_mut()).is_ready());
+    assert!(matches!(
+      apply_startup_catalog(&mut live, catalog)?,
+      StartupCatalog::Applied(Some(_))
+    ));
+    assert_eq!(live.info.settings.model, "mock-model");
     Ok(())
   }
 }

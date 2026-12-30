@@ -10,7 +10,6 @@ use {
     session::{
       command::ConfigurationChange,
       command_records::CommandRecordError,
-      input::SessionInputQueue,
       input_command::InputCommandRun,
       rollback::{RollbackError, RollbackOutcome},
       turn_command::{TurnCommandEvent, TurnCommandRun},
@@ -21,13 +20,12 @@ use {
 /// Apply one active-command fact.
 pub(in crate::session::run) async fn handle(
   runner: &mut SessionLoop,
-  env: &SessionContext,
+  env: &SessionState,
   step: u64,
   input_status: &TurnStatus,
   wake: CommandEvent,
 ) -> WakeEnd {
   let session_id = env.session_id();
-  let live = &env.live;
   match wake {
     CommandEvent::Input(prepared) => {
       let run = match runner.command.as_mut() {
@@ -43,24 +41,21 @@ pub(in crate::session::run) async fn handle(
           run
         },
       };
-      handlers::input::finish_input(runner, run, prepared, env, step).await;
+      handlers::input::finish_input(runner, run, prepared, env, step);
     },
     CommandEvent::Configuration => {
       let Some(ActiveCommand::Configuration(queued)) = runner.command.take()
       else {
         unreachable!("configuration readiness belongs to the active configuration command")
       };
-      if runner.queue.commands.storage_unavailable() {
+      if runner.commands.storage_unavailable() {
         let mut queued = queued;
         queued.fail_waiters(crate::session::command::ExecuteCommandError::OutcomeUncommitted);
       }
       else {
-        let applied = crate::session::configuration::apply_configuration(
-          &queued,
-          &mut *live.lock().await,
-        );
+        let applied = crate::session::configuration::apply_configuration(&queued, &mut runner.live);
         match applied {
-          Ok(outcome) => runner.queue.commands.finish(
+          Ok(outcome) => runner.commands.finish(
             queued,
             Ok(CommandOutcome::Configured(outcome)),
             session_id,
@@ -71,12 +66,11 @@ pub(in crate::session::run) async fn handle(
           {
             // Contention rolled the settings write back, so nothing is unknown.
             runner
-              .queue
               .commands
               .finish(queued, Err(CommandError::StorageBusy), session_id, step);
           },
           Err(error) => {
-            runner.queue.commands.fail_unrecorded(
+            runner.commands.fail_unrecorded(
               queued,
               CommandRecordError::UpdateFailed(Box::new(error)),
               session_id,
@@ -98,9 +92,9 @@ pub(in crate::session::run) async fn handle(
         Ok(()) => run.update(
           event,
           input_status.clone(),
-          &mut *live.lock().await,
+          &mut runner.live,
           env,
-          !runner.queue.commands.storage_unavailable(),
+          !runner.commands.storage_unavailable(),
           task_send == crate::session::task_command::TaskSendGate::Open,
         ),
         Err(error) => {
@@ -125,7 +119,7 @@ pub(in crate::session::run) async fn handle(
         && let Err(error) = run.reject_recorded_acceptance(env, &reason)
       {
         tracing::error!(session_id, step, %error, "task acceptance rejection could not be recorded");
-        runner.queue.commands.retention_failed(session_id, step);
+        runner.commands.retention_failed(session_id, step);
       }
       queue_stop_events(runner.running_input.as_mut(), || run.take_turn_event());
       match progress {
@@ -140,12 +134,12 @@ pub(in crate::session::run) async fn handle(
           ));
           // Publish the new task revision before reporting its confirmed
           // dispatch.
-          send_task_state(env, Some(&id), step).await;
+          send_task_state(&runner.live, env, Some(&id), step);
           runner.command = Some(ActiveCommand::Task(run));
         },
         Ok(TaskCommandProgress::GoalChanged { message, permit }) => {
-          messages::ask_provider_to_wrap_up(runner, env, *message, permit).await;
-          send_task_state(env, Some(&id), step).await;
+          messages::ask_provider_to_wrap_up(runner, env, *message, permit);
+          send_task_state(&runner.live, env, Some(&id), step);
           runner.command = Some(ActiveCommand::Task(run));
         },
         Ok(TaskCommandProgress::Waiting { events }) => {
@@ -161,7 +155,7 @@ pub(in crate::session::run) async fn handle(
               Some(crate::session::command::TaskCommandCheckpoint::InputPending { .. })
             )
           {
-            let queue = env.get::<SessionInputQueue>();
+            let queue = &env.inputs;
             let suspension = queue.snapshot().and_then(|input| {
               if input.suspended {
                 Ok(None)
@@ -178,7 +172,7 @@ pub(in crate::session::run) async fn handle(
               },
               Ok(None) => {},
               Err(error) => {
-                runner.queue.commands.fail_unrecorded(
+                runner.commands.fail_unrecorded(
                   run.command,
                   CommandRecordError::UpdateFailed(Box::new(error)),
                   session_id,
@@ -199,7 +193,7 @@ pub(in crate::session::run) async fn handle(
             })
           ) && let Err(error) = run.pause_after_send_failure(env)
           {
-            runner.queue.commands.fail_unrecorded(
+            runner.commands.fail_unrecorded(
               run.command,
               CommandRecordError::UpdateFailed(Box::new(error)),
               session_id,
@@ -207,9 +201,9 @@ pub(in crate::session::run) async fn handle(
             );
             return WakeEnd::RestartStep;
           }
-          send_task_state(env, Some(&id), step).await;
+          send_task_state(&runner.live, env, Some(&id), step);
           send_command_events(events, env, step, &id);
-          runner.queue.commands.finish(
+          runner.commands.finish(
             run.command,
             outcome.map(CommandOutcome::Task),
             session_id,
@@ -221,7 +215,6 @@ pub(in crate::session::run) async fn handle(
           let (queued, work) = run.into_stopped_work();
           drop(work);
           runner
-            .queue
             .commands
             .finish(queued, Err(failure), session_id, step);
         },
@@ -250,7 +243,7 @@ pub(in crate::session::run) async fn handle(
           let (queued, work) = run.into_stopped_work();
           runner.provider.begin_stop(env);
           if task_update_timed_out {
-            runner.queue.commands.finish(
+            runner.commands.finish(
               queued,
               Err(CommandError::Task(crate::session::command::TaskCommandError::CommandTimedOut)),
               session_id,
@@ -266,7 +259,7 @@ pub(in crate::session::run) async fn handle(
               },
               _ => crate::session::command::TaskSynchronizationError::SendUnconfirmed,
             };
-            runner.queue.commands.finish(
+            runner.commands.finish(
               queued,
               Err(CommandError::TaskSynchronization { committed, failure }),
               session_id,
@@ -274,12 +267,12 @@ pub(in crate::session::run) async fn handle(
             );
           }
           else {
-            finish_stopped(&mut runner.queue, env, step, queued, error);
+            finish_stopped(&mut runner.commands, env, step, queued, error);
           }
           runner.cleanup.stop_command(id, work, env);
         },
       }
-      env.get::<SessionInputQueue>().changed.notify_one();
+      env.inputs.changed.notify_one();
     },
     CommandEvent::Turn(event) => {
       return apply_turn_command(runner, env, step, input_status, event).await;
@@ -290,13 +283,12 @@ pub(in crate::session::run) async fn handle(
 
 async fn apply_turn_command(
   runner: &mut SessionLoop,
-  env: &SessionContext,
+  env: &SessionState,
   step: u64,
   turn: &TurnStatus,
   event: TurnCommandEvent,
 ) -> WakeEnd {
   let session_id = env.session_id();
-  let live = &env.live;
   let Some(ActiveCommand::Turn(mut run)) = runner.command.take()
   else {
     unreachable!("the event belongs to the active command")
@@ -312,14 +304,14 @@ async fn apply_turn_command(
   let mut events = Vec::new();
   let recorded = runner.inputs.submissions.record_acceptance(env);
   let progress = match recorded {
-    Ok(()) if !runner.queue.commands.storage_unavailable() => run.update(
+    Ok(()) if !runner.commands.storage_unavailable() => run.update(
       event,
       turn.clone(),
       runner
         .running_input
         .as_ref()
         .and_then(RunningInput::started_turn),
-      &mut *live.lock().await,
+      &mut runner.live,
       env,
       &mut events,
     ),
@@ -328,7 +320,7 @@ async fn apply_turn_command(
   };
   queue_stop_events(runner.running_input.as_mut(), || run.take_turn_event());
   send_command_events(events, env, step, &id);
-  send_updates(&mut runner.queue.commands, run.take_updates(), env, step).await;
+  send_updates(&mut runner.commands, run.take_updates(), env, step).await;
   if let Some(turn) = run.take_new_turn() {
     runner.queued_turn = Some(turn);
   }
@@ -347,7 +339,7 @@ async fn apply_turn_command(
 /// not recover.
 fn finish_turn_command(
   runner: &mut SessionLoop,
-  env: &SessionContext,
+  env: &SessionState,
   step: u64,
   run: TurnCommandRun,
   result: Result<CommandOutcome, CommandError>,
@@ -372,7 +364,6 @@ fn finish_turn_command(
       .stop_command(command.request.id.clone(), work, env);
   }
   runner
-    .queue
     .commands
     .finish(command, result, session_id, step);
 }
@@ -380,31 +371,31 @@ fn finish_turn_command(
 /// Check whether a prompt or Stop is waiting that must run before the steering
 /// turn opens.
 fn can_join_steering(runner: &SessionLoop) -> bool {
-  let commands = &runner.queue.commands;
-  !runner.queue.drained
+  let commands = &runner.commands;
+  !runner.drained
     && !commands.storage_unavailable()
-    && (!runner.queue.receiver.is_empty()
+    && (!runner.receiver.is_empty()
       || commands.next_command().is_some_and(Command::is_prompt)
       || runner.provider.ready() && commands.pending_stop().is_some())
 }
 
 async fn join_steering(
   runner: &mut SessionLoop,
-  env: &SessionContext,
+  env: &SessionState,
   step: u64,
   mut run: Box<TurnCommandRun>,
 ) {
-  if let Ok(received) = runner.queue.receiver.try_recv() {
+  if let Ok(received) = runner.receiver.try_recv() {
     debug_assert!(runner.pending_wake.is_none());
     runner.pending_wake = Some(Wake::Event(Box::new(Some(received))));
     runner.command = Some(ActiveCommand::Turn(run));
     return;
   }
-  let commands = &mut runner.queue.commands;
+  let commands = &mut runner.commands;
   if commands.next_command().is_some_and(Command::is_prompt)
     && let Some(input) = commands.start(None, env.session_id(), step)
   {
-    let workspace = env.get::<SessionInputQueue>().workspace();
+    let workspace = env.inputs.workspace();
     run.handoff_input = Some(InputCommandRun::start(input, workspace));
     runner.command = Some(ActiveCommand::Turn(run));
     return;
@@ -415,7 +406,7 @@ async fn join_steering(
 
 fn fail_turn_command(
   runner: &mut SessionLoop,
-  env: &SessionContext,
+  env: &SessionState,
   step: u64,
   run: TurnCommandRun,
   error: OperationError,
@@ -426,7 +417,7 @@ fn fail_turn_command(
     OperationError::Validation(error) => {
       retry_refused_settings(&mut runner.settings_retry, &run, &error);
       let reason = rejected_configuration(&error);
-      runner.queue.commands.finish(
+      runner.commands.finish(
         run.command,
         Err(CommandError::ConfigurationRejected(reason)),
         session_id,
@@ -436,7 +427,6 @@ fn fail_turn_command(
     OperationError::Stop(StopError::Rejected(failure)) => {
       runner.cleanup.failed_restart = Some(FailedRestart::new(id));
       runner
-        .queue
         .commands
         .finish(run.command, Err(failure), session_id, step);
     },
@@ -458,10 +448,9 @@ fn fail_turn_command(
       };
       match error {
         Ok(error) => runner
-          .queue
           .commands
           .finish(queued, Err(error), session_id, step),
-        Err(error) => finish_stopped(&mut runner.queue, env, step, queued, error),
+        Err(error) => finish_stopped(&mut runner.commands, env, step, queued, error),
       }
       runner.cleanup.failed_restart = Some(failed_restart);
       runner.cleanup.stop_command(id, work, env);
@@ -493,8 +482,8 @@ fn retry_refused_settings(
 /// Finish a command whose work had to be stopped, under the outcome its failure
 /// selects.
 pub(in crate::session::run) fn finish_stopped(
-  queue: &mut SessionQueue,
-  env: &SessionContext,
+  commands: &mut CommandQueue,
+  env: &SessionState,
   step: u64,
   queued: crate::session::command_queue::QueuedCommand,
   failure: OperationError,
@@ -503,13 +492,10 @@ pub(in crate::session::run) fn finish_stopped(
   let operation = queued.request.command.name();
   match failure.into_stopped_command(operation) {
     crate::session::error::StoppedCommand::Failed(failure) => {
-      queue
-        .commands
-        .finish(queued, Err(failure), session_id, step)
+      commands.finish(queued, Err(failure), session_id, step)
     },
     crate::session::error::StoppedCommand::Uncommitted => {
-      queue
-        .commands
+      commands
         .fail_unrecorded(queued, CommandRecordError::ResultUnrecorded, session_id, step)
     },
   }

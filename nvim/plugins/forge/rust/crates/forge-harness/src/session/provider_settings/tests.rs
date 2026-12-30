@@ -137,8 +137,7 @@ async fn settings_change_preserves_ordered_history() -> Result<()> {
   let runtime = live.provider_threads();
   let thread = runtime.open_thread(owner.session_id()).await?;
   live
-    .provider_runtime
-    .provider
+    .provider_handle()
     .thread_open(crate::session::provider_request::provider_request(
       &live,
       ProviderInput::from_user_text(""),
@@ -201,7 +200,7 @@ async fn settings_change_preserves_ordered_history() -> Result<()> {
   let mut retained = Vec::new();
   async {
     loop {
-      retained.extend(live.view.get::<crate::session::provider::SessionProvider>().events.current().drain()?);
+      retained.extend(live.state.provider.events.current().drain()?);
       if [&first_identity, &second_identity]
         .iter()
         .all(|expected| retained.iter().any(|event| is_identity(event, expected)))
@@ -283,7 +282,7 @@ async fn settings_change_preserves_ordered_history() -> Result<()> {
     );
   }
   assert_eq!(live.info.provider_session_id.as_deref(), Some("configured-history-1"));
-  assert!(!live.view.session.configuration_is_uncertain());
+  assert!(!live.state.provider.configuration_is_uncertain());
   runtime.collect_retained_work().await?;
   thread.close().await?;
   fixture.provider_handle().shutdown().await?;
@@ -300,7 +299,7 @@ async fn defaults_write_failure_leaves_the_session_unchanged() -> Result<()> {
     let mut live = crate::session::test::fixture_state(workspace.path(), data.path());
     let fixture = configurable_provider()?;
     live.set_provider_for_test(fixture.provider_handle());
-    let approval = live.info.approval_mode;
+    let approval = live.info.settings.approval_mode;
     assert_ne!(approval, crate::session::ApprovalMode::Allow);
     // The writer cannot replace a directory with its lock file.
     std::fs::create_dir(data.path().join("config.toml.lock"))?;
@@ -321,12 +320,12 @@ async fn defaults_write_failure_leaves_the_session_unchanged() -> Result<()> {
     }
     assert!(super::save_settings(&mut live, validated).is_err());
 
-    assert_eq!(live.info.approval_mode, approval);
+    assert_eq!(live.info.settings.approval_mode, approval);
     let saved = live.store.load_session(&live.info.id)?.unwrap().details;
-    assert_eq!(saved.approval_mode, approval);
-    assert_eq!(saved.effort, live.info.effort);
+    assert_eq!(saved.settings.approval_mode, approval);
+    assert_eq!(saved.settings.effort, live.info.settings.effort);
     assert_eq!(
-      live.view.session.configuration_is_uncertain(),
+      live.state.provider.configuration_is_uncertain(),
       provider_written
     );
     live.provider_threads().collect_retained_work().await?;
@@ -366,7 +365,7 @@ async fn settings_retry_applies_only_the_newest_revision() -> Result<()> {
   let draft = super::draft_settings(&live, retry.fields())?;
   let validated = super::validate_settings(&live, draft, &[])?;
   super::save_settings(&mut live, validated)?;
-  assert!(!live.view.status_thoughts.load(Ordering::Relaxed));
+  assert!(!live.state.status_thoughts.load(Ordering::Relaxed));
   assert!(super::retry_patch(&live, &refused)?.is_none());
   Ok(())
 }

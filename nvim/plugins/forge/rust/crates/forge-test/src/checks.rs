@@ -132,7 +132,7 @@ pub(crate) fn check_service(
   providers: &crate::MockProvider,
   root: &tempfile::TempDir,
   names: Vec<String>,
-) -> Result<(Arc<forge_harness::harness::sessions::HarnessHost>, Checks)> {
+) -> Result<(Arc<forge_harness::harness::sessions::HarnessService>, Checks)> {
   if names.is_empty() {
     empty_config(root)?;
   }

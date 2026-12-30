@@ -1,10 +1,6 @@
 //! Open provider bindings and forward native events to the session.
 
 use {
-  crate::session::input::SessionInputQueue,
-  crate::session::provider::SessionProvider,
-};
-use {
   super::*,
   crate::session::provider_lifecycle::{
     OpenProviderThread, ProviderInitialization, ProviderLifecycleError,
@@ -37,7 +33,7 @@ impl ProviderStartup {
 }
 
 /// Create a provider restart callback without keeping the session handle alive.
-pub(super) fn reopen_thread(handle: std::sync::Weak<SessionHandle>) -> OpenProviderThread {
+pub(super) fn reopen_thread(handle: std::sync::Weak<Session>) -> OpenProviderThread {
   Box::new(move |provider| {
     let handle = handle.clone();
     Box::pin(async move {
@@ -51,41 +47,36 @@ pub(super) fn reopen_thread(handle: std::sync::Weak<SessionHandle>) -> OpenProvi
 
 /// Open the root thread, copying a pending fork first.
 async fn open_provider_thread(
-  session_handle: &Arc<SessionHandle>,
+  session_handle: &Arc<Session>,
   provider: Arc<crate::session::provider::Provider>,
 ) -> std::result::Result<ProviderInitialization, ProviderLifecycleError> {
   if session_handle.input_stopping.load(Ordering::Acquire) {
     return Err(ProviderLifecycleError::SessionClosed);
   }
-  let revision = session_handle
-    .get::<SessionProvider>()
+  let revision = session_handle.state.provider
     .revision
     .load(Ordering::Acquire);
-  let session_id = session_handle.context.view.session_id();
+  let session_id = session_handle.state.session_id();
   let thread = crate::session::provider::ThreadIdentity::root(session_id);
   provider
     .check_startup_resources(&thread)
     .map_err(|error| ProviderLifecycleError::SessionUnavailable(error.to_string()))?;
-  let (request, registry, pending_fork) = {
-    let live = session_handle.context.live.lock().await;
-    if !Arc::ptr_eq(&provider, &live.provider_handle()) {
-      return Err(ProviderLifecycleError::ProviderChanged);
-    }
-    let request = live.interactive_open_request().map_err(|error| {
-      lifecycle_failure(
-        forge_provider_api::ProviderOperation::ThreadOpen,
-        forge_provider_api::ProviderErrorKind::Persistence,
-        forge_provider_api::ProviderPhase::TransportSetup,
-        forge_provider_api::FailureDisposition::Unchanged,
-        error,
-      )
-    })?;
-    let pending_fork = request
-      .as_ref()
-      .and_then(|target| live.pending_native_fork(target));
-    let registry = live.provider_threads();
-    (request, registry, pending_fork)
-  };
+  let selected_provider = Arc::clone(&provider);
+  let (request, registry, pending_fork) = session_handle
+    .inspect(move |live| {
+      if !Arc::ptr_eq(&selected_provider, &live.provider_handle()) {
+        return Ok(Err(ProviderLifecycleError::ProviderChanged));
+      }
+      let captured = live.interactive_open_request().map(|request| {
+        let pending_fork = request
+          .as_ref()
+          .and_then(|target| live.pending_native_fork(target));
+        (request, live.provider_threads(), pending_fork)
+      });
+      Ok(captured.map_err(open_persistence_failure))
+    })
+    .await
+    .map_err(|_| ProviderLifecycleError::SessionClosed)??;
   let Some(mut request) = request
   else {
     return Ok(ProviderInitialization {
@@ -96,15 +87,7 @@ async fn open_provider_thread(
   registry
     .open_thread(thread.session_id())
     .await
-    .map_err(|error| {
-      lifecycle_failure(
-        forge_provider_api::ProviderOperation::ThreadOpen,
-        forge_provider_api::ProviderErrorKind::Persistence,
-        forge_provider_api::ProviderPhase::TransportSetup,
-        forge_provider_api::FailureDisposition::Unchanged,
-        error,
-      )
-    })?;
+    .map_err(open_persistence_failure)?;
   if let Some((source, fork)) = pending_fork {
     let fork_thread = fork.target.clone();
     let copied = match source.thread_fork(fork).await {
@@ -122,11 +105,9 @@ async fn open_provider_thread(
     };
     request.provider_session_id = Some(copied.clone());
     session_handle
-      .context
-      .live
-      .lock()
+      .inspect(move |live| Ok(live.retain_native_fork_identity(copied)))
       .await
-      .retain_native_fork_identity(copied)
+      .map_err(|_| ProviderLifecycleError::SessionClosed)?
       .map_err(|error| ProviderLifecycleError::SessionUnavailable(error.to_string()))?;
   }
   let identity = provider.thread_open(request).await?;
@@ -137,8 +118,7 @@ async fn open_provider_thread(
     return Err(ProviderLifecycleError::SessionClosed);
   }
   if revision
-    != session_handle
-      .get::<SessionProvider>()
+    != session_handle.state.provider
       .revision
       .load(Ordering::Acquire)
     || !Arc::ptr_eq(&provider, &session_handle.provider_handle())
@@ -149,7 +129,7 @@ async fn open_provider_thread(
 }
 
 pub(super) async fn startup(
-  session_handle: &Arc<SessionHandle>,
+  session_handle: &Arc<Session>,
 ) -> Option<watch::Receiver<StartupOutcome>> {
   let mut startup = session_handle.provider_startup.lock().await;
   if session_handle.input_stopping.load(Ordering::Acquire) {
@@ -180,19 +160,20 @@ pub(super) async fn startup(
     else {
       return;
     };
-    let session_id = handle.context.view.session_id();
-    let inherited_model_catalog =
-      crate::session::provider_settings::inherited_model_catalog(&*handle.context.live.lock().await)
-        .transpose();
+    let session_id = handle.state.session_id();
+    let inherited_model_catalog = handle
+      .inspect(|live| crate::session::provider_settings::inherited_model_catalog(live))
+      .await
+      .transpose();
     let initialized = open_provider_thread(&handle, provider.clone()).await;
-    let mut result = handle.sender.initialize_provider(initialized).await;
+    let mut result = handle.initialize_provider(initialized).await;
     let thread = crate::session::provider::ThreadIdentity::root(session_id);
     if result.is_ok() {
       result = provider
         .check_startup_resources(&thread)
         .map_err(|error| ProviderLifecycleError::SessionUnavailable(error.to_string()));
     }
-    if result.is_ok() && handle.get::<SessionInputQueue>().is_provisional() {
+    if result.is_ok() && handle.state.inputs.is_provisional() {
       result = handle
         .commit_provisional_input(&provider)
         .map_err(|error| ProviderLifecycleError::SessionUnavailable(error.to_string()));
@@ -226,10 +207,10 @@ pub(super) async fn startup(
         .provider_startup_error
         .lock()
         .expect("provider startup state poisoned") = Some(error.clone());
-      let session_id = handle.context.view.session_id();
+      let session_id = handle.state.session_id();
       // Keep startup collection independent of a disconnected or saturated UI.
       let reported_error = match handle
-        .context
+        .state
         .output
         .send(provider_error(session_id, &message, None))
       {
@@ -257,16 +238,17 @@ pub(super) async fn startup(
   Some(outcome)
 }
 
-fn lifecycle_failure(
-  operation: forge_provider_api::ProviderOperation,
-  kind: forge_provider_api::ProviderErrorKind,
-  phase: forge_provider_api::ProviderPhase,
-  disposition: forge_provider_api::FailureDisposition,
+fn open_persistence_failure(
   source: impl std::error::Error + Send + Sync + 'static,
 ) -> ProviderLifecycleError {
+  use forge_provider_api::{
+    FailureDisposition, ProviderErrorKind, ProviderOperation, ProviderOperationError, ProviderPhase,
+  };
+
   ProviderLifecycleError::Provider(
     crate::session::provider::ProviderError::from_failure(
-      forge_provider_api::ProviderOperationError::new(operation, kind).at_phase(phase, disposition),
+      ProviderOperationError::new(ProviderOperation::ThreadOpen, ProviderErrorKind::Persistence)
+        .at_phase(ProviderPhase::TransportSetup, FailureDisposition::Unchanged),
       None,
     )
     .with_source(source),
@@ -304,13 +286,7 @@ mod tests {
 
   #[test]
   fn lifecycle_combination_retains_both_failures() {
-    let primary = lifecycle_failure(
-      forge_provider_api::ProviderOperation::ThreadOpen,
-      forge_provider_api::ProviderErrorKind::Persistence,
-      forge_provider_api::ProviderPhase::TransportSetup,
-      forge_provider_api::FailureDisposition::Unchanged,
-      std::io::Error::other("state read failed"),
-    );
+    let primary = open_persistence_failure(std::io::Error::other("state read failed"));
     let combined = combine_lifecycle_failures(
       primary,
       crate::error::HarnessError::Io(std::io::Error::other("notice delivery failed")),

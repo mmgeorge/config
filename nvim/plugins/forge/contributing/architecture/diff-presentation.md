@@ -16,7 +16,7 @@ Fenced code shares the ordinary comparison cache. Rust documentation uses Markdo
 
 ## Suggestion previews
 
-Markdown identifies the target. Harness resolves the original text from a live buffer or a file inside the workspace. Diff view derives the language from the edit path, compares the text and retains pages for partial previews. A continuation must match the previous generation, extent and edit. Publishing the next page consumes its parent so two requests cannot advance the same preview independently.
+Markdown identifies the target, resolves the original text from a supplied buffer or a file inside the workspace, and derives the language from the edit path. It uses the shared comparison engine and Diff View pager to render the proposed change. Markdown retains partial previews. A continuation must match the previous generation, extent and edit. Publishing the next page consumes its parent so two requests cannot advance the same preview independently. [Suggestion previews](../../rust/crates/forge-markdown/src/suggestion/preview.rs) · [Comparison pager](../../rust/crates/forge-diff-view/src/view/paging.rs)
 
 Diff views and walkthroughs derive source anchors from the same hunk and row coordinates. A gap has no source anchor.
 

@@ -94,7 +94,7 @@ use {
   forge_provider_api::{ExchangeId, QuestionReply, SubmissionId},
   rusqlite::{Connection, TransactionBehavior},
   serde::Serialize,
-  live_session::Session,
+  live_session::CommittedSession,
   std::{collections::BTreeMap, fs, path::Path, sync::Arc},
 };
 
@@ -317,10 +317,10 @@ impl HistoryStore {
     if let Some(failure) = self.history_write_failure(&exchange.session_id) {
       return Err(failure.into());
     }
-    let transaction = self
-      .connection
-      .transaction_with_behavior(TransactionBehavior::Immediate)?;
-    {
+    writer::off_worker(|| {
+      let transaction = self
+        .connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)?;
       let id = checkpoint::capture_initial(
         &transaction,
         &self.objects,
@@ -330,7 +330,7 @@ impl HistoryStore {
       )?;
       transaction.commit()?;
       Ok(id)
-    }
+    })
   }
 
   /// Open the exchange's exact checkpoint boundary under its own session and
@@ -429,7 +429,10 @@ impl HistoryStore {
       lease.initialize_name(&details.name);
     }
     drop(insert_lock);
-    self.refresh_live_session(id)
+    if created && task.is_some() {
+      self.refresh_live_session(id)?;
+    }
+    Ok(())
   }
 
   /// Hide the session and its history from ordinary reads. Physical pruning is
@@ -452,6 +455,7 @@ impl HistoryStore {
   }
 
   /// Release one session lease only when the requesting client still owns it.
+  #[cfg(test)]
   pub(crate) fn release_session_lease(&mut self, id: &str, client_id: &str) -> Result<()> {
     if self.session_leases.contains_key(id) {
       self.session_lease(id, client_id)?;
@@ -461,7 +465,7 @@ impl HistoryStore {
   }
 
   /// Get the session lease held by the requesting client.
-  fn session_lease(
+  pub(crate) fn session_lease(
     &self,
     session_id: &str,
     client_id: &str,
@@ -474,8 +478,8 @@ impl HistoryStore {
   }
 
   /// Get the task and exchange state for an existing session, loading it once.
-  pub(crate) fn live_session(&self, session_id: &str) -> Result<Arc<Session>> {
-    self.root.bind_session(session_id, || Session::load(self, session_id))
+  pub(crate) fn live_session(&self, session_id: &str) -> Result<Arc<CommittedSession>> {
+    self.root.bind_committed_session(session_id, || CommittedSession::load(self, session_id))
   }
 
   /// Bind the task acquired with the session lease without decoding it again.
@@ -484,14 +488,14 @@ impl HistoryStore {
     session_id: &str,
     task: Option<crate::task::Task>,
     task_payload: Option<String>,
-  ) -> Result<Arc<Session>> {
-    self.root.bind_session(session_id, || {
-      Session::from_record(self, session_id, task, task_payload)
+  ) -> Result<Arc<CommittedSession>> {
+    self.root.bind_committed_session(session_id, || {
+      CommittedSession::from_record(self, session_id, task, task_payload)
     })
   }
 
-  fn existing_live_session(&self, session_id: &str) -> Result<Option<Arc<Session>>> {
-    self.root.session(session_id)
+  fn existing_live_session(&self, session_id: &str) -> Result<Option<Arc<CommittedSession>>> {
+    self.root.committed_session(session_id)
   }
 
   /// Refresh live state after commit. Fence reads until a failed refresh recovers.
@@ -560,7 +564,9 @@ impl HistoryStore {
       exchange.agent_id == forge_provider_api::identity::primary_agent_id(&exchange.session_id),
       "exchange must belong to its session's own runtime"
     );
-    exchange::writes::allocate_opening(self, exchange, prompt_id, review_decision)?;
+    writer::off_worker(|| {
+      exchange::writes::allocate_opening(self, exchange, prompt_id, review_decision)
+    })?;
     live_session::update_exchange_cache(self, exchange)
   }
 
@@ -992,7 +998,6 @@ pub(crate) mod test {
   pub(crate) fn session(id: &str, workspace: &str) -> SessionRecord {
     SessionDetails {
       aside: None,
-      git_checkpoints_disabled: false,
       purpose: crate::session::record::SessionPurpose::Chat,
       id: id.into(),
       primary_agent_id: forge_provider_api::identity::primary_agent_id(id),
@@ -1001,24 +1006,27 @@ pub(crate) mod test {
       provider: "fixture-beta".into(),
       provider_session_id: None,
       provider_checkpoint_id: None,
-      model: "default".into(),
-      model_label: None,
-      provider_label: "Fixture Beta".into(),
-      resolved_model: None,
-      effort: "medium".into(),
-      plan_executor: Default::default(),
-      approval_timeout: Default::default(),
-      tool_timeout: Default::default(),
-      context_window: None,
-      service_tier: crate::session::provider::ServiceTier::Standard,
-      access: Default::default(),
-      shell: Default::default(),
-      approval_mode: crate::session::ApprovalMode::Ask,
+      settings: crate::session::EffectiveSettings {
+        git_checkpoints_disabled: false,
+        model: "default".into(),
+        model_label: None,
+        provider_label: "Fixture Beta".into(),
+        resolved_model: None,
+        effort: "medium".into(),
+        plan_executor: Default::default(),
+        approval_timeout: Default::default(),
+        tool_timeout: Default::default(),
+        context_window: None,
+        service_tier: crate::session::provider::ServiceTier::Standard,
+        access: Default::default(),
+        shell: Default::default(),
+        approval_mode: crate::session::ApprovalMode::Ask,
+        native_fork: false,
+        native_compact: false,
+      },
       created_at_ms: 1,
       updated_at_ms: 1,
       lease_owner: None,
-      native_fork: false,
-      native_compact: false,
       context_usage: None,
     }
     .with_task(None)

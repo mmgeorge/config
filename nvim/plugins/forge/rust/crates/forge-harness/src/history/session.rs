@@ -2,13 +2,10 @@ pub(in crate::history) use forge_history::session::resume;
 use {
   crate::{
     error::Result,
-    session::record::{PlanExecutor, SessionDetails, SessionPurpose, SessionRecord},
+    session::record::{EffectiveSettings, SessionDetails, SessionPurpose, SessionRecord},
     settings::PortableSettings,
     task::Task,
   },
-  forge_checks::CheckShell,
-  forge_protocol::timeout::InputTimeout,
-  forge_provider_api::{ServiceTier, access::AccessPolicy, approval::ApprovalMode},
   rusqlite::Connection,
   serde::{Deserialize, Serialize},
 };
@@ -52,7 +49,7 @@ pub(crate) fn settings_overrides(
 }
 
 impl row::SessionConfiguration for SessionSettings {
-  type Applied = AppliedSessionSettings;
+  type Applied = EffectiveSettings;
   type Overrides = PortableSettings;
 
   fn applied(&self) -> &Self::Applied {
@@ -71,59 +68,15 @@ impl row::SessionConfiguration for SessionSettings {
 /// Persist the selected settings and last applied provider configuration.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct SessionSettings {
-  applied: AppliedSessionSettings,
+  applied: EffectiveSettings,
   overrides: Option<PortableSettings>,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub(crate) struct AppliedSessionSettings {
-  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-  git_checkpoints_disabled: bool,
-  model: String,
-  model_label: Option<String>,
-  provider_label: String,
-  resolved_model: Option<String>,
-  effort: String,
-  plan_executor: PlanExecutor,
-  approval_timeout: InputTimeout,
-  tool_timeout: InputTimeout,
-  context_window: Option<String>,
-  service_tier: ServiceTier,
-  access: AccessPolicy,
-  shell: CheckShell,
-  approval_mode: ApprovalMode,
-  native_fork: bool,
-  native_compact: bool,
 }
 
 impl From<&SessionDetails> for SessionSettings {
   fn from(session: &SessionDetails) -> Self {
     Self {
-      applied: AppliedSessionSettings::from(session),
+      applied: session.settings.clone(),
       overrides: None,
-    }
-  }
-}
-
-impl From<&SessionDetails> for AppliedSessionSettings {
-  fn from(session: &SessionDetails) -> Self {
-    Self {
-      git_checkpoints_disabled: session.git_checkpoints_disabled,
-      model: session.model.clone(),
-      model_label: session.model_label.clone(),
-      provider_label: session.provider_label.clone(),
-      resolved_model: session.resolved_model.clone(),
-      effort: session.effort.clone(),
-      plan_executor: session.plan_executor.clone(),
-      approval_timeout: session.approval_timeout,
-      tool_timeout: session.tool_timeout,
-      context_window: session.context_window.clone(),
-      service_tier: session.service_tier,
-      access: session.access.clone(),
-      shell: session.shell,
-      approval_mode: session.approval_mode,
-      native_fork: session.native_fork,
-      native_compact: session.native_compact,
     }
   }
 }
@@ -173,28 +126,9 @@ pub(super) fn from_row(
     SessionParent::InlineDiscussion(_) => SessionPurpose::InlineDiscussion,
     _ => SessionPurpose::Chat,
   };
-  let AppliedSessionSettings {
-    git_checkpoints_disabled,
-    model,
-    model_label,
-    provider_label,
-    resolved_model,
-    effort,
-    plan_executor,
-    approval_timeout,
-    tool_timeout,
-    context_window,
-    service_tier,
-    access,
-    shell,
-    approval_mode,
-    native_fork,
-    native_compact,
-  } = row.settings.applied;
   SessionDetails {
     aside,
     purpose,
-    git_checkpoints_disabled,
     primary_agent_id: forge_provider_api::identity::primary_agent_id(&row.id),
     id: row.id,
     name: row.name,
@@ -202,21 +136,7 @@ pub(super) fn from_row(
     provider: row.provider,
     provider_session_id: row.provider_thread_id,
     provider_checkpoint_id,
-    model,
-    model_label,
-    provider_label,
-    resolved_model,
-    effort,
-    plan_executor,
-    approval_timeout,
-    tool_timeout,
-    context_window,
-    service_tier,
-    access,
-    shell,
-    approval_mode,
-    native_fork,
-    native_compact,
+    settings: row.settings.applied,
     created_at_ms: row.created_at_ms,
     updated_at_ms: row.updated_at_ms,
     lease_owner,

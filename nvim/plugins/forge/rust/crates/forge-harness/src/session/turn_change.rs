@@ -2,16 +2,15 @@
 //! validation, pausing, and compaction. Each caller decides what to send
 //! afterwards.
 
-use crate::session::provider::SessionProvider;
 use {
   super::{
-    OutputUpdate, PolicyBaseline, SessionRuntime, ValidatedSettings,
+    OutputUpdate, PolicyBaseline, Execution, ValidatedSettings,
     command::{CommandError, ContextCompactionId, SessionConfigurationPatch},
     compaction::{self, Compaction},
     error::{OperationError, StopError},
     provider::{ExchangeId, ProviderReadGuard, tool_admission::WriteScopeDrain},
     provider_slot::ProviderPermit,
-    context::SessionContext,
+    SessionState,
     settings::{self, ModelList, SettingsCheck, SettingsWrite},
     turn_stop::{
       PAUSE, StopEvent, StopOutcome, StopProgress, StopPurpose, StoppedWork, TurnStatus, TurnStop,
@@ -121,8 +120,8 @@ impl TurnChange {
     &mut self,
     event: StopEvent,
     status: TurnStatus,
-    live: &mut SessionRuntime,
-    services: &SessionContext,
+    live: &mut Execution,
+    shared: &SessionState,
     events: &mut Vec<OutputUpdate>,
     closing: bool,
   ) -> Progress {
@@ -139,7 +138,7 @@ impl TurnChange {
     }
     let stage = std::mem::replace(&mut self.stage, Stage::Idle);
     if let Stage::Pausing(change) = stage {
-      match self.stop.update(event, status, live, services)? {
+      match self.stop.update(event, status, live, shared)? {
         StopProgress::Waiting { events: changed } => {
           self.stage = Stage::Pausing(change);
           events.extend(changed);
@@ -148,16 +147,16 @@ impl TurnChange {
         StopProgress::Finished(StopOutcome::Paused { exchange }) => self.exchange = exchange,
         StopProgress::Finished(StopOutcome::Cancelled) => unreachable!("a change only pauses"),
       }
-      return self.paused(change, live, services, closing);
+      return self.paused(change, live, shared, closing);
     }
     if closing && !matches!(stage, Stage::Writing(_)) {
       return Ok(Some(Changed::Closing));
     }
     match stage {
-      Stage::Start(change) => self.start(change, status, live, services),
+      Stage::Start(change) => self.start(change, status, live, shared),
       Stage::Models(models, validation) => {
         let settings = models.validate(live).map_err(settings::settings_error)?;
-        self.checked(settings, validation, status, live, services)
+        self.checked(settings, validation, status, live, shared)
       },
       Stage::Draining {
         patch,
@@ -184,8 +183,8 @@ impl TurnChange {
     &mut self,
     change: Change,
     status: TurnStatus,
-    live: &mut SessionRuntime,
-    services: &SessionContext,
+    live: &mut Execution,
+    shared: &SessionState,
   ) -> Progress {
     let purpose = match change {
       Change::Settings(patch) => {
@@ -198,7 +197,7 @@ impl TurnChange {
           .map_err(settings::settings_error)?;
         return match check {
           SettingsCheck::Checked(settings) => {
-            self.checked(settings, Validation::SelectStop(patch), status, live, services)
+            self.checked(settings, Validation::SelectStop(patch), status, live, shared)
           },
           SettingsCheck::Load(models) => {
             self.stage = Stage::Models(models, Validation::SelectStop(patch));
@@ -223,14 +222,14 @@ impl TurnChange {
     settings: Box<ValidatedSettings>,
     validation: Validation,
     status: TurnStatus,
-    live: &mut SessionRuntime,
-    services: &SessionContext,
+    live: &mut Execution,
+    shared: &SessionState,
   ) -> Progress {
     if let Validation::SelectStop(patch) = validation
       && let Some(purpose) = settings::required_stop(&settings)
     {
       if purpose == StopPurpose::WriteScope && !self.stop.is_input() {
-        return self.drain_writes(patch, status, live, services);
+        return self.drain_writes(patch, status, live, shared);
       }
       return self.pause(Change::Settings(patch), purpose, &status);
     }
@@ -244,8 +243,8 @@ impl TurnChange {
     &mut self,
     patch: Box<SessionConfigurationPatch>,
     status: TurnStatus,
-    live: &mut SessionRuntime,
-    services: &SessionContext,
+    live: &mut Execution,
+    shared: &SessionState,
   ) -> Progress {
     self
       .policy
@@ -254,7 +253,7 @@ impl TurnChange {
     else {
       return self.drain_finished(patch, status, live);
     };
-    let admission = services.get::<SessionProvider>().events
+    let admission = shared.provider.events
       .current()
       .tool_admission(turn)
       .map_err(|error| OperationError::Domain(error.into()))?
@@ -277,7 +276,7 @@ impl TurnChange {
     &mut self,
     patch: Box<SessionConfigurationPatch>,
     status: TurnStatus,
-    live: &mut SessionRuntime,
+    live: &mut Execution,
   ) -> Progress {
     self
       .stop
@@ -307,8 +306,8 @@ impl TurnChange {
   fn paused(
     &mut self,
     change: Change,
-    live: &mut SessionRuntime,
-    services: &SessionContext,
+    live: &mut Execution,
+    shared: &SessionState,
     closing: bool,
   ) -> Progress {
     if self.stop.is_input() {
@@ -320,7 +319,7 @@ impl TurnChange {
     if matches!(change, Change::Pause(StopPurpose::Steer)) && self.exchange.is_none() {
       return Ok(Some(Changed::Paused));
     }
-    let slot = services.provider_slot.clone();
+    let slot = shared.provider_slot.clone();
     self.stage = Stage::TakingSlot(
       maybe_done(Box::pin(async move {
         slot
@@ -333,7 +332,7 @@ impl TurnChange {
     Ok(None)
   }
 
-  fn after_pause(&mut self, change: Change, live: &mut SessionRuntime) -> Progress {
+  fn after_pause(&mut self, change: Change, live: &mut Execution) -> Progress {
     match change {
       Change::Pause(_) => return Ok(Some(Changed::Paused)),
       Change::Compact => {
@@ -358,7 +357,7 @@ impl TurnChange {
     Ok(None)
   }
 
-  fn apply_settings(&mut self, live: &mut SessionRuntime, settings: Box<ValidatedSettings>) -> Progress {
+  fn apply_settings(&mut self, live: &mut Execution, settings: Box<ValidatedSettings>) -> Progress {
     match settings::send_settings(live, settings, self.stop.deadline())
       .map_err(settings::settings_error)?
     {

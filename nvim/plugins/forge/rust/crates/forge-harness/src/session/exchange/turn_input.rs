@@ -1,9 +1,6 @@
 //! Open or continue an exchange with the input accepted by its provider turn.
 
 use {
-  crate::session::input::SessionInputQueue,
-  crate::session::questions::SessionQuestions,
-  crate::session::timeline::SharedTimeline,
   super::*,
   crate::session::provider::{
     ThreadIdentity,
@@ -14,7 +11,7 @@ use {
 
 /// Record the new or resumed exchange before sending the next turn.
 pub(super) fn admit_exchange(
-  session: &mut SessionRuntime,
+  session: &mut Execution,
   text: &str,
   mode: PromptMode,
   target: TurnTarget<'_>,
@@ -47,12 +44,12 @@ pub(super) fn admit_exchange(
         && admission.check_scope_id.is_none()
         && admission.plan_event_id.is_none() =>
     {
-      let status = session.view.exchange_status(Some(&exchange))?;
-      let timeline = session.view.get::<SharedTimeline>();
+      let status = session.state.exchange_status(Some(&exchange))?;
+      let timeline = &session.state.timeline;
       timeline.update(|timeline| timeline.admit_root_exchange(
         Arc::clone(&exchange),
         &status,
-        session.view.status_thoughts.load(Ordering::Relaxed),
+        session.state.status_thoughts.load(Ordering::Relaxed),
       ))?
     },
     (None, Some(previous)) => {
@@ -76,7 +73,7 @@ pub(super) fn admit_exchange(
     )?));
   }
   let snapshot = session
-    .snapshot_and_cache_metadata(crate::session::view::SnapshotSource::Opening(&exchange))?;
+    .snapshot_and_cache_metadata(crate::session::state::SnapshotSource::Opening(&exchange))?;
   updates.push(SessionUpdate::SessionChanged {
     snapshot: Box::new(snapshot),
   });
@@ -84,7 +81,7 @@ pub(super) fn admit_exchange(
 }
 
 fn open_exchange(
-  session: &mut SessionRuntime,
+  session: &mut Execution,
   admission: &ExchangeAdmission,
   text: &str,
   input: &ProviderInput,
@@ -94,7 +91,7 @@ fn open_exchange(
 ) -> Result<Exchange> {
   let opening = match &admission.opening {
     crate::session::ExchangeOpening::User { .. } => {
-      let content = session.view.get::<SessionQuestions>().input_content(input.turn(), text)?;
+      let content = session.state.questions.input_content(input.turn(), text)?;
       crate::session::ExchangeOpening::User { content }
     },
     opening => opening.clone(),
@@ -105,7 +102,7 @@ fn open_exchange(
     .input_message_id
     .clone_from(&receipt.input_message_id);
   let access =
-    crate::session::provider_request::prompt_access(session, session.info.access.clone());
+    crate::session::provider_request::prompt_access(session, session.info.settings.access.clone());
   exchange.opening_access_label = Some(access.abbreviation().to_owned());
   exchange.check_setup = admission.check_setup
     || mode == PromptMode::Chat && crate::session::project_checks::continued_check_setup(session)?;
@@ -126,7 +123,7 @@ fn open_exchange(
 }
 
 fn resume_exchange(
-  session: &mut SessionRuntime,
+  session: &mut Execution,
   target: TurnTarget<'_>,
   input: &ProviderInput,
   mode: PromptMode,
@@ -200,7 +197,7 @@ fn resume_exchange(
       record.input_message_id = Some(id.clone());
     }
   }
-  record.approval_mode = Some(session.info.approval_mode);
+  record.approval_mode = Some(session.info.settings.approval_mode);
   for id in input.turn().restarted_steering_ids() {
     record.bind_restarted_steering(id, submission.receipt_id().clone())?;
   }
@@ -209,7 +206,7 @@ fn resume_exchange(
 }
 
 fn validate_and_save_resume(
-  session: &mut SessionRuntime,
+  session: &mut Execution,
   exchange: &Exchange,
   answer: Option<&forge_exchange::question::QuestionRecord>,
   receipt: &SubmissionId,
@@ -245,13 +242,12 @@ fn validate_and_save_resume(
 
 /// Get the saved authored prompt of the exact live input being admitted.
 pub(super) fn prompt_id(
-  session: &SessionRuntime,
+  session: &Execution,
   input_id: &str,
 ) -> Result<Option<crate::history::PromptId>> {
   Ok(
     session
-      .view
-      .get::<SessionInputQueue>()
+      .state.inputs
       .snapshot()?
       .messages
       .iter()
@@ -263,13 +259,13 @@ pub(super) fn prompt_id(
 /// Append accepted input in place when the transcript still shows the original
 /// exchange.
 fn apply_turn_input(
-  session: &SessionRuntime,
+  session: &Execution,
   previous: &Arc<Exchange>,
   exchange: &mut Arc<Exchange>,
   restarted: Vec<String>,
 ) -> Result<TimelineChange> {
-  let status = session.view.exchange_status(Some(exchange))?;
-  let patch = session.view.get::<SharedTimeline>()
+  let status = session.state.exchange_status(Some(exchange))?;
+  let patch = session.state.timeline
     .update(|timeline| timeline.append_turn_input(previous, exchange, restarted, &status))?;
   match patch {
     Some(patch) => Ok(patch),
@@ -279,7 +275,7 @@ fn apply_turn_input(
 
 /// Build the replacement from input retained by the current exchange owner.
 pub(super) fn restarted_turn_input(
-  session: &mut SessionRuntime,
+  session: &mut Execution,
   exchange: &Exchange,
   reason: String,
   selected: Option<&[crate::session::command::InputId]>,
@@ -353,7 +349,7 @@ fn with_restart_steering(
 /// Apply queued provider events before checking whether the selected inputs can
 /// restart.
 pub(in crate::session) fn pending_restart_steering(
-  session: &mut SessionRuntime,
+  session: &mut Execution,
   scope: &crate::session::provider::InvocationScope,
   exchange: &Exchange,
   queue: &crate::session::input::SessionInputQueue,
@@ -372,7 +368,7 @@ pub(in crate::session) fn pending_restart_steering(
 /// Move the selected inputs to the interrupted exchange before updating the
 /// editor.
 pub(in crate::session) fn adopt_restart_steering(
-  session: &mut SessionRuntime,
+  session: &mut Execution,
   scope: &crate::session::provider::InvocationScope,
   queue: &crate::session::input::SessionInputQueue,
   operation: &crate::session::command::CommandId,
@@ -431,7 +427,7 @@ fn prepared_question_reply<'a>(
 
 /// Close any superseded work and carry its usage into a new exchange.
 pub(super) fn new_exchange(
-  session: &mut SessionRuntime,
+  session: &mut Execution,
   text: &str,
   opening: crate::session::ExchangeOpening,
   now_ms: i64,
@@ -485,7 +481,7 @@ pub(super) fn new_exchange(
     prompt: text.to_owned(),
     opening,
     opening_access_label: None,
-    approval_mode: Some(session.info.approval_mode),
+    approval_mode: Some(session.info.settings.approval_mode),
     phase: crate::session::ExchangePhase::Running,
     checkpoint_before: None,
     checkpoint_after: None,

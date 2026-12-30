@@ -1,16 +1,14 @@
 //! Route expired approval replies back to the active task or next chat turn.
 
 use {
-  crate::session::provider::approval::Approvals,
   super::{super::InputRequest, ExchangeDraft, Input},
   crate::{
     error::Result,
     session::{
-      Exchange, ExchangeAdmission, ExchangeOpening, ExchangeState, PendingUpdates, SessionRuntime,
+      Exchange, ExchangeAdmission, ExchangeOpening, ExchangeState, PendingUpdates, Execution,
       TurnTarget,
       provider::{PromptMode, ProviderInput, ThreadIdentity},
       tasks::latest_turn_completed_normally,
-      timeline::SharedTimeline,
       updates::{SessionUpdate, SessionUpdateSink},
     },
     task::{TaskStatus, TaskTurnId},
@@ -26,31 +24,30 @@ use {
 /// answer. The exchange's own transcript keeps the timed-out request beside its
 /// tool row.
 pub(in crate::session::exchange) fn discard_answered_timeout_feedback(
-  session: &SessionRuntime,
+  session: &Execution,
   exchange: &Exchange,
 ) -> Result<()> {
   if exchange.state() != ExchangeState::Complete || !latest_turn_completed_normally(exchange) {
     return Ok(());
   }
   session
-    .view
-    .get::<Approvals>()
+    .state.approvals
     .discard_settled_timeout_feedback(&ThreadIdentity::root(&session.info.id), exchange)
 }
 
 /// Stage approval-timeout feedback without borrowing session state across
 /// provider work.
 pub(in crate::session) fn begin_timeout_turn(
-  session: &mut SessionRuntime,
+  session: &mut Execution,
   sink: SessionUpdateSink,
 ) -> Result<(Option<InputRequest>, PendingUpdates)> {
   let root_thread = ThreadIdentity::root(&session.info.id);
-  let feedback = session.view.get::<Approvals>().take_timeout_feedback(&root_thread)?;
+  let feedback = session.state.approvals.take_timeout_feedback(&root_thread)?;
   let input_request = if let Some(feedback) = feedback {
     // Normal settlement discards this feedback. When a different turn starts
     // first, that turn takes it, so automatic dispatch uses the latest executed
     // exchange.
-    let (display, completed_turn) = session.view.get::<SharedTimeline>().read(|timeline| {
+    let (display, completed_turn) = session.state.timeline.read(|timeline| {
       let exchange = timeline.latest_executed_root_exchange();
       (
         feedback.display(exchange),
@@ -64,11 +61,11 @@ pub(in crate::session) fn begin_timeout_turn(
     })?;
     let display = display?;
     let feedback = feedback.feedback();
-    if let Some(task) = session.view.session.task()? {
+    if let Some(task) = session.state.committed.task()? {
       if let Some(source) = completed_turn
         && matches!(task.status(), TaskStatus::Running | TaskStatus::Waiting)
       {
-        session.view.session.add_timeout_to_follow_up(
+        session.state.committed.add_timeout_to_follow_up(
           &mut session.store,
           &task.permit(),
           &source,

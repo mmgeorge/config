@@ -14,9 +14,9 @@ The [editor](../../lua/forge/init.lua) connects to the [host](../../rust/crates/
 
 Harness runs sessions and controls permissions and tool access. Providers own native delegation. Harness links child events to the parent exchange and reports [main-only tool isolation](child-agents.md#provider-boundaries) separately from spawning. Tree-sitter supplies syntax for captured source, while Neovim's language servers answer semantic questions about a live project.
 
-The host server owns request tasks and runs one editor connection. The production router and embedded test client install the same Harness command registrations. Harness looks up the selected session in its registry and sends live work to that session's queue. The host composes features that need sibling services, such as opening a saved session diff in the shared source document registry. [Server](../../rust/crates/forge-host/src/server.rs) · [Harness host](../../rust/crates/forge-harness/src/harness/sessions.rs) · [Host composition](../../rust/crates/forge-host/src/host.rs)
+The host server owns request tasks and runs one editor connection. The production router and embedded test client install the same commands from `HarnessService`. The service looks up open sessions by ID and sends live work to their inboxes. The host composes features that need sibling services, such as opening a saved session diff as a source document. [Server](../../rust/crates/forge-host/src/server.rs) · [Harness service](../../rust/crates/forge-harness/src/harness/sessions.rs) · [Host composition](../../rust/crates/forge-host/src/host.rs)
 
-Each open session runs one `SessionLoop` and owns its active exchange. The loop schedules input, applies provider events and sends editor updates. The timeline orders the session's records and the transcript renders live records, saved rows and detail pages into a revisioned document. Harness coordinates history writes with live input delivery. Saved previews read the same stored records without opening a live session. [Harness](harness.md#process-and-session-ownership) · [Timeline](timeline.md)
+Each open session runs one loop that owns mutable execution, including the active exchange. It schedules input and applies provider events and worker results. Document handlers can read the session's timeline while execution waits on the provider. The transcript renders live records, saved rows and detail pages into a revisioned document. Saved previews read the same stored records without opening a live session. [Harness](harness.md#process-and-session-ownership) · [Timeline](timeline.md)
 
 ## Subsystem documents
 
@@ -29,7 +29,8 @@ Each chapter follows one part of this flow.
 | [Languages](languages.md) | Tree-sitter assets, syntax analysis, declaration extraction, and source coordinates |
 | [Agent LSP tools](lsp.md) | Semantic queries, authorization, and result coverage |
 | [Host and protocol](host-and-protocol.md) | Executable ownership, transport, admission, cancellation, and worker shutdown |
-| [Services and callers](service-callers.md) | Host and session registrations, functions, direct callers, and Lua request routes |
+| [Service ownership decisions](decisions.md) | RPC ownership and the dependencies between feature services |
+| [Services and callers](service-callers.md) | Host command owners, session components, functions, direct callers and Lua request routes |
 | [Harness](harness.md) | Sessions, exchanges, input queue, tasks, recovery, and compaction |
 | [Permissions](permissions.md) | Access scopes, approval modes, saved rules, and shell command analysis |
 | [Child agents](child-agents.md) | Native execution, provider limits, events, and historical assignments |

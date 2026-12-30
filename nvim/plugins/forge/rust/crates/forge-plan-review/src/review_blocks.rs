@@ -10,8 +10,10 @@ use {
     text::BufferText,
     width::WidthProfile,
   },
-  forge_diff_view::code::{MarkdownCodeSource, markdown_code_apply},
-  forge_markdown::markdown::MarkdownRenderer,
+  forge_markdown::{
+    code::{MarkdownCodeSource, markdown_code_apply},
+    markdown::MarkdownRenderer,
+  },
   forge_syntax::syntax::HighlightedSource,
   std::collections::{HashMap, HashSet},
 };

@@ -13,7 +13,7 @@ use {
       threads::{ExchangeCollection, ThreadHandle},
     },
     recovery::{BlockReason, RecoveryAction},
-    context::SessionContext,
+    SessionState,
     turn_stop::StopResources,
   },
   std::sync::Arc,
@@ -107,12 +107,12 @@ impl TurnInterrupt {
   pub(super) fn select(
     target: Option<InterruptTarget<'_>>,
     background: Option<Box<InvocationScope>>,
-    live: &super::SessionRuntime,
-    services: &SessionContext,
+    live: &super::Execution,
+    shared: &SessionState,
   ) -> Result<Option<Self>, InterruptFailure> {
-    Self::find(target, background, live, services).map_err(|error| {
+    Self::find(target, background, live, shared).map_err(|error| {
       report_interrupt(
-        &services.output,
+        &shared.output,
         "stop_scope_unavailable",
         &format!("Forge could not establish which invocation to stop. {error:#}"),
         Some(Severity::Error),
@@ -124,10 +124,10 @@ impl TurnInterrupt {
   fn find(
     target: Option<InterruptTarget<'_>>,
     background: Option<Box<InvocationScope>>,
-    live: &super::SessionRuntime,
-    services: &SessionContext,
+    live: &super::Execution,
+    shared: &SessionState,
   ) -> Result<Option<Self>, ProviderError> {
-    let session = ThreadIdentity::root(services.view.session_id());
+    let session = ThreadIdentity::root(shared.session_id());
     let engine = live
       .provider_threads()
       .existing_thread(session.session_id())?;
@@ -153,7 +153,7 @@ impl TurnInterrupt {
       scope,
       background,
       live.provider_handle(),
-      Some(StopResources::new(services)),
+      Some(StopResources::new(shared)),
     )))
   }
 

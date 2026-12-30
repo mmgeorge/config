@@ -2,23 +2,20 @@
 
 use {
   super::super::{checks::pending_check_result, messages::SelectedMessage, *},
-  crate::history::pending::PendingInputs,
   crate::session::{
     checks::tool_runs::{CheckRequest, CheckRequestError},
-    input::{InputStatus, SessionInputQueue},
-    provider::submission::SubmissionStore,
+    input::InputStatus,
   },
   forge_exchange::input::SteeringPriority,
 };
 
 /// Send the next pending result to the exchange that requested its check.
-pub(in crate::session::run) async fn send_pending_check_result(
+pub(in crate::session::run) fn send_pending_check_result(
   runner: &mut SessionLoop,
-  env: &SessionContext,
+  env: &SessionState,
   step: u64,
 ) -> Result<()> {
-  let view = &env.view;
-  let pending = env.get::<PendingInputs>();
+  let pending = &env.inputs.pending;
   if pending.is_empty() {
     return Ok(());
   }
@@ -31,15 +28,14 @@ pub(in crate::session::run) async fn send_pending_check_result(
     Some(scope.exchange_id.as_str().to_owned())
   }
   else {
-    crate::session::exchange::open_exchange::waiting_exchange_id(&*env.live.lock().await)
-      .map(str::to_owned)
+    crate::session::exchange::open_exchange::waiting_exchange_id(&runner.live).map(str::to_owned)
   };
   let Some(exchange_id) = exchange_id
   else {
     return Ok(());
   };
   if active_scope.is_none() {
-    let input = env.get::<SessionInputQueue>().snapshot()?;
+    let input = env.inputs.snapshot()?;
     if !input.suspended
       && input.messages.iter().any(|message| {
         message.steering_priority() == Some(SteeringPriority::User)
@@ -54,7 +50,7 @@ pub(in crate::session::run) async fn send_pending_check_result(
   }
   let Some(message) = pending_check_result(
     pending,
-    env.get::<SubmissionStore>(),
+    &env.submissions,
     env.session_id(),
     &exchange_id,
     active_scope.as_ref(),
@@ -63,10 +59,10 @@ pub(in crate::session::run) async fn send_pending_check_result(
   else {
     return Ok(());
   };
-  if runner.queue.drained
+  if runner.drained
     || messages::input_blocked(runner, env)
     || !env.output.is_attached()
-    || view.input_readiness()?.has_approval
+    || env.input_readiness()?.has_approval
   {
     return Ok(());
   }
@@ -81,37 +77,29 @@ pub(in crate::session::run) async fn send_pending_check_result(
   };
   match env.provider_slot.try_acquire() {
     Ok(provider_permit) => {
-      messages::start_turn(runner, selected, provider_permit, env, step).await?;
+      messages::start_turn(runner, selected, provider_permit, env, step)?;
     },
     Err(_) => {
-      if !view.native_steer_supported()? {
+      if !env.native_steer_supported()? {
         return Ok(());
       }
-      messages::steer_turn(runner, selected, env, step).await?;
+      messages::steer_turn(runner, selected, env, step)?;
     },
   }
   Ok(())
 }
 
-pub(in crate::session::run) fn start_checks(
-  runner: &mut SessionLoop,
-  env: &SessionContext,
-  waiting_for_state: &mut bool,
-) {
+pub(in crate::session::run) fn start_checks(runner: &mut SessionLoop, env: &SessionState) {
   let open = scheduling::allowed_work(runner, env).open_check_tools;
   if let Some(request) = runner.checks.pending.pop_front() {
     if !open {
       request.reject(CheckRequestError::Unavailable);
     }
-    else if let Ok(mut session) = env.live.try_lock() {
-      start_check(runner, request, &mut session, env);
-    }
     else {
-      runner.checks.pending.push_front(request);
-      *waiting_for_state = true;
+      start_check(runner, request, env);
     }
   }
-  if runner.queue.drained
+  if runner.drained
     && let Err(error) = runner.checks.runs.cancel_all()
   {
     tracing::warn!(%error, "could not cancel pending checks");
@@ -122,10 +110,9 @@ pub(in crate::session::run) fn start_checks(
 fn start_check(
   runner: &mut SessionLoop,
   request: CheckRequest,
-  session: &mut SessionRuntime,
-  env: &SessionContext,
+  env: &SessionState,
 ) {
-  let events = match crate::session::provider_events::drain_session_events(session) {
+  let events = match crate::session::provider_events::drain_session_events(&mut runner.live) {
     Ok(current) => current,
     Err(error) => return request.reject(CheckRequestError::Worker(error)),
   };
@@ -138,8 +125,8 @@ fn start_check(
   // A check can arrive on its own channel before the session sees the turn
   // start.
   let scope =
-    crate::session::exchange::open_exchange::current_exchange(session).and_then(|exchange| {
-      crate::session::exchange::open_exchange::steering_scope(session, exchange.as_deref())
+    crate::session::exchange::open_exchange::current_exchange(&runner.live).and_then(|exchange| {
+      crate::session::exchange::open_exchange::steering_scope(&runner.live, exchange.as_deref())
     });
   let scope = match scope {
     Ok(scope) => scope,
@@ -166,7 +153,7 @@ fn start_check(
 /// Apply one collected tool check run.
 pub(in crate::session::run) fn finish_check(
   checks: &mut CheckWork,
-  env: &SessionContext,
+  env: &SessionState,
   step: u64,
   wake: Option<crate::session::checks::tool_runs::CheckRunResult>,
 ) {
@@ -183,5 +170,5 @@ pub(in crate::session::run) fn finish_check(
     tracing::error!(session_id, step, run_id, "check collection remains unconfirmed");
     return;
   }
-  env.get::<SessionInputQueue>().changed.notify_one();
+  env.inputs.changed.notify_one();
 }

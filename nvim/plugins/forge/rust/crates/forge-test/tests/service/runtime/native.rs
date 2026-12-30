@@ -783,7 +783,7 @@ async fn report_create_waits_for_exact_review_and_preserves_existing_reports() -
   let mut access = store
     .load_session(&session)?
     .context("missing session")?
-    .details.access;
+    .details.settings.access;
   access.write_access = forge_provider_api::access::WriteScope::Off;
   client
     .rpc(Some(&session), ConfigureSession::default().access(access))
@@ -950,7 +950,7 @@ async fn restricted_turn(root: &tempfile::TempDir) -> Result<(Client, Turn)> {
   let mut access = store
     .load_session(session)?
     .context("missing session")?
-    .details.access;
+    .details.settings.access;
   access.write_access = forge_provider_api::access::WriteScope::Off;
   client
     .rpc(Some(session), ConfigureSession::default().access(access))
@@ -991,7 +991,7 @@ async fn session_inspection_finds_the_same_exchange_by_search_list_and_id() -> R
     .store
     .load_session(&test.session)?
     .context("missing session")?
-    .details.access;
+    .details.settings.access;
   access.read_access = forge_provider_api::access::DirectoryScope::Workspace;
   test
     .client

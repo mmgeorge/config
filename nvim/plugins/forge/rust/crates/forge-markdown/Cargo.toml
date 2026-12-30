@@ -7,9 +7,26 @@ license.workspace = true
 
 [dependencies]
 forge-buffer = { workspace = true }
+forge-diff = { workspace = true }
+forge-diff-view = { workspace = true }
+forge-git = { workspace = true }
+forge-protocol = { workspace = true }
+forge-rpc-macros = { workspace = true }
+forge-syntax = { workspace = true }
+futures-util = { workspace = true }
 pulldown-cmark = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "process", "sync", "time"] }
+tracing = { workspace = true }
 unicode-segmentation = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = ["Win32_System_Threading"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
 
 [lints]
 workspace = true

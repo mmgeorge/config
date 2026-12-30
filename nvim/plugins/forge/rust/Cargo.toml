@@ -12,6 +12,7 @@ members = [
   "crates/forge-check-adapters",
   "crates/forge-checkpoint",
   "crates/forge-checks",
+  "crates/forge-diagram",
   "crates/forge-diff",
   "crates/forge-diff-view",
   "crates/forge-exchange",
@@ -76,6 +77,7 @@ forge-buffer = { path = "crates/forge-buffer" }
 forge-check-adapters = { path = "crates/forge-check-adapters" }
 forge-checkpoint = { path = "crates/forge-checkpoint" }
 forge-checks = { path = "crates/forge-checks" }
+forge-diagram = { path = "crates/forge-diagram" }
 forge-diff = { path = "crates/forge-diff" }
 forge-diff-view = { path = "crates/forge-diff-view" }
 forge-exchange = { path = "crates/forge-exchange" }
@@ -215,6 +217,8 @@ forge-trace = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 
 [dev-dependencies]
+forge-diagram = { workspace = true }
+forge-markdown = { workspace = true }
 forge-harness = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }

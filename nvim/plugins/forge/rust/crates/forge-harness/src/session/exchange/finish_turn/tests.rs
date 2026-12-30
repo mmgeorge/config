@@ -25,8 +25,7 @@ async fn stop_while_finishing_closes_the_exchange_as_cancelled() -> Result<()> {
   let id = live.info.id.clone();
   live.checkpoint = None;
   live
-    .provider_runtime
-    .provider
+    .provider_handle()
     .mock_response_control()
     .context("mock provider control")?
     .apply_command(&id, MockResponseCommand::Script {
@@ -147,7 +146,7 @@ async fn stop_while_finishing_closes_the_exchange_as_cancelled() -> Result<()> {
 
 /// Build a finalizing mock-provider request without starting any native work.
 async fn finalizing_fixture()
--> Result<(SessionRuntime, InputRequest, tempfile::TempDir, tempfile::TempDir)> {
+-> Result<(Execution, InputRequest, tempfile::TempDir, tempfile::TempDir)> {
   let workspace = crate::session::test::repository();
   let data = tempfile::tempdir()?;
   let mut live = crate::session::test::fixture_state(workspace.path(), data.path());

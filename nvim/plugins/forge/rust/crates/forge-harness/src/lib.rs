@@ -25,9 +25,6 @@ pub(crate) use forge_protocol::codec;
 
 pub mod declaration;
 
-/// Host-side conversion for formulas in generated Markdown documents.
-pub mod markdown_math;
-
 /// Global Harper linter configuration.
 pub mod harper_settings;
 

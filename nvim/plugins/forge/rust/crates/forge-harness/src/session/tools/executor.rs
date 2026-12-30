@@ -215,7 +215,7 @@ mod test {
 
   #[tokio::test]
   async fn task_replacement_invalidates_running_and_queued_goal_requests() -> Result<()> {
-    let (_root, mut store, session) = crate::history::live_session::Session::test_goal();
+    let (_root, mut store, session) = crate::history::live_session::CommittedSession::test_goal();
     let opening = std::sync::Arc::default();
     let mut context = ToolContext::inactive(PromptMode::Chat);
     context.bind_test_session(session.clone(), &opening);

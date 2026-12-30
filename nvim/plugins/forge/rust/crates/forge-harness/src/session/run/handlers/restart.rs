@@ -3,37 +3,30 @@
 
 use {
   super::super::*,
-  crate::{
-
-    session::{provider::SessionProvider, provider_lifecycle::ProviderLifecycleError},
-  },
+  crate::session::provider_lifecycle::ProviderLifecycleError,
 };
 
 /// Apply one provider restart fact.
 pub(in crate::session::run) async fn listener_recovered(
   runner: &mut SessionLoop,
-  env: &SessionContext,
+  env: &SessionState,
   step: u64,
   wake: crate::session::provider::recovery::RecoveryEvent,
 ) {
-  let SessionContext { live, .. } = env;
-  if runner.queue.commands.storage_unavailable() {
+  if runner.commands.storage_unavailable() {
     runner
       .provider
       .restart
       .block(ProviderLifecycleError::StateUnavailable);
     runner.provider.fail(env, SESSION_FAILED);
   }
-  let result = {
-    let mut live = live.lock().await;
-    runner.provider.restart.apply(wake, &mut live, &runner.reopen_thread)
-  };
+  let result = runner.provider.restart.apply(wake, &mut runner.live, &runner.reopen_thread);
   match result {
     Ok(true) => {
-      let catalog = { live.lock().await.provider_session_settings() };
+      let catalog = runner.live.provider_session_settings();
       match catalog {
         Ok(catalog) => {
-          env.get::<SessionProvider>().publish(catalog).await;
+          env.provider.publish(catalog).await;
           restart_succeeded(&mut runner.provider, env, step);
         },
         Err(_) => restart_failed(
@@ -59,7 +52,7 @@ pub(in crate::session::run) async fn listener_recovered(
 /// they cannot start while it waits.
 pub(in crate::session::run) fn recover_after_failure(
   runner: &mut SessionLoop,
-  env: &SessionContext,
+  env: &SessionState,
   step: u64,
   failed: FailedWork,
   action: RecoveryAction,
@@ -71,7 +64,7 @@ pub(in crate::session::run) fn recover_after_failure(
   );
   let block_reason = match action {
     RecoveryAction::Block(BlockReason::Storage) => {
-      runner.queue.commands.retention_failed(session_id, step);
+      runner.commands.retention_failed(session_id, step);
       Some(
         "Forge could not confirm the saved outcome. Work may have run. Check the workspace and reopen the session from /sessions.",
       )
@@ -89,7 +82,7 @@ pub(in crate::session::run) fn recover_after_failure(
   };
   if block_reason.is_some()
     || runner.provider.failed()
-    || runner.queue.commands.storage_unavailable()
+    || runner.commands.storage_unavailable()
   {
     runner.provider.retain_failed_work(failed);
     tracing::warn!(
@@ -111,7 +104,7 @@ pub(in crate::session::run) fn recover_after_failure(
     }
     return;
   };
-  if runner.provider.retain_failed_work(failed) && !env.get::<SessionProvider>().binding_lost() {
+  if runner.provider.retain_failed_work(failed) && !env.provider.binding_lost() {
     handlers::exchange::reject_queued_turn(
       runner,
       "the provider is restarting after a failure",
@@ -125,14 +118,14 @@ pub(in crate::session::run) fn recover_after_failure(
 /// Reopen a session whose binding has been retired by the instance registry.
 pub(in crate::session::run) fn recover_after_binding_loss(
   runner: &mut SessionLoop,
-  env: &SessionContext,
+  env: &SessionState,
   step: u64,
 ) {
   tracing::info!(session_id = %env.session_id(), step, "native session binding lost");
   request_recovery(runner, env, step);
 }
 
-fn request_recovery(runner: &mut SessionLoop, env: &SessionContext, step: u64) {
+fn request_recovery(runner: &mut SessionLoop, env: &SessionState, step: u64) {
   let session_id = env.session_id();
   if runner.provider.restart.is_closing() {
     return;
@@ -140,7 +133,7 @@ fn request_recovery(runner: &mut SessionLoop, env: &SessionContext, step: u64) {
   if let Some(first) = runner
     .provider
     .restart
-    .request_after_failure(env.get::<SessionProvider>().events.current(), step)
+    .request_after_failure(env.provider.events.current(), step)
   {
     tracing::debug!(
         target: "forge::record", event_name = "provider.recovery.joined",
@@ -154,7 +147,7 @@ fn request_recovery(runner: &mut SessionLoop, env: &SessionContext, step: u64) {
   );
   // An affected turn still owns its local settlement while the old instance is
   // disposed. The lost binding already prevents new provider work.
-  if !env.get::<SessionProvider>().events.current().binding_lost() || runner.running_input.is_none() {
+  if !env.provider.events.current().binding_lost() || runner.running_input.is_none() {
     runner.provider.begin_restart(env);
   }
   else {
@@ -166,7 +159,7 @@ fn request_recovery(runner: &mut SessionLoop, env: &SessionContext, step: u64) {
 /// it replaced.
 pub(in crate::session::run) fn restart_succeeded(
   provider: &mut ProviderConnection,
-  env: &SessionContext,
+  env: &SessionState,
   step: u64,
 ) {
   let session_id = env.session_id();
@@ -188,7 +181,7 @@ pub(in crate::session::run) fn restart_succeeded(
 /// and report it.
 pub(in crate::session::run) fn restart_failed(
   runner: &mut SessionLoop,
-  env: &SessionContext,
+  env: &SessionState,
   step: u64,
   error: crate::session::provider_lifecycle::ProviderLifecycleError,
 ) {
@@ -204,7 +197,7 @@ pub(in crate::session::run) fn restart_failed(
     return;
   }
   let session_id = env.session_id();
-  env.view.session.mark_configuration_uncertain();
+  env.provider.mark_configuration_uncertain();
   // Prompts waiting on this recovery, and every later command and prompt, fail
   // with this cause rather than a generic one.
   let reason = format!(

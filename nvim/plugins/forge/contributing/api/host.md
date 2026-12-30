@@ -63,7 +63,7 @@ render's response to learn its outcome.
 Both methods require host readiness and omit the session ID. Render uses
 ordinary admission and cancel uses control admission.
 
-[Diagram renderer and request types](../../rust/crates/forge-host/src/diagram.rs)
+[Diagram service and request types](../../rust/crates/forge-diagram/src/lib.rs)
 
 ## `host.shutdown`
 

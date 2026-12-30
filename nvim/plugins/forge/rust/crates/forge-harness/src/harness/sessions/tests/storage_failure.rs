@@ -1,6 +1,6 @@
 use {
   super::{
-    super::{SessionHandle, configuration},
+    super::{Session, configuration},
     bootstrap::initialize,
   },
   crate::{
@@ -88,10 +88,10 @@ async fn permanent_storage_failure_releases_waiters_and_keeps_provider_cleanup()
   }]);
   let mut live = crate::session::test::initialize(initialize(&root, "mock"))?;
   live.set_provider_for_test(crate::session::provider::test_support::host_fixture_provider(
-    &live.view().data_root,
+    &live.state.data_root,
     native,
   ));
-  let handle = SessionHandle::start(live);
+  let handle = Session::start(live)?;
   let (sink, output) = forge_protocol::outbound::channel();
   let reader = super::bootstrap::drain_output(output);
   handle.start_provider(&sink).await;
@@ -109,14 +109,14 @@ async fn permanent_storage_failure_releases_waiters_and_keeps_provider_cleanup()
     .send(50, &sink)
     .await?;
   invoked.notified().await;
-  let before = handle.context.view.snapshot()?.session.details.access;
+  let before = handle.state.snapshot()?.session.details.settings.access;
   let command = configuration::decode_permission(
     &SetPermission::new("provider-cleanup-timeout", PermissionChange::ToggleWriteEnabled)
       .into_request(51)?,
   )?;
   let mut operation = Box::pin(
     handle
-      .sender
+
       .execute_identified(command.clone(), sink.clone()),
   );
   tokio::select! {
@@ -125,7 +125,7 @@ async fn permanent_storage_failure_releases_waiters_and_keeps_provider_cleanup()
   }
   let mut duplicate = Box::pin(
     handle
-      .sender
+
       .execute_identified(command.clone(), sink.clone()),
   );
   assert!(futures_util::poll!(duplicate.as_mut()).is_pending());
@@ -133,12 +133,12 @@ async fn permanent_storage_failure_releases_waiters_and_keeps_provider_cleanup()
   queued_command.id = crate::session::command::CommandId::new("storage-failed-queued")?;
   let mut queued = Box::pin(
     handle
-      .sender
+
       .execute_identified(queued_command.clone(), sink.clone()),
   );
   assert!(futures_util::poll!(queued.as_mut()).is_pending());
   let queued_state = handle
-    .sender
+
     .command_status(queued_command.id.clone())
     .await?
     .context("the session did not admit the queued command")?;
@@ -146,8 +146,8 @@ async fn permanent_storage_failure_releases_waiters_and_keeps_provider_cleanup()
     queued_state.state,
     crate::session::command_records::CommandState::Queued { .. }
   ));
-  let history = HistoryWriter::for_root(&handle.context.view.data_root)?;
-  let session = handle.context.view.session_id().to_owned();
+  let history = HistoryWriter::for_root(&handle.state.data_root)?;
+  let session = handle.state.session_id().to_owned();
   {
     {
       let lease = history.lease()?;
@@ -202,20 +202,19 @@ async fn permanent_storage_failure_releases_waiters_and_keeps_provider_cleanup()
     );
   }
   let rejected = handle
-    .sender
+
     .execute_identified(queued_command, sink.clone())
     .await;
   assert!(
     matches!(rejected, Err(crate::session::command::ExecuteCommandError::OutcomeUncommitted)),
     "{rejected:?}"
   );
-  assert_eq!(handle.context.view.snapshot()?.session.details.access, before);
+  assert_eq!(handle.state.snapshot()?.session.details.settings.access, before);
   // Reopening the session replaces the failed handle.
   async {
     loop {
       let activity = handle
-        .context
-        .view
+        .state
         .activity
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -242,15 +241,16 @@ async fn permanent_storage_failure_releases_waiters_and_keeps_provider_cleanup()
   assert!(
     matches!(
       handle
-        .sender
-        .retained_command(&command.id)?
+        .state
+        .commands
+        .lookup(&command.id)
         .map(|record| record.state),
       Some(crate::session::command_records::CommandState::Active { .. })
     ),
     "failed persistence must not manufacture a terminal result"
   );
   assert!(history.failure(&session).is_some(), "the failed session must stay blocked");
-  handle.sender.close().await;
+  handle.close_intake().await;
   reader.abort();
   Ok(())
 }

@@ -192,18 +192,18 @@ pub(crate) struct ThreadConfiguration {
   pub(crate) approval: crate::session::ApprovalMode,
 }
 
-impl From<&crate::session::SessionDetails> for ThreadConfiguration {
-  fn from(session: &crate::session::SessionDetails) -> Self {
+impl ThreadConfiguration {
+  pub(crate) fn new(workspace: &str, settings: &crate::session::EffectiveSettings) -> Self {
     Self {
-      workspace: session.workspace.clone(),
+      workspace: workspace.to_owned(),
       model: provider::request::model_selection(
-        &session.model,
-        &session.effort,
-        session.context_window.as_deref(),
-        session.service_tier,
+        &settings.model,
+        &settings.effort,
+        settings.context_window.as_deref(),
+        settings.service_tier,
       ),
-      access: session.access.clone(),
-      approval: session.approval_mode,
+      access: settings.access.clone(),
+      approval: settings.approval_mode,
     }
   }
 }

@@ -1,17 +1,11 @@
 //! Wait for session work and route each event to its handler.
 
-use {
-  super::{editor_updates::send_updates, messages::next_steering, *},
-  crate::{
-
-    session::{input::SessionInputQueue, provider::approval::Approvals},
-  },
-};
+use super::{editor_updates::send_updates, messages::next_steering, *};
 
 /// Apply one wake through the handler that owns its state changes.
 pub(super) async fn handle(
   runner: &mut SessionLoop,
-  env: &SessionContext,
+  env: &SessionState,
   step: u64,
   wake: Wake,
 ) -> WakeEnd {
@@ -44,18 +38,18 @@ pub(super) async fn handle(
     },
     Wake::Event(wake) => match *wake {
       Some(event) => events::handle_event(runner, event, env, step).await,
-      None => runner.queue.drained = true,
+      None => runner.drained = true,
     },
     Wake::InputSend(target, event) => {
       let turn = scheduling::turn_status(runner);
       handlers::input::handle(runner, env, step, &turn, (target, event)).await
     },
-    Wake::ProviderEvents(ready) => events::apply_provider_events(runner, env, ready).await,
+    Wake::ProviderEvents(ready) => events::apply_provider_events(runner, env, ready),
     Wake::Submission(wake) => {
-      return handlers::input::submission_update(runner, env, step, wake).await;
+      return handlers::input::submission_update(runner, env, step, wake);
     },
     Wake::SessionUpdate(update) => {
-      send_updates(&mut runner.queue.commands, [*update], env, step).await;
+      send_updates(&mut runner.commands, [*update], env, step).await;
     },
     Wake::CheckEvent(wake) => {
       if let Some(request) = wake {
@@ -68,7 +62,7 @@ pub(super) async fn handle(
     Wake::Restart(wake) => handlers::restart::listener_recovered(runner, env, step, wake).await,
     Wake::Shutdown(wake) => {
       let status = scheduling::collection_status(runner);
-      handlers::shutdown::handle(runner, env, &status, wake).await
+      handlers::shutdown::handle(runner, env, &status, wake)
     },
     Wake::ShutdownRetry => {
       if let Some(shutdown) = runner.shutdown.as_mut() {
@@ -84,21 +78,18 @@ pub(super) async fn handle(
 /// Wait for one wake and retain it through the next intake pass.
 pub(super) async fn wait(
   runner: &mut SessionLoop,
-  env: &SessionContext,
+  env: &SessionState,
   step: u64,
-  waiting_for_state: bool,
 ) {
   let session_id = env.session_id();
-  let live = &env.live;
   let allowed = scheduling::allowed_work(runner, env);
   let event_status = scheduling::collection_status(runner);
   let input_status = scheduling::turn_status(runner);
   let provider_events = runner.provider.unread_events(env);
-  let ready_now = (!waiting_for_state && !runner.checks.pending.is_empty())
+  let ready_now = !runner.checks.pending.is_empty()
     || runner.inputs.ready(env)
     || runner.questions.tool_ready(allowed.open_question_tools);
-  let timeout_waiting_for_slot =
-    !waiting_for_state && approval_timeout::ready(runner, env).unwrap_or(false);
+  let timeout_waiting_for_slot = approval_timeout::ready(runner, env).unwrap_or(false);
   let SessionLoop {
     running_input,
     command,
@@ -138,27 +129,26 @@ pub(super) async fn wait(
             std::future::pending::<Wake>().await
         }, if call_pending && tracing::enabled!(tracing::Level::WARN) => wake,
         _ = std::future::ready(()), if ready_now => Wake::Recheck,
-        () = env.get::<SessionInputQueue>().changed.notified() => Wake::InputChanged,
-        () = env.view.session.changed.notified() => Wake::InputChanged,
+        () = env.inputs.changed.notified() => Wake::InputChanged,
+        () = env.committed.changed.notified() => Wake::InputChanged,
+        () = env.provider.configuration_changed.notified() => Wake::InputChanged,
         Ok(_) = env.provider_slot.acquire(), if runner.inputs.delivery == InputDelivery::WaitForTurn => Wake::InputChanged,
         // A fork can release the provider without sending any session event.
         Ok(_) = env.provider_slot.acquire(), if timeout_waiting_for_slot => Wake::Recheck,
-        () = env.get::<Approvals>().timeout_feedback_added.notified() => Wake::Recheck,
+        () = env.approvals.timeout_feedback_added.notified() => Wake::Recheck,
         result = async {
             match &provider_events {
                 Some(events) => events.unclaimed_notified().await,
                 None => std::future::pending().await,
             }
-        }, if !runner.queue.drained => Wake::ProviderEvents(result.map_err(Into::into)),
+        }, if !runner.drained => Wake::ProviderEvents(result.map_err(Into::into)),
         _ = runner.questions.waits.next() => Wake::Recheck,
-        Ok(()) = history_failures.changed(), if !runner.queue.commands.storage_unavailable() => Wake::Recheck,
-        _ = async { drop(live.lock().await); }, if waiting_for_state => Wake::Recheck,
-        _ = runner.questions.inputs.next(&mut runner.questions.changes), if !runner.queue.drained && !runner.queue.commands.storage_unavailable() => Wake::Recheck,
+        Ok(()) = history_failures.changed(), if !runner.commands.storage_unavailable() => Wake::Recheck,
+        _ = runner.questions.inputs.next(&mut runner.questions.changes), if !runner.drained && !runner.commands.storage_unavailable() => Wake::Recheck,
         _ = async {
             tokio::select! {
                 _ = env.output.next_send() => {},
                 _ = env.output.changed() => {},
-                _ = env.output.reconnect_lease_expiry() => {},
                 _ = async {
                     match env.output.document_deadline() {
                         Some(deadline) => tokio::time::sleep_until(deadline).await,
@@ -176,11 +166,11 @@ pub(super) async fn wait(
             None => std::future::pending().await,
         }} => Wake::InputSend(InputSendTarget::Prompt, event),
         update = runner.inputs.submissions.next() => Wake::Submission(update),
-        event = check_requests.recv(), if !runner.queue.drained => Wake::CheckEvent(event),
+        event = check_requests.recv(), if !runner.drained => Wake::CheckEvent(event),
         _ = group_ready.notified() => Wake::Recheck,
         completed = check_runs.next(), if check_runs.has_workers() => Wake::CheckCollected(completed),
         Some(update) = session_updates.recv() => Wake::SessionUpdate(update),
-        event = runner.queue.receiver.recv(), if !runner.queue.drained => Wake::Event(Box::new(event)),
+        event = runner.receiver.recv(), if !runner.drained => Wake::Event(Box::new(event)),
         signal = async {
             match running_input.as_mut() {
                 Some(input) => input.next().await,
@@ -196,7 +186,7 @@ pub(super) async fn wait(
                 _ => std::future::pending().await,
             }
         } => Wake::PromptSendResult(id),
-        _ = runner.queue.shutdown_retry.notified(), if runner.queue.drained => Wake::ShutdownRetry,
+        _ = runner.shutdown_retry.notified(), if runner.drained => Wake::ShutdownRetry,
         event = async {
             match shutdown.as_mut() {
                 Some(shutdown) => shutdown.next(event_status.clone()).await,
@@ -223,7 +213,7 @@ pub(super) async fn wait(
 /// before its effect phase.
 pub(super) async fn take_ready(
   runner: &mut SessionLoop,
-  env: &SessionContext,
+  env: &SessionState,
   event_budget: usize,
 ) -> Option<Wake> {
   let task_send = scheduling::allowed_work(runner, env).task_send;

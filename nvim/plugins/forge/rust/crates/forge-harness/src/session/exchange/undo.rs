@@ -18,7 +18,7 @@ pub(crate) struct ThreadRewind {
   expected_task: Option<crate::task::Task>,
   provider: Arc<Provider>,
   provider_events: Arc<crate::session::provider::threads::EventQueue>,
-  session: Arc<crate::history::live_session::Session>,
+  session: Arc<crate::history::live_session::CommittedSession>,
   native: Option<NativeRewind>,
 }
 
@@ -48,10 +48,10 @@ impl ThreadRewind {
 
 /// Describe which checkpoints the session can restore.
 pub(in crate::session) fn rewind_provider(
-  session: &SessionRuntime,
+  session: &Execution,
 ) -> Result<crate::session::rollback::RewindProvider<'_>> {
   Ok(crate::session::rollback::RewindProvider {
-    label: &session.info.provider_label,
+    label: &session.info.settings.provider_label,
     capability: &session.capability,
     native_history: session.info.provider_session_id.is_some(),
     newest_session_compaction_ms: crate::history::compaction::newest_session(
@@ -68,7 +68,7 @@ pub(in crate::session) fn rewind_provider(
 /// checkpoint has no safe boundary, so rollback rejects it rather than
 /// discarding that exchange's native turns.
 fn native_rewind(
-  session: &SessionRuntime,
+  session: &Execution,
   exchanges: &[Exchange],
   first_removed: usize,
 ) -> Result<Option<NativeRewind>> {
@@ -90,7 +90,7 @@ fn native_rewind(
 /// Validate the selection and capture its native rewind before any history or
 /// file change.
 pub(in crate::session) fn prepare_thread_rewind(
-  session: &mut SessionRuntime,
+  session: &mut Execution,
   requested: &str,
   expected_latest: &str,
   recovering: bool,
@@ -130,10 +130,10 @@ pub(in crate::session) fn prepare_thread_rewind(
     session_id: session.info.id.clone(),
     expected_latest: expected_latest.to_owned(),
     exchanges: ids,
-    expected_task: session.view.session.task()?,
-    provider: session.provider_runtime.provider.clone(),
-    provider_events: session.view.get::<crate::session::provider::SessionProvider>().events.current(),
-    session: session.view.session.clone(),
+    expected_task: session.state.committed.task()?,
+    provider: session.provider_handle(),
+    provider_events: session.state.provider.events.current(),
+    session: session.state.committed.clone(),
     native,
   })
 }
@@ -141,18 +141,18 @@ pub(in crate::session) fn prepare_thread_rewind(
 /// Apply the rollback if the provider, task and history still match the
 /// selection.
 pub(in crate::session) fn apply_thread_rewind(
-  live: &mut SessionRuntime,
+  live: &mut Execution,
   rewind: ThreadRewind,
 ) -> Result<Vec<SessionUpdate>> {
   crate::error::ensure!(
     live.info.id == rewind.session_id
-      && Arc::ptr_eq(&live.provider_runtime.provider, &rewind.provider)
+      && Arc::ptr_eq(&live.provider_handle(), &rewind.provider)
       && Arc::ptr_eq(
-        &live.view.get::<crate::session::provider::SessionProvider>().events.current(),
+        &live.state.provider.events.current(),
         &rewind.provider_events,
       )
       && crate::task::Task::matches_snapshot(
-        live.view.session.task()?.as_ref(),
+        live.state.committed.task()?.as_ref(),
         rewind.expected_task.as_ref()
       ),
     "rollback owner changed during conversation rewind"
@@ -178,7 +178,7 @@ pub(in crate::session) fn apply_thread_rewind(
   session.context_usage = None;
   session.acquire_lease(&live.client_id)?;
   session.updated_at_ms = live.clock.now_ms();
-  live.view.session.commit_rollback(
+  live.state.committed.commit_rollback(
     &mut live.store,
     rewind.expected_task.as_ref().map(|task| &task.revision),
     &session,
@@ -188,7 +188,7 @@ pub(in crate::session) fn apply_thread_rewind(
   )?;
   live.info = session;
   live
-    .view
+    .state
     .record_context_usage(&live.info.id, live.info.context_usage.as_ref())?;
   // The provider no longer has the context measured on the discarded turn.
   live.context_growth.invalidate();

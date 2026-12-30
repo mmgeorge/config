@@ -1,31 +1,25 @@
 //! Collect and unload a single saved session at the editor's request.
 
 use {
-  crate::plan::review_document::PlanReviewStore,
-  crate::session::input::SessionInputQueue,
-};
-use {
-  super::{session_handle::retain_shutdown_failure, *},
+  super::{session::retain_shutdown_failure, *},
   crate::protocol::session::StoppedSession,
   forge_protocol::CommandOutput,
 };
 
 /// Stop a live session without loading an inactive session from disk.
 pub(super) async fn stop_session(
-  registry: &SessionRegistry,
+  host: &HarnessService,
   stopped: String,
 ) -> Result<CommandOutput> {
-  let runtime_epoch = stop(registry, &stopped).await?;
+  let runtime_epoch = stop(host, &stopped).await?;
   Ok(CommandOutput::encode(StoppedSession { stopped, runtime_epoch })?)
 }
 
 /// Fence new work, retain the handle through collection, then release its lease
 /// and slot.
-async fn stop(registry: &SessionRegistry, session_id: &str) -> Result<String> {
-  // Mark the session as closing before allowing other sessions to open during
-  // shutdown.
-  let reopen = registry.reopen.lock().await;
-  let mut sessions = registry.sessions.write().await;
+async fn stop(host: &HarnessService, session_id: &str) -> Result<String> {
+  let opening = host.openings.for_session(session_id).lock_owned().await;
+  let mut sessions = host.sessions.write().await;
   let Some(handle) = sessions.handles.get(session_id).cloned()
   else {
     return sessions
@@ -38,17 +32,17 @@ async fn stop(registry: &SessionRegistry, session_id: &str) -> Result<String> {
   else {
     crate::error::bail!("Harness session is already closing");
   };
-  let runtime_epoch = handle.context.view.runtime_epoch().to_owned();
+  let runtime_epoch = handle.state.runtime_epoch().to_owned();
   sessions
     .stopped_epochs
     .insert(session_id.to_owned(), runtime_epoch.clone());
   handle.begin_shutdown();
   drop(sessions);
-  drop(reopen);
+  drop(opening);
 
-  // A timeout drops the waiter. The registry retains the same handle and its
+  // A timeout drops the waiter. Harness retains the same session and its
   // joins for a retry.
-  let startup_failure = tokio::time::timeout(Duration::from_secs(60), collect(&handle, session_id))
+  let startup_failure = tokio::time::timeout(Duration::from_secs(60), collect(host, &handle, session_id))
     .await
     .context("Harness session stop did not settle before its deadline")??;
   if let Some(error) = startup_failure {
@@ -58,10 +52,10 @@ async fn stop(registry: &SessionRegistry, session_id: &str) -> Result<String> {
     );
   }
 
-  handle.context.live.lock().await.release_lease()?;
-  handle.context.provider_slot.close();
-  handle.context.command_lock.close();
-  registry.sessions.write().await.handles.remove(session_id);
+  handle.release_lease();
+  handle.state.provider_slot.close();
+  handle.state.command_lock.close();
+  host.remove_if_current(session_id, &handle).await;
   Ok(runtime_epoch)
 }
 
@@ -70,42 +64,39 @@ async fn stop(registry: &SessionRegistry, session_id: &str) -> Result<String> {
 /// Get the error if the provider never started. Nothing is left running then,
 /// so the caller decides whether it matters.
 pub(super) async fn collect(
-  handle: &SessionHandle,
+  host: &HarnessService,
+  handle: &Arc<Session>,
   session_id: &str,
 ) -> Result<Option<crate::session::provider_lifecycle::ProviderLifecycleError>> {
   let mut failure = None;
-  let mut startup_failure = None;
-  if let Err(error) = handle.get::<PlanReviewStore>().close_all() {
+  if let Err(error) = handle.state.reviews.close_all() {
     retain_shutdown_failure(&mut failure, error);
   }
-  // Keep the workers and provider slot available for a retry if the session
-  // task fails to stop.
   if let Err(error) = handle.finish_session_task().await {
-    return Err(match failure {
+    let error = match failure {
       Some(primary) => primary.with_secondary(error),
       None => error,
-    });
-  }
-  if let Some(control) = handle.provider_handle().mock_response_control() {
-    control.cancel_session(session_id);
-  }
-  {
-    let mut startup = handle.provider_startup.lock().await;
-    if let Some(task) = startup.as_mut() {
-      let outcome = (&mut task.task).await;
-      // Stop can close the handle before startup commits its provider identity.
-      startup_failure = task.failure().filter(|error| {
-        !matches!(error, crate::session::provider_lifecycle::ProviderLifecycleError::SessionClosed)
-      });
-      startup.take();
-      if let Err(error) = outcome {
-        retain_shutdown_failure(&mut failure, error);
+    };
+    // A retained worker can retry shutdown. A joined, panicked worker can
+    // never answer again. Collect its provider before releasing the opening.
+    if handle.session_task.lock().await.is_none() {
+      if let Err(cleanup) = handle.stop_failed_session(true).await {
+        return Err(error.with_secondary(cleanup));
       }
+      host.remove_if_current(session_id, handle).await;
     }
+    return Err(error);
   }
-  handle.get::<SessionInputQueue>().retire();
+  let startup_failure = match handle.finish_provider_startup().await {
+    Ok(outcome) => outcome,
+    Err(error) => {
+      retain_shutdown_failure(&mut failure, error);
+      None
+    },
+  };
+  handle.state.inputs.retire();
 
-  let execution = handle.context.live.lock().await.provider_threads();
+  let execution = handle.provider_threads();
   if let Err(error) = execution
     .forget(&crate::session::provider::SessionId::from(session_id))
     .await
@@ -113,7 +104,7 @@ pub(super) async fn collect(
   {
     retain_shutdown_failure(&mut failure, error);
   }
-  if let Err(error) = handle.drain_provider().await {
+  if let Err(error) = handle.drain_provider(execution).await {
     retain_shutdown_failure(&mut failure, error);
   }
   if let Err(error) = handle.close_transcript() {

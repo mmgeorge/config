@@ -1,14 +1,11 @@
 //! Render and style editor-owned Markdown previews.
 
-mod preview;
-mod source_style;
-
-pub use {preview::{PreviewRequest, SuggestionContext}, source_style::SourceStyleRequest};
 use {
-  crate::error::Result,
+  crate::{
+    error::Result, math::MarkdownMath, preview, source_style,
+    source_style::SourceStyleRequest, suggestion::preview::SuggestionStore,
+  },
   forge_diff::engine::DiffEngine,
-  forge_diff_view::view::suggestion::SuggestionStore,
-  forge_harness::markdown_math::MarkdownMath,
   forge_protocol::RequestContext,
   forge_rpc_macros::commands,
   forge_syntax::syntax::SourceAnalysis,
@@ -16,7 +13,7 @@ use {
 };
 
 /// Own the suggestion pages retained across preview requests.
-pub(crate) struct MarkdownService {
+pub struct MarkdownService {
   math: Arc<MarkdownMath>,
   syntax: Arc<SourceAnalysis>,
   diff: Arc<DiffEngine>,
@@ -26,7 +23,7 @@ pub(crate) struct MarkdownService {
 #[commands]
 impl MarkdownService {
   /// Share the renderers and analysis workers used by the editor.
-  pub(crate) fn new(
+  pub fn new(
     math: Arc<MarkdownMath>,
     syntax: Arc<SourceAnalysis>,
     diff: Arc<DiffEngine>,

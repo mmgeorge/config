@@ -296,7 +296,7 @@ impl WorkspaceRuntime {
   }
 
   /// Drain the exact dedicated generation outside the registry lock.
-  pub(super) async fn release_session_provider(&self, runtime: Arc<ProviderRuntime>) -> Result<()> {
+  pub(crate) async fn release_session_provider(&self, runtime: Arc<ProviderRuntime>) -> Result<()> {
     if self
       .provider_instances
       .shares_runtime(&runtime.provider.descriptor().kind)

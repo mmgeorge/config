@@ -4,9 +4,8 @@
 use {
   super::RunningInput,
   crate::session::{
-    input::SessionInputQueue,
-    provider::{SessionProvider, recovery::ProviderRecovery, threads::EventQueue},
-    context::SessionContext,
+    provider::{recovery::ProviderRecovery, threads::EventQueue},
+    SessionState,
   },
   std::sync::Arc,
 };
@@ -26,8 +25,8 @@ pub(super) struct ProviderConnection {
 
 impl ProviderConnection {
   /// Get the current event queue unless the session has finished reading it.
-  pub(super) fn unread_events(&self, services: &SessionContext) -> Option<Arc<EventQueue>> {
-    let events = services.get::<SessionProvider>().events.current();
+  pub(super) fn unread_events(&self, env: &SessionState) -> Option<Arc<EventQueue>> {
+    let events = env.provider.events.current();
     let finished = self
       .finished_events
       .as_ref()
@@ -38,8 +37,8 @@ impl ProviderConnection {
   /// Pause execution admission while a stop collects its work.
   ///
   /// A restart already holds admission, and a failed session stays closed.
-  pub(super) fn begin_stop(&mut self, services: &SessionContext) {
-    services.provider_slot.pause();
+  pub(super) fn begin_stop(&mut self, env: &SessionState) {
+    env.provider_slot.pause();
     if self.state == ProviderState::Ready {
       self.state = ProviderState::Stopping;
     }
@@ -47,14 +46,14 @@ impl ProviderConnection {
 
   /// Fence execution after Stop without keeping the retired work visible as
   /// busy.
-  pub(super) fn retire(&mut self, services: &SessionContext) {
-    services.provider_slot.pause();
+  pub(super) fn retire(&mut self, env: &SessionState) {
+    env.provider_slot.pause();
     self.state = ProviderState::Retiring;
   }
 
   /// Pause execution admission while the provider restarts.
-  pub(super) fn begin_restart(&mut self, services: &SessionContext) {
-    services.provider_slot.pause();
+  pub(super) fn begin_restart(&mut self, env: &SessionState) {
+    env.provider_slot.pause();
     if !matches!(self.state, ProviderState::Failed(_) | ProviderState::Retiring) {
       self.state = ProviderState::Restarting;
     }
@@ -62,18 +61,18 @@ impl ProviderConnection {
 
   /// Resume execution after a stop proved the provider idle or a restart
   /// succeeded.
-  pub(super) fn resume(&mut self, services: &SessionContext) {
+  pub(super) fn resume(&mut self, env: &SessionState) {
     if self.failed() {
       return;
     }
     self.state = ProviderState::Ready;
-    services.provider_slot.resume();
-    services.get::<SessionInputQueue>().changed.notify_one();
+    env.provider_slot.resume();
+    env.inputs.changed.notify_one();
   }
 
   /// Close execution for the session's lifetime. Keep the first reason.
-  pub(super) fn fail(&mut self, services: &SessionContext, reason: impl Into<String>) {
-    services.provider_slot.close();
+  pub(super) fn fail(&mut self, env: &SessionState, reason: impl Into<String>) {
+    env.provider_slot.close();
     if !self.failed() {
       self.state = ProviderState::Failed(reason.into());
     }

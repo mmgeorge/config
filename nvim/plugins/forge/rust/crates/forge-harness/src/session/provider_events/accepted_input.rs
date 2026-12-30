@@ -9,7 +9,6 @@ use {
       events::AcceptedInput,
       submission::{SubmissionRecord, SubmissionStatus},
     },
-    questions::SessionQuestions,
   },
   forge_history::turn::TurnKey,
   std::ops::ControlFlow,
@@ -17,7 +16,7 @@ use {
 
 /// A refused steer can arrive as the opening prompt of a successor invocation.
 pub(in crate::session) fn accept_input(
-  session: &mut SessionRuntime,
+  session: &mut Execution,
   active: &mut ActiveExchange,
   running: &RunningTurn,
   input: &AcceptedInput,
@@ -41,7 +40,7 @@ pub(in crate::session) fn accept_input(
 
 /// Finish an acknowledgement after its provider invocation has closed.
 pub(super) fn accept_late_input(
-  session: &mut SessionRuntime,
+  session: &mut Execution,
   input: &AcceptedInput,
 ) -> Result<Option<TimelineChange>> {
   let id = input.scope.exchange_id.as_str();
@@ -89,13 +88,13 @@ pub(super) fn accept_late_input(
 }
 
 fn record_live_input(
-  session: &mut SessionRuntime,
+  session: &mut Execution,
   active: &mut ActiveExchange,
   input: &AcceptedInput,
 ) -> Result<TimelineChange> {
   let now_ms = session.clock.now_ms();
   let (prepared, incremental) = save_input(session, active.record(), input, now_ms)?;
-  let placement = session.view.get::<SharedTimeline>().update(|timeline| {
+  let placement = session.state.timeline.update(|timeline| {
     if !incremental || !timeline.can_append_input(active.record()) {
       return Ok(ControlFlow::Continue(prepared));
     }
@@ -106,7 +105,7 @@ fn record_live_input(
     input.receipt.mark_input_appended();
     let exchange = active.record();
     let prompt = exchange.input_node(&id).expect("accepted input");
-    let status = session.view.exchange_status(Some(exchange))?;
+    let status = session.state.exchange_status(Some(exchange))?;
     let patch = timeline.append_input(&exchange.id, prompt, changed, &status)?;
     Ok(ControlFlow::Break(patch))
   })?;
@@ -131,7 +130,7 @@ fn record_live_input(
 /// Commit the receipt before changing the live exchange, outside the timeline
 /// lock.
 fn save_input(
-  session: &mut SessionRuntime,
+  session: &mut Execution,
   exchange: &Exchange,
   input: &AcceptedInput,
   now_ms: i64,
@@ -142,7 +141,7 @@ fn save_input(
     .input_message_id
     .clone()
     .unwrap_or_else(|| receipt.as_str().to_owned());
-  let questions = session.view.get::<SessionQuestions>();
+  let questions = &session.state.questions;
   let content = questions.input_content(submission.request.input.turn(), &input.text)?;
   let incremental = matches!(
     content,

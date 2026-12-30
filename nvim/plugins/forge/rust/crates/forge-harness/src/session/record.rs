@@ -67,7 +67,7 @@ pub struct SessionRecord {
   pub active_task: Option<crate::task::Task>,
 }
 
-/// Provider settings and identity held by the running session.
+/// Session identity, effective settings, and latest observed state.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct SessionDetails {
   /// Marks an aside and names its origin. A fork of an aside stays an aside of
@@ -78,9 +78,6 @@ pub struct SessionDetails {
   /// session.
   #[serde(default)]
   pub purpose: SessionPurpose,
-  /// Skip future Git workspace checkpoint captures for this conversation.
-  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-  pub git_checkpoints_disabled: bool,
   pub id: String,
   /// Stable owner of the session's primary timeline and exchanges.
   pub primary_agent_id: String,
@@ -89,6 +86,21 @@ pub struct SessionDetails {
   pub provider: String,
   pub provider_session_id: Option<String>,
   pub provider_checkpoint_id: Option<String>,
+  #[serde(flatten)]
+  pub settings: EffectiveSettings,
+  pub created_at_ms: i64,
+  pub updated_at_ms: i64,
+  pub lease_owner: Option<String>,
+  #[serde(default)]
+  pub context_usage: Option<ContextUsage>,
+}
+
+/// Resolved model and policy shared by live execution and saved session rows.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct EffectiveSettings {
+  /// Skip future Git workspace checkpoint captures for this conversation.
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub git_checkpoints_disabled: bool,
   pub model: String,
   /// Names `model` by the provider catalog's display label known when it was
   /// selected, so the editor can show it before the catalog loads. Only `model`
@@ -117,15 +129,10 @@ pub struct SessionDetails {
   #[serde(default)]
   pub shell: CheckShell,
   pub approval_mode: ApprovalMode,
-  pub created_at_ms: i64,
-  pub updated_at_ms: i64,
-  pub lease_owner: Option<String>,
   #[serde(default)]
   pub native_fork: bool,
   #[serde(default)]
   pub native_compact: bool,
-  #[serde(default)]
-  pub context_usage: Option<ContextUsage>,
 }
 
 /// Stores the last model controls selected for one provider and workspace.
@@ -194,23 +201,7 @@ impl SessionDetails {
 
   /// Check whether this session can capture Git workspace checkpoints.
   pub(crate) fn git_checkpoints_enabled(&self) -> bool {
-    self.purpose == SessionPurpose::Chat && !self.git_checkpoints_disabled
-  }
-
-  /// Select a model with its display label and discard evidence about the
-  /// previous model.
-  pub(crate) fn select_model(&mut self, model: String, model_label: Option<String>) {
-    self.model = model;
-    self.model_label = model_label;
-    self.resolved_model = None;
-  }
-
-  /// Adopt a newer catalog label for the selected model without changing the
-  /// selection.
-  pub(crate) fn refresh_model_label(&mut self, catalog: &[ProviderModel]) {
-    if let Some(label) = catalog_model_label(catalog, &self.model) {
-      self.model_label = Some(label);
-    }
+    self.purpose == SessionPurpose::Chat && !self.settings.git_checkpoints_disabled
   }
 
   /// Grant a lease to the client or confirm that it already holds the lease.
@@ -229,6 +220,24 @@ impl SessionDetails {
     }
     self.lease_owner = Some(client_id.into());
     Ok(())
+  }
+}
+
+impl EffectiveSettings {
+  /// Select a model with its display label and discard evidence about the
+  /// previous model.
+  pub(crate) fn select_model(&mut self, model: String, model_label: Option<String>) {
+    self.model = model;
+    self.model_label = model_label;
+    self.resolved_model = None;
+  }
+
+  /// Adopt a newer catalog label for the selected model without changing the
+  /// selection.
+  pub(crate) fn refresh_model_label(&mut self, catalog: &[ProviderModel]) {
+    if let Some(label) = catalog_model_label(catalog, &self.model) {
+      self.model_label = Some(label);
+    }
   }
 }
 

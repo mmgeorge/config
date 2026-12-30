@@ -1,15 +1,13 @@
-use crate::session::checks::CheckSupervisor;
-use crate::session::questions::SessionQuestions;
 use super::*;
 
 /// Report whether an ordinary follow-up continues unfinished check setup from
 /// the last exchange.
-pub(super) fn continued_check_setup(session: &SessionRuntime) -> Result<bool> {
-  if session.view.session.task()?.is_some() {
+pub(super) fn continued_check_setup(session: &Execution) -> Result<bool> {
+  if session.state.committed.task()?.is_some() {
     return Ok(false);
   }
   let active = super::exchange::open_exchange::current_exchange(session)?;
-  let opened_at_ms = session.view.get::<SharedTimeline>().read(|timeline| {
+  let opened_at_ms = session.state.timeline.read(|timeline| {
     let previous = active.as_deref().or_else(|| timeline.latest_exchange());
     match previous {
       Some(exchange)
@@ -28,14 +26,13 @@ pub(super) fn continued_check_setup(session: &SessionRuntime) -> Result<bool> {
     return Ok(false);
   };
   let published = session
-    .view
-    .get::<CheckSupervisor>()
+    .state.checks
     .has_configuration_evidence(opened_at_ms, None)?;
   Ok(!published)
 }
 
-pub(super) fn plan_is_configuring_checks(session: &SessionRuntime) -> Result<bool> {
-  Ok(session.view.session.task()?.is_some_and(|task| {
+pub(super) fn plan_is_configuring_checks(session: &Execution) -> Result<bool> {
+  Ok(session.state.committed.task()?.is_some_and(|task| {
     matches!(&task.workflow, crate::task::WorkflowSnapshot::Plan { plan }
             if plan.artifact.state == PlanState::ConfiguringChecks)
   }))
@@ -44,10 +41,10 @@ pub(super) fn plan_is_configuring_checks(session: &SessionRuntime) -> Result<boo
 /// Start the retained plan once this session publishes the matching
 /// configuration.
 pub(super) fn advance_configured_plan_now(
-  session: &mut SessionRuntime,
+  session: &mut Execution,
   owning_turn: Option<crate::task::TaskTurnId>,
 ) -> Result<bool> {
-  let Some(task) = session.view.session.task()?
+  let Some(task) = session.state.committed.task()?
   else {
     return Ok(false);
   };
@@ -60,7 +57,7 @@ pub(super) fn advance_configured_plan_now(
       task.status(),
       crate::task::TaskStatus::Running | crate::task::TaskStatus::Waiting
     )
-    || session.view.get::<SessionQuestions>().snapshot().required_pending()
+    || session.state.questions.snapshot().required_pending()
   {
     return Ok(false);
   }
@@ -70,8 +67,7 @@ pub(super) fn advance_configured_plan_now(
     return Ok(false);
   };
   let published = session
-    .view
-    .get::<CheckSupervisor>()
+    .state.checks
     .has_configuration_evidence(plan.artifact.created_at_ms, Some(&snapshot.digest))?;
   if !published {
     return Ok(false);
@@ -80,7 +76,7 @@ pub(super) fn advance_configured_plan_now(
     Some(turn_id) => turn_id,
     None => {
       let active = super::exchange::open_exchange::current_exchange(session)?;
-      session.view.get::<SharedTimeline>().read(|timeline| {
+      session.state.timeline.read(|timeline| {
         active
           .as_deref()
           .or_else(|| timeline.latest_exchange())
@@ -97,18 +93,15 @@ pub(super) fn advance_configured_plan_now(
   let mut plan = plan.artifact.clone();
   let plan_id = plan.id.clone();
   let document = session
-    .view
-    .get::<PlanFileStore>()
+    .state.files
     .read_working_document(&session.info.id, &plan_id)?;
   if !session
-    .view
-    .get::<PlanFileStore>()
+    .state.files
     .authoring_directory(&session.info.id, &plan_id)
     .exists()
   {
     session
-      .view
-      .get::<PlanFileStore>()
+      .state.files
       .authoring_create(&session.info.id, &document)?;
   }
   PlanStateMachine::apply(&mut plan, PlanEvent::ChecksConfigured, session.clock.now_ms())?;
@@ -116,16 +109,16 @@ pub(super) fn advance_configured_plan_now(
   // The plan task section names the request; the step only says that setup
   // finished.
   let instruction = PlanPrompt::checks_saved(&snapshot.digest);
-  session.view.session.apply(
+  session.state.committed.apply(
     &mut session.store,
     &task.permit(),
     crate::task::TaskEvent::PlanArtifactUpdated(Box::new(plan)),
     now_ms,
   )?;
   let task = session
-    .view.session.task()?
+    .state.committed.task()?
     .context("pending plan task is missing")?;
-  session.view.session.reserve_follow_up(
+  session.state.committed.reserve_follow_up(
     &mut session.store,
     &task.permit(),
     turn_id,

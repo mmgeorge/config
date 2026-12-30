@@ -1,6 +1,6 @@
 pub(super) use forge_transcript::source_excerpt::ExcerptContext;
 use {
-  forge_markdown::markdown::LinkedCodeFence,
+  forge_markdown::{markdown::LinkedCodeFence, suggestion::local_source},
   forge_syntax::syntax::SourceAnalysis,
   forge_transcript::source_excerpt::declaration_context,
   std::{
@@ -61,71 +61,5 @@ async fn workspace_source(workspace: &Path, path: &str) -> crate::error::Result<
       decoded.push(byte);
     }
   }
-  local_source(workspace, decoded).await
-}
-
-/// Resolve a verified edit against live text or a regular file within the
-/// workspace.
-pub async fn resolve_suggestion(
-  edit: &forge_markdown::suggestion::SuggestionEdit,
-  id: &forge_buffer::identity::TargetId,
-  workspace: Option<&Path>,
-  buffer: Option<&str>,
-  applied: bool,
-  syntax: &Arc<SourceAnalysis>,
-  diff: &Arc<forge_diff::engine::DiffEngine>,
-) -> crate::error::Result<forge_diff_view::view::suggestion::Preview> {
-  use forge_diff_view::view::suggestion::Preview;
-  if applied {
-    return Ok(Preview::Applied);
-  }
-  let file = match (buffer, workspace) {
-    (None, Some(root)) => suggestion_source(root, &edit.path).await?,
-    _ => None,
-  };
-  let Some(text) = buffer.or(file.as_deref())
-  else {
-    return Ok(Preview::Outdated);
-  };
-  Ok(Preview::resolve(edit, id, text, syntax, diff).await?)
-}
-
-/// Read only a regular file under the current workspace. Suggestion paths are
-/// already decoded.
-async fn suggestion_source(workspace: &Path, path: &str) -> crate::error::Result<Option<String>> {
-  let Some(file) = local_source(workspace, path.as_bytes().to_vec()).await?
-  else {
-    return Ok(None);
-  };
-  match tokio::fs::read_to_string(file).await {
-    Ok(text) => Ok(Some(text)),
-    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-    Err(error) => Err(error.into()),
-  }
-}
-
-async fn local_source(workspace: &Path, decoded: Vec<u8>) -> crate::error::Result<Option<PathBuf>> {
-  let Ok(relative) = forge_git::RepositoryPath::new(decoded)
-  else {
-    return Ok(None);
-  };
-  let Ok(relative) = forge_git::resolve_argument(&relative)
-  else {
-    return Ok(None);
-  };
-  let root = tokio::fs::canonicalize(workspace).await?;
-  let file = match tokio::fs::canonicalize(root.join(relative)).await {
-    Ok(file) => file,
-    Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-    Err(error) => return Err(error.into()),
-  };
-  if !file.starts_with(&root) {
-    return Ok(None);
-  }
-  let metadata = match tokio::fs::metadata(&file).await {
-    Ok(metadata) => metadata,
-    Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-    Err(error) => return Err(error.into()),
-  };
-  Ok(metadata.is_file().then_some(file))
+  Ok(local_source(workspace, decoded).await?)
 }

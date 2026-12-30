@@ -2,9 +2,8 @@ use {
   crate::{
     error::Result,
     session::{
-      ActiveExchange, SessionRuntime, SessionUpdate,
+      ActiveExchange, Execution, SessionUpdate,
       provider::{EventScope, NativeBindingStatus, ThreadScope},
-      timeline::SharedTimeline,
     },
   },
   forge_exchange::metrics::context::ContextSample,
@@ -13,7 +12,7 @@ use {
 
 /// Apply a thread reading once, independently of whether a turn can claim it.
 pub(in crate::session) fn apply_context_report(
-  live: &mut SessionRuntime,
+  live: &mut Execution,
   binding: &BindingId,
   scope: &EventScope,
   active_exchange: Option<(&mut ActiveExchange, &crate::session::provider::InvocationScope)>,
@@ -21,8 +20,7 @@ pub(in crate::session) fn apply_context_report(
   report: &forge_provider_api::context::ContextUsage,
 ) -> Result<(Option<SessionUpdate>, Option<crate::session::timeline::TimelineChange>)> {
   if live
-    .provider_runtime
-    .provider
+    .provider_handle()
     .binding_source_status(binding, &scope.thread(), Some(thread))?
     == NativeBindingStatus::RetiredKnown
   {
@@ -48,7 +46,7 @@ pub(in crate::session) fn apply_context_report(
     return Ok((update, None));
   };
 
-  let Some(patch) = live.view.get::<SharedTimeline>().update(|timeline| {
+  let Some(patch) = live.state.timeline.update(|timeline| {
     let before = active.record().context_endpoints();
     let changed = active.update(timeline, |exchange| {
       Ok(exchange.record_context_sample(

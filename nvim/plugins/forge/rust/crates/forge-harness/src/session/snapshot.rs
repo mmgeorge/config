@@ -10,7 +10,7 @@ use {
 
 /// Session and transcript details returned to the editor.
 #[derive(Debug, Serialize)]
-pub struct LiveSessionSnapshot {
+pub(crate) struct LiveSessionSnapshot {
   /// Latest activity recorded by the session, independent of request callbacks.
   pub(crate) activity: crate::session::ActivitySnapshot,
   pub(crate) questions: Arc<crate::session::questions::QuestionSnapshot>,

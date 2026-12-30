@@ -91,7 +91,15 @@ pub(super) struct CommandPosition {
   pub(super) finished: bool,
 }
 
-/// Share fresh command records across the services of one live session.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum Admission {
+  #[default]
+  Open,
+  Closing,
+  StorageUnavailable,
+}
+
+/// Coordinate admission and retain results for one live session.
 #[derive(Default)]
 pub(crate) struct CommandRecords {
   records: Mutex<CommandEntries>,
@@ -104,9 +112,12 @@ impl CommandRecords {
   }
 
   /// List admitted composer prompts still waiting for their input result.
-  pub(super) fn admitted_prompts(&self) -> Vec<AdmittedPrompt> {
-    let records = self.lock();
-    records
+  pub(crate) fn admitted_prompts(&self) -> Result<Vec<AdmittedPrompt>, CommandRecordError> {
+    let records = self.lock_admission()?;
+    if records.admission != Admission::Open {
+      return Ok(Vec::new());
+    }
+    Ok(records
       .pending_prompts
       .values()
       .map(|id| {
@@ -125,45 +136,38 @@ impl CommandRecords {
           joins_steer: input.steering_priority().is_some(),
         }
       })
-      .collect()
+      .collect())
   }
 
-  /// Commit a FIFO admission or certify an identical already-admitted request.
-  pub(super) fn admit(
-    &self,
-    request: &Arc<CommandRequest>,
-  ) -> Result<CommandPosition, CommandRecordError> {
+  /// Keep admission, sequence assignment, and inbox insertion ordered.
+  pub(super) fn lock_admission(&self) -> Result<MutexGuard<'_, CommandEntries>, CommandRecordError> {
+    self.records.lock().map_err(|_| CommandRecordError::IntakeUnavailable)
+  }
+
+  pub(super) fn admission(&self) -> Admission {
+    self.lock().admission
+  }
+
+  /// Refuse new admissions and report whether this call closed the gate.
+  pub(super) fn close_admission(&self) -> bool {
     let mut records = self.lock();
-    if let Some(previous) = records.by_id.get(&request.id) {
-      // Live retries include the agent's authored text and model selection even
-      // though those fields are omitted from the stored representation.
-      if &previous.request != request {
-        return Err(CommandRecordError::IdentityConflict);
-      }
-      return Ok(CommandPosition {
-        sequence: previous.sequence,
-        finished: matches!(previous.state, CommandState::Finished { .. }),
-      });
+    if records.admission != Admission::Open {
+      return false;
     }
-    let sequence = records
-      .sequence
-      .checked_add(1)
-      .ok_or(CommandRecordError::RevisionExhausted)?;
-    let receipt = CommandPosition {
-      sequence,
-      finished: false,
-    };
-    let state = CommandState::Queued { revision: 1 };
-    if request.command.is_prompt() {
-      records.pending_prompts.insert(sequence, request.id.clone());
-    }
-    records.sequence = sequence;
-    records.by_id.insert(request.id.clone(), CommandRecord {
-      request: request.clone(),
-      sequence,
-      state,
-    });
-    Ok(receipt)
+    records.admission = Admission::Closing;
+    true
+  }
+
+  /// Fence new admissions after an uncommitted result.
+  pub(super) fn fail_admission(&self) -> bool {
+    let mut records = self.lock();
+    std::mem::replace(&mut records.admission, Admission::StorageUnavailable)
+      != Admission::StorageUnavailable
+  }
+
+  #[cfg(test)]
+  fn admit(&self, request: &Arc<CommandRequest>) -> Result<CommandPosition, CommandRecordError> {
+    self.lock_admission()?.admit(request)
   }
 
   /// Mark the command active before starting its work.
@@ -274,13 +278,49 @@ impl PendingCommandState {
 }
 
 #[derive(Default)]
-struct CommandEntries {
+pub(super) struct CommandEntries {
+  pub(super) admission: Admission,
   sequence: u64,
   by_id: HashMap<CommandId, CommandRecord>,
   pending_prompts: BTreeMap<u64, CommandId>,
 }
 
 impl CommandEntries {
+  /// Assign a sequence or certify a retry of the same immutable request.
+  pub(super) fn admit(
+    &mut self,
+    request: &Arc<CommandRequest>,
+  ) -> Result<CommandPosition, CommandRecordError> {
+    if let Some(previous) = self.by_id.get(&request.id) {
+      // Live retries include authored text and model selection omitted from
+      // the stored representation.
+      if &previous.request != request {
+        return Err(CommandRecordError::IdentityConflict);
+      }
+      return Ok(CommandPosition {
+        sequence: previous.sequence,
+        finished: previous.is_finished(),
+      });
+    }
+    let sequence = self
+      .sequence
+      .checked_add(1)
+      .ok_or(CommandRecordError::RevisionExhausted)?;
+    if request.command.is_prompt() {
+      self.pending_prompts.insert(sequence, request.id.clone());
+    }
+    self.sequence = sequence;
+    self.by_id.insert(request.id.clone(), CommandRecord {
+      request: request.clone(),
+      sequence,
+      state: CommandState::Queued { revision: 1 },
+    });
+    Ok(CommandPosition {
+      sequence,
+      finished: false,
+    })
+  }
+
   fn set_state(&mut self, id: &CommandId, state: CommandState) -> &CommandRecord {
     let record = self
       .by_id
@@ -589,29 +629,31 @@ pub(crate) fn persist_test_session(root: &std::path::Path, id: &str) -> crate::e
     name: "Core evidence fixture".into(),
     workspace: "workspace".into(),
     provider: "mock".into(),
-    model: "mock".into(),
-    approval_mode: crate::session::ApprovalMode::Ask,
     created_at_ms: 0,
     updated_at_ms: 0,
     aside: None,
     purpose: Default::default(),
-    git_checkpoints_disabled: false,
     provider_session_id: None,
     provider_checkpoint_id: None,
-    model_label: None,
-    provider_label: String::new(),
-    resolved_model: None,
-    effort: String::new(),
-    plan_executor: Default::default(),
-    approval_timeout: Default::default(),
-    tool_timeout: Default::default(),
-    context_window: None,
-    service_tier: Default::default(),
-    access: Default::default(),
-    shell: Default::default(),
+    settings: crate::session::EffectiveSettings {
+      model: "mock".into(),
+      approval_mode: crate::session::ApprovalMode::Ask,
+      git_checkpoints_disabled: false,
+      model_label: None,
+      provider_label: String::new(),
+      resolved_model: None,
+      effort: String::new(),
+      plan_executor: Default::default(),
+      approval_timeout: Default::default(),
+      tool_timeout: Default::default(),
+      context_window: None,
+      service_tier: Default::default(),
+      access: Default::default(),
+      shell: Default::default(),
+      native_fork: false,
+      native_compact: false,
+    },
     lease_owner: None,
-    native_fork: false,
-    native_compact: false,
     context_usage: None,
   };
   store.save_session_details(&session)

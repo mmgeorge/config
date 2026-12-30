@@ -1,9 +1,5 @@
-//! Apply an input or provider event while holding the session lock.
+//! Apply an input or provider event in the session loop.
 
-use crate::{
-  session::questions::SessionQuestions,
-  session::timeline::SharedTimeline,
-};
 use super::*;
 
 pub(super) fn start_input(
@@ -33,7 +29,7 @@ pub(super) fn start_input(
 }
 
 pub(super) fn apply_exchange_event(
-  session: &mut SessionRuntime,
+  session: &mut Execution,
   active: &mut ActiveExchange,
   input_request: &mut InputRequest,
   event: ExchangeEvent,
@@ -74,7 +70,7 @@ pub(super) fn apply_exchange_event(
   match event {
     ExchangeEvent::TodosRead => {
       let Some(change) = todos::complete(
-        &session.provider_runtime.provider,
+        &session.provider_handle(),
         active.record(),
         &running.turn,
         &mut running.todos,
@@ -201,13 +197,12 @@ pub(super) fn apply_exchange_event(
 /// A required question leaves the model idle until the user answers, so it
 /// suspends the clock as an approval does.
 fn update_questions(
-  session: &mut SessionRuntime,
+  session: &mut Execution,
   exchange: &mut ActiveExchange,
   running: &mut RunningTurn,
 ) -> Result<ExchangeAction> {
   let questions = session
-    .view
-    .get::<SessionQuestions>()
+    .state.questions
     .exchange_questions(&exchange.record().id)?;
   let awaited = questions
     .iter()
@@ -217,7 +212,7 @@ fn update_questions(
     })
     .map(|question| question.id.as_str().to_owned())
     .collect::<std::collections::BTreeSet<_>>();
-  let patch = session.view.get::<SharedTimeline>().update(|timeline| {
+  let patch = session.state.timeline.update(|timeline| {
     let rows_changed = exchange.update(timeline, |record| {
       if !record.set_question_waits(&awaited, session.clock.now_ms()) {
         return Ok(None);
@@ -229,7 +224,7 @@ fn update_questions(
     else {
       return Ok(None);
     };
-    let status = session.view.exchange_status(Some(exchange.record()))?;
+    let status = session.state.exchange_status(Some(exchange.record()))?;
     timeline.update_question_wait(exchange.record(), rows_changed, &status).map(Some)
   })?;
   let Some(patch) = patch else { return Ok(ExchangeAction::Wait) };
@@ -242,7 +237,7 @@ fn update_questions(
 /// Drain retained session events in one batch, stopping early only at
 /// interactive boundaries.
 fn apply_events(
-  session: &mut SessionRuntime,
+  session: &mut Execution,
   active: &mut ActiveExchange,
   running: &mut RunningTurn,
 ) -> Result<ExchangeAction> {
@@ -250,8 +245,8 @@ fn apply_events(
   let mut combined: Option<PendingUpdates> = None;
   while let Some(queued) = running.turn.events.pop() {
     if todos::apply_change(
-      &session.provider_runtime.provider,
-      session.view.get::<SharedTimeline>(),
+      &session.provider_handle(),
+      &session.state.timeline,
       active.record(),
       &running.turn,
       &mut running.todos,
@@ -297,7 +292,7 @@ fn apply_events(
 }
 
 fn route_turn_event(
-  session: &mut SessionRuntime,
+  session: &mut Execution,
   active: &mut ActiveExchange,
   running: &mut RunningTurn,
   queued: QueueItem,
@@ -356,7 +351,7 @@ fn route_turn_event(
 
 /// Freeze elapsed time while the provider finishes stopping the turn.
 fn record_stop(
-  session: &mut SessionRuntime,
+  session: &mut Execution,
   active: &mut ActiveExchange,
   running: &mut RunningTurn,
   collection: crate::session::ExchangeCollection,
@@ -375,7 +370,7 @@ fn record_stop(
 
 /// Show the timeout even when the turn has already left the request.
 pub(in crate::session) fn record_collection_timeout(
-  session: &mut SessionRuntime,
+  session: &mut Execution,
   exchange_id: &crate::session::provider::ExchangeId,
 ) -> Result<()> {
   if let Some(exchange) = super::open_exchange::live_exchange(session, exchange_id.as_str())? {

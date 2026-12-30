@@ -5,13 +5,8 @@
 //! relies on.
 
 use {
-  crate::plan::review_document::PlanReviewStore,
-  crate::session::input::SessionInputQueue,
-
-};
-use {
   super::{
-    super::{SessionFixture, SessionHandle},
+    super::{SessionFixture, Session},
     bootstrap::{initialize, service},
     output::Output,
   },
@@ -32,7 +27,7 @@ use {
 struct ReviewFixture {
   root: tempfile::TempDir,
   service: SessionFixture,
-  handle: Arc<SessionHandle>,
+  handle: Arc<Session>,
   session_id: String,
   sink: forge_protocol::outbound::Sender,
   frame_list: Arc<Mutex<Vec<outbound::Message>>>,
@@ -48,7 +43,7 @@ impl ReviewFixture {
       crate::error::bail!("expected implementation task");
     };
     let files =
-      crate::plan::PlanFileStore::new(&self.handle.context.view.data_root, self.root.path())?;
+      crate::plan::PlanFileStore::new(&self.handle.state.data_root, self.root.path())?;
     let directory = files.report_directory(&self.session_id, &execution.record.id);
     std::fs::write(directory.join("implementation.md"), text)?;
     Ok(())
@@ -203,7 +198,7 @@ impl ReviewFixture {
     {
       crate::error::bail!("implementation completion was refused: {error:?}");
     }
-    Ok(self.handle.context.view.session.task()?.is_none())
+    Ok(self.handle.task()?.is_none())
   }
 
   /// Open a mock session, optionally without project checks so planning starts
@@ -216,9 +211,8 @@ impl ReviewFixture {
     let request = initialize(&root, "mock");
     let service = service();
     service.open_session(1, request).await?;
-    let registry = service.registry().await?;
-    let session_id = registry.initial_session_id().to_owned();
-    let handle = registry.resolve(&session_id).await?;
+    let session_id = service.initial_session_id().to_owned();
+    let handle = service.resolve(&session_id).await?;
     let (sink, output) = forge_protocol::outbound::channel();
     let Output {
       frames: frame_list,
@@ -288,7 +282,7 @@ impl ReviewFixture {
   fn plan(&self) -> Result<Option<crate::plan::PlanRecord>> {
     Ok(
       self
-        .handle.context.view.session.task()?
+        .handle.task()?
         .and_then(|task| match &task.workflow {
           crate::task::WorkflowSnapshot::Plan { plan } => Some(plan.artifact.clone()),
           _ => None,
@@ -300,7 +294,7 @@ impl ReviewFixture {
   async fn settled(&self, what: &str, condition: impl Fn(&Self) -> Result<bool>) -> Result<()> {
     tokio::time::timeout(Duration::from_secs(8), async {
       loop {
-        if self.handle.context.provider_slot.available_permits() == 1 && condition(self)? {
+        if self.handle.state.provider_slot.available_permits() == 1 && condition(self)? {
           break Ok::<(), crate::error::HarnessError>(());
         }
         tokio::task::yield_now().await;
@@ -317,10 +311,9 @@ impl ReviewFixture {
       .store()
       .ok()
       .and_then(|store| store.latest_exchange(&self.session_id).ok().flatten());
-    let task = self.handle.context.view.session.task().ok().flatten();
+    let task = self.handle.task().ok().flatten();
     let queue = self
-      .handle
-      .get::<SessionInputQueue>()
+      .handle.state.inputs
       .snapshot()
       .ok()
       .map(|snapshot| {
@@ -358,7 +351,7 @@ impl ReviewFixture {
 
   fn task(&self) -> Result<crate::task::Task> {
     self
-      .handle.context.view.session.task()?
+      .handle.task()?
       .context("the task disappeared")
   }
 
@@ -431,7 +424,7 @@ impl ReviewFixture {
   }
 
   fn store(&self) -> Result<HistoryStore> {
-    HistoryStore::open(&self.handle.context.view.data_root)
+    HistoryStore::open(&self.handle.state.data_root)
   }
 
   async fn finish(self) -> Result<()> {
@@ -704,7 +697,7 @@ async fn unfolded_rust_tests_follow_declaration_visibility() -> Result<()> {
 
   let fixture = ReviewFixture::open(true).await?;
   let files =
-    crate::plan::PlanFileStore::new(&fixture.handle.context.view.data_root, fixture.root.path())?;
+    crate::plan::PlanFileStore::new(&fixture.handle.state.data_root, fixture.root.path())?;
   let path = "tests/editor_ui_test.rs";
   let declaration = "#[testing::test]\nasync fn private_case();\n#[test]\npub fn public_case();\n#[cfg(test)]\nmod tests {\n  pub fn nested_case();\n}\n";
   let mut plan = crate::plan::test_fixture("review", "Review the editor tests.");
@@ -730,7 +723,7 @@ async fn unfolded_rust_tests_follow_declaration_visibility() -> Result<()> {
       files.capture_review_source(&fixture.session_id, "review", Some(1), &digest)?;
     source.filter = filter;
     let document = DocumentId(format!("review-{}", filter.index()));
-    let opened = fixture.handle.get::<PlanReviewStore>()
+    let opened = fixture.handle.state.reviews
       .open(
         ReviewOpen {
           id: document.clone(),

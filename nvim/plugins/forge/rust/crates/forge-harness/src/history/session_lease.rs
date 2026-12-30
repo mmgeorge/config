@@ -10,7 +10,7 @@ use {
 };
 
 /// Hold the session's file lock and share its latest name with the editor.
-pub(super) struct SessionLease {
+pub(crate) struct SessionLease {
   pub(super) client_id: String,
   name: std::sync::Mutex<Option<String>>,
   _lock: fs::File,

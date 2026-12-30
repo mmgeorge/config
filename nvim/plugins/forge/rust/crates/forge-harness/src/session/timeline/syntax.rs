@@ -6,8 +6,12 @@ use {
     block::{BlockMetadata, BufferBlock},
     identity::{DocumentId, TargetId},
   },
-  forge_diff_view::code::{CodeCaptures, MarkdownCodeSource, analyze_code},
-  forge_markdown::markdown::LinkedCodeFence,
+  forge_markdown::{
+    code::{CodeCaptures, MarkdownCodeSource, analyze_code},
+    markdown::LinkedCodeFence,
+    math::MarkdownMath,
+    suggestion::{preview::Preview, resolve_suggestion},
+  },
   forge_syntax::syntax::SourceAnalysis,
   forge_transcript::{Transcript, source_excerpt::MarkdownSyntax},
   std::{
@@ -25,7 +29,7 @@ pub(crate) async fn highlight(
   document: &DocumentId,
   engine: &Arc<SourceAnalysis>,
   workspace: Option<&Path>,
-  convert: Option<&crate::markdown_math::MarkdownMath>,
+  convert: Option<&MarkdownMath>,
   reader: linked_diff::Reader<'_>,
 ) -> Result<()> {
   let captured = timeline.update(|timeline| {
@@ -72,7 +76,7 @@ impl SyntaxSource {
     &self,
     engine: &Arc<SourceAnalysis>,
     workspace: Option<&Path>,
-    convert: Option<&crate::markdown_math::MarkdownMath>,
+    convert: Option<&MarkdownMath>,
     reader: linked_diff::Reader<'_>,
   ) -> Result<SyntaxAnalysis> {
     let Self {
@@ -82,7 +86,7 @@ impl SyntaxSource {
     let mut analysis = analyze_markdown(source, engine, workspace, convert).await?;
     if let Some(proposal) = &source.suggestion {
       analysis.suggestion = Some(
-        super::resolve_suggestion(
+        resolve_suggestion(
           &proposal.edit,
           &proposal.target,
           workspace,
@@ -128,7 +132,7 @@ impl SyntaxSource {
 /// lifetime.
 #[derive(Default)]
 pub(crate) struct SyntaxAnalysis {
-  suggestion: Option<forge_diff_view::view::suggestion::Preview>,
+  suggestion: Option<Preview>,
   linked_diff: forge_transcript::source_excerpt::LinkedDiffMap,
   code: HashMap<MarkdownCodeSource, CodeCaptures>,
   block: Vec<BufferBlock>,
@@ -292,7 +296,7 @@ async fn analyze_markdown(
   job: &MarkdownSyntax,
   engine: &Arc<SourceAnalysis>,
   workspace: Option<&Path>,
-  convert: Option<&crate::markdown_math::MarkdownMath>,
+  convert: Option<&MarkdownMath>,
 ) -> Result<SyntaxAnalysis> {
   let deadline = Instant::now() + Duration::from_secs(10);
   let mut block = BufferBlock {

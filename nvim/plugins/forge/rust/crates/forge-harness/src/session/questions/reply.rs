@@ -69,7 +69,6 @@ pub(super) fn disposition<'a>(
     }
   }
 
-  // Wait settlement acquires the registry before the runtime lock.
   let waiting = questions
     .waiting
     .lock()

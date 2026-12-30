@@ -18,7 +18,7 @@ struct PlanVerificationNotice<'a> {
 
 /// Release the turn's tools and save the exchange if nothing keeps it open.
 pub(super) fn end_turn(
-  session: &mut SessionRuntime,
+  session: &mut Execution,
   finishing: &mut Finishing<'_>,
   next: NextStep,
 ) -> Result<ExchangeAction> {
@@ -62,7 +62,7 @@ pub(super) fn end_turn(
   })))
 }
 
-fn close_exchange(session: &mut SessionRuntime, finishing: &mut Finishing<'_>) -> Result<()> {
+fn close_exchange(session: &mut Execution, finishing: &mut Finishing<'_>) -> Result<()> {
   let outcome = if finishing.running.turn.cancelling() {
     ExchangeOutcome::Cancelled
   }
@@ -95,7 +95,7 @@ fn close_exchange(session: &mut SessionRuntime, finishing: &mut Finishing<'_>) -
   )?);
   if let Some((phase, _)) = phase
     && outcome == ExchangeOutcome::Complete
-    && session.view.session.task()?.is_none()
+    && session.state.committed.task()?.is_none()
     && let Some(now_ms) = active.record().completed_at_ms()
   {
     append_execution_report(active, phase, now_ms);
@@ -106,7 +106,7 @@ fn close_exchange(session: &mut SessionRuntime, finishing: &mut Finishing<'_>) -
 }
 
 fn verify_execution_phase(
-  session: &mut SessionRuntime,
+  session: &mut Execution,
   pending: &PendingExecutionPhase,
   exchange: &Exchange,
   outcome: ExchangeOutcome,
@@ -124,7 +124,7 @@ fn verify_execution_phase(
       Err(error) => error.to_string(),
     };
   session
-    .view.session
+    .state.committed
     .phase_refusal_record(pending.permit(), &exchange.id, &refusal)?;
   events.push(session.event(
     forge_protocol::contract::SessionEventName::ProviderEvent,

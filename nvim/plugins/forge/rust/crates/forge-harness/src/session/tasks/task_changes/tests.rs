@@ -10,7 +10,7 @@ use super::*;
 /// resume failed the same way.
 #[test]
 fn entry_acceptance_after_pause_is_recorded() -> Result<()> {
-  let (_root, mut store, live) = Session::test_goal();
+  let (_root, mut store, live) = CommittedSession::test_goal();
   let task = live.task()?.unwrap();
   let permit = task.permit();
   let paused = live.pause(&mut store, &task.revision, 2)?;
@@ -77,7 +77,7 @@ fn entry_acceptance_after_pause_is_recorded() -> Result<()> {
 
 /// Send the fixture goal's first instruction and accept it as the provider
 /// would.
-fn accept_entry(store: &mut HistoryStore, live: &Session) -> Result<TaskPermit> {
+fn accept_entry(store: &mut HistoryStore, live: &CommittedSession) -> Result<TaskPermit> {
   let task = live.task()?.context("missing goal")?;
   live.commit_task(store, TaskFence::Revision(Some(&task.revision)), 2, |active| {
     active.as_mut().context("missing goal")?.edit(|task| {
@@ -167,7 +167,7 @@ fn complete_turn(
 /// model that already acted on it.
 #[test]
 fn resume_before_a_deferred_close_does_not_repeat_the_first_instruction() -> Result<()> {
-  let (_root, mut store, live) = Session::test_goal();
+  let (_root, mut store, live) = CommittedSession::test_goal();
   let permit = accept_entry(&mut store, &live)?;
   let first = live.task()?.context("missing goal")?;
   assert!(first.unread_entry().is_some());
@@ -212,7 +212,7 @@ fn resume_before_a_deferred_close_does_not_repeat_the_first_instruction() -> Res
 /// compare against.
 #[test]
 fn goal_workspace_is_saved_with_the_task_that_names_it() -> Result<()> {
-  let (_root, mut store, live) = Session::test_goal();
+  let (_root, mut store, live) = CommittedSession::test_goal();
   let permit = accept_entry(&mut store, &live)?;
   let mut exchange = crate::history::test::running_exchange("orchard-survey");
   store.save_allocated_exchange_opening(&mut exchange, None, None)?;
@@ -247,7 +247,7 @@ fn goal_workspace_is_saved_with_the_task_that_names_it() -> Result<()> {
 /// block the valid request that a later turn of the same exchange makes.
 #[test]
 fn goal_finishes_on_the_turn_after_a_refused_completion() -> Result<()> {
-  let (_root, mut store, live) = Session::test_goal();
+  let (_root, mut store, live) = CommittedSession::test_goal();
   let permit = accept_entry(&mut store, &live)?;
   let mut exchange = crate::history::test::running_exchange("orchard-survey");
   store.save_allocated_exchange_opening(&mut exchange, None, None)?;

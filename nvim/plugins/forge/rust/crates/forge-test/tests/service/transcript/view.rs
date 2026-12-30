@@ -11,7 +11,7 @@ use {
   },
   forge_harness::{
     error::{Context, Result},
-    harness::sessions::{HarnessHost, SessionViewReply},
+    harness::sessions::{HarnessService, SessionViewReply},
     session::timeline::{OpenedTranscript, TranscriptSync, ViewReply, ViewRequest},
   },
   forge_test::SessionFixture,
@@ -23,7 +23,7 @@ use {
 };
 
 pub(crate) struct Transcript {
-  host: Arc<HarnessHost>,
+  host: Arc<HarnessService>,
   session: String,
   document: DocumentId,
   view: ViewId,

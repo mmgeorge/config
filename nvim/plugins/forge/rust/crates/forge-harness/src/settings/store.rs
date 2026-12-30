@@ -516,7 +516,7 @@ impl PortableSettings {
   /// directories and isolation.
   pub(crate) fn session_access(
     &self,
-    session: &crate::session::SessionDetails,
+    session: &crate::session::EffectiveSettings,
   ) -> crate::session::AccessPolicy {
     let mut access = self.initial_permissions().access;
     access.read_access = session.access.read_access;
@@ -528,7 +528,7 @@ impl PortableSettings {
   /// changes.
   pub(crate) fn apply_session(
     &mut self,
-    session: &mut crate::session::SessionDetails,
+    session: &mut crate::session::EffectiveSettings,
     capability: &crate::session::provider::ProviderCapability,
     overrides: Option<Self>,
     origin: SessionOrigin,
@@ -623,7 +623,7 @@ impl SettingsSnapshot {
   /// model.
   pub(crate) fn apply_provider_defaults(
     &self,
-    session: &mut crate::session::SessionDetails,
+    session: &mut crate::session::EffectiveSettings,
   ) -> Result<()> {
     if let Some(executor) = self
       .provider

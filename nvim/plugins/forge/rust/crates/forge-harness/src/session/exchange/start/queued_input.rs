@@ -7,7 +7,7 @@ use {
     error::{Context, Result},
     plan::{PlanPrompt, PlanState},
     session::{
-      ExchangeAdmission, SessionRuntime, TurnTarget,
+      ExchangeAdmission, Execution, TurnTarget,
       input::InputKind,
       provider::{ExchangeId, PromptMode, ProviderInput},
     },
@@ -18,7 +18,7 @@ use {
 
 /// Route a queued message to its exact continuation or stage a new exchange.
 pub(super) fn stage_queued_input(
-  session: &mut SessionRuntime,
+  session: &mut Execution,
   opening: &mut Opening<'_>,
 ) -> Result<PreparedPrompt> {
   #[cfg(test)]
@@ -86,13 +86,13 @@ pub(super) fn stage_queued_input(
 }
 
 fn resume_queued_input(
-  session: &mut SessionRuntime,
+  session: &mut Execution,
   opening: &mut Opening<'_>,
   exchange: &ExchangeId,
   input: ProviderInput,
 ) -> Result<PreparedPrompt> {
   let mode = session.task_prompt_mode()?;
-  if let Some(task) = session.view.session.task()? {
+  if let Some(task) = session.state.committed.task()? {
     opening.input.planning = super::task::planning_context(session, &task, mode)?;
   }
   super::stage_turn(
@@ -105,10 +105,10 @@ fn resume_queued_input(
   )
 }
 
-fn stage_user_input(session: &mut SessionRuntime, opening: &mut Opening<'_>) -> Result<PreparedPrompt> {
+fn stage_user_input(session: &mut Execution, opening: &mut Opening<'_>) -> Result<PreparedPrompt> {
   // Read the task and its plan from the same snapshot. A tool can replace the
   // artifact between reads of live state.
-  let runtime = session.view.session.runtime()?;
+  let runtime = session.state.committed.task_state()?;
   let task = runtime.task.as_ref();
   let mut admission = ExchangeAdmission::chat(opening.draft.text.clone());
   let mode = match task {

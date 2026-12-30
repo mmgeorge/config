@@ -312,7 +312,7 @@ impl HarnessInspectionScope {
     let mut policy = DirectoryPolicy {
       amendment: None,
       root_write_scope: None,
-      access: self.session.details.access.clone(),
+      access: self.session.details.settings.access.clone(),
       workspace: self.session.details.workspace.clone().into(),
       session_id: self.session.details.id.clone(),
       settings_root: None,
@@ -695,8 +695,8 @@ impl HarnessInspectionScope {
     InspectionStatus {
       session_id: &details.id,
       workspace: &details.workspace,
-      approval_mode: details.approval_mode,
-      access: &details.access,
+      approval_mode: details.settings.approval_mode,
+      access: &details.settings.access,
       task: session.active_task.as_ref().map(|task| TaskSummary {
         revision: &task.revision,
         kind: task.kind(),
@@ -723,8 +723,8 @@ impl HarnessInspectionScope {
     settings.lsp_tools.get_or_insert(true);
     settings.subagent_tools.get_or_insert(true);
     let input_timeouts = InputTimeouts {
-      approval_timeout: details.approval_timeout,
-      tool_timeout: settings.tool_timeout.unwrap_or(details.tool_timeout),
+      approval_timeout: details.settings.approval_timeout,
+      tool_timeout: settings.tool_timeout.unwrap_or(details.settings.tool_timeout),
     };
     let locations = Locations {
       config_directory: root,

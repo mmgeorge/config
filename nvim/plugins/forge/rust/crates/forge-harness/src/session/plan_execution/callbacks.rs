@@ -66,7 +66,7 @@ pub(crate) struct PlanToolRequest {
 #[derive(Clone)]
 /// Send plan tool requests to the session running this turn.
 pub(crate) struct PlanToolSender {
-  session: Arc<crate::history::live_session::Session>,
+  session: Arc<crate::history::live_session::CommittedSession>,
   task_permit: TaskPermit,
   sender: mpsc::Sender<PlanToolRequest>,
 }
@@ -84,7 +84,7 @@ impl PlanToolSender {
   /// Open a callback channel for the task revision and plan the turn is
   /// implementing.
   pub(crate) fn channel(
-    session: Arc<crate::history::live_session::Session>,
+    session: Arc<crate::history::live_session::CommittedSession>,
     task_permit: TaskPermit,
   ) -> (Self, mpsc::Receiver<PlanToolRequest>) {
     let (sender, receiver) = mpsc::channel(1);

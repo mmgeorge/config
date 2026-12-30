@@ -27,7 +27,7 @@ pub(in crate::session) struct TurnQuestions {
 }
 
 impl RunningTurn {
-  /// Wait for one source without holding the session lock.
+  /// Wait for one source.
   pub(super) async fn next(&mut self) -> Result<ExchangeEvent> {
     if self.turn.draining() {
       return tokio::select! {

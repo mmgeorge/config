@@ -1,6 +1,6 @@
 use {
   crate::{
-    history::live_session::Session,
+    history::live_session::CommittedSession,
     session::tools::error::{ToolErrorContext, ToolResult as Result},
   },
   forge_provider_api::host_tools::ToolCall,
@@ -66,7 +66,7 @@ impl TaskReplacedError {
   /// Refuse when the session's current task is no longer the one `captured`
   /// names.
   pub(crate) fn check(
-    session: &Session,
+    session: &CommittedSession,
     captured: &crate::task::TaskPermit,
   ) -> crate::error::Result<()> {
     Self::check_task(session.task()?.as_ref(), captured)
@@ -100,7 +100,7 @@ impl TaskReplacedError {
 impl ToolInvocation {
   fn validate_goal_access(
     &mut self,
-    session: Option<&Session>,
+    session: Option<&CommittedSession>,
     turn_permit: Option<&crate::task::TaskPermit>,
   ) -> crate::error::Result<()> {
     if !matches!(self.request.name(), "goal_complete" | "goal_blocked" | "goal_status") {
@@ -119,7 +119,7 @@ impl ToolInvocation {
   /// Require that the task this call was admitted under still allows it.
   pub(crate) fn validate_task_access(
     &mut self,
-    session: Option<&Session>,
+    session: Option<&CommittedSession>,
     turn_permit: Option<&crate::task::TaskPermit>,
     mode: crate::session::provider::PromptMode,
   ) -> crate::error::Result<()> {

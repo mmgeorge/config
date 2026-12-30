@@ -4,9 +4,8 @@ use {
     error::Result,
     history::{database::retry_while_busy, session::repository as session_history},
     session::{
-      ApprovalMode, SessionRuntime, SessionRecord, preference_for_session,
-      provider::{ProviderError, ThreadIdentity, ThreadSettings, approval::Approvals},
-      tools::lsp::LspSelection,
+      ApprovalMode, Execution, SessionRecord, preference_for_session,
+      provider::{ProviderError, ThreadIdentity, ThreadSettings},
     },
     settings::{ProviderPreferences, SettingScope, SettingsStore},
   },
@@ -19,16 +18,16 @@ use {
 /// session unchanged. Dropping an unconfirmed provider write then fences the
 /// provider, because it already runs with settings the session never saved.
 pub(crate) fn save_settings(
-  session: &mut SessionRuntime,
+  session: &mut Execution,
   mut validated: Box<ValidatedSettings>,
 ) -> Result<SessionRecord> {
   crate::error::ensure!(
     !validated.resources_changed() || validated.provider_write.is_some(),
     "configuration provider reconciliation has not completed"
   );
-  let previous_approval = session.info.approval_mode;
+  let previous_approval = session.info.settings.approval_mode;
   let write = validated.provider_write.take();
-  let live_session = Arc::clone(&session.view.session);
+  let live_session = Arc::clone(&session.state.committed);
   let committed =
     live_session.with_task_snapshot(|_| commit_settings(session, &mut validated, write.as_ref()));
   match write {
@@ -46,20 +45,28 @@ pub(crate) fn save_settings(
 
 /// Write the global defaults, the remembered model and finally the session row.
 fn commit_settings(
-  session: &mut SessionRuntime,
+  session: &mut Execution,
   validated: &mut ValidatedSettings,
   write: Option<&ProviderSettingsWrite>,
 ) -> Result<()> {
   validated.baseline.validate(session)?;
-  validated.rebase(&session.info);
+  validated.rebase(&session.info.settings);
+  let mut configured = session.info.clone();
+  let current = &configured.settings;
+  let selected = &validated.configured;
+  if selected.model != current.model
+    || selected.resolved_model != current.resolved_model
+    || selected.context_window != current.context_window
+  {
+    configured.context_usage = None;
+  }
+  configured.settings.clone_from(selected);
   if let Some(write) = write {
     super::native::validate_thread_settings(session, &validated.baseline, &write.settings)?;
     if let ThreadSettings::Applied(change) = &write.settings {
-      validated.configured.provider_session_id =
-        change.after_history().map(|id| id.as_str().to_owned());
+      configured.provider_session_id = change.after_history().map(|id| id.as_str().to_owned());
     }
   }
-  let mut configured = validated.configured.as_ref().clone();
   configured.acquire_lease(&session.client_id)?;
   configured.updated_at_ms = session.clock.now_ms();
 
@@ -73,7 +80,7 @@ fn commit_settings(
     .filter(|_| edits_defaults)
     .map(ProviderPreferences::question);
   if patch.is_some() || choices.is_some() {
-    SettingsStore::open(&session.view.data_root)?.patch_global(
+    SettingsStore::open(&session.state.data_root)?.patch_global(
       &configured.provider,
       patch.as_ref().filter(|_| !session_scope),
       choices,
@@ -83,7 +90,7 @@ fn commit_settings(
     let prior = session
       .store
       .load_preference(&configured.workspace, &configured.provider)?;
-    let preference = preference_for_session(&configured, prior);
+    let preference = preference_for_session(&configured.settings, prior);
     session
       .store
       .save_preference(&configured.workspace, &configured.provider, &preference)?;
@@ -103,41 +110,38 @@ fn commit_settings(
 
 /// Bring the live controls in line with the settings the session now records.
 fn apply_saved_settings(
-  session: &mut SessionRuntime,
+  session: &mut Execution,
   validated: &ValidatedSettings,
   previous_approval: ApprovalMode,
 ) -> Result<()> {
   if let Some(revision) = validated.params.settings_revision {
     session.applied_settings_revision = Some(revision);
   }
-  let approvals = session.view.get::<Approvals>();
-  approvals.configure_timeout(session.info.approval_timeout)?;
-  approvals.apply_write_scope(session.info.access.write_access);
-  if session.info.approval_mode != previous_approval {
+  let approvals = &session.state.approvals;
+  approvals.configure_timeout(session.info.settings.approval_timeout)?;
+  approvals.apply_write_scope(session.info.settings.access.write_access);
+  if session.info.settings.approval_mode != previous_approval {
     approvals
-      .apply_approval_mode(&ThreadIdentity::root(&session.info.id), session.info.approval_mode)?;
+      .apply_approval_mode(&ThreadIdentity::root(&session.info.id), session.info.settings.approval_mode)?;
   }
   if let Some(settings) = &validated.defaults {
     if validated.resources_changed() {
       session.resource_selection = ResourceSelection::from(settings);
     }
     session
-      .view
+      .state
       .subagent_tools
       .store(settings.subagent_tools.unwrap_or(true), Ordering::Relaxed);
-    session
-      .view
-      .get::<LspSelection>()
-      .set_enabled(settings.lsp_tools.unwrap_or(true));
+    session.state.lsp.set_enabled(settings.lsp_tools.unwrap_or(true));
   }
   if let Some(enabled) = validated.params.status_thoughts {
     session
-      .view
+      .state
       .status_thoughts
       .store(enabled, Ordering::Relaxed);
   }
   session
-    .view
+    .state
     .record_context_usage(&session.info.id, session.info.context_usage.as_ref())?;
   Ok(())
 }

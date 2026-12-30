@@ -2,13 +2,13 @@
 
 use {
   super::{
-    Provider, ProviderError, SessionId, SessionProvider,
+    Provider, ProviderError, SessionId,
     threads::{EventQueue, ProviderRuntime, RegistryError},
   },
   crate::{
 
     session::{
-      SessionRuntime, context::SessionContext,
+      Execution, SessionState,
       provider_lifecycle::{ProviderInitialization, ProviderLifecycleError},
     },
   },
@@ -159,8 +159,8 @@ impl ProviderRecovery {
   pub(in crate::session) fn advance(
     &mut self,
     quiescent: bool,
-    live: &mut SessionRuntime,
-    services: &SessionContext,
+    live: &mut Execution,
+    shared: &SessionState,
   ) -> Result<bool, ProviderLifecycleError> {
     if self.blocked {
       return Ok(false);
@@ -170,28 +170,27 @@ impl ProviderRecovery {
         .target
         .as_ref()
         .expect("requested recovery retains its queue");
-      let provider = services.get::<SessionProvider>();
+      let provider = &shared.provider;
       if !Arc::ptr_eq(target, &provider.events.current()) {
         // No recovery effect started: reject this stale request without
         // changing the healthy replacement.
         self.finish(Err(ProviderLifecycleError::ProviderChanged));
         return Ok(true);
       }
-      let cache = &services.view.session;
       if self.failed_step.is_none()
         && !target.is_closed()
-        && !cache.configuration_is_uncertain()
+        && !provider.configuration_is_uncertain()
       {
         self.finish(Ok(()));
         return Ok(true);
       }
       let lane = provider.lane.clone();
+      let configuration = provider.configuration_lane.clone();
       let provider = live.provider_handle();
       let registry = live.provider_threads();
       let queue = target.clone();
-      let session_id = SessionId::from(services.view.session_id());
-      let control = services.command_lock.clone();
-      let configuration = cache.configuration_lane();
+      let session_id = SessionId::from(shared.session_id());
+      let control = shared.command_lock.clone();
       self.deadline = Some(tokio::time::Instant::now() + RESTART_DEADLINE);
       self.stage = Stage::Collecting(tokio::spawn(async move {
         let control = control
@@ -238,18 +237,18 @@ impl ProviderRecovery {
         match events {
           Ok(events) => {
             for event in events {
-              services
+              shared
                 .output
                 .send(event)
                 .map_err(|_| ProviderLifecycleError::StateUnavailable)?;
             }
           },
           Err(error) if lease.queue.ready_for_replacement().unwrap_or(false) => {
-            services
+            shared
               .output
               .send(
                 forge_protocol::message::SessionEvent::new(
-                  services.view.session_id().into(),
+                  shared.session_id().into(),
                   forge_protocol::contract::SessionEventName::ProviderEvent,
                   crate::session::event::ProviderDiagnostic {
                     code: Some("recovered_observation_failure"),
@@ -380,7 +379,7 @@ impl ProviderRecovery {
   pub(in crate::session) fn apply(
     &mut self,
     event: RecoveryEvent,
-    live: &mut SessionRuntime,
+    live: &mut Execution,
     reopen: &crate::session::provider_lifecycle::OpenProviderThread,
   ) -> Result<bool, ProviderLifecycleError> {
     if matches!(event, RecoveryEvent::Deadline) {
@@ -422,27 +421,24 @@ impl ProviderRecovery {
         if !Arc::ptr_eq(&lease.provider, &live.provider_handle())
           || !Arc::ptr_eq(
             &lease.queue,
-            &live.view.get::<crate::session::provider::SessionProvider>().events.current(),
+            &live.state.provider.events.current(),
           )
         {
           return Err(ProviderLifecycleError::ProviderChanged);
         }
-        live
-          .view.session
+        live.state.provider
           .clear_configuration_uncertainty();
         crate::session::provider_events::clear_effective_capabilities(live)
           .map_err(|_| ProviderLifecycleError::StateUnavailable)?;
         let queue = if lease.provider.session_lost() {
-          let queue = live
+          live
             .replace_invalidated_instance()
-            .map_err(|error| ProviderLifecycleError::SessionUnavailable(error.to_string()))?;
-          live.view.get::<crate::session::provider::SessionProvider>().replace(live.provider_handle());
-          queue
+            .map_err(|error| ProviderLifecycleError::SessionUnavailable(error.to_string()))?
         }
         else {
           queue
         };
-        live.view.get::<crate::session::provider::SessionProvider>().events.replace(queue);
+        live.state.provider.events.replace(queue);
         let provider = live.provider_handle();
         // Publish the new queue under retirement; release guards before
         // initialization observes it.

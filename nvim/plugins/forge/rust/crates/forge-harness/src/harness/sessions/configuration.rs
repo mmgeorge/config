@@ -51,7 +51,7 @@ impl NativeConfiguration {
 
 /// Apply a native configuration command and send its recorded result.
 pub(super) async fn apply_native(
-  handle: &SessionHandle,
+  handle: &Session,
   NativeConfiguration { command, request_id, action, direct, settings }: NativeConfiguration,
   sender: &outbound::Sender,
   turn: crate::session::RequestTurn,
@@ -59,7 +59,7 @@ pub(super) async fn apply_native(
   for setting in settings {
     tracing::trace!(
       event_name = "session.configure",
-      session_id = handle.context.view.session_id(),
+      session_id = handle.state.session_id(),
       request_id,
       command_id = command.id.as_str(),
       setting = setting.as_str(),
@@ -70,7 +70,7 @@ pub(super) async fn apply_native(
 
 /// Apply settings already saved at this revision to the live session.
 pub(super) async fn apply_saved_settings(
-  handle: &SessionHandle,
+  handle: &Session,
   operation_id: String,
   revision: u64,
   sender: &outbound::Sender,
@@ -86,7 +86,7 @@ pub(super) async fn apply_saved_settings(
 }
 
 async fn execute(
-  handle: &SessionHandle,
+  handle: &Session,
   command: CommandRequest,
   action: ConfigurationAction,
   direct: bool,
@@ -146,7 +146,7 @@ pub(super) fn decode_local(request: &Request, method: RuntimeMethod) -> Result<C
 
 /// Apply a local policy command and return its recorded outcome.
 pub(super) async fn apply_local(
-  handle: &SessionHandle,
+  handle: &Session,
   command: CommandRequest,
   sender: &outbound::Sender,
   turn: crate::session::RequestTurn,

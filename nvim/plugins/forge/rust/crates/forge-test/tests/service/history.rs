@@ -241,6 +241,8 @@ async fn a_late_title_cannot_name_a_replacement_opening() -> Result<()> {
 
 #[tokio::test]
 async fn stop_requires_an_explicit_resume_and_keeps_queued_text_in_recall_only() -> Result<()> {
+  use forge_protocol::RpcRequest;
+
   let mut test = forge_test::SessionFixture::builder().open().await?;
   let client = &mut test.client;
   let session = test.session.as_str();
@@ -277,12 +279,20 @@ async fn stop_requires_an_explicit_resume_and_keeps_queued_text_in_recall_only()
       .await?,
     stopped
   );
-  let resumed = client
-    .rpc(Some(session), ResumeSession {
-      session_id: session.into(),
-    })
-    .await?;
-  assert_ne!(resumed.runtime_epoch, old_epoch);
+  let resume = |id| {
+    client.reserve_request(
+      Some(session),
+      ResumeSession { session_id: session.into() }.into_request(id)?,
+      &client.sink,
+    )
+  };
+  let first = resume(90)?;
+  let second = resume(91)?;
+  tokio::try_join!(first, second)?;
+  let first: SessionSnapshot = client.response(90).await?.decode_result()?.context("first resume failed")?;
+  let second: SessionSnapshot = client.response(91).await?.decode_result()?.context("second resume failed")?;
+  assert_ne!(first.runtime_epoch, old_epoch);
+  assert_eq!(first.runtime_epoch, second.runtime_epoch);
   let queue = client.rpc(Some(session), GetInput {}).await?;
   assert!(queue.messages.is_empty());
   let recalled = client

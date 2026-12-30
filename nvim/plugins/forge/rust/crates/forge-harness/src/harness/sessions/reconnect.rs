@@ -1,27 +1,32 @@
-//! Send a session snapshot before releasing its output lease.
+//! Route reconnect requests to ordered session output.
 
 use super::*;
+use crate::session::{ReconnectError, ReconnectRequest, session_queue::SessionEvent};
 
-/// Send current state before attaching the reconnecting editor to live events.
+/// Request a snapshot followed by live events on the requesting connection.
 pub(super) async fn respond(
-  handle: &SessionHandle,
+  handle: &Session,
   request: Request,
   sink: &outbound::Sender,
 ) -> Result<()> {
-  let snapshot = match handle.sender.reconnect_snapshot().await {
-    Ok(snapshot) => snapshot,
+  let (completion, response) = tokio::sync::oneshot::channel();
+  let event = SessionEvent::Reconnect(ReconnectRequest {
+    id: request.id,
+    transport: sink.clone(),
+    span: tracing::Span::current(),
+    completion,
+  });
+  let result = match handle.inbox.try_send(event) {
+    Ok(()) => response.await.unwrap_or(Err(ReconnectError::ReplyLost)),
+    Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => Err(ReconnectError::QueueFull),
+    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => Err(ReconnectError::SessionClosed),
+  };
+  match result {
+    Ok(()) => Ok(()),
+    Err(ReconnectError::Delivery(error)) => Err(error.into()),
     Err(error) => {
       CommandOutput::failure(error.code(), error.to_string()).send(request.id, sink).await?;
-      return Ok(());
+      Ok(())
     },
-  };
-  CommandOutput::encode(snapshot.response)?.send(request.id, sink).await?;
-  if let Err(error) = handle
-    .context
-    .output
-    .confirm_reconnect(&snapshot.lease, Some(sink.clone()))
-  {
-    tracing::warn!(session_id = handle.context.view.session_id(), %error, "could not confirm editor reconnect");
   }
-  Ok(())
 }

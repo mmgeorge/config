@@ -13,10 +13,10 @@ use {
         Command, CommandId, PlanExecutionSelection, TaskCommand, TaskCommandError,
         TaskCommandOutcome,
       },
-      command_records::{CommandRecords, CommandState},
+      command_records::CommandState,
       tasks::TaskWrite,
       timeline::{SessionEventKind, SessionEventRecord, TimelinePlacement},
-      view::SessionView,
+      SessionState,
     },
     task::Task,
   },
@@ -75,7 +75,7 @@ pub(super) fn committed(
   command_id: &CommandId,
   selection: &PlanExecutionSelection,
   current: Option<&Task>,
-  view: &SessionView,
+  view: &SessionState,
 ) -> Result<Option<TaskCommandOutcome>, OperationError> {
   let store = ReadStore::current(&view.data_root).map_err(OperationError::Domain)?;
   let session_id = view.session_id();
@@ -85,7 +85,7 @@ pub(super) fn committed(
     return Ok(None);
   };
   if &original != command_id
-    && let Some(record) = view.get::<CommandRecords>().lookup(&original)
+    && let Some(record) = view.commands.lookup(&original)
     && !matches!(record.state, CommandState::Finished { .. })
   {
     return Err(OperationError::StorageUncommitted);
@@ -116,7 +116,7 @@ pub(super) fn record(
   selection: &PlanExecutionSelection,
   validated: &ValidatedPlanExecution,
   placement: Option<TimelinePlacement>,
-  view: &SessionView,
+  view: &SessionState,
   output: &SessionOutput,
 ) -> crate::error::Result<()> {
   let mut store = HistoryWriter::lease_for(&view.data_root)?;
@@ -169,7 +169,7 @@ pub(super) fn record(
 /// Preserve a definite failed acceptance instead of leaving its notice waiting.
 pub(super) fn reject(
   command_id: &CommandId,
-  view: &SessionView,
+  view: &SessionState,
   output: &SessionOutput,
   reason: &str,
 ) -> crate::error::Result<()> {
@@ -207,7 +207,7 @@ pub(super) fn withdraw_refused(
   command: &Command,
   failure: &TaskCommandError,
   data_root: &Path,
-  tasks: &crate::history::live_session::Session,
+  tasks: &crate::history::live_session::CommittedSession,
 ) -> Result<(), OperationError> {
   if !matches!(
     failure,

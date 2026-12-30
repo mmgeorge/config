@@ -4,7 +4,7 @@ use {
     error::{Context, Result, ensure},
     history::{
       HistoryStore, TaskFence, TaskRecords,
-      live_session::Session,
+      live_session::CommittedSession,
     },
     plan::{ExchangeAnchor, PlanExecutionLifecycleEvent, PlanExecutionRecord, PlanExecutionState},
     session::{
@@ -71,7 +71,7 @@ impl TaskCommitContext<'_> {
   }
 }
 
-impl Session {
+impl CommittedSession {
   /// Commit a prepared task transition and publish its staged command receipt.
   ///
   /// The caller supplies the command records owned by its session runtime.
@@ -152,7 +152,7 @@ impl Session {
 
   /// Capture the session's current task.
   pub(crate) fn task(&self) -> Result<Option<Task>> {
-    Ok(self.runtime()?.task.clone())
+    Ok(self.task_state()?.task.clone())
   }
 
   /// Apply a synchronous dependent restore against one current task snapshot.
@@ -798,16 +798,14 @@ impl Session {
   pub(crate) fn test_goal() -> (tempfile::TempDir, HistoryStore, Arc<Self>) {
     let root = tempfile::tempdir().unwrap();
     let mut store = HistoryStore::open(root.path()).unwrap();
-    let session = crate::session::SessionDetails {
-      name: "Test".into(),
-      provider: "mock".into(),
-      provider_label: String::new(),
-      model: "mock".into(),
-      effort: String::new(),
-      created_at_ms: 0,
-      updated_at_ms: 0,
-      ..crate::history::test::session("session", "workspace").details
-    };
+    let mut session = crate::history::test::session("session", "workspace").details;
+    session.name = "Test".into();
+    session.provider = "mock".into();
+    session.settings.provider_label.clear();
+    session.settings.model = "mock".into();
+    session.settings.effort.clear();
+    session.created_at_ms = 0;
+    session.updated_at_ms = 0;
     store.save_session_details(&session).unwrap();
     let live = store.live_session(&session.id).unwrap();
     live

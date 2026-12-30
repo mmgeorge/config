@@ -3,7 +3,7 @@
 
 use crate::{
   session::{
-    SessionContext,
+    SessionState,
     command::{TaskCommandCheckpoint, TaskSynchronizationError},
     input::{InputDraft, InputKind, InputMessage},
     task_input,
@@ -14,9 +14,9 @@ use crate::{
 /// Find the unchanged pending input recorded in the task command's checkpoint.
 pub(super) fn claim(
   checkpoint: &TaskCommandCheckpoint,
-  context: &SessionContext,
+  context: &SessionState,
 ) -> Result<InputMessage, TaskSynchronizationError> {
-  let current = context.view.session.task()
+  let current = context.committed.task()
     .map_err(|_| TaskSynchronizationError::StateUnavailable)?;
   let TaskCommandCheckpoint::InputPending { task, input } = checkpoint
   else {

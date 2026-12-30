@@ -9,7 +9,7 @@ struct ProviderErrorEvent {
 }
 
 pub(in crate::session) async fn run_interaction(
-  session: &mut SessionRuntime,
+  session: &mut Execution,
   input: ProviderInput,
   mode: PromptMode,
   admission: Option<ExchangeAdmission>,
@@ -23,7 +23,7 @@ pub(in crate::session) async fn run_interaction(
 }
 
 async fn run_local_prompt(
-  session: &mut SessionRuntime,
+  session: &mut Execution,
   text: String,
   mode: PromptMode,
   admission: Option<ExchangeAdmission>,
@@ -43,7 +43,7 @@ async fn run_local_prompt(
 
 /// Drive provider jobs until the turn finishes or pauses.
 pub(in crate::session) async fn run_local_input(
-  session: &mut SessionRuntime,
+  session: &mut Execution,
   mut request: InputRequest,
   updates: updates::SessionUpdateStream,
 ) -> Result<ExchangeResult> {
@@ -51,8 +51,8 @@ pub(in crate::session) async fn run_local_input(
   let mut jobs = ExchangeJobs::new(updates, None);
   jobs.can_advance = true;
   let mut forwarded = Vec::new();
-  if session.view.get::<crate::session::provider::SessionProvider>().events.current().is_closed() {
-    let previous = session.view.get::<crate::session::provider::SessionProvider>().events.current();
+  if session.state.provider.events.current().is_closed() {
+    let previous = session.state.provider.events.current();
     while !previous.ready_for_replacement()? {
       match crate::session::provider_events::drain_session_events(session) {
         Ok(events) => forwarded.extend(events),
@@ -78,8 +78,9 @@ pub(in crate::session) async fn run_local_input(
     let events = registry
       .replace(&crate::session::provider::SessionId::from(session.info.id.as_str()))
       .await?;
-    session.view.get::<crate::session::provider::SessionProvider>().events.replace(events);
-    session.view.session.clear_configuration_uncertainty();
+    let binding = &session.state.provider;
+    binding.events.replace(events);
+    binding.clear_configuration_uncertainty();
     crate::session::provider_events::clear_effective_capabilities(session)?;
   }
   loop {

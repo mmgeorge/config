@@ -27,8 +27,8 @@ impl ProviderSessionSettings {
     Ok(Self {
       harness_session_id: session.id.clone(),
       workspace: session.workspace.clone(),
-      access: session.access.clone(),
-      approval_mode: session.approval_mode,
+      access: session.settings.access.clone(),
+      approval_mode: session.settings.approval_mode,
       provider_session_id: session.provider_session_id.clone().map(TryInto::try_into).transpose()?,
     })
   }

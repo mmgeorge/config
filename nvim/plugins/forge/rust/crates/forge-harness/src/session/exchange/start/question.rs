@@ -1,13 +1,12 @@
 //! Start a clarification or resume the exchange that asked a required question.
 
 use {
-  crate::session::questions::SessionQuestions,
   super::{Opening, PreparedPrompt},
   crate::{
     error::{Context, Result},
     plan::PlanPrompt,
     session::{
-      ContextUsage, SessionRuntime, TurnTarget,
+      ContextUsage, Execution, TurnTarget,
       command::InputSubmissionTarget,
       input::InputKind,
       provider::{PromptMode, ProviderInput},
@@ -28,7 +27,7 @@ pub(crate) struct QuestionDiscussion {
 /// Check that the selected question still exists before sending a
 /// clarification.
 pub(super) fn ask_about_choice(
-  session: &mut SessionRuntime,
+  session: &mut Execution,
   opening: &mut Opening<'_>,
 ) -> Result<Option<PreparedPrompt>> {
   let InputKind::Clarification { target } = &opening.input.kind
@@ -36,7 +35,7 @@ pub(super) fn ask_about_choice(
     return Ok(None);
   };
   crate::error::ensure!(
-    crate::session::input_target::is_current(&session.view.data_root, &session.info.id, target,)?,
+    crate::session::input_target::is_current(&session.state.data_root, &session.info.id, target,)?,
     "selected clarification question changed before dispatch"
   );
   opening.input.question_discussion = prepare_question_discussion(session, opening)?;
@@ -74,10 +73,10 @@ pub(super) fn ask_about_choice(
 
 /// Select question discussion against the current question and model settings.
 pub(super) fn prepare_question_discussion(
-  session: &mut SessionRuntime,
+  session: &mut Execution,
   opening: &Opening<'_>,
 ) -> Result<Option<QuestionDiscussion>> {
-  let snapshot = session.view.get::<SessionQuestions>().snapshot();
+  let snapshot = session.state.questions.snapshot();
   if !opening.is_question_message() && !snapshot.required_pending() {
     return Ok(None);
   }
@@ -90,7 +89,7 @@ pub(super) fn prepare_question_discussion(
     (None, _) => &[],
   };
   let selected = selection
-    .resolve(&session.info, catalog)
+    .resolve(&session.info.settings, catalog)
     .map_err(|error| crate::HarnessError::External(Box::new(error)))?;
   let visible_text = if let InputKind::Question {
     question_id,
@@ -125,11 +124,11 @@ pub(super) fn prepare_question_discussion(
 /// Restore requested-model inheritance while leaving actual execution model
 /// unconfirmed.
 pub(in crate::session::exchange) fn finish_question_discussion(
-  session: &mut SessionRuntime,
+  session: &mut Execution,
   discussion: QuestionDiscussion,
 ) -> Result<()> {
   session.question_model = None;
-  session.info.resolved_model = None;
+  session.info.settings.resolved_model = None;
   session.info.context_usage = discussion.previous_usage;
   session.save_session()
 }
@@ -137,7 +136,7 @@ pub(in crate::session::exchange) fn finish_question_discussion(
 /// Continue a detached required tool answer under its original exchange and
 /// task authority.
 pub(super) fn resume_required_answer(
-  session: &mut SessionRuntime,
+  session: &mut Execution,
   opening: &mut Opening<'_>,
 ) -> Result<Option<PreparedPrompt>> {
   let InputKind::Question {
@@ -150,7 +149,7 @@ pub(super) fn resume_required_answer(
   else {
     return Ok(None);
   };
-  let snapshot = session.view.get::<SessionQuestions>().snapshot();
+  let snapshot = session.state.questions.snapshot();
   let question = snapshot
     .questions
     .iter()
@@ -175,7 +174,7 @@ pub(super) fn resume_required_answer(
     exchange_id == question.exchange_id,
     "required answer cannot replace a newer exchange"
   );
-  let task = session.view.session.task()?;
+  let task = session.state.committed.task()?;
   crate::error::ensure!(
     task.as_ref().map(|task| task.id.as_str()) == question.task_id.as_deref(),
     "required answer task authority changed"
@@ -209,8 +208,8 @@ pub(super) fn resume_required_answer(
 }
 
 /// Read the current Ask model selection before and after catalog loading.
-pub(super) fn read_question_model(session: &SessionRuntime) -> Result<AskModel> {
-  SettingsStore::read_only(&session.view.data_root)?
+pub(super) fn read_question_model(session: &Execution) -> Result<AskModel> {
+  SettingsStore::read_only(&session.state.data_root)?
     .get(&session.info.workspace, &session.info.id, &session.info.provider)?
     .ask_model()
 }

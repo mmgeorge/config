@@ -3,15 +3,15 @@
 use super::super::*;
 
 /// Apply one shutdown fact.
-pub(in crate::session::run) async fn handle(
+pub(in crate::session::run) fn handle(
   runner: &mut SessionLoop,
-  env: &SessionContext,
+  env: &SessionState,
   input_status: &TurnStatus,
   wake: crate::session::shutdown::ShutdownEvent,
 ) {
   let session_id = env.session_id();
-  let live = &env.live;
   let SessionLoop {
+    live,
     shutdown,
     running_input,
     ..
@@ -19,7 +19,7 @@ pub(in crate::session::run) async fn handle(
   let progress = shutdown
     .as_mut()
     .expect("shutdown event requires a shutdown in progress")
-    .update(wake, input_status.clone(), &mut *live.lock().await, env);
+    .update(wake, input_status.clone(), live, env);
   let mut stop_events = progress.stop_events.into_iter();
   queue_stop_events(running_input.as_mut(), || stop_events.next());
   for event in progress.events {

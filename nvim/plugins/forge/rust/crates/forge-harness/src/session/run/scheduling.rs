@@ -3,7 +3,7 @@
 use {
   super::*,
   crate::session::{
-    SendStage, provider::SessionProvider, task_command::TaskSendGate, timeline::SharedTimeline,
+    SendStage, task_command::TaskSendGate,
   },
 };
 
@@ -75,27 +75,26 @@ pub(super) struct AllowedWork {
 /// Let Stop interrupt a send while ordinary commands wait.
 pub(super) fn select_command(
   runner: &SessionLoop,
-  services: &SessionContext,
+  env: &SessionState,
 ) -> Option<CommandStart> {
   let command = runner.command.as_ref();
   let turn = runner.running_input.as_ref();
-  let timeline = services.get::<SharedTimeline>();
-  let provider = services.get::<SessionProvider>();
+  let timeline = &env.timeline;
+  let provider = &env.provider;
   let binding_lost = provider.binding_lost();
-  let storage_failed = runner.queue.commands.storage_unavailable();
+  let storage_failed = runner.commands.storage_unavailable();
   let restart_active = runner.provider.restart.active();
   let listener_closed = provider.events.current().is_closed();
   let head = runner
-    .queue
     .commands
     .next_command()
     .map(NextCommand::classify);
   let ready = runner.provider.ready();
   let failed = runner.provider.failed();
   let stop_active_command =
-    !runner.queue.drained && ready && command.is_some_and(ActiveCommand::can_stop);
+    !runner.drained && ready && command.is_some_and(ActiveCommand::can_stop);
   let stop = if stop_active_command {
-    runner.queue.commands.pending_stop()
+    runner.commands.pending_stop()
   }
   else if head == Some(NextCommand::Other) && !failed {
     turn
@@ -105,7 +104,7 @@ pub(super) fn select_command(
           SendStage::Unsent | SendStage::InFlight
         )
       })
-      .and_then(|turn| runner.queue.commands.stop_for(turn.id))
+      .and_then(|turn| runner.commands.stop_for(turn.id))
   }
   else {
     None
@@ -148,17 +147,17 @@ pub(super) fn select_command(
   }
 }
 
-pub(super) fn allowed_work(runner: &SessionLoop, services: &SessionContext) -> AllowedWork {
+pub(super) fn allowed_work(runner: &SessionLoop, env: &SessionState) -> AllowedWork {
   let command = runner.command.as_ref();
   let turn = runner.running_input.as_ref();
-  let provider = services.get::<SessionProvider>();
+  let provider = &env.provider;
   let binding_lost = provider.binding_lost();
-  let storage_failed = runner.queue.commands.storage_unavailable();
+  let storage_failed = runner.commands.storage_unavailable();
   let restart_active = runner.provider.restart.active();
   let listener_closed = provider.events.current().is_closed();
   let ready = runner.provider.ready();
   let failed = runner.provider.failed();
-  let commands_waiting = runner.queue.commands.next_command().is_some();
+  let commands_waiting = runner.commands.next_command().is_some();
 
   let turn_queued = runner.queued_turn.is_some();
   let inputs_active = runner.inputs.active();
@@ -182,12 +181,12 @@ pub(super) fn allowed_work(runner: &SessionLoop, services: &SessionContext) -> A
     && !inputs_active
     && background_idle;
   let provider_ready = ready && !storage_failed && !binding_lost;
-  let tools_allowed = !runner.queue.drained && provider_ready && !command_closes_tools;
+  let tools_allowed = !runner.drained && provider_ready && !command_closes_tools;
   let input_idle = turn.is_none() && runner.cleanup.turns.is_empty() && provider_ready;
   // A task needs results from the previous exchange. A new prompt may race the
   // interrupt.
   let task_input_idle = input_idle && runner.cleanup.commands.is_empty();
-  let automatic_idle = !runner.queue.drained
+  let automatic_idle = !runner.drained
     && command.is_none()
     && !commands_waiting
     && turn.is_none()
@@ -196,11 +195,11 @@ pub(super) fn allowed_work(runner: &SessionLoop, services: &SessionContext) -> A
     && provider_ready;
   AllowedWork {
     start_turn: input_idle && turn_queued,
-    start_turn_jobs: !runner.queue.drained && !storage_failed && ready && !command_blocks_jobs,
-    open_question_tools: tools_allowed && !runner.queue.receiver.is_closed() && !restart_active,
+    start_turn_jobs: !runner.drained && !storage_failed && ready && !command_blocks_jobs,
+    open_question_tools: tools_allowed && !runner.receiver.is_closed() && !restart_active,
     start_approval_timeout: automatic_idle && background_idle && !check_tools_queued,
     open_check_tools: tools_allowed,
-    retry_deferred_configuration: !runner.queue.drained
+    retry_deferred_configuration: !runner.drained
       && command.is_none()
       && !binding_lost
       && !commands_waiting,
@@ -213,13 +212,13 @@ pub(super) fn allowed_work(runner: &SessionLoop, services: &SessionContext) -> A
     else {
       TaskSendGate::Waiting
     },
-    request_restart: !runner.queue.drained
+    request_restart: !runner.drained
       && !restart_active
       && !storage_failed
       && !failed
       && listener_closed,
     restart_idle,
-    finish_shutdown: runner.queue.drained
+    finish_shutdown: runner.drained
       && shutdown_complete
       && !restart_active
       && restart_idle

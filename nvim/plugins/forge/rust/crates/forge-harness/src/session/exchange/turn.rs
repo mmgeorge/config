@@ -184,8 +184,7 @@ impl Turn {
     }))
   }
 
-  /// Wait for the next event, steering input or reply without holding the
-  /// session lock.
+  /// Wait for the next event, steering input or reply.
   pub(super) async fn next(&mut self) -> Result<ExchangeEvent> {
     loop {
       if let Some(event) = self.waiting_event()? {

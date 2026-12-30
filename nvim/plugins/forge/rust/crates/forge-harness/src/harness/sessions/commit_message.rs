@@ -5,7 +5,7 @@ mod excerpt;
 mod head;
 
 use {
-  super::HarnessHost,
+  super::HarnessService,
   crate::{
     error::{Context, Result, ensure},
     session::provider::TextGeneration,
@@ -191,7 +191,7 @@ impl UtilityAdmission {
 }
 
 impl AdmittedGeneration {
-  pub(super) async fn run(self, host: &HarnessHost) -> Result<GenerationResponse> {
+  pub(super) async fn run(self, host: &HarnessService) -> Result<GenerationResponse> {
     let (request, lease) = match self.0 {
       GenerationWork::WorktreeBranch(input, lease) => {
         let _permit = host.utility.permit()?;
@@ -324,7 +324,7 @@ mod tests {
       syntax.clone(),
       syntax.pool(),
     );
-    let service = HarnessHost::new(
+    let service = HarnessService::new(
       forge_provider_fixtures::catalog(), repositories, diff, syntax, None, None,
     );
     for id in 1..=2 {

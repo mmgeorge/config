@@ -1,6 +1,6 @@
 use {
   crate::session::{
-    SessionDetails,
+    EffectiveSettings,
     provider::{ProviderModel, ServiceTier},
   },
   serde::{Deserialize, Serialize},
@@ -23,7 +23,7 @@ impl AskModel {
   /// source session.
   pub(crate) fn resolve(
     &self,
-    source: &SessionDetails,
+    source: &EffectiveSettings,
     catalog: &[ProviderModel],
   ) -> Result<Self, AskModelError> {
     if self.model.is_none() {

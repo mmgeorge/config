@@ -1,9 +1,8 @@
-use crate::session::input::SessionInputQueue;
 use super::*;
 
 /// Preserve the mode, input and exchange selected by the local command.
 pub(in crate::session::exchange) fn begin_local_turn(
-  session: &mut SessionRuntime,
+  session: &mut Execution,
   text: String,
   mode: PromptMode,
   display: Option<ExchangeAdmission>,
@@ -15,7 +14,7 @@ pub(in crate::session::exchange) fn begin_local_turn(
   draft.local_interaction = Some((mode, display, input));
   if matches!(mode, PromptMode::Plan | PromptMode::PlanDiscussion) {
     let task = session
-      .view.session.task()?
+      .state.committed.task()?
       .context("planning requires an active task")?;
     input_state.planning = super::task::planning_context(session, &task, mode)?;
   }
@@ -46,7 +45,7 @@ async fn indexed_opening_before_turn_request_stays_unchanged_on_restore() -> Res
   };
   let mut live = crate::session::test::initialize(initialize("first", None))?;
   let session = live.info.id.clone();
-  let queue = live.view().get::<SessionInputQueue>().clone();
+  let queue = live.state.inputs.clone();
   let input = crate::session::command::InputId::new("opening-input")?;
   let text = "Retain this interrupted opening";
   let admitted = queue.apply(InputOperation {
@@ -75,7 +74,7 @@ async fn indexed_opening_before_turn_request_stays_unchanged_on_restore() -> Res
     PromptMode::Chat,
   )?;
   let submission = live
-    .view.get::<crate::session::provider::submission::SubmissionStore>()
+    .state.submissions
     .prepare(&request, SubmissionPolicy::Editable(input.clone()))?;
   queue.transition(
     input.as_str(),
@@ -152,7 +151,7 @@ async fn indexed_opening_before_turn_request_stays_unchanged_on_restore() -> Res
   assert_eq!((cause, closed_at_ms, intent), (None, None, None));
   assert!(opening.completed_at_ms().is_none());
   assert_eq!(turn_count()?, 0);
-  let queue = recovered.view().get::<SessionInputQueue>().snapshot()?;
+  let queue = recovered.state.inputs.snapshot()?;
   assert!(
     queue.messages.is_empty(),
     "the interrupted opening reentered the queue: {:?}",

@@ -3,7 +3,7 @@ use {
   forge_exchange::metrics::context::{ContextSample, ContextTurn},
 };
 
-fn measure_successor(live: &mut SessionRuntime, exchange: &str, used: u64) -> Option<u64> {
+fn measure_successor(live: &mut Execution, exchange: &str, used: u64) -> Option<u64> {
   live
     .context_growth
     .record_sample(
@@ -33,15 +33,15 @@ async fn compaction_preserves_capabilities_and_rejects_unconfirmed_evidence() ->
   let data = tempfile::tempdir()?;
   let mut live = crate::session::test::fixture_state(workspace.path(), data.path());
   live.capability.native_compact = true;
-  live.info.native_compact = true;
+  live.info.settings.native_compact = true;
   live.info.provider_session_id = Some("context-thread".into());
   live.info.context_usage = ContextUsage::reported(900, 4000);
   assert_eq!(measure_successor(&mut live, "before-manual", 900), None);
   let capability = live.capability.clone();
-  let resolved_model = live.info.resolved_model.clone();
+  let resolved_model = live.info.settings.resolved_model.clone();
   let document = DocumentId("live-compaction".into());
   {
-    live.view.get::<SharedTimeline>().update(|timeline| timeline.open_with_history(
+    live.state.timeline.update(|timeline| timeline.open_with_history(
       &live.store,
       document.clone(),
       ViewId("compaction-view".into()),
@@ -75,7 +75,7 @@ async fn compaction_preserves_capabilities_and_rejects_unconfirmed_evidence() ->
       output: Ok(completed),
     })?;
     // Rendering must not read SQLite either.
-    live.view.get::<SharedTimeline>().update(|timeline| timeline.flush_document())?;
+    live.state.timeline.update(|timeline| timeline.flush_document())?;
     Ok(saved)
   })();
   crate::history::test::fixture_connection(&live.store)
@@ -87,12 +87,12 @@ async fn compaction_preserves_capabilities_and_rejects_unconfirmed_evidence() ->
   let (_terminal, failure) = settlement?;
   assert!(failure.is_none());
   assert_eq!(live.capability, capability);
-  assert!(live.info.native_compact);
-  assert_eq!(live.info.resolved_model, resolved_model);
+  assert!(live.info.settings.native_compact);
+  assert_eq!(live.info.settings.resolved_model, resolved_model);
   assert_eq!(live.info.context_usage.as_ref().unwrap().used, 100);
   assert_eq!(measure_successor(&mut live, "after-manual", 100), None);
   {
-    let attached = live.view.get::<SharedTimeline>().update(|timeline| timeline.snapshot(&document))?;
+    let attached = live.state.timeline.update(|timeline| timeline.snapshot(&document))?;
     let compacted = |snapshot: &forge_buffer::patch::BufferSnapshot| {
       snapshot
         .block

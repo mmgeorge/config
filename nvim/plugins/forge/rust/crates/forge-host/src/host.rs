@@ -1,9 +1,11 @@
 use {
-  crate::{diagram::DiagramRenderer, error::{Context, Result}, markdown::MarkdownService, router::Router, status},
+  crate::{error::{Context, Result}, router::Router, status},
+  forge_diagram::DiagramRenderer,
   forge_diff::engine::DiffEngine,
   forge_git::store::RepositoryStore,
   forge_github::{Github, GithubShutdown},
-  forge_harness::{harness::sessions::HarnessHost, markdown_math::MarkdownMath},
+  forge_harness::harness::sessions::HarnessService,
+  forge_markdown::{MarkdownService, math::MarkdownMath},
   forge_protocol::{RequestContext, outbound},
   forge_rpc_macros::commands,
   forge_source_view::source_document::SourceOpen,
@@ -54,7 +56,7 @@ pub(crate) struct Host {
   sources: Arc<forge_source_view::source_document::SourceDocumentService>,
   repositories: Arc<RepositoryStore>,
   diff: Arc<DiffEngine>,
-  harness: Arc<HarnessHost>,
+  harness: Arc<HarnessService>,
   github: Arc<Github>,
 }
 
@@ -98,7 +100,7 @@ impl Host {
       Arc::clone(&diff),
       Arc::clone(&syntax),
     );
-    let harness = HarnessHost::new(
+    let harness = HarnessService::new(
       forge_providers::catalog(),
       Arc::clone(&repositories),
       Arc::clone(&diff),
@@ -175,7 +177,7 @@ impl Host {
     let (status, harness, diagram_renderer, text, github) = tokio::join!(
       status::shutdown(&self.status, self.exit_log.as_deref()),
       self.harness.shutdown(SHUTDOWN_DEADLINE),
-      self.diagram_renderer.shutdown(),
+      self.diagram_renderer.shutdown(SHUTDOWN_DEADLINE),
       self.text.shutdown(SHUTDOWN_DEADLINE),
       self.github.shutdown(SHUTDOWN_DEADLINE),
     );
@@ -188,7 +190,7 @@ impl Host {
     let results = [
       status,
       harness.context("shut down Harness sessions"),
-      diagram_renderer,
+      diagram_renderer.map_err(crate::HostError::from),
       text.context("shut down text correction"),
       review.context("shut down GitHub reviews"),
       issues.context("shut down GitHub issues"),

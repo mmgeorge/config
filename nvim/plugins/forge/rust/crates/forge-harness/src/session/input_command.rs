@@ -1,10 +1,8 @@
 //! Check attachments off the session loop before applying an input action.
 
-use crate::session::input::SessionInputQueue;
-use crate::session::questions::SessionQuestions;
 use {
   super::{
-    SessionView,
+    SessionState,
     command::{Command, CommandError, InputSubmissionTarget},
     command_queue::QueuedCommand,
   },
@@ -170,19 +168,18 @@ fn spawn_attachment_scan(
 pub(super) fn apply_input(
   run: &InputCommandRun,
   prepared: &AttachmentAvailability,
-  view: &SessionView,
+  view: &SessionState,
 ) -> Result<InputUpdate, InputCommandError> {
   let mut operation = crate::session::input::InputOperation::from_request(&run.command.request);
   prepared.apply_to(&mut operation.action);
   if let InputAction::Submit { message } = &mut operation.action
     && matches!(message.kind, InputKind::Clarification { .. })
   {
-    let snapshot = view.get::<SessionInputQueue>().snapshot().map_err(InputCommandError::Domain)?;
+    let snapshot = view.inputs.snapshot().map_err(InputCommandError::Domain)?;
     submit_clarification(view, &operation.id, message)?;
     return Ok(InputUpdate::question_committed(operation.id, snapshot));
   }
-  view
-    .get::<SessionInputQueue>()
+  view.inputs
     .apply(operation)
     .map_err(|error| match error.into_kind() {
       crate::error::HarnessError::InputRejectedError(rejection) => {
@@ -193,7 +190,7 @@ pub(super) fn apply_input(
 }
 
 fn submit_clarification(
-  view: &SessionView,
+  view: &SessionState,
   operation_id: &str,
   message: &mut InputMessage,
 ) -> Result<(), InputCommandError> {
@@ -210,8 +207,7 @@ fn submit_clarification(
       question_id,
       revision,
     } => {
-      view
-        .get::<SessionQuestions>()
+      view.questions
         .apply(crate::session::questions::QuestionCommand {
           operation_id: operation_id.to_owned(),
           attachments: std::mem::take(&mut message.attachments),
@@ -232,8 +228,7 @@ fn submit_clarification(
       Ok(())
     },
     InputSubmissionTarget::PlanReview { .. } => {
-      let replay = view
-        .get::<SessionQuestions>()
+      let replay = view.questions
         .has_clarification_operation(operation_id)
         .map_err(InputCommandError::Domain)?;
       if !replay
@@ -242,8 +237,7 @@ fn submit_clarification(
       {
         return Err(reject());
       }
-      view
-        .get::<SessionQuestions>()
+      view.questions
         .submit_targeted_clarification(operation_id, message)
         .map_err(InputCommandError::Domain)
     },

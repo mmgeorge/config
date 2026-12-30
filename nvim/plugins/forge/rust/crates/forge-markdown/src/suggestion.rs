@@ -5,8 +5,13 @@
 //! A
 //! completed reply may answer with one ```` ```suggestion START-END ```` fence
 //! whose one-based, inclusive endpoints address lines inside that captured range.
-//! This module reads both from thread text and validates the pair. Nothing here
-//! touches a file; the editor applies the edit after the user confirms it.
+//! This module reads both from thread text and validates the pair. Previews can
+//! read current workspace source. The editor applies edits after confirmation.
+
+pub mod preview;
+mod resolve;
+
+pub use resolve::{local_source, resolve_suggestion};
 
 use {
   crate::markdown::{MarkdownCode, MarkdownCodeRow, RenderedMarkdown, linked_source_fences},

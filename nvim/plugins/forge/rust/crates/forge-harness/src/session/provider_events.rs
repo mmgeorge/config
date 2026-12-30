@@ -5,10 +5,10 @@ use {
   super::*,
   crate::{
     history::{
-      pending::{PendingInputs, ToolResolution}, session::repository as session_history,
+      pending::ToolResolution, session::repository as session_history,
 
     },
-    session::{ExchangeChange, checks::CheckSupervisor, timeline::SharedTimeline},
+    session::ExchangeChange,
   },
   forge_provider_api::TurnEvent,
 };
@@ -33,7 +33,7 @@ pub(super) struct ExchangeEventContext<'a> {
 
 /// Apply a root event after the caller has matched its thread and exchange.
 pub(super) fn apply_provider_event(
-  session: &mut SessionRuntime,
+  session: &mut Execution,
   interaction: &mut ActiveExchange,
   provider_event: HarnessEvent,
   receipt: Option<&forge_provider_api::SubmissionId>,
@@ -52,7 +52,7 @@ pub(super) fn apply_provider_event(
         event: forge_provider_api::ThreadEvent::CompactionUpdated { .. },
         thread_id,
       } => {
-        if session.provider_runtime.provider.binding_source_status(
+        if session.provider_handle().binding_source_status(
           &source.binding_id,
           &scope.thread(),
           Some(thread_id),
@@ -123,7 +123,7 @@ pub(super) fn apply_provider_event(
 /// Apply a turn or item event once and update the attached transcript under the
 /// same lock.
 pub(super) fn apply_exchange_content(
-  session: &mut SessionRuntime,
+  session: &mut Execution,
   active: &mut ActiveExchange,
   provider_event: HarnessEvent,
   receipt: Option<&forge_provider_api::SubmissionId>,
@@ -172,7 +172,7 @@ pub(super) fn apply_exchange_content(
     }
   }
   let previous_source_count = interaction.source_node_count();
-  let timeline = Arc::clone(session.view.get::<SharedTimeline>());
+  let timeline = Arc::clone(&session.state.timeline);
   let context = exchange_event_context(
     session,
     interaction,
@@ -225,7 +225,7 @@ pub(super) fn apply_exchange_content(
       None
     }
     else {
-      Some(session.view.exchange_status(Some(interaction))?)
+      Some(session.state.exchange_status(Some(interaction))?)
     };
     timeline.update(|timeline| timeline.update(interaction, change, phase.as_ref()))?
   };
@@ -279,7 +279,7 @@ fn publish_exchange_content(
 }
 
 fn update_turn_model(
-  session: &mut SessionRuntime,
+  session: &mut Execution,
   interaction: &Exchange,
   provider_event: &HarnessEvent,
 ) -> Result<Option<SessionUpdate>> {
@@ -308,7 +308,7 @@ fn update_turn_model(
   let model = turn
     .resolved_model()
     .map(|model| model.model_id.as_str().to_owned())
-    .or_else(|| session.info.resolved_model.clone());
+    .or_else(|| session.info.settings.resolved_model.clone());
   session.retain_resolved_model(model.clone())?;
   Ok(Some(SessionUpdate::Runtime {
     session_id: session.info.id.clone(),
@@ -321,7 +321,7 @@ fn update_turn_model(
 
 /// Send status before the transcript wake.
 pub(super) fn content_updates(
-  session: &SessionRuntime,
+  session: &Execution,
   active: &mut ActiveExchange,
   patch: Option<TimelineChange>,
   update: Option<SessionUpdate>,
@@ -343,7 +343,7 @@ pub(super) fn content_updates(
 /// Snapshot work owed to this parent before its prose can enter the answer
 /// slot.
 fn pending_response_checks(
-  session: &SessionRuntime,
+  session: &Execution,
   exchange: &Exchange,
   event: &ProviderEvent,
 ) -> Result<Vec<String>> {
@@ -362,15 +362,14 @@ fn pending_response_checks(
     return Ok(Vec::new());
   }
   session
-    .view
-    .get::<CheckSupervisor>()
+    .state.checks
     .pending_exchange_checks(exchange)
 }
 
 /// Resolve pending checks and the original submission before locking the
 /// timeline.
 pub(super) fn exchange_event_context<'a>(
-  session: &'a mut SessionRuntime,
+  session: &'a mut Execution,
   exchange: &Exchange,
   provider_event: &HarnessEvent,
   receipt: Option<&forge_provider_api::SubmissionId>,
@@ -385,7 +384,7 @@ pub(super) fn exchange_event_context<'a>(
         if matches!(event.as_ref(), ProviderEvent::Turn { event: TurnEvent::Started(_), .. }))
   {
     receipt
-      .map(|id| session.view.get::<crate::session::provider::submission::SubmissionStore>().submission(id.as_str()))
+      .map(|id| session.state.submissions.submission(id.as_str()))
       .transpose()?
   }
   else {
@@ -394,9 +393,9 @@ pub(super) fn exchange_event_context<'a>(
   Ok(ExchangeEventContext {
     terminal_policy: terminal_policy(session, provider_event),
     store: &mut session.store,
-    submissions: session.view.get::<crate::session::provider::submission::SubmissionStore>(),
+    submissions: &session.state.submissions,
     submission,
-    pending: session.view.get::<PendingInputs>(),
+    pending: &session.state.inputs.pending,
     pending_message_ids,
     access_label,
     pending_checks,
@@ -406,7 +405,7 @@ pub(super) fn exchange_event_context<'a>(
 }
 
 fn terminal_policy(
-  session: &SessionRuntime,
+  session: &Execution,
   provider_event: &HarnessEvent,
 ) -> crate::session::TerminalCompactionPolicy {
   if session.capability.compaction.background {
@@ -513,7 +512,7 @@ fn confirm_tool_inputs(
 /// active binding can change capabilities. A known retired thread cannot
 /// replace the resume ID.
 fn apply_thread_update(
-  session: &mut SessionRuntime,
+  session: &mut Execution,
   provider_event: &HarnessEvent,
 ) -> Result<Option<SessionUpdate>> {
   use {
@@ -542,7 +541,7 @@ fn apply_thread_update(
       ProviderEvent::Provider {
         event: ProviderConnectionEvent::CapabilitiesChanged(manifest),
       } => {
-        let status = session.provider_runtime.provider.binding_source_status(
+        let status = session.provider_handle().binding_source_status(
           &source.binding_id,
           &scope.thread(),
           None,
@@ -557,7 +556,7 @@ fn apply_thread_update(
         event: ThreadEvent::IdentityResolved(id),
       } => {
         let thread = scope.thread();
-        let status = session.provider_runtime.provider.binding_source_status(
+        let status = session.provider_handle().binding_source_status(
           &source.binding_id,
           &thread,
           Some(thread_id),
@@ -590,13 +589,13 @@ fn apply_thread_update(
 
 /// Save one newly granted directory and publish the updated permissions.
 fn apply_directory_access(
-  session: &mut SessionRuntime,
+  session: &mut Execution,
   grant: &crate::session::approvals::directory::DirectoryGrant,
 ) -> Result<SessionUpdate> {
   use crate::session::approvals::directory::DirectoryOperation;
   let directories = match grant.operation {
-    DirectoryOperation::Read => &mut session.info.access.readable_directory,
-    DirectoryOperation::Write => &mut session.info.access.writable_directory,
+    DirectoryOperation::Read => &mut session.info.settings.access.readable_directory,
+    DirectoryOperation::Write => &mut session.info.settings.access.writable_directory,
   };
   if !directories.contains(&grant.path) {
     directories.push(grant.path.clone());
@@ -608,15 +607,14 @@ fn apply_directory_access(
 }
 
 /// Discard negotiated capabilities after the previous provider thread closes.
-pub(super) fn clear_effective_capabilities(session: &mut SessionRuntime) -> Result<()> {
+pub(super) fn clear_effective_capabilities(session: &mut Execution) -> Result<()> {
   let capability = session
-    .provider_runtime
-    .provider
+    .provider_handle()
     .descriptor()
     .capability
     .clone();
   let mut published = session
-    .view
+    .state
     .metadata
     .write()
     .map_err(|_| crate::HarnessError::Poisoned("provider_event metadata lock poisoned"))?;
@@ -630,7 +628,7 @@ pub(super) fn clear_effective_capabilities(session: &mut SessionRuntime) -> Resu
 /// Apply capabilities only for the current root thread. A child or a previous
 /// binding must never change saved fork or compaction support.
 fn apply_negotiated_capabilities(
-  session: &mut SessionRuntime,
+  session: &mut Execution,
   scope: &forge_provider_api::EventScope,
   binding_id: &forge_provider_api::BindingId,
   manifest: &forge_provider_api::CapabilityManifest,
@@ -639,15 +637,14 @@ fn apply_negotiated_capabilities(
   let thread = scope.thread();
   if thread == crate::session::provider::ThreadIdentity::root(&session.info.id)
     && session
-      .provider_runtime
-      .provider
+      .provider_handle()
       .binding_source_status(binding_id, &thread, None)?
       == crate::session::provider::NativeBindingStatus::Active
   {
     apply_effective_capabilities(session, manifest.clone())?;
-    session.view.get::<crate::session::name::SessionName>().update_provider_thread(
+    session.state.name.update_provider_thread(
       &session.info.id,
-      Some((&session.provider_runtime.provider, binding_id)),
+      Some((&session.provider_handle(), binding_id)),
     );
     // Some providers report their native resume ID only when the thread opens.
     if let Some(history) = history
@@ -661,12 +658,12 @@ fn apply_negotiated_capabilities(
 
 /// Apply a new manifest before the next input or settings change.
 fn apply_effective_capabilities(
-  session: &mut SessionRuntime,
+  session: &mut Execution,
   manifest: forge_provider_api::CapabilityManifest,
 ) -> Result<()> {
   use forge_provider_api::capability::{CapabilityId, Support};
   crate::error::ensure!(
-    manifest.provider == session.provider_runtime.provider.descriptor().kind,
+    manifest.provider == session.provider_handle().descriptor().kind,
     "capability snapshot crosses provider ownership"
   );
   if session
@@ -701,8 +698,8 @@ fn apply_effective_capabilities(
   capability.compaction.metrics = supports(CapabilityId::CompactionMetrics);
   capability.catalog.skill = supports(CapabilityId::SkillCatalog);
   capability.catalog.mcp = supports(CapabilityId::McpCatalog);
-  let native_flags_changed = session.info.native_fork != capability.native_fork
-    || session.info.native_compact != capability.native_compact;
+  let native_flags_changed = session.info.settings.native_fork != capability.native_fork
+    || session.info.settings.native_compact != capability.native_compact;
   let committed = (native_flags_changed && !session.is_provisional())
     .then(|| {
       session_history::save_session_native_capabilities(
@@ -715,7 +712,7 @@ fn apply_effective_capabilities(
     })
     .transpose()?;
   let mut published = session
-    .view
+    .state
     .metadata
     .write()
     .map_err(|_| crate::HarnessError::Poisoned("provider_event metadata lock poisoned"))?;
@@ -725,23 +722,23 @@ fn apply_effective_capabilities(
     session.info.name = name;
     session.info.updated_at_ms = updated_at_ms;
   }
-  session.info.native_fork = capability.native_fork;
-  session.info.native_compact = capability.native_compact;
+  session.info.settings.native_fork = capability.native_fork;
+  session.info.settings.native_compact = capability.native_compact;
   session.capability = capability;
   session.latest_manifest = Some(manifest);
   drop(published);
-  session.view.session.changed.notify_one();
+  session.state.committed.changed.notify_one();
   Ok(())
 }
 
 /// Update the retry schedule on the live record and refresh its status.
 fn apply_provider_retry(
-  session: &mut SessionRuntime,
+  session: &mut Execution,
   active: &mut ActiveExchange,
   address: &forge_provider_api::TurnAddress,
   event: &provider::RetryEvent,
 ) -> Result<Vec<SessionUpdate>> {
-  let changed = session.view.get::<SharedTimeline>().update(|timeline| {
+  let changed = session.state.timeline.update(|timeline| {
     active.update(timeline, |exchange| {
       if exchange.state() != ExchangeState::Running || !exchange.has_turn(address) {
         return Ok(false);
@@ -770,14 +767,14 @@ fn apply_provider_retry(
 
 /// Apply a scoped approval once, then stage its update and document update.
 fn update_approval(
-  session: &mut SessionRuntime,
+  session: &mut Execution,
   interaction: &mut ActiveExchange,
   scope: &crate::session::provider::EventScope,
   approval_source: crate::session::provider::ApprovalSource,
   update: &PermissionApprovalEvent,
 ) -> Result<Vec<SessionUpdate>> {
   if update.is_requested()
-    && !session.view.get::<Approvals>().has_pending_request(
+    && !session.state.approvals.has_pending_request(
       update.request_id().as_str(),
       scope,
       approval_source,
@@ -786,7 +783,7 @@ fn update_approval(
     return Ok(Vec::new());
   }
 
-  let Some(patch) = session.view.get::<SharedTimeline>().update(|timeline| {
+  let Some(patch) = session.state.timeline.update(|timeline| {
     let activity_changed = interaction.update(timeline, |exchange| {
       let previous = (exchange.clock, exchange.metrics.awaiting_approval());
       if !exchange.record_approval(scope, update, session.clock.now_ms())? {
@@ -800,7 +797,7 @@ fn update_approval(
       return Ok(None);
     };
     let exchange = interaction.record();
-    let status = session.view.exchange_status(Some(exchange))?;
+    let status = session.state.exchange_status(Some(exchange))?;
     let patch = timeline.update_approval(exchange, update, activity_changed, &status)?;
     Ok(Some(patch))
   })?
@@ -822,8 +819,8 @@ fn update_approval(
 }
 
 /// Drain pending provider events in order when no turn is processing them.
-pub(super) fn drain_session_events(session: &mut SessionRuntime) -> Result<Vec<OutputUpdate>> {
-  let queue = session.view.get::<crate::session::provider::SessionProvider>().events.current();
+pub(super) fn drain_session_events(session: &mut Execution) -> Result<Vec<OutputUpdate>> {
+  let queue = session.state.provider.events.current();
   // The active turn drains its own events and leaves any remainder for the
   // session.
   if queue.call_claimed() {
@@ -838,7 +835,7 @@ pub(super) fn drain_session_events(session: &mut SessionRuntime) -> Result<Vec<O
 
 /// Handle a queued event between turns.
 pub(super) fn apply_session_event(
-  session: &mut SessionRuntime,
+  session: &mut Execution,
   provider_event: QueueItem,
 ) -> Result<Vec<OutputUpdate>> {
   let provider_event = match provider_event {
@@ -904,7 +901,7 @@ pub(super) fn apply_session_event(
         event: forge_provider_api::ThreadEvent::CompactionUpdated { .. },
         thread_id,
       } => {
-        if session.provider_runtime.provider.binding_source_status(
+        if session.provider_handle().binding_source_status(
           &source.binding_id,
           &scope.thread(),
           Some(thread_id),
@@ -947,7 +944,7 @@ pub(super) fn apply_session_event(
 }
 
 fn idle_provider_events(
-  session: &mut SessionRuntime,
+  session: &mut Execution,
   provider_event: &HarnessEvent,
 ) -> Result<Vec<OutputUpdate>> {
   Ok(match apply_thread_update(session, provider_event)? {

@@ -18,7 +18,7 @@
 use {
   super::{
     HistoryStore,
-    live_session::Session,
+    live_session::CommittedSession,
     pending::{PendingInputRegistry, PendingInputs, PendingMessage, PendingRemoval},
     question_cache::QuestionCache,
   },
@@ -400,25 +400,25 @@ impl HistoryRoot {
     Some(HistoryWriter { state })
   }
 
-  /// Bind the store to the current live session or initialize it once.
-  pub(super) fn bind_session(
+  /// Share the committed facts for this opening or load them once.
+  pub(super) fn bind_committed_session(
     &self,
     session_id: &str,
-    open: impl FnOnce() -> Result<Session>,
-  ) -> Result<Arc<Session>> {
+    open: impl FnOnce() -> Result<CommittedSession>,
+  ) -> Result<Arc<CommittedSession>> {
     let mut sessions = self.lock_sessions()?;
-    if let Some(session) = sessions.get(session_id).and_then(|entry| entry.session.upgrade()) {
+    if let Some(session) = sessions.get(session_id).and_then(|entry| entry.committed.upgrade()) {
       return Ok(session);
     }
     sessions.retain(|_, entry| entry.is_live());
     let session = Arc::new(open()?);
-    sessions.entry(session_id.to_owned()).or_default().session = Arc::downgrade(&session);
+    sessions.entry(session_id.to_owned()).or_default().committed = Arc::downgrade(&session);
     Ok(session)
   }
 
-  /// Get live session state without loading history.
-  pub(super) fn session(&self, session_id: &str) -> Result<Option<Arc<Session>>> {
-    Ok(self.lock_sessions()?.get(session_id).and_then(|entry| entry.session.upgrade()))
+  /// Get an open session's committed facts without loading history.
+  pub(super) fn committed_session(&self, session_id: &str) -> Result<Option<Arc<CommittedSession>>> {
+    Ok(self.lock_sessions()?.get(session_id).and_then(|entry| entry.committed.upgrade()))
   }
 
   /// Find the committed questions that the live session reads.
@@ -460,13 +460,13 @@ impl HistoryRoot {
 
 #[derive(Default)]
 struct SessionRegistration {
-  session: Weak<Session>,
+  committed: Weak<CommittedSession>,
   questions: Weak<QuestionCache>,
 }
 
 impl SessionRegistration {
   fn is_live(&self) -> bool {
-    self.session.strong_count() > 0 || self.questions.strong_count() > 0
+    self.committed.strong_count() > 0 || self.questions.strong_count() > 0
   }
 }
 
@@ -554,7 +554,7 @@ pub(crate) fn is_storage_error(cause: &(dyn std::error::Error + 'static)) -> boo
 /// A multi-thread runtime hands the worker's queued tasks to another thread for
 /// the duration. A current-thread runtime has no second worker, and a thread
 /// outside any runtime has no queue, so both run the work in place.
-fn off_worker<Output>(work: impl FnOnce() -> Output) -> Output {
+pub(crate) fn off_worker<Output>(work: impl FnOnce() -> Output) -> Output {
   let multi_thread = tokio::runtime::Handle::try_current()
     .is_ok_and(|runtime| runtime.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
   if multi_thread {

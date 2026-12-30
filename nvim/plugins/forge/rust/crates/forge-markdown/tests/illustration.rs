@@ -1,7 +1,10 @@
 use {
   forge_buffer::{identity::BlockId, width::WidthProfile},
-  forge_diff_view::{code::analyze_code, view::illustration},
-  forge_markdown::markdown::{MarkdownRenderer, RenderedMarkdown},
+  forge_markdown::{
+    code::analyze_code,
+    illustration,
+    markdown::{MarkdownRenderer, RenderedMarkdown},
+  },
   forge_syntax::{
     syntax::SourceAnalysis,
     workers::{AnalysisPool, PoolLimits},

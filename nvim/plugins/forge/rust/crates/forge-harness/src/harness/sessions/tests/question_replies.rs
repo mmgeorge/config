@@ -1,8 +1,4 @@
 use {
-  crate::session::input::SessionInputQueue,
-  crate::session::questions::SessionQuestions,
-};
-use {
   super::bootstrap::{initialize, submit_input},
   crate::{
     error::{Context, Result},
@@ -39,9 +35,8 @@ async fn question_reply_reaches_provider_once(stop_before_reply: bool) -> Result
   crate::session::checks::configure_fixture(root.path());
   let service = super::bootstrap::service();
   service.open_session(1, initialize(&root, "mock")).await?;
-  let registry = service.registry().await?;
-  let session = registry.initial_session_id().to_owned();
-  let handle = registry.resolve(&session).await?;
+  let session = service.initial_session_id().to_owned();
+  let handle = service.resolve(&session).await?;
   let (started, mut starts) = tokio::sync::mpsc::unbounded_channel();
   let (steered, mut steers) = tokio::sync::mpsc::unbounded_channel();
   let release = Arc::new(tokio::sync::Notify::new());
@@ -91,8 +86,11 @@ async fn question_reply_reaches_provider_once(stop_before_reply: bool) -> Result
       Ok(())
     }
   });
-  let provider = host_fixture_provider(&handle.context.view.data_root, provider);
-  handle.context.live.lock().await.set_provider_for_test(provider);
+  let provider = host_fixture_provider(&handle.state.data_root, provider);
+  handle.inspect(move |live| {
+    live.set_provider_for_test(provider);
+    Ok(())
+  }).await?;
   let (sink, frames) = forge_protocol::outbound::channel();
   let reader = super::bootstrap::drain_output(frames);
   submit_input(&service, &handle, &session, 1, "opening", "Opening prompt", &sink).await?;
@@ -101,11 +99,11 @@ async fn question_reply_reaches_provider_once(stop_before_reply: bool) -> Result
   while !handle.parent_input.accepts_input() {
     tokio::task::yield_now().await;
   }
-  let paused = handle.get::<SessionInputQueue>().suspend(None)?;
+  let paused = handle.state.inputs.suspend(None)?;
   let mut input = ApplyInput::queue("held-followup", "Later")?;
   input.operation.pause_revision = paused.pause_revision;
   handle.input_request(input, &sink, None).await?.send(2, &sink).await?;
-  let questions = handle.get::<SessionQuestions>().ask(
+  let questions = handle.state.questions.ask(
     "outbox-question",
     exchange.as_str(),
     QuestionOrigin::Tool(None),
@@ -117,12 +115,12 @@ async fn question_reply_reaches_provider_once(stop_before_reply: bool) -> Result
     }],
   )?;
   let control = if stop_before_reply {
-    Some(handle.context.command_lock.acquire().await?)
+    Some(handle.state.command_lock.acquire().await?)
   }
   else {
     None
   };
-  handle.get::<SessionQuestions>().apply(QuestionCommand {
+  handle.state.questions.apply(QuestionCommand {
     operation_id: "outbox-answer".into(),
     attachments: Vec::new(),
     question_id: questions[0].clone(),
@@ -144,7 +142,7 @@ async fn question_reply_reaches_provider_once(stop_before_reply: bool) -> Result
     assert!(futures_util::poll!(stop.as_mut()).is_pending());
     drop(control);
     stop.await?.send(request.id, &sink).await?;
-    assert_eq!(handle.get::<SessionQuestions>().pending_replies()?[0].id, "outbox-answer");
+    assert_eq!(handle.state.questions.pending_replies()?[0].id, "outbox-answer");
     assert!(steers.try_recv().is_err());
     submit_input(&service, &handle, &session, 4, "next-prompt", "Next prompt", &sink).await?;
     let (next, carried) = starts
@@ -172,13 +170,13 @@ async fn question_reply_reaches_provider_once(stop_before_reply: bool) -> Result
           if response.question_id == questions[0].as_str() && response.revision == 1
   ));
   assert_eq!(reply.label(), "Workspace");
-  while !handle.get::<SessionQuestions>().pending_replies()?.is_empty() {
+  while !handle.state.questions.pending_replies()?.is_empty() {
     tokio::task::yield_now().await;
   }
   assert!(steers.try_recv().is_err(), "the accepted reply was sent again");
-  let queued = handle.get::<SessionInputQueue>().snapshot()?;
+  let queued = handle.state.inputs.snapshot()?;
   assert!(!crate::session::input::has_admitted_input(
-    handle.get::<SessionInputQueue>(),
+    &handle.state.inputs,
     "outbox-answer"
   )?);
   if !stop_before_reply {
@@ -194,7 +192,7 @@ async fn question_reply_reaches_provider_once(stop_before_reply: bool) -> Result
     );
   }
   release.notify_one();
-  let history = crate::history::ReadStore::current(&handle.context.view.data_root)?;
+  let history = crate::history::ReadStore::current(&handle.state.data_root)?;
   while !history
     .load_exchange(receiving_exchange.as_str())?
     .is_some_and(|exchange| exchange.is_finished())

@@ -48,8 +48,9 @@ impl ComparisonPager {
     Ok(Self::from_analysis(identity, analysis, offset, [None, None]))
   }
 
-  /// Use the same parsed versions for context and matching.
-  pub(super) fn from_analysis(
+  /// Page an existing comparison using the same parsed versions for context
+  /// and matching.
+  pub fn from_analysis(
     identity: BlockId,
     analysis: forge_diff::cache::AnalysisHandle,
     offset: usize,

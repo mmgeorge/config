@@ -51,7 +51,7 @@ pub(super) fn decode_command(request: &Request) -> Result<CommandRequest> {
 /// Resolve after confirmed compaction and required replacement dispatch,
 /// independently of the answer.
 pub(super) async fn apply(
-  handle: &SessionHandle,
+  handle: &Session,
   command: CommandRequest,
   sender: &outbound::Sender,
   turn: crate::session::RequestTurn,

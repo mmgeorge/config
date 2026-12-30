@@ -21,7 +21,7 @@ pub mod session;
 pub use forge_tools::ToolDefinition;
 use {
   crate::{
-    history::live_session::Session,
+    history::live_session::CommittedSession,
     plan::{PlanDocument, PlanState},
     session::{
       command_records::CommandRecords,
@@ -70,7 +70,7 @@ pub(crate) struct ToolContext {
   /// Authenticated provider invocation bound by the MCP endpoint.
   pub(crate) invocation: Option<crate::session::provider::InvocationScope>,
   pub(crate) question_discussion: bool,
-  pub(crate) session: Option<Arc<Session>>,
+  pub(crate) session: Option<Arc<CommittedSession>>,
   /// Per-opening identity shared with callbacks that can mutate session state.
   pub(crate) opening: Weak<CommandRecords>,
   pub(crate) task_permit: Option<crate::task::TaskPermit>,
@@ -234,7 +234,7 @@ impl ToolContext {
   #[cfg(test)]
   pub(crate) fn bind_test_session(
     &mut self,
-    session: Arc<Session>,
+    session: Arc<CommittedSession>,
     opening: &Arc<CommandRecords>,
   ) {
     let (generation, runtime) = session.callback_snapshot().expect("test task snapshot");

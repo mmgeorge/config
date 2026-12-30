@@ -1,8 +1,7 @@
-use crate::session::provider::SessionProvider;
 #[cfg(test)]
 use serde::Serialize;
 use {
-  super::SessionHandle,
+  super::Session,
   crate::{
     error::{Context, Result, ensure},
     history::{HistoryStore, ReadStore, session::repository as session_history},
@@ -244,15 +243,15 @@ pub(super) async fn saved(
 /// Read native billing and attribute it alongside committed token counts for
 /// the same view.
 pub(super) async fn respond_billing(
-  handle: &SessionHandle,
+  handle: &Session,
   session_id: String,
   request: Request,
 ) -> Result<CommandOutput> {
   let UsageBreakdown { view } = request.decode_params()?;
   let provider = handle.provider_handle();
-  let catalog = handle.get::<SessionProvider>().catalog.read().await.clone();
+  let catalog = handle.state.provider.catalog.read().await.clone();
   let binding = provider.query_context(&catalog).await?;
-  let data_root = handle.context.view.data_root.clone();
+  let data_root = handle.state.data_root.clone();
   let mut usage = tokio::task::spawn_blocking(move || -> Result<Breakdown> {
     let history = ReadStore::current(&data_root)?;
     history.read_snapshot(|| {
@@ -336,7 +335,7 @@ pub(super) async fn respond_billing(
     };
     usage.add_native(view, session_usage, native);
   }
-  let current_catalog = handle.get::<SessionProvider>().catalog.read().await.clone();
+  let current_catalog = handle.state.provider.catalog.read().await.clone();
   ensure!(
     Arc::ptr_eq(&provider, &handle.provider_handle())
       && catalog.provider_session_id == current_catalog.provider_session_id

@@ -286,7 +286,7 @@ impl InputRequest {
     Some((turn.scope().clone(), turn.prompt().send_tracker.subscribe()))
   }
 
-  /// Wait for one event without holding the session lock.
+  /// Wait for one event.
   pub(in crate::session) async fn next(&mut self) -> Result<ExchangeEvent> {
     match self.running_mut() {
       Some(running) => running.next().await,

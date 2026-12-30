@@ -1,8 +1,4 @@
 use {
-  crate::session::checks::CheckSupervisor,
-  crate::session::timeline::SharedTimeline,
-};
-use {
   super::{
     bootstrap::{initialize, service},
     input::InputSession,
@@ -11,6 +7,7 @@ use {
     error::{Context, Result},
     history::{HistoryStore, terminal as terminal_history},
     plan::WorkspaceDesign,
+    session::timeline::SharedTimeline,
   },
   std::time::Duration,
 };
@@ -47,9 +44,8 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
   crate::session::checks::configure_fixture(root.path());
   let service = service();
   service.open_session(1, initialize(&root, "mock")).await?;
-  let registry = service.registry().await?;
-  let session_id = registry.initial_session_id().to_owned();
-  let handle = registry.resolve(&session_id).await?;
+  let session_id = service.initial_session_id().to_owned();
+  let handle = service.resolve(&session_id).await?;
   // The editor draws what the timeline publishes, so the final notice is read
   // from an open transcript rather than from a fresh snapshot of durable state.
   let transcript = forge_buffer::identity::DocumentId("transcript:plan-acceptance".into());
@@ -66,7 +62,7 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
     )
     .await?;
   let status_document = super::opened_transcript(published)?.status.document;
-  let files = crate::plan::PlanFileStore::new(&handle.context.view.data_root, root.path())?;
+  let files = crate::plan::PlanFileStore::new(&handle.state.data_root, root.path())?;
   let mut document = crate::plan::test_fixture("acceptance-fixture", "Preserve plan state");
   let mut design = crate::plan::DeclarationDesign::open(root.path())?;
   design.document.overview = "Preserve plan state\n\nA native turn is still responding.\n\nWait for the planning turn to finish before implementation.".into();
@@ -86,9 +82,9 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
   plan.model_revision = 1;
   plan.review_digest = Some(digest);
   plan.state = crate::plan::PlanState::AwaitingReview;
-  let mut store = HistoryStore::open(&handle.context.view.data_root)?;
+  let mut store = HistoryStore::open(&handle.state.data_root)?;
   store.save_plan(&plan)?;
-  handle.context.view.session.start_test_task(
+  handle.state.committed.start_test_task(
     &mut store,
     crate::task::Task::plan(plan.clone(), 1)?,
     1,
@@ -130,7 +126,7 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
     }),
   )
   .await??;
-  let current = handle.context.view.session.task()?;
+  let current = handle.task()?;
   let selection =
     PlanExecutionSelection::capture(&plan, current.as_ref(), crate::task::ExecuteSelection {
       approval_mode: Some(crate::session::ApprovalMode::Allow),
@@ -146,7 +142,7 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
   let terminal_id = "plan_acceptance:accept-while-planning";
   let acceptance = tokio::spawn(async move {
     accepting_session
-      .sender
+
       .execute_identified(command, accepted_sink)
       .await?;
     Ok::<(), crate::error::HarnessError>(())
@@ -161,7 +157,7 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
       }
       if acceptance.is_finished() {
         let decision = handle
-          .sender
+
           .command_status(CommandId::new(terminal_id.strip_prefix("plan_acceptance:").unwrap())?)
           .await?;
         crate::error::bail!("acceptance finished before the planning turn: {decision:?}");
@@ -171,7 +167,7 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
   })
   .await
   .context("approval did not reach its pending boundary")??;
-  assert_eq!(handle.context.view.session.task()?.unwrap().kind(), crate::task::TaskKind::Plan);
+  assert_eq!(handle.task()?.unwrap().kind(), crate::task::TaskKind::Plan);
   tokio::time::timeout(Duration::from_secs(2), acceptance)
     .await
     .context("approval acknowledgement waited for exchange close")???;
@@ -179,11 +175,11 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
     tokio::time::timeout(
       Duration::from_secs(2),
       handle
-        .sender
-        .execute_command(Command::CancelExchange(Default::default())),
+
+        .execute_unidentified(Command::CancelExchange(Default::default())),
     )
     .await??;
-    assert_eq!(handle.context.view.session.task()?.unwrap().kind(), crate::task::TaskKind::Plan);
+    assert_eq!(handle.task()?.unwrap().kind(), crate::task::TaskKind::Plan);
     assert!(matches!(
       terminal_history::terminal_disposition(&store, &session_id, terminal_id)?,
       Some(crate::history::TerminalDisposition::Rejected { .. })
@@ -191,7 +187,7 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
     // Stop acknowledges before native collection releases the provider for
     // shutdown.
     let permit =
-      tokio::time::timeout(Duration::from_secs(2), handle.context.provider_slot.acquire())
+      tokio::time::timeout(Duration::from_secs(2), handle.state.provider_slot.acquire())
         .await
         .context("the interrupted planning turn did not release the provider slot")??;
     drop(permit);
@@ -229,7 +225,7 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
     let duplicate_sink = sink.clone();
     let duplicate = tokio::spawn(async move {
       retrying_session
-        .sender
+
         .execute_identified(duplicate_command, duplicate_sink)
         .await
     });
@@ -246,7 +242,7 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
       }),
     )
     .await??;
-    let before = handle.context.view.session.task()?.unwrap();
+    let before = handle.task()?.unwrap();
     let crate::task::WorkflowSnapshot::Implement { execution } = &before.workflow
     else {
       crate::error::bail!("expected implementation");
@@ -276,10 +272,10 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
     }
     repeated_command.command = Command::Task(TaskCommand::ExecutePlan(repeated_selection));
     handle
-      .sender
+
       .execute_identified(repeated_command, sink.clone())
       .await?;
-    assert_eq!(handle.context.view.session.task()?.unwrap().revision, before.revision);
+    assert_eq!(handle.task()?.unwrap().revision, before.revision);
 
     let history = store.list_exchange(&session_id)?;
     assert_eq!(
@@ -314,7 +310,7 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
         script.apply_command(&session_id, MockResponseCommand::Wait { id: barrier.into() }),
       )
       .await??;
-      let task = handle.context.view.session.task()?.unwrap();
+      let task = handle.task()?.unwrap();
       assert_eq!(task.phase(), crate::task::TaskPhase::Implement);
       let crate::task::WorkflowSnapshot::Implement { execution: running } = &task.workflow
       else {
@@ -324,15 +320,15 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
         running.record.progress, execution.record.progress,
         "the running turn saved progress"
       );
-      assert_eq!(handle.context.provider_slot.available_permits(), 0);
+      assert_eq!(handle.state.provider_slot.available_permits(), 0);
       script
         .apply_command(&session_id, MockResponseCommand::Release { id: barrier.into() })
         .await?;
     }
     tokio::time::timeout(Duration::from_secs(3), async {
       loop {
-        if handle.context.view.session.task()?.is_none()
-          && handle.context.provider_slot.available_permits() == 1
+        if handle.task()?.is_none()
+          && handle.state.provider_slot.available_permits() == 1
         {
           break Ok::<(), crate::error::HarnessError>(());
         }
@@ -345,8 +341,7 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
     // The bound only stops a hung test.
     let published_rows = |document: &forge_buffer::identity::DocumentId| -> Result<Vec<String>> {
       Ok(
-        handle
-          .get::<SharedTimeline>()
+        handle.state.timeline
           .read(|timeline| timeline.snapshot(document))??
           .block
           .iter()
@@ -476,7 +471,7 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
         "reopened implementation report lost its revision provenance: {details}"
       );
     }
-    assert!(handle.context.view.session.task()?.is_none());
+    assert!(handle.task()?.is_none());
     assert!(
       store
         .list_exchange(&session_id)?
@@ -500,7 +495,7 @@ async fn goal_budget_waits_for_its_exchange_to_close() -> Result<()> {
   let handle = &fixture.handle;
   let session = &fixture.session;
   let budget = || {
-    let task = handle.context.view.session.task()?
+    let task = handle.task()?
       .context("missing goal task")?;
     let WorkflowSnapshot::Goal { goal } = &task.workflow
     else {
@@ -522,11 +517,11 @@ async fn goal_budget_waits_for_its_exchange_to_close() -> Result<()> {
     .send(request.id, &fixture.sink)
     .await?;
   fixture.wait(&initial).await?;
-  let history = crate::history::ReadStore::current(&handle.context.view.data_root)?;
+  let history = crate::history::ReadStore::current(&handle.state.data_root)?;
   let original = fixture.started_exchange(&history).await?;
   let check = "goal-budget-check";
   let finish_check = crate::session::checks::hold_tool_check(
-    handle.get::<CheckSupervisor>().clone(),
+    handle.state.checks.clone(),
     &original,
     check,
   )?;
@@ -563,7 +558,7 @@ async fn goal_budget_waits_for_its_exchange_to_close() -> Result<()> {
   assert_eq!(closed.state(), crate::session::ExchangeState::Complete);
   assert_eq!(closed.turn.len(), 2);
   assert_eq!(budget()?.0, 1, "the two-turn exchange charged more than one allowance");
-  let mut store = HistoryStore::open(&handle.context.view.data_root)?;
+  let mut store = HistoryStore::open(&handle.state.data_root)?;
   assert!(
     crate::history::task::close_exchange(
       &mut store,

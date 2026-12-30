@@ -1,7 +1,7 @@
 use {
   crate::{
     error::Result,
-    session::{SessionRuntime, provider::ProviderCapability},
+    session::{Execution, provider::ProviderCapability},
     settings::PortableSettings,
   },
   forge_provider_api::capability::CapabilityId,
@@ -44,13 +44,13 @@ impl ResourceSelection {
 ///
 /// An already applied revision has no patch to retry.
 pub(crate) fn retry_patch(
-  session: &SessionRuntime,
+  session: &Execution,
   captured: &crate::session::command::SessionConfigurationPatch,
 ) -> Result<Option<Box<crate::session::command::SessionConfigurationPatch>>> {
   if captured.application_revision().is_none() {
     return Ok(Some(Box::new(captured.clone())));
   }
-  let revision = crate::settings::SettingsStore::read_only(&session.view.data_root)?
+  let revision = crate::settings::SettingsStore::read_only(&session.state.data_root)?
     .get(&session.info.workspace, &session.info.id, &session.info.provider)?
     .revision;
   if session.applied_settings_revision == Some(revision) {

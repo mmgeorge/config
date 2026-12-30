@@ -2,17 +2,14 @@
 
 use {
   super::{
-    SharedTimeline, SessionView, context::SessionContext,
-    questions::{QuestionEvent, SessionQuestions},
+    SessionState,
+    questions::QuestionEvent,
 
   },
   crate::{
     error::Context,
-    history::pending::{PendingInputs, PendingSource, QuestionSource},
-    session::{
-      input::{InputKind, InputMessage, SessionInputQueue, can_send},
-      provider::submission::SubmissionStore,
-    },
+    history::pending::{PendingSource, QuestionSource},
+    session::input::{InputKind, InputMessage, can_send},
   },
   forge_exchange::input::InputId,
   tokio::time::Instant,
@@ -45,7 +42,7 @@ impl QuestionInputs {
   }
 
   /// Reconcile sent input receipts and retry failed updates after a delay.
-  pub(super) fn update(&mut self, services: &SessionContext) -> crate::error::Result<()> {
+  pub(super) fn update(&mut self, shared: &SessionState) -> crate::error::Result<()> {
     if !self.requested
       || self
         .retry_at
@@ -53,7 +50,7 @@ impl QuestionInputs {
     {
       return Ok(());
     }
-    let result = self.reconcile(services);
+    let result = self.reconcile(shared);
     match &result {
       Ok(_) => {
         self.requested = false;
@@ -88,12 +85,12 @@ impl QuestionInputs {
 
   /// Reconcile the outbox with the provider receipts and send the current
   /// question revision.
-  fn reconcile(&mut self, services: &SessionContext) -> crate::error::Result<()> {
-    let snapshot = services.get::<SessionQuestions>().snapshot();
+  fn reconcile(&mut self, shared: &SessionState) -> crate::error::Result<()> {
+    let snapshot = shared.questions.snapshot();
     let revision = snapshot.revision;
     if self.sent_question_revision != Some(revision) {
-      services.get::<SessionInputQueue>().changed.notify_one();
-      services
+      shared.inputs.changed.notify_one();
+      shared
         .output
         .questions_changed(QuestionEvent::Changed(snapshot))?;
       self.sent_question_revision = Some(revision);
@@ -104,12 +101,12 @@ impl QuestionInputs {
 
 /// Select a committed reply under its original operation identity.
 pub(super) fn pending_reply(
-  services: &SessionContext,
+  shared: &SessionState,
   active: Option<&crate::session::provider::InvocationScope>,
   in_flight: impl Fn(&str) -> bool,
 ) -> crate::error::Result<Option<InputMessage>> {
-  let pending = services.get::<PendingInputs>();
-  let questions = services.get::<SessionQuestions>();
+  let pending = &shared.inputs.pending;
+  let questions = &shared.questions;
   for message in pending.snapshot(|message| matches!(message.source, PendingSource::Question(_))) {
     let PendingSource::Question(QuestionSource {
       operation_id: _,
@@ -123,7 +120,7 @@ pub(super) fn pending_reply(
     };
     if in_flight(&message.id)
       || pending.awaits_tool_confirmation(&message.id)
-      || !can_send_pending(services, &message.id, active)?
+      || !can_send_pending(shared, &message.id, active)?
     {
       continue;
     }
@@ -133,7 +130,7 @@ pub(super) fn pending_reply(
       .replies()
       .and_then(|replies| replies.split_first())
       .context("pending question batch has no replies")?;
-    let task = services.view.session.task()?;
+    let task = shared.committed.task()?;
     let disposition = questions.reply_disposition(
       task_id.as_deref(),
       std::iter::once(reply).chain(additional_replies),
@@ -169,10 +166,9 @@ pub(super) fn pending_reply(
 /// A plan or exchange clarification uses its existing discussion model and
 /// exact target.
 pub(super) fn pending_clarification(
-  services: &SessionContext,
+  shared: &SessionState,
 ) -> crate::error::Result<Option<InputMessage>> {
-  for pending in services
-    .get::<PendingInputs>()
+  for pending in shared.inputs.pending
     .snapshot(|message| matches!(message.source, PendingSource::Clarification { .. })) {
     let PendingSource::Clarification {
       target,
@@ -193,8 +189,8 @@ pub(super) fn pending_clarification(
       can_steer: true,
     })
     .with_turn(pending.input.turn().clone());
-    if can_send_pending(services, message.id.as_str(), None)?
-      && can_send(&services.view, &message, false)?
+    if can_send_pending(shared, message.id.as_str(), None)?
+      && can_send(shared, &message, false)?
     {
       return Ok(Some(message));
     }
@@ -205,27 +201,25 @@ pub(super) fn pending_clarification(
 /// Check whether a committed pending row can be offered through this live
 /// invocation.
 pub(super) fn can_send_pending(
-  services: &SessionContext,
+  shared: &SessionState,
   id: &str,
   active: Option<&crate::session::provider::InvocationScope>,
 ) -> crate::error::Result<bool> {
-  services
-    .get::<SubmissionStore>()
-    .can_send_pending(services.view.session_id(), id, active)
+  shared.submissions
+    .can_send_pending(shared.session_id(), id, active)
 }
 
 /// Redraw the unfinished exchange with the question store's current rows.
 ///
 /// A waiting `question_ask` hands a committed answer to the provider without
 /// any provider event that would redraw the exchange, so the session redraws it
-/// before acknowledging a committed question change. The caller may still hold
-/// the session lock while waiting for that acknowledgement.
-pub(super) fn refresh_question_rows(view: &SessionView) -> crate::error::Result<()> {
-  let timeline = view.get::<SharedTimeline>();
+/// before acknowledging a committed question change.
+pub(super) fn refresh_question_rows(view: &SessionState) -> crate::error::Result<()> {
+  let timeline = &view.timeline;
   let Some(exchange_id) = timeline.read(|timeline| {
     timeline.unfinished_exchange().map(|exchange| exchange.id.clone())
   })? else { return Ok(()) };
-  let questions = view.get::<SessionQuestions>().exchange_questions(&exchange_id)?;
+  let questions = view.questions.exchange_questions(&exchange_id)?;
   timeline.update(|timeline| {
     let Some(exchange) = timeline
       .unfinished_exchange()

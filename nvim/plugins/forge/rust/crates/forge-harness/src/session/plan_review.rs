@@ -825,7 +825,7 @@ impl<'session> SessionPlans<'session> {
   pub(crate) fn validate_plan_execution(
     &self,
     selection: &crate::session::command::PlanExecutionSelection,
-    cache: &crate::history::live_session::Session,
+    cache: &crate::history::live_session::CommittedSession,
     approval_modes: Vec<ApprovalMode>,
   ) -> std::result::Result<ValidatedPlanExecution, crate::session::command::TaskCommandError> {
     let request = selection.normalized_request();
@@ -852,13 +852,13 @@ impl<'session> SessionPlans<'session> {
     &self,
     selection: &crate::session::command::PlanExecutionSelection,
     now_ms: i64,
-    cache: &crate::history::live_session::Session,
+    cache: &crate::history::live_session::CommittedSession,
     approval_modes: Vec<ApprovalMode>,
   ) -> std::result::Result<PlanExecutionDecision, crate::session::command::TaskCommandError> {
     let mut validated = self.validate_plan_execution(selection, cache, approval_modes)?;
     let mut plan = validated.capture.plan.clone();
     let runtime = cache
-      .runtime()
+      .task_state()
       .map_err(|_| TaskCommandError::StateUnavailable)?;
     let current = runtime.task.as_ref();
     selection.validate_target(current)?;
@@ -968,13 +968,13 @@ impl<'session> SessionPlans<'session> {
     &self,
     selection: &crate::session::command::PlanSelection,
     request: &crate::task::ExecuteSelection,
-    cache: &crate::history::live_session::Session,
+    cache: &crate::history::live_session::CommittedSession,
   ) -> Result<ExecutionCapture> {
     let store = crate::history::ReadStore::current(self.data_root)?;
     let session = store
       .load_session(self.session_id)?
       .context("session is missing")?;
-    let session = cache.to_record(session.details)?;
+    let session = session.details.with_task(cache.task()?);
     let plan = store
       .load_plan(selection.id().as_str())?
       .context("plan is missing")?;
@@ -1030,7 +1030,7 @@ impl<'session> SessionPlans<'session> {
     let executor = selection
       .plan_executor
       .as_ref()
-      .unwrap_or(&session.details.plan_executor);
+      .unwrap_or(&session.details.settings.plan_executor);
     if executor.enabled {
       crate::error::ensure!(
         executor.model.is_some() && executor.effort.is_some(),
@@ -1039,7 +1039,7 @@ impl<'session> SessionPlans<'session> {
     }
     Ok(ExecutionChoices {
       execution: crate::task::ExecutionEntry {
-        approval_mode: selection.approval_mode.unwrap_or(session.details.approval_mode),
+        approval_mode: selection.approval_mode.unwrap_or(session.details.settings.approval_mode),
         executor: executor.clone(),
       },
       feedback: self.execution_feedback(capture, selection)?,

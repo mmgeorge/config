@@ -3,28 +3,24 @@
 use {
   super::{
     active_command::{ActiveCommand, CommandEvent},
-    checks::CheckSupervisor,
     command::{
       Command, CommandError, CommandId, CommandOutcome, CommandRequest, ConfigurationError,
       ExecuteCommandError, InputId, InputRevision,
     },
     error::{OperationError, StopError},
     input::{
-      SessionInputQueue,
       send::{InputCleanup, InputSend, InputSendEvent, InputSendProgress, SteeringRoute},
       submissions::{InputOutcome, InputSubmissions, SubmissionUpdate},
     },
-    questions::SessionQuestions,
     recovery::{BlockReason, RecoveryAction},
-    context::SessionContext,
     task_command::TaskCommandProgress,
     turn_stop::{StoppedWork, TurnStatus},
+    SessionState,
   },
   crate::{
     error::Result,
-    history::writer::HistoryWriter,
     session::{
-      ExchangeAction, ExchangeEvent, ExchangeResult, InputRequest, SessionRuntime,
+      ExchangeAction, ExchangeEvent, ExchangeResult, InputRequest, Execution,
       input::ScheduleError,
     },
   },
@@ -34,7 +30,7 @@ use {
     ops::ControlFlow,
     sync::Arc,
   },
-  tokio::sync::{Mutex, mpsc, oneshot, watch},
+  tokio::sync::{mpsc, oneshot, watch},
 };
 
 mod running_input;
@@ -64,7 +60,8 @@ mod storage_failure;
 mod wake;
 use {
   super::{
-    session_queue::{SESSION_QUEUE_CAPACITY, SessionEvent, SessionQueue},
+    command_queue::CommandQueue,
+    session_queue::{SESSION_QUEUE_CAPACITY, SessionEvent},
     shutdown::SessionShutdown,
   },
   checks::CheckWork,
@@ -82,7 +79,14 @@ const SESSION_FAILED: &str =
 
 /// Mutable work scheduled for one session, confined to its update loop.
 struct SessionLoop {
-  queue: SessionQueue,
+  live: Execution,
+  receiver: mpsc::Receiver<SessionEvent>,
+  /// Buffered events and outstanding permits have drained after closure.
+  drained: bool,
+  shutdown_retry: Arc<tokio::sync::Notify>,
+  commands: CommandQueue,
+  /// Submit internal commands without extending the sender lifetime.
+  inbox: mpsc::WeakSender<SessionEvent>,
   /// The next turn holds its provider permit while waiting to start.
   queued_turn: Option<QueuedTurn>,
   /// The active provider turn.
@@ -107,17 +111,17 @@ struct SessionLoop {
   pending_wake: Option<Wake>,
   /// Updates from work that outlives a single turn.
   session_updates: crate::session::updates::SessionUpdateStream,
-  reconnect_requests:
-    VecDeque<oneshot::Sender<Result<super::ReconnectSnapshot, super::ReconnectError>>>,
+  reconnect_requests: VecDeque<super::ReconnectRequest>,
 }
 
 impl SessionLoop {
   /// Process commands and provider events until shutdown finishes.
-  async fn process(mut self, env: &SessionContext) {
+  async fn process(mut self) {
+    let env = self.live.state.clone();
     let mut step = 0_u64;
     loop {
       step = step.checked_add(1).expect("session update step exhausted");
-      if self.update(env, step).await.is_break() {
+      if self.update(&env, step).await.is_break() {
         return;
       }
     }
@@ -125,7 +129,7 @@ impl SessionLoop {
 
   /// Apply intake and ready wakes in order until the next numbered step can
   /// start.
-  async fn update(&mut self, env: &SessionContext, step: u64) -> ControlFlow<()> {
+  async fn update(&mut self, env: &SessionState, step: u64) -> ControlFlow<()> {
     let session_id = env.session_id();
     let command_at_step_entry = self.command.is_some();
     let mut event_budget = EVENT_BUDGET;
@@ -135,35 +139,30 @@ impl SessionLoop {
       let received = step::receive_events(self, env, step, event_budget < EVENT_BUDGET).await;
       flush_visual_batch(env, session_id, step);
       storage_failure::handle(self, env, step).await;
-      step::deliver_updates(self, env, step).await;
+      step::deliver_updates(self, env, step);
       // Apply requests already in the queue before polling more ready events.
       // A new request waits only for the event currently being applied.
       let budget = if received { 0 } else { event_budget };
       let ready = wake::take_ready(self, env, budget).await;
-      let waiting_for_state = if ready.is_none() {
-        self
-          .advance(env, step, command_at_step_entry, had_request)
-          .await
+      if ready.is_none() {
+        self.advance(env, step, command_at_step_entry, had_request).await;
       }
-      else {
-        false
-      };
       // A stopped turn must still drain its running jobs.
       if let Some(turn) = self.running_input.as_mut() {
         turn.start_cleanup_jobs();
       }
       let Some(wake) = ready
       else {
-        return step::finish(self, env, step, waiting_for_state).await;
+        return step::finish(self, env, step).await;
       };
-      let continue_batch = self.queue.receiver.is_empty();
+      let continue_batch = self.receiver.is_empty();
       let command_wake = matches!(&wake, Wake::Command(_));
       let wake_end = wake::handle(self, env, step, wake).await;
       // Admission, an attempt's start, and a command's end all arrive as wakes.
-      step::show_pending_compaction(self, env, step).await;
+      step::show_pending_compaction(self, env, step);
       if matches!(wake_end, WakeEnd::Finished) {
         if command_wake {
-          env.get::<SessionInputQueue>().changed.notify_one();
+          env.inputs.changed.notify_one();
         }
         tokio::task::yield_now().await;
       }
@@ -178,90 +177,53 @@ impl SessionLoop {
   /// been applied.
   async fn advance(
     &mut self,
-    env: &SessionContext,
+    env: &SessionState,
     step: u64,
     command_at_step_entry: bool,
     had_request: bool,
-  ) -> bool {
-    let mut waiting_for_state = false;
-    step::restart_provider(self, env, step).await;
+  ) {
+    step::restart_provider(self, env, step);
     step::start_command(self, env, step, command_at_step_entry).await;
     // A compaction that has just become active is recorded before anything else
     // in this step can yield, so a status read after its start sees it waiting.
-    step::show_pending_compaction(self, env, step).await;
+    step::show_pending_compaction(self, env, step);
     step::start_question_tools(self, env);
-    handlers::checks::start_checks(self, env, &mut waiting_for_state);
-    if let Err(error) = approval_timeout::start(self, env, step, &mut waiting_for_state).await {
+    handlers::checks::start_checks(self, env);
+    if let Err(error) = approval_timeout::start(self, env, step).await {
       tracing::warn!(session = %env.session_id(), step, %error, "could not start approval timeout turn");
     }
-    step::retry_configuration(self, env, step, &mut waiting_for_state).await;
-    input_delivery::deliver(self, env, step).await;
-    step::advance_turn(self, env, step, had_request).await;
-    step::close_interrupted_turn(self, env, step).await;
-    if let Err(error) = handlers::checks::send_pending_check_result(self, env, step).await {
+    step::retry_configuration(self, env, step);
+    input_delivery::deliver(self, env, step);
+    step::advance_turn(self, env, step, had_request);
+    step::close_interrupted_turn(self, env, step);
+    if let Err(error) = handlers::checks::send_pending_check_result(self, env, step) {
       tracing::debug!(session = %env.session_id(), step, %error, "could not send check result");
     }
-    waiting_for_state
   }
 
   /// Wait for earlier editor updates before serving a reconnect snapshot.
-  async fn advance_reconnect(&mut self, env: &SessionContext, step: u64) {
-    let session = env.session_id();
+  fn advance_reconnect(&mut self, env: &SessionState) {
     while let Some(request) = self.reconnect_requests.pop_front() {
-      if request.is_closed() {
+      if request.completion.is_closed() {
         continue;
       }
-      if self.queue.receiver.is_closed() {
-        let _ = request.send(Err(super::ReconnectError::SessionClosed));
+      if self.receiver.is_closed() {
+        let _ = request.completion.send(Err(super::ReconnectError::SessionClosed));
         continue;
       }
-      // A running turn may hold the session state for its whole duration.
-      // Reconnect then reads the committed state with the last published
-      // runtime metadata instead of waiting. The capture may read saved
-      // history, so it runs on the blocking pool.
-      let capture_state = env.live.clone();
-      let view = env.view.clone();
-      let output = env.output.clone();
-      let result = tokio::task::spawn_blocking(move || {
-        super::reconnect::capture(
-          || match capture_state.try_lock() {
-            Ok(live) => live.snapshot(),
-            Err(_) => view.snapshot(),
-          },
-          &view,
-          &output,
-        )
-      })
-      .await
-      .unwrap_or_else(|error| {
-        Err(super::ReconnectError::Snapshot(crate::error::HarnessError::Rejected(format!(
-          "reconnect capture worker failed: {error}"
-        ))))
+      // Capture the current execution metadata before later events can run.
+      let waiting = env.output.reconnect(request, |cursor| {
+        crate::history::writer::off_worker(|| {
+          super::reconnect::capture(self.live.snapshot(), &env.inputs, cursor)
+        })
       });
-      if matches!(
-        &result,
-        Err(super::ReconnectError::Editor(super::output::OutputError::OutputBusy))
-      ) {
+      if let Some(request) = waiting {
         self.reconnect_requests.push_front(request);
-        return;
       }
-      let answered = request.send(result).is_ok();
-      tracing::debug!(session, step, answered, "reconnect request resolved");
       return;
     }
   }
 
-  /// Preserve the first startup failure for UI status and rejected commands.
-  fn fail_startup(
-    &mut self,
-    env: &SessionContext,
-    stage: &str,
-    error: &crate::error::HarnessError,
-  ) {
-    self
-      .provider
-      .fail(env, format!("{stage}: {}", error.display_message()));
-  }
 }
 
 /// Identify what can unblock the next input selection.
@@ -293,9 +255,9 @@ struct Inputs {
 
 impl Inputs {
   /// Check whether a change has arrived that delivery has not looked at yet.
-  fn ready(&self, env: &SessionContext) -> bool {
+  fn ready(&self, env: &SessionState) -> bool {
     self.delivery == InputDelivery::Ready
-      && env.get::<SessionInputQueue>().can_deliver()
+      && env.inputs.can_deliver()
       && !env.provider_slot.is_closed()
   }
 
@@ -350,24 +312,31 @@ struct RefusedSettings {
 /// Bind check requests before exposing the session and spawn the single update
 /// loop.
 pub(crate) fn start(
-  queue: SessionQueue,
-  context: Arc<SessionContext>,
+  receiver: mpsc::Receiver<SessionEvent>,
+  inbox: mpsc::WeakSender<SessionEvent>,
+  shutdown_retry: Arc<tokio::sync::Notify>,
+  live: Execution,
   session_updates: super::updates::SessionUpdateStream,
   reopen_thread: super::provider_lifecycle::OpenProviderThread,
-) -> tokio::task::JoinHandle<()> {
-  let env = &context;
-  let checks = env.get::<CheckSupervisor>();
+) -> Result<tokio::task::JoinHandle<()>> {
+  let env = live.state.clone();
+  let checks = &env.checks;
   let (check_sender, check_events) = crate::session::checks::tool_runs::CheckRequests::channel();
-  let mut session = SessionLoop {
-    queue,
+  let session = SessionLoop {
+    live,
+    receiver,
+    drained: false,
+    shutdown_retry,
+    commands: CommandQueue::new(env.commands.clone(), env.output.clone()),
+    inbox,
     queued_turn: None,
     running_input: None,
     command: None,
-    history_failures: env.get::<HistoryWriter>().failed(),
+    history_failures: env.history.failed(),
     cleanup: CleanupJobs::default(),
     provider: ProviderConnection::default(),
     reopen_thread,
-    questions: QuestionWork::new(env.get::<SessionQuestions>()),
+    questions: QuestionWork::new(&env.questions),
     checks: CheckWork::new(check_events, checks.clone()),
     settings_retry: SettingsRetry::default(),
     shutdown: None,
@@ -384,23 +353,14 @@ pub(crate) fn start(
     },
     reconnect_requests: VecDeque::new(),
   };
-  if let Err(error) = checks.install_routes(check_sender) {
-    session.fail_startup(env, "Register check commands", &error);
-  }
-  let lifetime = LoopLifetime(context);
-  tokio::spawn(async move {
-    let lifetime = lifetime;
-    session.process(&lifetime.0).await;
-  })
+  checks.install_routes(check_sender)?;
+  Ok(tokio::spawn(session.process()))
 }
 
-/// Release resources owned by the loop even when its future never starts.
-struct LoopLifetime(Arc<SessionContext>);
-
-impl Drop for LoopLifetime {
+impl Drop for SessionLoop {
   fn drop(&mut self) {
-    self.0.get::<super::tools::lsp::LspSelection>().revoke();
-    self.0.output.close();
+    self.live.state.lsp.revoke();
+    self.live.state.output.close();
   }
 }
 

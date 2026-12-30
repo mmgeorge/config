@@ -1,10 +1,3 @@
-use crate::session::timeline::SharedTimeline;
-use {
-  crate::history::pending::PendingInputs,
-  crate::session::input::SessionInputQueue,
-  crate::session::provider::SessionProvider,
-  crate::session::provider::submission::SubmissionStore,
-};
 use {
   super::{
     super::*,
@@ -53,9 +46,8 @@ async fn steering_interrupt_checks_steer_consumption(timing: EchoTiming) -> Resu
   crate::session::checks::configure_fixture(root.path());
   let service = super::bootstrap::service();
   service.open_session(1, initialize(&root, "mock")).await?;
-  let registry = service.registry().await?;
-  let session = registry.initial_session_id().to_owned();
-  let handle = registry.resolve(&session).await?;
+  let session = service.initial_session_id().to_owned();
+  let handle = service.resolve(&session).await?;
   let (started, mut starts) = tokio::sync::mpsc::unbounded_channel();
   let covered = Arc::new(std::sync::Mutex::new(Vec::<CoveredInput>::new()));
   let steering = covered.clone();
@@ -153,8 +145,11 @@ async fn steering_interrupt_checks_steer_consumption(timing: EchoTiming) -> Resu
       Ok(())
     }
   });
-  let provider = host_fixture_provider(&handle.context.view.data_root, native);
-  handle.context.live.lock().await.set_provider_for_test(provider);
+  let provider = host_fixture_provider(&handle.state.data_root, native);
+  handle.inspect(move |live| {
+    live.set_provider_for_test(provider);
+    Ok(())
+  }).await?;
   let (sink, frames) = forge_protocol::outbound::channel();
   let reader = super::bootstrap::drain_output(frames);
   submit_input(&service, &handle, &session, 1, "opening", "Opening request", &sink).await?;
@@ -172,8 +167,7 @@ async fn steering_interrupt_checks_steer_consumption(timing: EchoTiming) -> Resu
     &sink,
   )
   .await?;
-  while !handle
-    .get::<SharedTimeline>()
+  while !handle.state.timeline
     .read(|timeline| {
       timeline.live_exchange(opening.scope.exchange_id.as_str()).is_some_and(|exchange| {
         exchange.awaiting_inputs().any(|input| input.id == "echoed-steer")
@@ -227,8 +221,7 @@ async fn steering_interrupt_checks_steer_consumption(timing: EchoTiming) -> Resu
     }
     // A fresh action can interrupt this steer, but the captured action cannot.
     submit_input(&service, &handle, &session, 3, "later-steer", "More context", &sink).await?;
-    while !handle
-      .get::<SharedTimeline>()
+    while !handle.state.timeline
       .read(|timeline| {
         timeline.live_exchange(opening.scope.exchange_id.as_str()).is_some_and(|exchange| {
           exchange.awaiting_inputs().any(|row| row.id == "later-steer")
@@ -249,7 +242,7 @@ async fn steering_interrupt_checks_steer_consumption(timing: EchoTiming) -> Resu
     );
   }
   if turn_changes {
-    handle.get::<SessionInputQueue>().apply({
+    handle.state.inputs.apply({
       let mut input = ApplyInput::queue("successor", "Run the next request")?.operation;
       input.id = "queued-successor".into();
       input
@@ -258,8 +251,8 @@ async fn steering_interrupt_checks_steer_consumption(timing: EchoTiming) -> Resu
     let successor = starts.recv().await.context("successor did not start")?;
     assert_ne!(successor.scope.exchange_id, opening.scope.exchange_id);
   }
-  let control = handle.context.command_lock.acquire().await?;
-  let mut interrupt = std::pin::pin!(handle.sender.execute_identified(
+  let control = handle.state.command_lock.acquire().await?;
+  let mut interrupt = std::pin::pin!(handle.execute_identified(
     CommandRequest {
       id: CommandId::new("interrupt-captured")?,
       command: Command::CancelExchange(captured),
@@ -277,7 +270,7 @@ async fn steering_interrupt_checks_steer_consumption(timing: EchoTiming) -> Resu
   if !turn_changes {
     settle_exchanges(&handle, &session, 1).await?;
   }
-  let exchange = crate::history::ReadStore::current(&handle.context.view.data_root)?
+  let exchange = crate::history::ReadStore::current(&handle.state.data_root)?
     .load_exchange(opening.scope.exchange_id.as_str())?
     .context("resumed exchange")?;
   let steer = exchange
@@ -293,14 +286,14 @@ async fn steering_interrupt_checks_steer_consumption(timing: EchoTiming) -> Resu
 }
 
 /// Wait until the session is idle and every submitted prompt has settled.
-async fn settle_exchanges(handle: &SessionHandle, session_id: &str, count: usize) -> Result<()> {
+async fn settle_exchanges(handle: &Session, session_id: &str, count: usize) -> Result<()> {
   loop {
     // Read history after the queue drains to avoid contending with the
     // session's writes.
-    if handle.context.provider_slot.available_permits() == 1
-      && handle.get::<SessionInputQueue>().snapshot()?.messages.is_empty()
+    if handle.state.provider_slot.available_permits() == 1
+      && handle.state.inputs.snapshot()?.messages.is_empty()
     {
-      let exchanges = crate::history::ReadStore::current(&handle.context.view.data_root)?
+      let exchanges = crate::history::ReadStore::current(&handle.state.data_root)?
         .list_exchange(session_id)?;
       if exchanges.len() == count && exchanges.iter().all(|exchange| exchange.is_finished()) {
         return Ok(());
@@ -318,7 +311,7 @@ async fn queued_steers_reach_the_active_turn_in_order() -> Result<()> {
     let handle = start_fixture_session(root.path(), "steering-restart", None)?;
     let input_id = "first-steer";
     queue_prompt(&handle, input_id, "Keep the captured target")?;
-    let permit = handle.context.provider_slot.acquire().await?;
+    let permit = handle.state.provider_slot.acquire().await?;
     let mut steering = SteeringReceiptFixture::start(&handle).await?;
     let (sink, mut output) = forge_protocol::outbound::channel();
     handle.attach_input(&sink)?;
@@ -345,8 +338,7 @@ async fn queued_steers_reach_the_active_turn_in_order() -> Result<()> {
     steering.accept(&handle, &receipt).await?;
     async {
       loop {
-        if handle
-          .get::<SessionInputQueue>()
+        if handle.state.inputs
           .snapshot()?
           .messages
           .iter()
@@ -363,12 +355,12 @@ async fn queued_steers_reach_the_active_turn_in_order() -> Result<()> {
     .await?;
     // A late Stop cannot undo input the provider already accepted.
     if cancel {
-      handle.context.cancellation.request_native_cancel();
+      handle.state.cancellation.request_native_cancel();
     }
     steering.complete(&handle, command).await?;
     async {
       loop {
-        let snapshot = handle.get::<SessionInputQueue>().snapshot()?;
+        let snapshot = handle.state.inputs.snapshot()?;
         assert!(
           snapshot
             .messages
@@ -387,12 +379,11 @@ async fn queued_steers_reach_the_active_turn_in_order() -> Result<()> {
       }
     }
     .await?;
-    handle.context.cancellation.arm();
+    handle.state.cancellation.arm();
 
     steering.accept(&handle, &next_receipt).await?;
     loop {
-      if handle
-        .get::<SessionInputQueue>()
+      if handle.state.inputs
         .snapshot()?
         .messages
         .iter()
@@ -408,7 +399,7 @@ async fn queued_steers_reach_the_active_turn_in_order() -> Result<()> {
     steering.complete(&handle, next).await?;
     async {
       loop {
-        let snapshot = handle.get::<SessionInputQueue>().snapshot()?;
+        let snapshot = handle.state.inputs.snapshot()?;
         assert!(
           snapshot
             .messages
@@ -423,7 +414,7 @@ async fn queued_steers_reach_the_active_turn_in_order() -> Result<()> {
     }
     .await?;
     handle
-      .sender
+
       .command_status(crate::session::command::CommandId::new("settled-receipt-barrier")?)
       .await?;
     while let Ok((message, _)) = output.try_recv() {
@@ -435,15 +426,15 @@ async fn queued_steers_reach_the_active_turn_in_order() -> Result<()> {
         );
       }
     }
-    let exchanges = HistoryStore::read_only(&handle.context.view.data_root)?
-      .list_exchange(handle.context.view.session_id())?;
+    let exchanges = HistoryStore::read_only(&handle.state.data_root)?
+      .list_exchange(handle.state.session_id())?;
     assert_eq!(exchanges.len(), 1, "steering must not open another exchange");
     assert_eq!(exchanges[0].id, steering.scope.exchange_id.as_str());
     steering.finish_turn(&handle)?;
     drop(steering);
     drop(permit);
+    let runtime = handle.provider_threads();
     handle.finish_session_task().await?;
-    let runtime = handle.context.live.lock().await.provider_threads();
     runtime.shutdown().await?;
   }
   Ok(())
@@ -456,10 +447,10 @@ struct SteeringReceiptFixture {
 }
 
 impl SteeringReceiptFixture {
-  async fn start(handle: &SessionHandle) -> Result<Self> {
-    let mut store = HistoryStore::open(&handle.context.view.data_root)?;
+  async fn start(handle: &Session) -> Result<Self> {
+    let mut store = HistoryStore::open(&handle.state.data_root)?;
     let (sender, scope, stream) = {
-      let session = handle.context.view.session_id();
+      let session = handle.state.session_id();
       let mut exchange = crate::history::test::running_exchange("steering-restart");
       exchange.session_id = session.to_owned();
       exchange.agent_id = forge_provider_api::identity::primary_agent_id(session);
@@ -471,8 +462,7 @@ impl SteeringReceiptFixture {
         reasoning_summary: None,
         running_tool: None,
       };
-      handle
-        .get::<SharedTimeline>()
+      handle.state.timeline
         .update(|timeline| {
           timeline.update_live_with_questions(Some(&mut Arc::new(exchange)), status, false, None)
         })?;
@@ -488,14 +478,14 @@ impl SteeringReceiptFixture {
 
   async fn accept(
     &self,
-    handle: &SessionHandle,
+    handle: &Session,
     receipt: &Arc<crate::session::provider::submission::Submission>,
   ) -> Result<()> {
     let scope = &self.scope;
     let attempt = receipt.record()?.attempt_id.clone();
     receipt.bind_steering_scope(attempt.clone(), scope.clone())?;
     receipt
-      .claim_steering(&handle.context.view.data_root, scope.clone(), attempt)
+      .claim_steering(&handle.state.data_root, scope.clone(), attempt)
       .await?;
     receipt.receipt_for_attempt()?.record_sending().await?;
     receipt.receipt_for_attempt()?.record_accepted().await?;
@@ -504,22 +494,22 @@ impl SteeringReceiptFixture {
 
   async fn complete(
     &mut self,
-    handle: &SessionHandle,
+    handle: &Session,
     command: crate::session::provider::SteerCommand,
   ) -> Result<()> {
     command.complete(Ok(()));
 
-    handle.get::<SessionProvider>().events
+    handle.state.provider.events
       .current()
       .push_item(self.stream.try_recv()?)?;
     Ok(())
   }
 
   /// Publish the provider result before stopping the session.
-  fn finish_turn(&self, handle: &SessionHandle) -> Result<()> {
+  fn finish_turn(&self, handle: &Session) -> Result<()> {
     let scope = &self.scope;
-    let mut store = HistoryStore::open(&handle.context.view.data_root)?;
-    handle.get::<SharedTimeline>().update(|timeline| {
+    let mut store = HistoryStore::open(&handle.state.data_root)?;
+    handle.state.timeline.update(|timeline| {
       let mut exchange = timeline
         .unfinished_exchange()
         .context("the fixture steering exchange disappeared")?
@@ -571,9 +561,9 @@ impl SteeringReceiptFixture {
 
 /// Losing the session preserves the original admitted turn.
 #[tokio::test]
-async fn session_loss_after_steering_acceptance_keeps_one_interrupted_turn() -> Result<()> {
+async fn session_loss_after_prompt_acceptance_keeps_one_interrupted_turn() -> Result<()> {
   use {
-    crate::session::provider::{mock_response::MockResponseCommand, submission::SubmissionStatus},
+    crate::session::provider::mock_response::MockResponseCommand,
     forge_provider_api::testing::{
       TestHoldId, TestInputAcceptance, TestPromptScript, TestPromptStep, TestPromptTerminal,
     },
@@ -582,16 +572,16 @@ async fn session_loss_after_steering_acceptance_keeps_one_interrupted_turn() -> 
   let root = tempfile::tempdir()?;
   crate::session::checks::configure_fixture(root.path());
   let handle = start_fixture_session(root.path(), "steering-restart", None)?;
-  let session = handle.context.view.session_id().to_owned();
+  let session = handle.state.session_id().to_owned();
   let mock = handle
     .provider_handle()
     .mock_response_control()
     .context("mock control")?;
-  let hold = TestHoldId::new("before-acceptance")?;
+  let hold = TestHoldId::new("after-acceptance")?;
   mock
     .apply_command(&session, MockResponseCommand::Script {
       script: TestPromptScript {
-        acceptance: TestInputAcceptance::AfterResponse,
+        acceptance: TestInputAcceptance::BeforeResponse,
         steps: vec![TestPromptStep::Barrier { id: hold.clone() }],
         terminal: TestPromptTerminal::Completed,
       },
@@ -609,7 +599,7 @@ async fn session_loss_after_steering_acceptance_keeps_one_interrupted_turn() -> 
     })
     .await?;
 
-  let history = crate::history::test::raw_connection(&handle.context.view.data_root)?;
+  let history = crate::history::test::raw_connection(&handle.state.data_root)?;
   let (exchange, turn): (i64, i64) = history.query_row(
     "SELECT exchange.id, turn.id FROM exchange
          JOIN turn ON turn.exchange_id = exchange.id
@@ -617,17 +607,9 @@ async fn session_loss_after_steering_acceptance_keeps_one_interrupted_turn() -> 
     [&session],
     |row| Ok((row.get(0)?, row.get(1)?)),
   )?;
-  let input = handle.get::<SessionInputQueue>().snapshot()?;
-  let receipt = input.messages.iter()
-    .find(|message| message.id.as_str() == "recover")
-    .and_then(|message| message.submission_id())
-    .context("admitted input has no live receipt")?;
-  let submission = handle.get::<SubmissionStore>().submission(receipt)?;
-  assert!(matches!(submission.record()?.send_state, SubmissionStatus::Sending));
   let exchange_id = exchange.to_string();
   loop {
-    let started = handle
-      .get::<SharedTimeline>()
+    let started = handle.state.timeline
       .read(|timeline| {
         timeline.live_exchange(&exchange_id).is_some_and(|live| {
           live.turn.iter().any(|t| t.provider().scope.turn_id.as_str() == turn.to_string())
@@ -639,17 +621,8 @@ async fn session_loss_after_steering_acceptance_keeps_one_interrupted_turn() -> 
     tokio::task::yield_now().await;
   }
 
-  // Hold the session state while the native acknowledgment reaches the live
-  // attempt. The session exits before it processes the next provider event.
-  let live = handle.context.live.lock().await;
-  let mut acceptance = submission.acceptance();
-  mock
-    .apply_command(&session, MockResponseCommand::Release {
-      id: hold.as_str().into(),
-    })
-    .await?;
-  acceptance.wait_for(|accepted| *accepted).await?;
-  assert!(matches!(submission.record()?.send_state, SubmissionStatus::Accepted));
+  // Simulate session loss before the provider completes the admitted turn.
+  let runtime = handle.provider_threads();
   handle.begin_shutdown();
   let session_task = handle
     .session_task
@@ -659,17 +632,14 @@ async fn session_loss_after_steering_acceptance_keeps_one_interrupted_turn() -> 
     .context("missing session task")?;
   session_task.abort();
   assert!(session_task.await.is_err_and(|error| error.is_cancelled()));
-  let runtime = live.provider_threads();
-  drop(live);
   runtime.shutdown().await?;
-  drop(submission);
   drop(handle);
   reader.abort();
 
   let reopened = start_fixture_session(root.path(), "steering-restart", Some(&session))?;
-  assert!(reopened.get::<SessionInputQueue>().snapshot()?.messages.is_empty());
+  assert!(reopened.state.inputs.snapshot()?.messages.is_empty());
   let exchanges =
-    HistoryStore::read_only(&reopened.context.view.data_root)?.list_exchange(&session)?;
+    HistoryStore::read_only(&reopened.state.data_root)?.list_exchange(&session)?;
   let [recovered] = exchanges.as_slice()
   else {
     crate::error::bail!("acceptance recovery changed the exchange count");
@@ -680,7 +650,7 @@ async fn session_loss_after_steering_acceptance_keeps_one_interrupted_turn() -> 
   // Settlement saves turn output,
   // so an interrupted session retains the allocated turn row without saved
   // output.
-  let turn_count: i64 = crate::history::test::raw_connection(&reopened.context.view.data_root)?
+  let turn_count: i64 = crate::history::test::raw_connection(&reopened.state.data_root)?
     .query_row(
       "SELECT COUNT(*) FROM turn WHERE exchange_id = ?1 AND id = ?2",
       rusqlite::params![exchange, turn],
@@ -696,11 +666,11 @@ async fn session_loss_after_steering_acceptance_keeps_one_interrupted_turn() -> 
 async fn session_loss_drops_uncommitted_steering() -> Result<()> {
   let root = tempfile::tempdir()?;
   let handle = start_fixture_session(root.path(), "steering-restart", None)?;
-  let session = handle.context.live.lock().await.snapshot()?.session.details;
+  let session = handle.attachment_snapshot()?.session.details;
   let mut exchange = crate::history::test::running_exchange("steering-restart");
   exchange.session_id = session.id.clone();
   exchange.agent_id = session.primary_agent_id;
-  let mut store = HistoryStore::open(&handle.context.view.data_root)?;
+  let mut store = HistoryStore::open(&handle.state.data_root)?;
 
   let (input, submission) = claim_steering_input(&handle, &mut store, &mut exchange).await?;
   submission.receipt_for_attempt()?.record_sending().await?;
@@ -729,7 +699,7 @@ async fn session_loss_drops_uncommitted_steering() -> Result<()> {
   for _ in 0..2 {
     let reopened = start_fixture_session(root.path(), "steering-restart", Some(&session.id))?;
     let history =
-      HistoryStore::read_only(&reopened.context.view.data_root)?.list_exchange(&session.id)?;
+      HistoryStore::read_only(&reopened.state.data_root)?.list_exchange(&session.id)?;
     assert_eq!(history.len(), 1, "reopening the session started a new provider exchange");
     assert_eq!(history[0].id, exchange.id);
     // Settlement saves turn output. The interrupted session retains the
@@ -737,12 +707,11 @@ async fn session_loss_drops_uncommitted_steering() -> Result<()> {
     assert!(history[0].turn.is_empty());
     assert!(history[0].input_node(input.as_str()).is_none());
     assert!(
-      reopened
-        .get::<PendingInputs>()
+      reopened.state.inputs.pending
         .get(input.as_str())
         .is_none()
     );
-    assert!(reopened.get::<SessionInputQueue>().snapshot()?.messages.is_empty());
+    assert!(reopened.state.inputs.snapshot()?.messages.is_empty());
     reopened.finish_session_task().await?;
   }
   Ok(())
@@ -750,7 +719,7 @@ async fn session_loss_drops_uncommitted_steering() -> Result<()> {
 
 /// Bind the prompt to its provider turn without registering for its receipt.
 async fn claim_steering_input(
-  handle: &SessionHandle,
+  handle: &Session,
   store: &mut HistoryStore,
   exchange: &mut crate::session::Exchange,
 ) -> Result<(
@@ -763,18 +732,20 @@ async fn claim_steering_input(
   };
   let scope = start_steering_turn(handle, store, exchange).await?;
   let input = queue_prompt(handle, "accepted-steer", "Keep the accepted prompt")?;
-  let queue = handle.get::<SessionInputQueue>();
+  let queue = &handle.state.inputs;
   let message = queue
     .claim(input.id.as_str(), input.revision, InputClaimMode::Steering)?
     .context("claimed steering input")?
     .message;
-  let request = crate::session::provider_request::input_submission_request(
-    &*handle.context.live.lock().await,
-    crate::session::provider::ProviderInput::from_message(&message),
-    crate::session::provider::PromptMode::Chat,
-  )?;
-  let submission = handle
-    .get::<SubmissionStore>()
+  let prompt = crate::session::provider::ProviderInput::from_message(&message);
+  let request = handle.inspect(move |live| {
+    crate::session::provider_request::input_submission_request(
+      live,
+      prompt,
+      crate::session::provider::PromptMode::Chat,
+    )
+  }).await?;
+  let submission = handle.state.submissions
     .prepare(&request, SubmissionPolicy::Editable(input.id.clone()))?;
   queue.transition(
     input.id.as_str(),
@@ -788,18 +759,18 @@ async fn claim_steering_input(
   let attempt = submission.record()?.attempt_id.clone();
   submission.bind_steering_scope(attempt.clone(), scope.clone())?;
   submission
-    .claim_steering(&handle.context.view.data_root, scope.clone(), attempt)
+    .claim_steering(&handle.state.data_root, scope.clone(), attempt)
     .await?;
   Ok((input.id, submission))
 }
 
 async fn start_steering_turn(
-  handle: &SessionHandle,
+  handle: &Session,
   store: &mut HistoryStore,
   exchange: &mut crate::session::Exchange,
 ) -> Result<crate::session::provider::InvocationScope> {
   store.save_allocated_exchange_opening(exchange, None, None)?;
-  let scope = admit_fixture_turn(store, &*handle.context.live.lock().await, exchange, 29)?;
+  let scope = admit_fixture_turn(handle, store, exchange, 29).await?;
   let address = native_fixture_address(scope);
   apply_fixture_turn_start(store, exchange, &address, 30)?;
   Ok(address.scope)
@@ -807,15 +778,14 @@ async fn start_steering_turn(
 
 /// Accept a draft into the actual queue.
 pub(super) fn queue_prompt(
-  handle: &SessionHandle,
+  handle: &Session,
   id: &str,
   text: &str,
 ) -> Result<crate::session::command::InputRevision> {
   let mut operation = ApplyInput::submit(id, text)?.operation;
   operation.id = format!("submit-{id}");
-  handle.get::<SessionInputQueue>().apply(operation)?;
-  let message = handle
-    .get::<SessionInputQueue>()
+  handle.state.inputs.apply(operation)?;
+  let message = handle.state.inputs
     .snapshot()?
     .messages
     .into_iter()

@@ -122,7 +122,7 @@ impl CommandMessage {
   /// Submit the command to the session and deliver its recorded outcome.
   pub(super) async fn apply(
     self,
-    handle: &SessionHandle,
+    handle: &Session,
     review: Option<task_state::CapturedReview>,
     syntax: &Arc<SourceAnalysis>,
     sender: &outbound::Sender,

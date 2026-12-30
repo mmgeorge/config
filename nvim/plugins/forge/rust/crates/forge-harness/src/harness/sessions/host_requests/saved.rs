@@ -272,7 +272,7 @@ impl SavedReads<'_> {
   fn provider_capability(&self) -> Result<ProviderCapability> {
     let id = self.providers.select(&self.info.provider)?;
     let mut capability = self.providers.descriptor(&id)?.capability;
-    capability.native_fork |= self.info.native_fork;
+    capability.native_fork |= self.info.settings.native_fork;
     Ok(capability)
   }
 
@@ -281,7 +281,7 @@ impl SavedReads<'_> {
     capability: &'session ProviderCapability,
   ) -> Result<RewindProvider<'session>> {
     Ok(RewindProvider {
-      label: &self.info.provider_label,
+      label: &self.info.settings.provider_label,
       capability,
       native_history: self.info.provider_session_id.is_some(),
       newest_session_compaction_ms: crate::history::compaction::newest_session(
@@ -305,7 +305,7 @@ impl SavedReads<'_> {
       .iter()
       .rev()
       .find_map(|turn| turn.resolved_model())
-      .map_or(session.model.as_str(), |model| model.model_id.as_str());
+      .map_or(session.settings.model.as_str(), |model| model.model_id.as_str());
     let state = exchange.state();
     let answer = (state == crate::session::ExchangeState::Complete).then(|| {
       exchange
@@ -353,13 +353,13 @@ impl SavedReads<'_> {
       exchange_id: exchange.id.clone(),
       state,
       model: model.to_owned(),
-      model_label: session
+      model_label: session.settings
         .model_label
         .as_ref()
-        .filter(|_| model == session.model)
+        .filter(|_| model == session.settings.model)
         .cloned(),
-      effort: session.effort.clone(),
-      service_tier: session.service_tier,
+      effort: session.settings.effort.clone(),
+      service_tier: session.settings.service_tier,
       thought,
       activity: forge_exchange::discussion::CommentAnswerActivity::from_exchange(&exchange),
       answer,

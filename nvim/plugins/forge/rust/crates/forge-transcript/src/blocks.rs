@@ -383,7 +383,7 @@ pub fn response<'width>(
 ) -> Result<RenderedMarkdown> {
   let profile = width.into();
   let mut rendered = render_markdown(profile, id, source.trim_end_matches(['\r', '\n']), math)?;
-  forge_diff_view::view::illustration::render_fences(&mut rendered)?;
+  forge_markdown::illustration::render_fences(&mut rendered)?;
   rendered.block.metadata.preview_rows = signed_rows(&rendered, profile)?;
   rendered.block.metadata.markdown = true;
   rendered.block.metadata.layout = Some(ContentLayout {

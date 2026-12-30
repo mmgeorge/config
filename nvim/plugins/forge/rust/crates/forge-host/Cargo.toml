@@ -8,8 +8,8 @@ license.workspace = true
 [dependencies]
 forge-trace = { workspace = true }
 thiserror = { workspace = true }
-base64 = { workspace = true }
 forge-buffer = { workspace = true }
+forge-diagram = { workspace = true }
 forge-diff = { workspace = true }
 forge-git = { workspace = true }
 forge-github = { workspace = true }
@@ -19,16 +19,13 @@ forge-rpc-macros = { workspace = true }
 forge-providers = { workspace = true }
 forge-source-view = { workspace = true }
 forge-syntax = { workspace = true }
-forge-diff-view = { workspace = true }
 forge-markdown = { workspace = true }
 forge-status = { workspace = true }
 forge-spelling = { workspace = true }
 tokio-stream = { workspace = true }
 tokio-util = { workspace = true, features = ["io", "rt"] }
-merman = { version = "=0.11.0", default-features = false, features = ["diagram-flowchart", "diagram-sequence", "diagram-state", "png", "system-fonts"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
-tiny-skia = "0.12.0"
 tokio = { workspace = true, features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
 tracing = { workspace = true }
 

@@ -11,7 +11,7 @@ use {
 /// Apply the next cleanup result for a command that stopped its provider work.
 pub(in crate::session::run) async fn finish_stopped_command(
   runner: &mut SessionLoop,
-  env: &SessionContext,
+  env: &SessionState,
   step: u64,
   finished: Result<StoppedCommand, tokio::task::JoinError>,
 ) {
@@ -24,7 +24,7 @@ pub(in crate::session::run) async fn finish_stopped_command(
       let collection = apply_provider_stop(runner, env, step, &mut work, result, true)
         .await
         .map(|events| send_command_events(events, env, step, &command_id));
-      let action = finish_stopped_work(env, &mut work, collection).await;
+      let action = finish_stopped_work(&mut runner.live, &mut work, collection);
       handlers::restart::recover_after_failure(runner, env, step, FailedWork::Unknown, action);
     },
     Err(error) => {
@@ -37,7 +37,7 @@ pub(in crate::session::run) async fn finish_stopped_command(
 /// Apply the next cleanup result for a stopped input send.
 pub(in crate::session::run) async fn finish_stopped_input(
   runner: &mut SessionLoop,
-  env: &SessionContext,
+  env: &SessionState,
   step: u64,
   finished: Result<StoppedInput, tokio::task::JoinError>,
 ) {
@@ -51,7 +51,7 @@ pub(in crate::session::run) async fn finish_stopped_input(
                         tracing::warn!(session_id, step, revision = input.input.revision, %error, "could not send input stop events");
                     }
                 });
-      let action = finish_stopped_work(env, &mut input.work, collection).await;
+      let action = finish_stopped_work(&mut runner.live, &mut input.work, collection);
       input.provider_permit.take();
       let action = input_action(&input, action);
       handlers::restart::recover_after_failure(runner, env, step, FailedWork::Unknown, action);
@@ -64,12 +64,12 @@ pub(in crate::session::run) async fn finish_stopped_input(
 }
 
 /// Record an unfinished close, release the locks and choose how to recover.
-async fn finish_stopped_work(
-  env: &SessionContext,
+fn finish_stopped_work(
+  live: &mut Execution,
   work: &mut StoppedWork,
   collection: Result<(), StopError>,
 ) -> RecoveryAction {
-  let close = work.record_unfinished_close(&mut *env.live.lock().await);
+  let close = work.record_unfinished_close(live);
   work.release_guards();
   cleanup_action(collection, close, work.host_cleanup_unconfirmed())
 }
@@ -77,16 +77,16 @@ async fn finish_stopped_work(
 /// Save late results and release a turn waiting for its provider stop.
 async fn apply_provider_stop(
   runner: &mut SessionLoop,
-  env: &SessionContext,
+  env: &SessionState,
   step: u64,
   work: &mut StoppedWork,
   native: Result<(), crate::session::provider::ProviderError>,
   stops_request: bool,
 ) -> Result<Vec<OutputUpdate>, StopError> {
-  let updates = work.save_results(&mut *env.live.lock().await, env);
+  let updates = work.save_results(&mut runner.live, env);
   let write_error = match updates {
     Ok(updates) => {
-      send_updates(&mut runner.queue.commands, updates, env, step).await;
+      send_updates(&mut runner.commands, updates, env, step).await;
       None
     },
     Err(error) => Some(error),
@@ -103,11 +103,10 @@ async fn apply_provider_stop(
     turn.stop_events.push_back(signal);
   }
   collection_result(native, write_error)?;
-  let mut live = env.live.lock().await;
-  work.finish_collection(&mut live)
+  work.finish_collection(&mut runner.live)
 }
 
-fn stop_worker_failed(runner: &mut SessionLoop, env: &SessionContext, step: u64) {
+fn stop_worker_failed(runner: &mut SessionLoop, env: &SessionState, step: u64) {
   if let Some(turn) = runner.running_input.as_mut() {
     turn
       .stop_events

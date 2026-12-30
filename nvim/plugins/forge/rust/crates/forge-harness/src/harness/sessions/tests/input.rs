@@ -1,11 +1,6 @@
-use crate::session::timeline::SharedTimeline;
-use {
-  crate::session::input::SessionInputQueue,
-  crate::session::provider::approval::Approvals,
-};
 use {
   super::{
-    super::{SessionRuntime, SessionFixture, SessionHandle, mock_session},
+    super::{SessionFixture, Session, mock_session},
     bootstrap::{drain_output, initialize, service},
   },
   crate::{
@@ -19,7 +14,7 @@ use {
 
 /// Run a mock session with input attached.
 pub(super) struct InputSession {
-  pub(super) handle: Arc<SessionHandle>,
+  pub(super) handle: Arc<Session>,
   pub(super) session: String,
   pub(super) sink: outbound::Sender,
   reader: tokio::task::JoinHandle<()>,
@@ -34,7 +29,7 @@ impl InputSession {
     let root = tempfile::tempdir()?;
     crate::session::checks::configure_fixture(root.path());
     let handle = start_fixture_session(root.path(), client_id, None)?;
-    let session = handle.context.view.session_id().to_owned();
+    let session = handle.state.session_id().to_owned();
     let (sink, output) = forge_protocol::outbound::channel();
     let reader = drain_output(output);
     handle.attach_input(&sink)?;
@@ -116,14 +111,13 @@ impl InputSession {
 
   /// Read the saved exchanges for this session.
   pub(super) fn exchanges(&self) -> Result<Vec<crate::session::Exchange>> {
-    HistoryStore::read_only(&self.handle.context.view.data_root)?.list_exchange(&self.session)
+    HistoryStore::read_only(&self.handle.state.data_root)?.list_exchange(&self.session)
   }
 
   /// Read the live exchange without requiring a SQLite commit.
   pub(super) fn live_exchange(&self, id: &str) -> Option<crate::session::Exchange> {
     self
-      .handle
-      .get::<SharedTimeline>()
+      .handle.state.timeline
       .read(|timeline| timeline.live_exchange(id).map(|exchange| (**exchange).clone()))
       .expect("timeline lock")
   }
@@ -151,14 +145,13 @@ impl InputSession {
     id: &str,
   ) -> Result<crate::session::provider_slot::ProviderPermit> {
     self.release(id).await?;
-    Ok(self.handle.context.provider_slot.acquire().await?)
+    Ok(self.handle.state.provider_slot.acquire().await?)
   }
 
   /// Queue one user prompt, as the editor's composer does.
   pub(super) fn submit(&self, id: &str, text: &str) -> Result<()> {
     self
-      .handle
-      .get::<SessionInputQueue>()
+      .handle.state.inputs
       .apply(Self::submission(id, text, true)?)?;
     Ok(())
   }
@@ -183,15 +176,14 @@ impl InputSession {
     count: usize,
   ) -> Result<Vec<crate::session::Exchange>> {
     loop {
-      if self.handle.context.provider_slot.available_permits() == 1
+      if self.handle.state.provider_slot.available_permits() == 1
         && self
-          .handle
-          .get::<SessionInputQueue>()
+          .handle.state.inputs
           .snapshot()?
           .messages
           .is_empty()
       {
-        let exchanges = crate::history::ReadStore::current(&self.handle.context.view.data_root)?
+        let exchanges = crate::history::ReadStore::current(&self.handle.state.data_root)?
           .list_exchange(&self.session)?;
         if exchanges.len() >= count && exchanges.iter().all(|exchange| exchange.is_finished()) {
           return Ok(exchanges);
@@ -227,11 +219,11 @@ async fn queued_input_waits_for_an_editor_to_ask_for_delivery() -> Result<()> {
   // prompt.
   for barrier in ["seen", "handled"] {
     handle
-      .sender
+
       .command_status(CommandId::new(barrier)?)
       .await?;
   }
-  let queue = handle.get::<SessionInputQueue>();
+  let queue = &handle.state.inputs;
   assert_eq!(queue.snapshot()?.messages[0].status(), InputStatus::Queued);
 
   handle.attach_input(&sink)?;
@@ -251,21 +243,21 @@ async fn an_expired_approval_resumes_when_a_fork_releases_the_provider() -> Resu
   let fixture = InputSession::start("pending-approval").await?;
   let handle = &fixture.handle;
   let blocked = handle
-    .context
+    .state
     .provider_slot
     .try_acquire()
     .expect("idle session");
   let timeout = ApprovalTimeoutFixture::expire(
-    handle.get::<Approvals>(),
+    &handle.state.approvals,
     &fixture.session,
-    &handle.context.view.data_root,
+    &handle.state.data_root,
   )
   .await?;
 
   // The next request confirms the session saw the timeout while the slot was
   // held.
   let seen = crate::session::command::CommandId::new("timeout-seen")?;
-  handle.sender.command_status(seen).await?;
+  handle.command_status(seen).await?;
   assert!(timeout.feedback_pending()?);
   drop(blocked);
   let exchanges = fixture.settled_exchanges(1).await?;
@@ -277,7 +269,10 @@ async fn an_expired_approval_resumes_when_a_fork_releases_the_provider() -> Resu
 #[tokio::test(start_paused = true)]
 async fn document_shows_admitted_inputs_while_the_session_is_busy() -> Result<()> {
   use {
-    crate::session::timeline::ViewRequest,
+    crate::session::{
+      command::{Command, CommandId, CommandRequest, ConfigurationChange, ConfigureSession},
+      timeline::ViewRequest,
+    },
     forge_buffer::{
       identity::{DocumentId, ViewId},
       width::WidthProfile,
@@ -300,8 +295,19 @@ async fn document_shows_admitted_inputs_while_the_session_is_busy() -> Result<()
     )
     .await?;
   let revision = super::opened_transcript(opened)?.transcript.revision;
+  // Keep a configuration command ahead of the input submissions while the
+  // provider is busy.
+  let reconfiguration = fixture.handle.state.command_lock.acquire().await?;
+  let (_, patch) = ConfigureSession::default().effort("medium")?.into_patch()?;
+  let mut configure = std::pin::pin!(fixture.handle.execute_identified(
+    CommandRequest {
+      id: CommandId::new("change-effort")?,
+      command: Command::ConfigureSession(ConfigurationChange::Settings(Box::new(patch))),
+    },
+    fixture.sink.clone(),
+  ));
+  assert!(futures_util::poll!(configure.as_mut()).is_pending());
   let (sink, mut frames) = forge_protocol::outbound::channel();
-  let live = fixture.handle.context.live.lock().await;
   let submit = async |id, request| -> Result<()> {
     let output = fixture.handle.input_request(request, &sink, None).await?;
     Ok(output.send(id, &sink).await?)
@@ -321,8 +327,7 @@ async fn document_shows_admitted_inputs_while_the_session_is_busy() -> Result<()
   }
   assert!(
     !fixture
-      .handle
-      .get::<SessionInputQueue>()
+      .handle.state.inputs
       .snapshot()?
       .messages
       .iter()
@@ -388,7 +393,7 @@ async fn document_shows_admitted_inputs_while_the_session_is_busy() -> Result<()
     1,
     "{lines:?}"
   );
-  let data = &fixture.handle.context.view.data_root;
+  let data = &fixture.handle.state.data_root;
   {
     let reader = crate::history::ReadStore::current(data)?;
     let connection = crate::history::test::fixture_connection(&reader);
@@ -415,8 +420,9 @@ async fn document_shows_admitted_inputs_while_the_session_is_busy() -> Result<()
     ["pending steer"]
   );
   tokio::time::resume();
-  drop(live);
-  let (first, steer, follow_up) = tokio::join!(first, steer, follow_up);
+  drop(reconfiguration);
+  let (configured, first, steer, follow_up) = tokio::join!(configure, first, steer, follow_up);
+  configured?;
   first?;
   steer?;
   follow_up?;
@@ -428,7 +434,7 @@ async fn document_shows_admitted_inputs_while_the_session_is_busy() -> Result<()
 /// Keep a provider turn open while inspecting the session document.
 struct HeldProviderTurn {
   service: SessionFixture,
-  handle: Arc<SessionHandle>,
+  handle: Arc<Session>,
   session: String,
   /// Retain the provider thread during the held turn.
   _thread: Arc<crate::session::provider::threads::ThreadHandle>,
@@ -446,9 +452,8 @@ async fn hold_provider_turn() -> Result<HeldProviderTurn> {
   crate::session::checks::configure_fixture(root.path());
   let service = service();
   service.open_session(1, initialize(&root, "mock")).await?;
-  let registry = service.registry().await?;
-  let session = registry.initial_session_id().to_owned();
-  let handle = registry.resolve(&session).await?;
+  let session = service.initial_session_id().to_owned();
+  let handle = service.resolve(&session).await?;
   let provider = handle.provider_handle();
   let script = provider
     .mock_response_control()
@@ -480,7 +485,7 @@ async fn hold_provider_turn() -> Result<HeldProviderTurn> {
       },
     })
     .await?;
-  let threads = handle.context.live.lock().await.provider_threads();
+  let threads = handle.provider_threads();
   let thread = threads
     .open_thread(&crate::session::provider::SessionId::from(session.as_str()))
     .await?;
@@ -500,24 +505,27 @@ pub(super) fn start_fixture_session(
   root: &Path,
   client_id: &str,
   session_id: Option<&str>,
-) -> Result<Arc<SessionHandle>> {
+) -> Result<Arc<Session>> {
   let mut request = mock_session(root, client_id);
   request.session_id = session_id.map(str::to_owned);
-  Ok(SessionHandle::start(crate::session::test::initialize(request)?))
+  Session::start(crate::session::test::initialize(request)?)
 }
 
 /// Reserve the turn in history through the session admission request.
-pub(super) fn admit_fixture_turn(
+pub(super) async fn admit_fixture_turn(
+  handle: &Session,
   store: &mut HistoryStore,
-  live: &SessionRuntime,
   exchange: &crate::session::Exchange,
   requested_at: i64,
 ) -> Result<crate::session::provider::InvocationScope> {
-  let request = crate::session::provider_request::input_submission_request(
-    live,
-    crate::session::provider::ProviderInput::from_user_text(exchange.prompt.clone()),
-    crate::session::provider::PromptMode::Chat,
-  )?;
+  let prompt = exchange.prompt.clone();
+  let request = handle.inspect(move |live| {
+    crate::session::provider_request::input_submission_request(
+      live,
+      crate::session::provider::ProviderInput::from_user_text(prompt),
+      crate::session::provider::PromptMode::Chat,
+    )
+  }).await?;
   crate::session::fixture::allocate_turn(
     store,
     &request,

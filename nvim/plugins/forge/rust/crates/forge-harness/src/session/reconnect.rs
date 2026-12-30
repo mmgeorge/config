@@ -1,25 +1,26 @@
-//! Pause outgoing session updates until the reconnect response is sent.
+//! Capture editor state for an ordered reconnect response.
 
+use forge_protocol::{CommandOutput, DeliveryError, outbound};
+use tokio::sync::oneshot;
 use crate::session::input::SessionInputQueue;
-use super::{
-  output::{OutputError, ReconnectLease},
-  SessionView, SessionOutput,
-};
+use super::output::OutputError;
 
-/// Keep the output lease through the response send.
-pub(crate) struct ReconnectSnapshot {
-  pub(crate) response: ReconnectResponse,
-  pub(crate) lease: ReconnectLease,
+/// Deliver a snapshot to the requesting connection before attaching it.
+pub(crate) struct ReconnectRequest {
+  pub(crate) id: u64,
+  pub(crate) transport: outbound::Sender,
+  pub(crate) span: tracing::Span,
+  pub(crate) completion: oneshot::Sender<Result<(), ReconnectError>>,
 }
 
-/// Bind the input revision to the event cursor held by the reconnect lease.
+/// Bind the input revision to the event cursor at snapshot capture.
 #[derive(serde::Serialize)]
-pub(crate) struct ReconnectResponse {
+struct ReconnectResponse {
   #[serde(flatten)]
-  pub(crate) snapshot: crate::session::LiveSessionSnapshot,
-  pub(crate) input: crate::session::input::InputSnapshot,
+  snapshot: crate::session::LiveSessionSnapshot,
+  input: crate::session::input::InputSnapshot,
   #[serde(rename = "live_publication")]
-  pub(crate) event_cursor: crate::protocol::input::EventCursor<uuid::Uuid>,
+  event_cursor: crate::protocol::input::EventCursor<uuid::Uuid>,
 }
 
 /// Distinguish reconnect admission from snapshot, storage and output failures.
@@ -35,6 +36,8 @@ pub(crate) enum ReconnectError {
   Snapshot(#[source] crate::error::HarnessError),
   #[error(transparent)]
   Editor(#[from] OutputError),
+  #[error(transparent)]
+  Delivery(#[from] DeliveryError),
 }
 
 impl ReconnectError {
@@ -45,7 +48,6 @@ impl ReconnectError {
       Self::QueueFull => "reconnect_queue_full",
       Self::ReplyLost => "reconnect_observation_lost",
       Self::Snapshot(_) => "reconnect_snapshot_unavailable",
-      Self::Editor(OutputError::OutputBusy) => "reconnect_output_busy",
       Self::Editor(OutputError::ReconnectExpired) => "reconnect_expired",
       Self::Editor(
         OutputError::IdentityConflict
@@ -54,27 +56,21 @@ impl ReconnectError {
         | OutputError::Unavailable
         | OutputError::Codec(_),
       ) => "reconnect_publication_unavailable",
+      Self::Delivery(DeliveryError::Encode(_)) => "result_encoding_failed",
+      Self::Delivery(DeliveryError::Send(_)) => "internal_error",
     }
   }
 }
 
 /// Capture state at a coherent boundary in the editor event stream.
 pub(super) fn capture(
-  snapshot: impl FnOnce() -> crate::error::Result<crate::session::LiveSessionSnapshot>,
-  view: &SessionView,
-  output: &std::sync::Arc<SessionOutput>,
-) -> Result<ReconnectSnapshot, ReconnectError> {
-  let lease = output.lease_reconnect()?;
-  let event_cursor = output.event_cursor();
-  let snapshot = snapshot().map_err(ReconnectError::Snapshot)?;
-  let input = view
-    .get::<SessionInputQueue>()
-    .snapshot()
-    .map_err(ReconnectError::Snapshot)?;
-  let response = ReconnectResponse {
-    snapshot,
-    input,
+  snapshot: crate::error::Result<crate::session::LiveSessionSnapshot>,
+  inputs: &SessionInputQueue,
+  event_cursor: crate::protocol::input::EventCursor<uuid::Uuid>,
+) -> Result<CommandOutput, ReconnectError> {
+  Ok(CommandOutput::encode(ReconnectResponse {
+    snapshot: snapshot.map_err(ReconnectError::Snapshot)?,
+    input: inputs.snapshot().map_err(ReconnectError::Snapshot)?,
     event_cursor,
-  };
-  Ok(ReconnectSnapshot { response, lease })
+  })?)
 }

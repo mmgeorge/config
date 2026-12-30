@@ -104,7 +104,7 @@ pub(in crate::session) fn reserve_host_file_change(
 
 /// Release the repository reservation only after the callback has a receipt.
 pub(in crate::session) fn commit_host_file_change(
-  session: &mut SessionRuntime,
+  session: &mut Execution,
   change: &crate::session::tools::lsp::HostFileChange,
   guard: Option<TurnMutationGuard>,
   changed: bool,
@@ -123,7 +123,7 @@ pub(in crate::session) fn commit_host_file_change(
 /// Apply turn metadata and file effects, then retain the IDs of expected host
 /// actions.
 pub(in crate::session) fn apply_turn_result(
-  session: &mut SessionRuntime,
+  session: &mut Execution,
   interaction: &mut Exchange,
   mut output: crate::session::provider::TurnReport,
   mut mode: PromptMode,
@@ -134,7 +134,7 @@ pub(in crate::session) fn apply_turn_result(
   discard_rejected_callbacks(&mut output, &mut batches);
   if matches!(mode, PromptMode::Plan | PromptMode::PlanDiscussion)
     && let Some(permit) = task
-    && permit.validate(session.view.session.task()?.as_ref()).is_err()
+    && permit.validate(session.state.committed.task()?.as_ref()).is_err()
   {
     output.plan_submit = None;
     output.lsp_edit_error = None;
@@ -159,7 +159,7 @@ pub(in crate::session) fn apply_turn_result(
     interaction.provider_checkpoint_id = Some(checkpoint.clone());
   }
   if !output.runtime.provider.is_empty() {
-    session.info.provider_label = output.runtime.provider.clone();
+    session.info.settings.provider_label = output.runtime.provider.clone();
   }
 
   for batch in &batches {
@@ -197,7 +197,7 @@ mod receipt_tests {
   use super::*;
 
   async fn started_receipt_exchange(
-    live: &mut SessionRuntime,
+    live: &mut Execution,
     text: &str,
   ) -> Result<(Exchange, crate::session::provider::TurnAddress)> {
     let mut exchange = super::open_exchange::test_open_exchange(live, text, 100).await?;
@@ -249,8 +249,7 @@ mod receipt_tests {
           event: crate::session::provider::TurnEvent::Completed(completed),
         },
       );
-      use crate::session::timeline::SharedTimeline;
-      let timeline = std::sync::Arc::clone(live.view.get::<SharedTimeline>());
+      let timeline = std::sync::Arc::clone(&live.state.timeline);
       let context = crate::session::provider_events::exchange_event_context(
         &mut live,
         active.record(),

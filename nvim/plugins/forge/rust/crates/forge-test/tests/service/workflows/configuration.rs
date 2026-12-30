@@ -31,14 +31,14 @@ async fn clearing_the_sandbox_override_reapplies_the_inherited_default() -> Resu
       .client
       .rpc(Some(test.session.as_str()), resume.clone())
       .await?;
-    assert_eq!(snapshot.session.details.access.sandbox, value.unwrap_or(true));
+    assert_eq!(snapshot.session.details.settings.access.sandbox, value.unwrap_or(true));
     assert_eq!(snapshot.sandbox_override, value);
   }
   test.shutdown().await
 }
 
 async fn current_effort(client: &mut Client, session: &str) -> Result<String> {
-  Ok(client.state(session).await?.session.details.effort)
+  Ok(client.state(session).await?.session.details.settings.effort)
 }
 
 #[tokio::test]
@@ -58,8 +58,8 @@ async fn first_prompt_persists_and_requests_the_first_concrete_model() -> Result
     .store
     .load_session(&test.session)?
     .context("missing session")?.details;
-  assert_eq!(saved.model, "atlas-2");
-  assert_eq!(saved.effort, "high");
+  assert_eq!(saved.settings.model, "atlas-2");
+  assert_eq!(saved.settings.effort, "high");
   let requested = turns
     .try_recv()
     .context("missing first prompt")?

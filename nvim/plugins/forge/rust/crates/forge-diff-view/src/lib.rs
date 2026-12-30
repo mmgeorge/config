@@ -1,9 +1,9 @@
 //! Present comparison results and saved patches as versioned buffer blocks.
 
 pub mod blocks;
-pub mod code;
 pub mod cursor;
 pub mod file_header;
+pub mod fragment;
 pub mod layout {
   //! Resolve a display row back to file-local, zero-context edits.
   use {forge_diff::RawHunkId, forge_syntax::source::SourceCoordinate, std::ops::Range};

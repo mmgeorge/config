@@ -54,7 +54,6 @@ pub use {
   document::{OpenedTranscript, TranscriptState, TranscriptSync, ViewReply, ViewRequest},
   events::TimelinePlacement,
   forge_exchange::timeline::{SessionEventKind, SessionEventRecord, TimelineEntry},
-  source_excerpt::resolve_suggestion,
 };
 use {
   document::{flush_open_document, reflow},
@@ -619,7 +618,7 @@ impl SessionTimeline {
   /// Refresh the current task notices and status in the transcript.
   pub(crate) fn refresh_task_notices(
     &mut self,
-    live_session: &crate::history::live_session::Session,
+    live_session: &crate::history::live_session::CommittedSession,
     status: SessionPhase,
     checks: Option<crate::session::checks::CheckStatus>,
     status_thoughts: bool,

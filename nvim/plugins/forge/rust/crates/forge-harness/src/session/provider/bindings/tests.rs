@@ -777,7 +777,7 @@ async fn complete_goal_with_duplicate_calls(drop_first_caller: bool) -> crate::e
   let definitions = forge_tools::Catalog.definition_list();
   let endpoint = Arc::new(BindingTools::new(definitions.clone(), false));
   let mut context = crate::session::tools::ToolContext::inactive(super::super::PromptMode::Chat);
-  let (_task_root, _task_store, tasks) = crate::history::live_session::Session::test_goal();
+  let (_task_root, _task_store, tasks) = crate::history::live_session::CommittedSession::test_goal();
   context.bind_test_session(tasks, &Arc::default());
   let (live, mut live_receiver) = crate::session::provider::CallbackRequest::channel();
   context.tool_callbacks = Some(live);

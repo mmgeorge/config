@@ -2,11 +2,9 @@
 //! command from admission until its settings, replacement turn, or rollback has
 //! a result.
 
-use crate::session::input::SessionInputQueue;
-use crate::session::provider::SessionProvider;
 use {
   super::{
-    OutputUpdate, ExchangeEvent, SessionRuntime,
+    OutputUpdate, ExchangeEvent, Execution,
     command::{
       CancellationOutcome, Command, CommandError, CommandId, CommandOutcome, ConfigurationChange,
       ConfigurationOutcome, ContextCompactionOutcome, InputId, InvocationDisposition,
@@ -24,7 +22,7 @@ use {
     provider_slot::ProviderPermit,
     rollback::{RollbackCommand, RollbackError},
     rollback_job::RollbackRun,
-    context::SessionContext,
+    SessionState,
     settings::settings_error,
     turn_change::{Change, Changed, SETTINGS_LIMIT, TurnChange},
     turn_stop::{
@@ -110,19 +108,19 @@ struct StartedTurn {
 }
 
 impl TurnCommandRun {
-  pub(super) fn start(command: QueuedCommand, services: &SessionContext) -> Self {
+  pub(super) fn start(command: QueuedCommand, shared: &SessionState) -> Self {
     let id = command.request.id.clone();
     let request = &command.request.command;
     let (stop, stage) = if matches!(request, Command::Rollback(job) if job.requires_collection()) {
       (
-        TurnStop::for_command(id, StopPurpose::Cancel, services, None),
+        TurnStop::for_command(id, StopPurpose::Cancel, shared, None),
         Stage::Cancelling,
       )
     }
     else {
       let deadline = matches!(request, Command::ConfigureSession(_))
         .then(|| command.admitted_at + SETTINGS_LIMIT);
-      (TurnStop::for_change(id, deadline), Stage::Acquiring(acquire(request, services)))
+      (TurnStop::for_change(id, deadline), Stage::Acquiring(acquire(request, shared)))
     };
     Self {
       command,
@@ -166,32 +164,32 @@ impl TurnCommandRun {
     TurnCommandEvent::Progress(ready)
   }
 
-  /// Apply one ready operation under the session lock.
+  /// Apply one ready operation in the session loop.
   pub(super) fn update(
     &mut self,
     event: TurnCommandEvent,
     status: TurnStatus,
     running: Option<uuid::Uuid>,
-    live: &mut SessionRuntime,
-    services: &SessionContext,
+    live: &mut Execution,
+    shared: &SessionState,
     events: &mut Vec<OutputUpdate>,
   ) -> Progress {
     if self.starts_steering_collection(&event)
-      && !self.select_steered_turn(&status, running, live, services, events)?
+      && !self.select_steered_turn(&status, running, live, shared, events)?
     {
       return Ok(Some(Ok(NO_STEERING)));
     }
     let TurnCommandEvent::Progress(event) = event
     else {
-      return self.replace_turn(live, services, events);
+      return self.replace_turn(live, shared, events);
     };
     if matches!(self.stage, Stage::Cancelling) {
-      return self.cancel_for_rollback(event, status, live, services, events);
+      return self.cancel_for_rollback(event, status, live, shared, events);
     }
     if matches!(self.stage, Stage::Changing) {
       let change = self
         .change
-        .update(event, status, live, services, events, false)?;
+        .update(event, status, live, shared, events, false)?;
       return match change {
         Some(change) => self.apply_change(change, live),
         None => Ok(None),
@@ -213,7 +211,7 @@ impl TurnCommandRun {
           .expect("provider ready")?;
         self.start_rollback(live, Some(provider))
       },
-      Stage::RollingBack(job) => self.save_rollback(job, live, services),
+      Stage::RollingBack(job) => self.save_rollback(job, live, shared),
       Stage::Resuming { mut work, next } => {
         let resumed = Pin::new(&mut work)
           .take_output()
@@ -222,12 +220,12 @@ impl TurnCommandRun {
           .map_err(|error| OperationError::Domain(error.into()));
         self.resume(live, next, resumed)
       },
-      Stage::Accepting(turn) => self.finish_send(turn, services),
+      Stage::Accepting(turn) => self.finish_send(turn, shared),
       _ => unreachable!("only a ready command can advance"),
     }
   }
 
-  fn start_change(&mut self, live: &mut SessionRuntime) -> Progress {
+  fn start_change(&mut self, live: &mut Execution) -> Progress {
     let change = match &self.command.request.command {
       Command::ConfigureSession(ConfigurationChange::Settings(patch)) => {
         Change::Settings(patch.clone())
@@ -256,7 +254,7 @@ impl TurnCommandRun {
   /// Release admission only after committing the new configuration. A failure
   /// to restart cannot undo that commit. A declined compaction also lets the
   /// interrupted turn continue.
-  fn apply_change(&mut self, changed: Changed, live: &mut SessionRuntime) -> Progress {
+  fn apply_change(&mut self, changed: Changed, live: &mut Execution) -> Progress {
     if self.steering().is_some() {
       if self.change.exchange.is_none() {
         return Ok(Some(Ok(NO_STEERING)));
@@ -308,7 +306,7 @@ impl TurnCommandRun {
     self.resume_provider(live, next)
   }
 
-  fn resume_provider(&mut self, live: &mut SessionRuntime, next: Resume) -> Progress {
+  fn resume_provider(&mut self, live: &mut Execution, next: Resume) -> Progress {
     let exchange = self
       .change
       .exchange
@@ -330,7 +328,7 @@ impl TurnCommandRun {
 
   fn resume(
     &mut self,
-    live: &mut SessionRuntime,
+    live: &mut Execution,
     next: Resume,
     resumed: Result<(), OperationError>,
   ) -> Progress {
@@ -363,8 +361,8 @@ impl TurnCommandRun {
 
   fn replace_turn(
     &mut self,
-    live: &mut SessionRuntime,
-    services: &SessionContext,
+    live: &mut Execution,
+    shared: &SessionState,
     events: &mut Vec<OutputUpdate>,
   ) -> Progress {
     let inputs = self.steering().expect("steering replacement").to_vec();
@@ -377,7 +375,7 @@ impl TurnCommandRun {
     let slot = self.change.slot.take().expect("provider slot claimed");
     let started = start_steering_turn(
       live,
-      services,
+      shared,
       events,
       exchange,
       &interrupted,
@@ -408,12 +406,12 @@ impl TurnCommandRun {
     Ok(None)
   }
 
-  fn finish_send(&self, turn: StartedTurn, services: &SessionContext) -> Progress {
+  fn finish_send(&self, turn: StartedTurn, shared: &SessionState) -> Progress {
     // Acceptance can arrive in the same batch as the turn's end.
     let accepted = *turn.acceptance.borrow();
     if let Some(drafts) = &turn.drafts {
       if !accepted {
-        return Err(unaccepted_steering(services, &turn, drafts));
+        return Err(unaccepted_steering(shared, &turn, drafts));
       }
       return Ok(Some(Ok(CommandOutcome::Cancelled(CancellationOutcome::Stopped))));
     }
@@ -454,15 +452,15 @@ impl TurnCommandRun {
     &mut self,
     event: StopEvent,
     status: TurnStatus,
-    live: &mut SessionRuntime,
-    services: &SessionContext,
+    live: &mut Execution,
+    shared: &SessionState,
     events: &mut Vec<OutputUpdate>,
   ) -> Progress {
-    match self.change.stop.update(event, status, live, services)? {
+    match self.change.stop.update(event, status, live, shared)? {
       StopProgress::Waiting { events: changed } => events.extend(changed),
       StopProgress::Finished(_) => {
         self.change.stop.remove_limit();
-        let lane = services.get::<SessionProvider>().lane.clone();
+        let lane = shared.provider.lane.clone();
         self.stage = Stage::TakingProvider(maybe_done(Box::pin(async move {
           tokio::time::timeout(ROLLBACK_LOCK_LIMIT, lane.write_owned())
             .await
@@ -475,7 +473,7 @@ impl TurnCommandRun {
 
   fn start_rollback(
     &mut self,
-    live: &mut SessionRuntime,
+    live: &mut Execution,
     provider: Option<OwnedRwLockWriteGuard<()>>,
   ) -> Progress {
     let rollback = self.rollback().expect("rollback command");
@@ -494,11 +492,11 @@ impl TurnCommandRun {
   fn save_rollback(
     &mut self,
     job: RollbackRun,
-    live: &mut SessionRuntime,
-    services: &SessionContext,
+    live: &mut Execution,
+    shared: &SessionState,
   ) -> Progress {
     let (result, updates) = job
-      .save(live, services)
+      .save(live, shared)
       .map_err(OperationError::WorkerFailed)?;
     if matches!(result, Err(RollbackError::RecoveryRequired)) {
       self.stage = Stage::RecoveryRequired;
@@ -589,8 +587,8 @@ impl TurnCommandRun {
     &mut self,
     status: &TurnStatus,
     running: Option<uuid::Uuid>,
-    live: &mut SessionRuntime,
-    services: &SessionContext,
+    live: &mut Execution,
+    shared: &SessionState,
     events: &mut Vec<OutputUpdate>,
   ) -> Result<bool, OperationError> {
     let exchange = live.exchange.as_ref().and_then(|open| open.shared());
@@ -604,7 +602,7 @@ impl TurnCommandRun {
       live,
       scope,
       &exchange,
-      services.get::<SessionInputQueue>(),
+      &shared.inputs,
       inputs,
     )
     .map_err(OperationError::Domain)?;
@@ -643,9 +641,9 @@ impl TurnCommandRun {
 /// Acquire the command permit before the provider read lane, matching provider
 /// recovery. Steering already waited for command admission. A restore preview
 /// only needs the permit.
-fn acquire(command: &Command, services: &SessionContext) -> Wait<Leases> {
-  let command_lock = services.command_lock.clone();
-  let provider = services.get::<SessionProvider>().clone();
+fn acquire(command: &Command, shared: &SessionState) -> Wait<Leases> {
+  let command_lock = shared.command_lock.clone();
+  let provider = shared.provider.clone();
   let steering = matches!(command, Command::CancelExchange(_));
   let preview = matches!(command, Command::Rollback(_));
   let local = matches!(command, Command::ConfigureSession(ConfigurationChange::Settings(patch)) if !patch.requires_command_lock());
@@ -678,7 +676,7 @@ fn busy() -> OperationError {
 }
 
 fn open_turn(
-  live: &mut SessionRuntime,
+  live: &mut Execution,
   exchange: &ExchangeId,
   prompt: String,
   steering: Option<&[InputId]>,
@@ -701,8 +699,8 @@ fn open_turn(
 /// Open the turn that carries every steering draft still waiting, or give the
 /// drafts back.
 fn start_steering_turn(
-  live: &mut SessionRuntime,
-  services: &SessionContext,
+  live: &mut Execution,
+  shared: &SessionState,
   events: &mut Vec<OutputUpdate>,
   exchange: &ExchangeId,
   interrupted: &InvocationScope,
@@ -710,7 +708,7 @@ fn start_steering_turn(
   mut inputs: Vec<InputId>,
   slot: ProviderPermit,
 ) -> Result<Option<(QueuedTurn, Vec<InputMessage>)>, OperationError> {
-  let queue = services.get::<SessionInputQueue>().clone();
+  let queue = shared.inputs.clone();
   let mut drafts = queue.snapshot().map_err(OperationError::Domain)?.messages;
   drafts.retain(InputMessage::is_pending_steering);
   let named: HashSet<_> = inputs.iter().cloned().collect();
@@ -735,13 +733,13 @@ fn start_steering_turn(
   };
   match open() {
     Ok(turn) => Ok(turn.map(|turn| (turn, drafts))),
-    Err(error) => Err(restore_steering(services, &drafts, error)),
+    Err(error) => Err(restore_steering(shared, &drafts, error)),
   }
 }
 
 /// Give the drafts back if the provider can't have received them.
 fn unaccepted_steering(
-  services: &SessionContext,
+  shared: &SessionState,
   turn: &StartedTurn,
   drafts: &[InputMessage],
 ) -> OperationError {
@@ -757,18 +755,18 @@ fn unaccepted_steering(
     .as_deref()
     .unwrap_or("the replacement ended before provider dispatch");
   let error = HarnessError::Rejected(cause.to_owned());
-  restore_steering(services, drafts, error)
+  restore_steering(shared, drafts, error)
 }
 
 fn restore_steering(
-  services: &SessionContext,
+  shared: &SessionState,
   drafts: &[InputMessage],
   error: HarnessError,
 ) -> OperationError {
   if storage_failure(&error) {
     return OperationError::Domain(error);
   }
-  let queue = services.get::<SessionInputQueue>();
+  let queue = &shared.inputs;
   match queue.restore_unsent_steering(drafts, &format!("{error:#}")) {
     Ok(_) => OperationError::SteeringUnsent(error),
     Err(error) => OperationError::Domain(error),

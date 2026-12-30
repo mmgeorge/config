@@ -9,13 +9,13 @@ use {
 /// Resolve explicit defaults before the revisioned settings write. Leave
 /// unrelated patches offline.
 pub(super) async fn resolve(
-  registry: &SessionRegistry,
+  runtime: &WorkspaceRuntime,
   provider: &str,
   workspace: &str,
   initial: crate::settings::InitialModel,
   patch: &mut ProviderDefaults,
 ) -> Result<()> {
-  let catalog = catalog(registry, provider, workspace, initial).await?;
+  let catalog = catalog(runtime, provider, workspace, initial).await?;
   if let Some(selection) = &mut patch.ask_model
     && selection.model.is_some()
   {
@@ -61,31 +61,31 @@ pub(super) fn save(
 }
 
 pub(super) fn workspace_adapter(
-  registry: &SessionRegistry,
+  initialized: &InitializedWorkspace,
   provider: &str,
   workspace: &str,
 ) -> Result<Arc<crate::session::provider::Provider>> {
-  let kind = registry.runtime.providers.select(provider)?;
-  let launch = registry
+  let kind = initialized.runtime.providers.select(provider)?;
+  let launch = initialized
     .initialize
     .provider_launch_by_provider
     .get(&kind)
     .cloned()
     .or_else(|| {
-      (kind == registry.initialize.provider.kind).then(|| registry.initialize.provider.clone())
+      (kind == initialized.initialize.provider.kind).then(|| initialized.initialize.provider.clone())
     })
     .unwrap_or_else(|| crate::session::provider::ProviderLaunch {
       kind,
       command: Vec::new(),
     });
-  let launch = registry
+  let launch = initialized
     .runtime
     .configured_provider_launch_for_workspace(launch, workspace)?;
   Ok(crate::session::provider::Provider::acquire(
-    &registry.runtime.provider_instances,
+    &initialized.runtime.provider_instances,
     forge_provider_api::registry::ProviderPurpose::Discovery,
     launch,
-    PathBuf::from(&registry.initialize.data_root),
+    PathBuf::from(&initialized.initialize.data_root),
     Path::new(workspace),
   )?)
 }
@@ -98,12 +98,12 @@ pub(super) fn workspace_context(workspace: &str) -> forge_provider_api::QueryCon
 
 /// Query provider metadata in a workspace before a prompt has a conversation.
 pub(super) async fn catalog(
-  registry: &SessionRegistry,
+  runtime: &WorkspaceRuntime,
   provider: &str,
   workspace: &str,
   mut initial_model: crate::settings::InitialModel,
 ) -> Result<ModelCatalog> {
-  let adapter = registry.runtime.discovery_provider(provider, workspace)?;
+  let adapter = runtime.discovery_provider(provider, workspace)?;
   let mut capability = adapter.descriptor().capability.clone();
   let mut models =
     tokio::time::timeout(Duration::from_secs(30), adapter.model_list(workspace_context(workspace)))
@@ -128,11 +128,11 @@ pub(super) async fn catalog(
 
 /// Query available skills for the workspace and provider of an unsent prompt.
 pub(super) async fn skills(
-  registry: &SessionRegistry,
+  initialized: &InitializedWorkspace,
   provider: &str,
   workspace: &str,
 ) -> Result<Vec<crate::session::provider::SkillDefinition>> {
-  let adapter = workspace_adapter(registry, provider, workspace)?;
+  let adapter = workspace_adapter(initialized, provider, workspace)?;
   let result = adapter.reported_skills(workspace_context(workspace)).await;
   let cleanup = tokio::time::timeout(Duration::from_secs(30), adapter.shutdown())
     .await

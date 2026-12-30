@@ -1,5 +1,5 @@
 use {
-  super::SessionRuntime,
+  super::Execution,
   crate::{
     error::{Context, Result},
     history::session::repository as session_history,
@@ -57,17 +57,17 @@ fn provider_fork_request(
       workspace: child.workspace.clone(),
       input: ProviderInput::from_user_text(""),
       mode: PromptMode::Chat,
-      model: child.model.clone(),
-      effort: child.effort.clone(),
-      context_window: child.context_window.clone(),
-      service_tier: child.service_tier,
-      access: child.access.clone(),
-      approval_mode: child.approval_mode,
+      model: child.settings.model.clone(),
+      effort: child.settings.effort.clone(),
+      context_window: child.settings.context_window.clone(),
+      service_tier: child.settings.service_tier,
+      access: child.settings.access.clone(),
+      approval_mode: child.settings.approval_mode,
       provider_session_id: Some(point.provider_session_id.clone().try_into()?),
       submission: None,
       pending_inputs: Default::default(),
       pending_message_ids: Default::default(),
-      check_shell: child.shell,
+      check_shell: child.settings.shell,
     },
     target: crate::session::provider::ThreadIdentity::root(&child.id),
     checkpoint_id: point.checkpoint_id.clone(),
@@ -114,7 +114,7 @@ pub(crate) fn select_fork(
   let selected_turn = selected_fork_turn(params)?;
   let live_fork =
     capability.live_fork && selected_turn.is_none() && matches!(&target, ForkTarget::Session);
-  let native_fork = source.native_fork || (source.id == default_source && capability.native_fork);
+  let native_fork = source.settings.native_fork || (source.id == default_source && capability.native_fork);
   crate::error::ensure!(
     native_fork || live_fork || matches!(&target, ForkTarget::InlineDiscussion { .. }),
     "native fork is unavailable for this provider session"
@@ -153,8 +153,8 @@ pub(crate) fn select_fork(
   let workspace = settings_cache.workspace(&child.workspace, configured_provider)?;
   let defaults = &workspace.settings.desired;
   let permissions = defaults.initial_permissions();
-  child.access = capability.resolve_access(permissions.access);
-  child.approval_mode = permissions.approval_mode;
+  child.settings.access = capability.resolve_access(permissions.access);
+  child.settings.approval_mode = permissions.approval_mode;
   if params.aside && child.aside.is_none() {
     child.aside = Some(crate::session::AsideOrigin {
       session_id: source.id.clone(),
@@ -171,10 +171,10 @@ pub(crate) fn select_fork(
   }
   if purpose == SessionPurpose::InlineDiscussion {
     child.aside = None;
-    child.access.write_access = crate::session::WriteScope::Off;
-    child.access.writable_directory.clear();
+    child.settings.access.write_access = crate::session::WriteScope::Off;
+    child.settings.access.writable_directory.clear();
     capability
-      .validate_access(&child.access)
+      .validate_access(&child.settings.access)
       .context("provider cannot enforce read-only discussion access")?;
   }
   child.context_usage = None;
@@ -229,7 +229,7 @@ pub(crate) fn select_fork(
 
 /// Reuse the live owner's session choices while its current admission is
 /// coherent.
-pub(crate) fn live_fork_source(session: &SessionRuntime) -> Option<(SessionDetails, Option<ForkCheckpoint>)> {
+pub(crate) fn live_fork_source(session: &Execution) -> Option<(SessionDetails, Option<ForkCheckpoint>)> {
   (!session.is_provisional() && session.info.provider_session_id.is_some()).then(|| {
     let checkpoint = session
       .fork_checkpoint
@@ -242,7 +242,7 @@ pub(crate) fn live_fork_source(session: &SessionRuntime) -> Option<(SessionDetai
       })
       .cloned();
     let mut source = session.info.clone();
-    if let Some(name) = session.view.get::<crate::session::name::SessionName>().cached_name() {
+    if let Some(name) = session.state.name.cached_name() {
       source.name = name;
     }
     (source, checkpoint)

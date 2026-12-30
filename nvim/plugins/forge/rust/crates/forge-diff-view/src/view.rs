@@ -6,11 +6,8 @@ use forge_diff::DiffVisibility;
 pub mod action;
 pub mod expansion;
 pub mod grouping;
-/// Render agent-authored examples without attaching repository actions.
-pub mod illustration;
 pub mod model;
 pub mod paging;
-pub mod suggestion;
 
 /// Get the common row and byte budget for one interactive file page.
 pub fn page_limits() -> forge_diff::ChunkLimits {

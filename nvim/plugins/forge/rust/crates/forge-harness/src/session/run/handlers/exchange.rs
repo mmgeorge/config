@@ -4,8 +4,7 @@ use {
   super::super::{cleanup::StoppedTurn, editor_updates::send_updates, *},
   crate::session::{
     checkpoint_settlement::FinalCheckpointJob,
-    input::SessionInputQueue,
-    provider::{ProviderError, SessionProvider, approval::Approvals},
+    provider::ProviderError,
     turn_interrupt::TurnInterrupt, updates::SessionUpdate,
   },
 };
@@ -49,14 +48,14 @@ pub(in crate::session::run) fn report_confirmed_send(runner: &mut SessionLoop) {
 /// Apply a provider event or send the next editor update.
 pub(in crate::session::run) async fn handle(
   runner: &mut SessionLoop,
-  env: &SessionContext,
+  env: &SessionState,
   step: u64,
   wake: ExchangeWake,
 ) {
   let event = match wake {
     // Committed output can outlive its input during failure collection.
     ExchangeWake::Update(update) => {
-      send_updates(&mut runner.queue.commands, [*update], env, step).await;
+      send_updates(&mut runner.commands, [*update], env, step).await;
       return;
     },
     ExchangeWake::Event(event) => *event,
@@ -70,16 +69,16 @@ pub(in crate::session::run) async fn handle(
     return;
   };
   let session_id = env.session_id();
-  let live = &env.live;
   let progress = match runner.inputs.submissions.record_acceptance(env) {
-    Ok(()) => {
-      input
-        .update(env, event, runner.queue.commands.storage_unavailable())
-        .await
-    },
+    Ok(()) => input.update(
+      &mut runner.live,
+      env,
+      event,
+      runner.commands.storage_unavailable(),
+    ),
     Err(error) => {
       env.provider_slot.close();
-      runner.queue.commands.retention_failed(session_id, step);
+      runner.commands.retention_failed(session_id, step);
       match event {
         ExchangeEvent::ToolCallback(request) => {
           request.reject(ProviderError::MutationUnconfirmed);
@@ -94,12 +93,11 @@ pub(in crate::session::run) async fn handle(
     Ok(ExchangeProgress::Finished(result)) => return finish_turn(runner, env, step, result).await,
     Ok(ExchangeProgress::Failed(error, action)) => (error, InputEnd::Closed(action)),
     Err(error) => {
-      let live = live.lock().await;
       let target = input
         .request
         .as_ref()
         .and_then(|request| request.interrupt_target());
-      let interrupt = TurnInterrupt::select(target, None, &live, env);
+      let interrupt = TurnInterrupt::select(target, None, &runner.live, env);
       (error, InputEnd::Unhandled(interrupt))
     },
   };
@@ -109,7 +107,7 @@ pub(in crate::session::run) async fn handle(
 /// Publish committed settings before releasing the provider for the next turn.
 async fn finish_turn(
   runner: &mut SessionLoop,
-  env: &SessionContext,
+  env: &SessionState,
   step: u64,
   result: Box<ExchangeResult>,
 ) {
@@ -125,10 +123,10 @@ async fn finish_turn(
     provider_permit,
     ..
   } = input;
-  let catalog = env.live.lock().await.provider_session_settings();
+  let catalog = runner.live.provider_session_settings();
   let outcome = match catalog {
     Ok(catalog) => {
-      env.get::<SessionProvider>().publish(catalog).await;
+      env.provider.publish(catalog).await;
       Ok(result)
     },
     Err(error) => {
@@ -151,12 +149,12 @@ async fn finish_turn(
   resolve_turn(&mut runner.inputs, id, outcome, env, step);
   // Readiness answers Waiting while provider work is active, so input
   // requeued during this turn needs a wake once the turn releases execution.
-  env.get::<SessionInputQueue>().changed.notify_one();
+  env.inputs.changed.notify_one();
 }
 
 fn collect_failed_turn(
   runner: &mut SessionLoop,
-  env: &SessionContext,
+  env: &SessionState,
   error: crate::HarnessError,
   end: InputEnd,
 ) {
@@ -177,7 +175,7 @@ fn collect_failed_turn(
     Some(input),
     error,
     end,
-    env.get::<Approvals>().clone(),
+    env.approvals.clone(),
     env.session_id().to_owned(),
   ));
 }
@@ -188,7 +186,7 @@ fn resolve_turn(
   inputs: &mut Inputs,
   id: uuid::Uuid,
   outcome: Result<Box<ExchangeResult>>,
-  env: &SessionContext,
+  env: &SessionState,
   step: u64,
 ) {
   if let Some(prompt) = &mut inputs.prompt
@@ -209,7 +207,7 @@ fn resolve_turn(
 pub(in crate::session::run) fn reject_queued_turn(
   runner: &mut SessionLoop,
   reason: &str,
-  env: &SessionContext,
+  env: &SessionState,
   step: u64,
 ) {
   let Some(turn) = runner.queued_turn.take()
@@ -229,7 +227,7 @@ pub(in crate::session::run) fn reject_queued_turn(
 /// Apply the collected result of a failed turn.
 pub(in crate::session::run) async fn finish_ended_turn(
   runner: &mut SessionLoop,
-  env: &SessionContext,
+  env: &SessionState,
   step: u64,
   ended: Result<EndedInput, tokio::task::JoinError>,
 ) {
@@ -240,16 +238,16 @@ pub(in crate::session::run) async fn finish_ended_turn(
   // A failed editor send can leave committed settings in the remainder of the
   // batch.
   let mut updates = std::mem::take(&mut ended.updates).into_iter();
-  send_updates(&mut runner.queue.commands, updates.by_ref(), env, step).await;
+  send_updates(&mut runner.commands, updates.by_ref(), env, step).await;
   if let Some(catalog) = updates.rev().find_map(|update| match update {
     SessionUpdate::Configuration { catalog, .. } => Some(catalog),
     _ => None,
   }) {
-    env.get::<SessionProvider>().publish(*catalog).await;
+    env.provider.publish(*catalog).await;
   }
   let mut finalization = None;
   if let Some(stop) = &mut ended.stop {
-    match advance_stopped_close(env, ended.input.as_mut(), stop).await {
+    match advance_stopped_close(&mut runner.live, env, ended.input.as_mut(), stop) {
       Ok(Some(job)) => {
         // Keep taking commands while Git captures the cancelled exchange.
         runner.cleanup.turns.spawn(async move {
@@ -274,7 +272,7 @@ pub(in crate::session::run) async fn finish_ended_turn(
 
 fn settle_failed_turn(
   runner: &mut SessionLoop,
-  env: &SessionContext,
+  env: &SessionState,
   step: u64,
   ended: EndedInput,
   finalization: Option<crate::HarnessError>,
@@ -336,7 +334,7 @@ fn settle_failed_turn(
 /// Losing the collection result also loses proof that tool changes were saved.
 fn lost_cleanup(
   runner: &mut SessionLoop,
-  env: &SessionContext,
+  env: &SessionState,
   step: u64,
   error: tokio::task::JoinError,
 ) {
@@ -363,31 +361,30 @@ fn lost_cleanup(
 
 /// Apply a stopped exchange's late events and return its closing capture, or
 /// save that capture.
-async fn advance_stopped_close(
-  env: &SessionContext,
+fn advance_stopped_close(
+  live: &mut Execution,
+  env: &SessionState,
   input: Option<&mut RunningInput>,
   stop: &mut StoppedTurn,
 ) -> Result<Option<FinalCheckpointJob>> {
-  let mut live = env.live.lock().await;
   let (events, job) = match stop.closing_capture.take() {
     Some(capture) => (
-      crate::session::checkpoint_settlement::finish_stopped_close(&mut live, capture)?,
+      crate::session::checkpoint_settlement::finish_stopped_close(live, capture)?,
       Ok(None),
     ),
     None => {
       let request = input.and_then(|input| input.request.as_mut());
-      let events = crate::session::stop::drain_stopped_events(&mut live, request)?;
-      (events, crate::session::checkpoint_settlement::prepare_stopped_checkpoint(&live))
+      let events = crate::session::stop::drain_stopped_events(live, request)?;
+      (events, crate::session::checkpoint_settlement::prepare_stopped_checkpoint(live))
     },
   };
-  drop(live);
   if let Err(error) = env.output.send_batch(events) {
     tracing::warn!(session = %env.session_id(), %error, "could not send stopped exchange updates");
   }
   job
 }
 
-fn publish_retirement(env: &SessionContext, step: u64, cleanup: &Result<(), ProviderError>) {
+fn publish_retirement(env: &SessionState, step: u64, cleanup: &Result<(), ProviderError>) {
   let session_id = env.session_id();
   let event = match cleanup {
     Ok(()) => SessionUpdate::Terminals {
@@ -413,7 +410,7 @@ fn publish_retirement(env: &SessionContext, step: u64, cleanup: &Result<(), Prov
 }
 
 fn report_stop_failure(
-  env: &SessionContext,
+  env: &SessionState,
   cleanup: &Result<(), ProviderError>,
   finalization: Option<&crate::HarnessError>,
 ) {

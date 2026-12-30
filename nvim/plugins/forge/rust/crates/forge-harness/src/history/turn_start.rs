@@ -22,13 +22,15 @@ pub(crate) fn record_provider_turn(
   requested_at_ms: i64,
   input: &TurnInput,
 ) -> Result<TurnId> {
-  let transaction = store
-    .connection
-    .transaction_with_behavior(TransactionBehavior::Immediate)?;
-  let turn_id =
-    allocate_turn(&transaction, exchange_id, provider, reasoning_effort, requested_at_ms, input)?;
-  transaction.commit()?;
-  Ok(turn_id)
+  super::writer::off_worker(|| {
+    let transaction = store
+      .connection
+      .transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let turn_id =
+      allocate_turn(&transaction, exchange_id, provider, reasoning_effort, requested_at_ms, input)?;
+    transaction.commit()?;
+    Ok(turn_id)
+  })
 }
 
 /// Allocate a continuation's turn ID through the session writer.

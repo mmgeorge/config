@@ -121,7 +121,7 @@ Capture the exact bytes displayed by Status or map a saved discussion to the cur
 
 Select `capture_discussion` to save the selected side and receive its `blob` ID and actual `side`. Select `map_discussion` to read that blob and translate saved line ranges onto the captured comparison. Status checks the captured file generation and base commit in both operations.
 
-[Capture fields](operation-schemas.md#repositorystatusdiscussion--capture_discussion) · [Mapping fields](operation-schemas.md#repositorystatusdiscussion--map_discussion) · [Status handler](../../rust/crates/forge-status/src/service.rs)
+[Capture fields](operation-schemas.md#repositorystatusdiscussion--capture_discussion) · [Mapping fields](operation-schemas.md#repositorystatusdiscussion--map_discussion) · [Discussion handler](../../rust/crates/forge-status/src/rpc/discussion.rs)
 
 ## `repository.status.document`
 

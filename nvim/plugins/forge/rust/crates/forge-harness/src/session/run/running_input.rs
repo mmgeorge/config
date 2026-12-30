@@ -15,7 +15,7 @@ pub(super) struct PromptSend {
 
 pub(super) struct RunningInput {
   pub(super) id: uuid::Uuid,
-  /// Moves to a blocking worker during a synchronous session update.
+  /// Provider input and its current invocation until settlement.
   pub(super) request: Option<InputRequest>,
   pub(super) jobs: ExchangeJobs,
   /// Keep mutation guards alive if history cannot save the result.
@@ -115,9 +115,10 @@ impl RunningInput {
 
   /// Apply events in order. Commands must be able to reject a pending tool
   /// invocation first.
-  pub(super) async fn update(
+  pub(super) fn update(
     &mut self,
-    env: &SessionContext,
+    live: &mut Execution,
+    env: &SessionState,
     mut event: ExchangeEvent,
     storage_unavailable: bool,
   ) -> Result<ExchangeProgress> {
@@ -137,7 +138,7 @@ impl RunningInput {
       crate::error::bail!("cannot update the exchange after session storage failed");
     }
     event.send_events(|events| env.output.send_batch(events).map_err(Into::into));
-    // Most streaming writes need no lock or blocking task.
+    // Skip the reducer when the streamed batch carried only editor output.
     if matches!(&event, ExchangeEvent::Streamed(events) if events.is_empty())
       && self
         .request
@@ -151,7 +152,7 @@ impl RunningInput {
     if stopping {
       self.reject_pending_callbacks();
     }
-    let action = self.apply_update(&env.live, event).await?;
+    let action = self.apply_update(live, event)?;
     if stopping {
       self.retire_pending_jobs();
     }
@@ -161,37 +162,25 @@ impl RunningInput {
     Ok(self.jobs.schedule(action))
   }
 
-  /// A session update can write history. Only the blocking worker holds the
-  /// lock during it.
-  async fn apply_update(
+  fn apply_update(
     &mut self,
-    live: &Arc<Mutex<SessionRuntime>>,
+    live: &mut Execution,
     event: ExchangeEvent,
   ) -> Result<ExchangeAction> {
-    let mut live = live.clone().lock_owned().await;
-    let Some(mut request) = self.request.take()
+    let Some(request) = self.request.as_mut()
     else {
       return match event {
         ExchangeEvent::JobFailed(error) => Err(error),
         _ => Err(crate::error::HarnessError::Rejected("session update lost its input".to_owned())),
       };
     };
-    let (request, action) = tokio::task::spawn_blocking(move || {
-      let action = live.update_input(&mut request, event);
-      (request, action)
-    })
-    .await
-    .map_err(|error| {
-      crate::error::HarnessError::Rejected(format!("session update failed: {error}"))
-    })?;
-    self.request = Some(request);
-    action
+    live.update_input(request, event)
   }
 
   /// Apply one tool request after checking whether a command stopped the input.
-  pub(super) async fn apply_pending_callback(
+  pub(super) fn apply_pending_callback(
     &mut self,
-    live: &Arc<Mutex<SessionRuntime>>,
+    live: &mut Execution,
     allow_callbacks: bool,
   ) {
     if !allow_callbacks || self.jobs.finished() {
@@ -209,7 +198,6 @@ impl RunningInput {
     if let Some(request) = self.pending_callbacks.pop_front() {
       let result = self
         .apply_update(live, ExchangeEvent::ToolCallback(request))
-        .await
         .map(|action| self.jobs.schedule(action));
       if let Err(error) = result {
         self.stop_events.push_back(ExchangeEvent::JobFailed(error));
@@ -251,7 +239,6 @@ impl RunningInput {
         None => Ok(()),
       },
       None if self.jobs.finished() => Ok(()),
-      // A blocking worker lost the request before saving its tool changes.
       None => crate::error::bail!("the session lost its input during cleanup"),
     }
   }

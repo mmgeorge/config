@@ -444,7 +444,7 @@ async fn amendment_write_survives_settings_refresh_under_deny() -> Result<()> {
   let mut settings = SettingsStore::open(storage.path())?;
   let revision = settings.get(&saved.workspace, &session, "mock")?.revision;
   let mut layer = settings.layer_settings(SettingScope::Session, &saved.workspace, &session)?;
-  layer.access = Some(saved.access);
+  layer.access = Some(saved.settings.access);
   settings.update(revision, SettingScope::Session, &saved.workspace, &session, &layer)?;
 
   let source = root.path().join("src/change.rs");

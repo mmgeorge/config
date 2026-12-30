@@ -1,49 +1,17 @@
-use crate::session::input::SessionInputQueue;
 use {super::*, crate::session::SessionOpening, forge_buffer::identity::DocumentId};
-
-/// Keep session handles and explicit stop markers for one editor connection.
-pub(super) struct SessionRegistry {
-  pub(super) sessions: RwLock<SessionEntries>,
-  /// Serialize concurrent reopen requests so a failed handle stops once.
-  pub(super) reopen: Mutex<()>,
-  /// Serialize lookup and creation of a discussion reservation.
-  pub(super) thread_open: Mutex<()>,
-  /// The editor connection, retained from requests so work no request started,
-  /// such as a message one session sends another, can publish the events it
-  /// causes.
-  client_sink: std::sync::Mutex<Option<outbound::Sender>>,
-  pub(super) runtime: Arc<WorkspaceRuntime>,
-  pub(super) initialize: InitializeRequest,
-  /// Set once by the first full initialization, which may follow services-only
-  /// initialization.
-  pub(super) initial_session_id: std::sync::OnceLock<String>,
-}
 
 /// Track handles and stop epochs together. A timed-out stop can leave both
 /// entries.
+#[derive(Default)]
 pub(super) struct SessionEntries {
-  pub(super) handles: HashMap<String, Arc<SessionHandle>>,
+  pub(super) handles: HashMap<String, Arc<Session>>,
   pub(super) stopped_epochs: HashMap<String, String>,
   /// Read-only transcripts, one per document that the editor shows.
   pub(super) saved_timelines: Vec<Arc<SharedTimeline>>,
 }
 
-impl SessionEntries {
-  /// Find the read-only transcript that a document belongs to.
-  pub(super) fn saved_timeline(&self, document: &DocumentId) -> Option<Arc<SharedTimeline>> {
-    self
-      .saved_timelines
-      .iter()
-      .find(|timeline| {
-        timeline
-          .read(|timeline| timeline.holds(document)).is_ok_and(|holds| holds)
-      })
-      .cloned()
-  }
-}
-
 #[async_trait::async_trait]
-impl crate::session::tools::origin::OriginInput for SessionRegistry {
+impl crate::session::tools::origin::OriginInput for HarnessService {
   async fn send_to_origin(
     &self,
     target_session_id: &str,
@@ -63,7 +31,7 @@ impl crate::session::tools::origin::OriginInput for SessionRegistry {
       .clone()
       .context("no editor connection can show the message")?;
     let handle = self
-      .get(target_session_id)
+      .find_session(target_session_id)
       .await
       .with_context(|| format!("target session {target_session_id} is offline"))?;
     ensure!(
@@ -77,7 +45,7 @@ impl crate::session::tools::origin::OriginInput for SessionRegistry {
     // leave it suspended.
     let (can_steer, pause_revision) = match mode {
       OriginMessageMode::Queue => (false, 0),
-      OriginMessageMode::Steer => (true, handle.get::<SessionInputQueue>().pause_revision()?),
+      OriginMessageMode::Steer => (true, handle.state.inputs.pause_revision()?),
     };
     // The queue shows the turn's label, which names the sender; the model
     // receives the typed `<session_message>` turn.
@@ -107,8 +75,7 @@ impl crate::session::tools::origin::OriginInput for SessionRegistry {
     };
     let operation_id = command.id.clone();
     let admitted = handle.execute_command(command, &client_sink, None).await;
-    let receipt = handle
-      .get::<SessionInputQueue>()
+    let receipt = handle.state.inputs
       .operation(operation_id.as_str())?;
     match (admitted, receipt) {
       (_, Some(receipt)) => match receipt.error {
@@ -132,36 +99,7 @@ impl crate::session::tools::origin::OriginInput for SessionRegistry {
   }
 }
 
-impl SessionRegistry {
-  /// Build the registry with the session selected by session state
-  /// initialization.
-  pub(super) fn new(
-    initial: Option<(String, Arc<SessionHandle>)>,
-    runtime: Arc<WorkspaceRuntime>,
-    initialize: InitializeRequest,
-  ) -> Arc<Self> {
-    let initial_session_id = std::sync::OnceLock::new();
-    if let Some((session_id, _)) = &initial {
-      initial_session_id.get_or_init(|| session_id.clone());
-    }
-    let registry = Arc::new(Self {
-      sessions: RwLock::new(SessionEntries {
-        handles: initial.into_iter().collect(),
-        stopped_epochs: HashMap::new(),
-        saved_timelines: Vec::new(),
-      }),
-      reopen: Mutex::new(()),
-      thread_open: Mutex::new(()),
-      client_sink: std::sync::Mutex::new(None),
-      runtime,
-      initialize,
-      initial_session_id,
-    });
-    let origin = Arc::downgrade(&registry);
-    registry.runtime.origin_sessions.get_or_init(|| origin);
-    registry
-  }
-
+impl HarnessService {
   /// Keep an open editor connection for work that no request carries a sink
   /// for.
   pub(super) fn retain_client_sink(&self, message_sink: &outbound::Sender) {
@@ -175,8 +113,7 @@ impl SessionRegistry {
   }
 
   /// Release the retained editor connection at shutdown, so its channel closes
-  /// once the editor's own senders drop instead of staying open for as long as
-  /// the registry lives.
+  /// once the editor drops its own senders.
   pub(super) fn release_client_sink(&self) {
     self
       .client_sink
@@ -194,12 +131,12 @@ impl SessionRegistry {
   }
 
   /// Look up a registered handle, including a handle that is still closing.
-  pub(super) async fn get(&self, session_id: &str) -> Option<Arc<SessionHandle>> {
+  pub(super) async fn find_session(&self, session_id: &str) -> Option<Arc<Session>> {
     self.sessions.read().await.handles.get(session_id).cloned()
   }
 
-  /// Evict a collected handle if the registry still holds that exact instance.
-  pub(super) async fn remove_if_current(&self, session_id: &str, handle: &Arc<SessionHandle>) {
+  /// Evict a collected handle if it still owns the session ID.
+  pub(super) async fn remove_if_current(&self, session_id: &str, handle: &Arc<Session>) {
     let mut sessions = self.sessions.write().await;
     if sessions
       .handles
@@ -212,9 +149,9 @@ impl SessionRegistry {
 
   /// Select an already-open handle without running recovery or acquiring its
   /// lease.
-  pub(super) async fn open_session(&self, session_id: &str) -> Result<Arc<SessionHandle>> {
+  pub(super) async fn open_session(&self, session_id: &str) -> Result<Arc<Session>> {
     let handle = self
-      .get(session_id)
+      .find_session(session_id)
       .await
       .ok_or(SessionUnavailableError::Absent)?;
     ensure!(!handle.input_stopping.load(Ordering::Acquire), SessionUnavailableError::Closing);
@@ -227,15 +164,22 @@ impl SessionRegistry {
     &self,
     session_id: &str,
     document: Option<&DocumentId>,
-  ) -> Result<(Option<Arc<SessionHandle>>, Arc<SharedTimeline>)> {
+  ) -> Result<(Option<Arc<Session>>, Arc<SharedTimeline>)> {
     if let Some(document) = document
-      && let Some(saved) = self.sessions.read().await.saved_timeline(document)
+      && let Some(saved) = self.saved_timeline(document).await
     {
       return Ok((None, saved));
     }
     let session = self.open_session(session_id).await?;
-    let timeline = session.get::<SharedTimeline>().clone();
+    let timeline = session.state.timeline.clone();
     Ok((Some(session), timeline))
+  }
+
+  /// Find the read-only transcript that owns a document.
+  pub(super) async fn saved_timeline(&self, document: &DocumentId) -> Option<Arc<SharedTimeline>> {
+    self.sessions.read().await.saved_timelines.iter()
+      .find(|timeline| timeline.read(|timeline| timeline.holds(document)).is_ok_and(|holds| holds))
+      .cloned()
   }
 
   /// Drop the read-only transcripts whose documents the editor closed.
@@ -248,71 +192,77 @@ impl SessionRegistry {
       .retain(|timeline| timeline.read(SessionTimeline::is_open).is_ok_and(|open| open));
   }
 
-  pub(super) async fn resolve(&self, session_id: &str) -> Result<Arc<SessionHandle>> {
-    self.resolve_with(session_id, SessionOpening::Local).await
+  pub(super) async fn resolve(&self, session_id: &str) -> Result<Arc<Session>> {
+    if let Some(handle) = self.running_session(session_id).await? {
+      return Ok(handle);
+    }
+    let workspace = self.workspace().await?;
+    let _opening = self.openings.for_session(session_id).lock_owned().await;
+    if let Some(handle) = self.running_session(session_id).await? {
+      return Ok(handle);
+    }
+    self.load_session(&workspace, session_id, SessionOpening::Local).await
   }
 
-  /// Resolve the session in the current workspace. Explicit resume can change
-  /// workspaces.
-  async fn resolve_with(
-    &self,
-    session_id: &str,
-    opening: SessionOpening<'static>,
-  ) -> Result<Arc<SessionHandle>> {
-    {
-      let sessions = self.sessions.read().await;
-      ensure!(
-        !sessions.stopped_epochs.contains_key(session_id),
-        "Harness session is stopped. Resume it before using it."
-      );
-      if let Some(handle) = sessions.handles.get(session_id) {
-        return Ok(handle.clone());
-      }
-    }
-    let mut sessions = self.sessions.write().await;
+  async fn running_session(&self, session_id: &str) -> Result<Option<Arc<Session>>> {
+    let sessions = self.sessions.read().await;
     ensure!(
       !sessions.stopped_epochs.contains_key(session_id),
       "Harness session is stopped. Resume it before using it."
     );
-    if let Some(handle) = sessions.handles.get(session_id) {
-      return Ok(handle.clone());
+    let handle = sessions.handles.get(session_id).cloned();
+    if let Some(handle) = &handle {
+      ensure!(!handle.input_stopping.load(Ordering::Acquire), SessionUnavailableError::Closing);
     }
-    let handle = self.load_session(session_id, opening).await?;
-    sessions
-      .handles
-      .insert(session_id.to_owned(), handle.clone());
-    drop(sessions);
     Ok(handle)
   }
 
-  /// Load the session while the registry write lock prevents duplicate opens.
+  /// Acquire the lease while the per-session opening lock excludes other owners.
   async fn load_session(
     &self,
+    workspace: &InitializedWorkspace,
     session_id: &str,
     opening: SessionOpening<'static>,
-  ) -> Result<Arc<SessionHandle>> {
-    let mut initialize = self.initialize.clone();
+  ) -> Result<Arc<Session>> {
+    self.ensure_open()?;
+    let mut initialize = workspace.initialize.clone();
     initialize.session_id = Some(session_id.to_owned());
     initialize.new_session_name = None;
-    let runtime = self.runtime.clone();
-    let live = tokio::task::spawn_blocking(move || SessionRuntime::open(initialize, runtime, opening))
+    let runtime = workspace.runtime.clone();
+    let live = tokio::task::spawn_blocking(move || Execution::open(initialize, runtime, opening))
       .await
       .context("Harness session resume worker failed")??;
     crate::error::ensure!(
-      live.view().session_id() == session_id,
+      live.state.session_id() == session_id,
       "resolved Harness session has a different ID than {session_id}"
     );
-    Ok(SessionHandle::start(live))
+    self.publish_session(live).await
+  }
+
+  /// Install a leased session after its startup state is ready.
+  pub(super) async fn publish_session(&self, live: Execution) -> Result<Arc<Session>> {
+    let session_id = live.state.session_id().to_owned();
+    let mut sessions = self.sessions.write().await;
+    self.ensure_open()?;
+    ensure!(!sessions.handles.contains_key(&session_id), "Harness session is already open");
+    let handle = Session::start(live)?;
+    sessions.stopped_epochs.remove(&session_id);
+    sessions.handles.insert(session_id, handle.clone());
+    Ok(handle)
   }
 
   /// Read saved session metadata without waiting for live work.
-  pub(super) fn saved_root(&self, session_id: &str) -> Result<crate::session::SessionDetails> {
-    let data_root = Path::new(&self.initialize.data_root);
+  pub(super) fn saved_root(
+    &self,
+    workspace: &InitializedWorkspace,
+    session_id: &str,
+  ) -> Result<crate::session::SessionDetails> {
+    let data_root = Path::new(&workspace.initialize.data_root);
     let session = crate::history::ReadStore::current(data_root)?
       .load_session(session_id)?
       .context("source session not found")?
       .details;
-    let workspace = self.runtime.workspace_kind().path();
+    let workspace = workspace.runtime.workspace_kind().path();
     crate::error::ensure!(
       crate::workspace::same(&session.workspace, &workspace.to_string_lossy()),
       "session uses a different workspace"
@@ -330,47 +280,39 @@ impl SessionRegistry {
     &self,
     session_id: &str,
     attached: bool,
-  ) -> Result<Arc<SessionHandle>> {
+  ) -> Result<Arc<Session>> {
     let opening = if attached {
       SessionOpening::Interactive
     }
     else {
       SessionOpening::Resume
     };
-    let _reopen = self.reopen.lock().await;
-    let stopped = self
-      .sessions
-      .read()
-      .await
-      .stopped_epochs
-      .contains_key(session_id);
-    if stopped {
-      let mut sessions = self.sessions.write().await;
+    let workspace = self.workspace().await?;
+    let _opening = self.openings.for_session(session_id).lock_owned().await;
+    let handle = {
+      let sessions = self.sessions.read().await;
+      let handle = sessions.handles.get(session_id).cloned();
       ensure!(
-        !sessions.handles.contains_key(session_id),
+        handle.is_none() || !sessions.stopped_epochs.contains_key(session_id),
         "Harness session stop has not completed"
       );
-      let handle = self.load_session(session_id, opening).await?;
-      sessions
-        .handles
-        .insert(session_id.to_owned(), handle.clone());
-      sessions.stopped_epochs.remove(session_id);
-      return Ok(handle);
-    }
-    let handle = self.resolve_with(session_id, opening).await?;
+      handle
+    };
+    let Some(handle) = handle
+    else {
+      return self.load_session(&workspace, session_id, opening).await;
+    };
     if !handle.has_failed() {
+      ensure!(!handle.input_stopping.load(Ordering::Acquire), SessionUnavailableError::Closing);
       return Ok(handle);
     }
-    let stop = handle.stop_request.try_lock().map_err(|_| {
+    let _stop = handle.stop_request.try_lock().map_err(|_| {
       crate::error::HarnessError::Rejected("Harness session is already closing".into())
     })?;
-    drop(_reopen);
     Box::pin(handle.stop_failed_session(false))
       .await
       .context("reopen the failed session")?;
     self.remove_if_current(session_id, &handle).await;
-    drop(stop);
-    drop(handle);
-    self.resolve(session_id).await
+    self.load_session(&workspace, session_id, SessionOpening::Local).await
   }
 }

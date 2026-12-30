@@ -5,11 +5,9 @@ use {
   crate::{
     plan_answer::{PlanAnswerReceipt, PlanQuestionAnswerError, PlanQuestionAnswerRequest},
     session::{
-      input::SessionInputQueue,
-      provider::SessionProvider,
       provider_lifecycle::ProviderLifecycleError,
       question_event::{QuestionEventError, QuestionRequest, QuestionTool},
-      questions::{QuestionEvent, QuestionToolAdmission, SessionQuestions},
+      questions::{QuestionEvent, QuestionToolAdmission},
     },
   },
 };
@@ -18,16 +16,16 @@ use {
 pub(super) async fn handle_event(
   runner: &mut SessionLoop,
   event: SessionEvent,
-  env: &SessionContext,
+  env: &SessionState,
   step: u64,
 ) {
   let session = env.session_id();
-  let live = &env.live;
   match event {
+    SessionEvent::Control(control) => control.apply(&mut runner.live),
     SessionEvent::Question(request) => handle_question_request(runner, request, env, step),
     SessionEvent::CommandStorageFailed(reason) => {
       tracing::error!(session, step, ?reason, "command storage failed");
-      runner.queue.commands.retention_failed(session, step);
+      runner.commands.retention_failed(session, step);
     },
     SessionEvent::Command { request, reply } => {
       let active_command = runner
@@ -51,7 +49,6 @@ pub(super) async fn handle_event(
         None
       };
       runner
-        .queue
         .commands
         .admit(&request.id, stop_target, reply, active_command, session, step);
     },
@@ -70,24 +67,23 @@ pub(super) async fn handle_event(
       runner
         .provider
         .restart
-        .request(queue, &env.get::<SessionProvider>().events.current(), reply);
+        .request(queue, &env.provider.events.current(), reply);
     },
     SessionEvent::ProviderInitialized { initialized, reply } => {
-      let settings = if runner.queue.commands.storage_unavailable() {
+      let settings = if runner.commands.storage_unavailable() {
         Err(ProviderLifecycleError::StateUnavailable)
       }
       else {
-        let mut live = live.lock().await;
         initialized.and_then(|initialized| {
-          initialized.apply(&mut live)?;
-          live
+          initialized.apply(&mut runner.live)?;
+          runner.live
             .provider_session_settings()
             .map_err(|_| ProviderLifecycleError::StateUnavailable)
         })
       };
       let result = match settings {
         Ok(settings) => {
-          env.get::<SessionProvider>().publish(settings).await;
+          env.provider.publish(settings).await;
           Ok(())
         },
         Err(error) => {
@@ -99,44 +95,41 @@ pub(super) async fn handle_event(
       };
       let _ = reply.send(result);
     },
-    SessionEvent::ReconnectSnapshot { reply } => {
+    SessionEvent::Reconnect(request) => {
       if runner.reconnect_requests.len() >= SESSION_QUEUE_CAPACITY {
-        let _ = reply.send(Err(crate::session::ReconnectError::QueueFull));
+        let _ = request.completion.send(Err(crate::session::ReconnectError::QueueFull));
       }
       else {
-        runner.reconnect_requests.push_back(reply);
+        runner.reconnect_requests.push_back(request);
       }
     },
     #[cfg(test)]
     SessionEvent::Status { id, reply } => {
-      let _ = reply.send(Ok(runner.queue.commands.record(&id)));
+      let _ = reply.send(Ok(runner.commands.record(&id)));
     },
     SessionEvent::Close => {
       for request in runner.reconnect_requests.drain(..) {
-        let _ = request.send(Err(crate::session::ReconnectError::SessionClosed));
+        let _ = request.completion.send(Err(crate::session::ReconnectError::SessionClosed));
       }
       runner.questions.waits.close();
-      runner.queue.receiver.close();
-      runner.queue.commands.close(session, step);
+      runner.receiver.close();
+      runner.commands.close(session, step);
     },
   }
 }
 
 /// Apply provider events that arrived while no turn was reading them.
-pub(super) async fn apply_provider_events(
+pub(super) fn apply_provider_events(
   runner: &mut SessionLoop,
-  env: &SessionContext,
+  env: &SessionState,
   ready: Result<()>,
 ) {
   let session_id = env.session_id();
-  let live = &env.live;
-  let queue = env.get::<SessionProvider>().events.current();
-  let mut live = live.lock().await;
+  let queue = env.provider.events.current();
   let applied = ready
     .and_then(|()| Ok(runner.inputs.submissions.record_acceptance(env)?))
-    .and_then(|()| crate::session::provider_events::drain_session_events(&mut live))
+    .and_then(|()| crate::session::provider_events::drain_session_events(&mut runner.live))
     .and_then(|events| Ok(env.output.send_batch(events)?));
-  drop(live);
   // A closed queue gets no more events, and a failed one would fail again at
   // once.
   if queue.is_closed() || applied.is_err() {
@@ -157,13 +150,13 @@ pub(super) async fn apply_provider_events(
 fn handle_question_request(
   runner: &mut SessionLoop,
   request: QuestionRequest,
-  env: &SessionContext,
+  env: &SessionState,
   step: u64,
 ) {
   let session = env.session_id();
   match request {
     QuestionRequest::AnswerPlan { answer, reply } => {
-      if runner.queue.commands.storage_unavailable() {
+      if runner.commands.storage_unavailable() {
         let _ = reply.send(Err(QuestionEventError::AdmissionClosed));
         return;
       }
@@ -181,28 +174,27 @@ fn handle_question_request(
       );
     },
     QuestionRequest::Change { change, reply } => {
-      if runner.queue.commands.storage_unavailable() {
+      if runner.commands.storage_unavailable() {
         let _ = reply.send(Err(QuestionEventError::AdmissionClosed));
         return;
       }
-      let view = &env.view;
-      let questions = view.get::<SessionQuestions>();
+      let questions = &env.questions;
       if let Err(error) = runner.questions.waits.update(questions)
         && error.error().requires_storage_fence()
       {
-        runner.queue.commands.retention_failed(session, step);
+        runner.commands.retention_failed(session, step);
         env.provider_slot.close();
       }
       let result = change.apply(env, QuestionToolAdmission::Closed);
       if result.is_ok() {
         runner.questions.inputs.request();
-        view.get::<SessionInputQueue>().changed.notify_one();
-        let _ = crate::session::question_input::refresh_question_rows(view);
+        env.inputs.changed.notify_one();
+        let _ = crate::session::question_input::refresh_question_rows(env);
       }
       let _ = reply.send(result);
     },
     QuestionRequest::Tool(tool) => {
-      if matches!(&tool, QuestionTool::Change { .. }) && runner.queue.commands.storage_unavailable()
+      if matches!(&tool, QuestionTool::Change { .. }) && runner.commands.storage_unavailable()
       {
         tool.reject();
         return;
@@ -215,13 +207,12 @@ fn handle_question_request(
 /// Save the answer once before waking input and notifying the editor.
 fn answer_plan_question(
   questions: &mut QuestionWork,
-  env: &SessionContext,
+  env: &SessionState,
   request: &PlanQuestionAnswerRequest,
 ) -> std::result::Result<PlanAnswerReceipt, QuestionEventError> {
-  let view = &env.view;
   let session_id = env.session_id();
   let mut store =
-    crate::history::writer::HistoryWriter::lease_for(&view.data_root).map_err(|error| {
+    crate::history::writer::HistoryWriter::lease_for(&env.data_root).map_err(|error| {
       QuestionEventError::PlanAnswer(PlanQuestionAnswerError::State(error))
     })?;
   let result = env
@@ -240,6 +231,6 @@ fn answer_plan_question(
     .map_err(QuestionEventError::State)?;
   drop(store);
   questions.inputs.request();
-  view.get::<SessionInputQueue>().changed.notify_one();
+  env.inputs.changed.notify_one();
   Ok(result)
 }

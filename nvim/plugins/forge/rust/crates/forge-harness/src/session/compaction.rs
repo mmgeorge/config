@@ -2,7 +2,7 @@
 
 use {
   super::{
-    CompactionResult, SessionRuntime,
+    CompactionResult, Execution,
     command::{CommandError, ContextCompactionError, ContextCompactionId},
     error::{OperationError, StopError},
     provider::{ExchangeId, ProviderError, lifecycle_error},
@@ -16,7 +16,7 @@ use {
 pub(super) const LIMIT: Duration = Duration::from_secs(120);
 
 /// Check support before interrupting the running turn.
-pub(super) fn check_compaction(live: &SessionRuntime) -> Result<(), OperationError> {
+pub(super) fn check_compaction(live: &Execution) -> Result<(), OperationError> {
   super::compaction_history::manual::check_manual_compaction(live)
     .map_err(|failure| StopError::Rejected(CommandError::Compaction(failure)).into())
 }
@@ -29,7 +29,7 @@ pub(super) struct Compaction {
 impl Compaction {
   /// Record the attempt against the paused exchange or the session itself.
   pub(super) fn start(
-    live: &mut SessionRuntime,
+    live: &mut Execution,
     interrupted: Option<&ExchangeId>,
   ) -> crate::error::Result<(Self, Vec<SessionUpdate>)> {
     let (job, started) =
@@ -47,7 +47,7 @@ impl Compaction {
   /// leaves.
   pub(super) fn save(
     &mut self,
-    live: &mut SessionRuntime,
+    live: &mut Execution,
   ) -> crate::error::Result<(Vec<SessionUpdate>, Result<ContextCompactionId, OperationError>)> {
     let mut work = Pin::new(&mut self.work);
     let Ok(result) = work.as_mut().output_mut().expect("compaction is ready")

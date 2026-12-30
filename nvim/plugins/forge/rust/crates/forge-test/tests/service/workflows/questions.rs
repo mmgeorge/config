@@ -144,11 +144,10 @@ async fn targeted_question_clarification_keeps_available_attachments() -> Result
   let question = pending(&mut test.client, &test.session).await?;
   test
     .provider()
-    .turn([step::reply(
-      &question,
-      "clarify-tiers",
-      "The rate is fixed.",
-    )])
+    .turn([
+      step::reply(&question, "clarify-tiers", "The rate is fixed."),
+      step::barrier("clarification-replied"),
+    ])
     .await?;
 
   let mut input = ApplyInput::submit_draft(
@@ -166,6 +165,7 @@ async fn targeted_question_clarification_keeps_available_attachments() -> Result
     revision: question.content.revision.try_into()?,
   });
   test.client.rpc(Some(&test.session), input).await?;
+  test.client.wait(&test.session, "clarification-replied").await?;
   let state = test.client.state(&test.session).await?;
   let clarification = state.questions.questions[0]
     .discussion
@@ -176,6 +176,7 @@ async fn targeted_question_clarification_keeps_available_attachments() -> Result
   assert!(text.starts_with("Does the rate change by tier?"), "{text}");
   assert_eq!(text.matches("rates &amp; tiers.txt").count(), 1, "{text}");
   assert!(!text.contains("missing.txt"), "{text}");
+  test.client.release(&test.session, "clarification-replied").await?;
   test.shutdown().await
 }
 

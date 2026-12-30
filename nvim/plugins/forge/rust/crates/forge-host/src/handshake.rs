@@ -63,7 +63,7 @@ impl HandshakeRequest {
       }
     }
     if let Some(command) = &self.config.math_converter {
-      forge_harness::markdown_math::MarkdownMath::validate_command(command)?;
+      forge_markdown::math::MarkdownMath::validate_command(command)?;
     }
     if let Some(directory) = &self.config.recovery_directory {
       forge_github::Github::validate_recovery_directory(directory)?;

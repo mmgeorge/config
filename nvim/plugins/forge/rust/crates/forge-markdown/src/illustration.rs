@@ -1,14 +1,10 @@
 //! Place shared diff rows in Markdown without inventing context or repository
 //! actions.
 use {
-  crate::{
-    blocks::{RowSyntax, append_display_row},
-    cursor::DisplayCursor,
-    presentation::{RowChange, summary_columns},
-  },
+  crate::markdown::{MarkdownCode, MarkdownCodeRow, RenderedMarkdown},
   forge_buffer::{
     ContractError,
-    block::{BlockMetadata, Decoration, Gutter, TextPosition, TextRange},
+    block::{BlockMetadata, Decoration, TextPosition, TextRange},
     text::BufferText,
   },
   forge_diff::{
@@ -17,7 +13,11 @@ use {
     engine::DiffEngine,
     source::{Document, DocumentPair, PairId},
   },
-  forge_markdown::markdown::{MarkdownCode, MarkdownCodeRow, RenderedMarkdown},
+  forge_diff_view::{
+    cursor::DisplayCursor,
+    fragment::{decorate_change, line_numbers},
+    presentation::RowChange,
+  },
   forge_syntax::{syntax::SyntaxLanguage, workers::WorkBudget},
   std::collections::{BTreeMap, BTreeSet},
 };
@@ -48,7 +48,7 @@ impl Placement {
     }
     offset.push(rows.len());
     let text = BufferText::from_rows(rows)?;
-    forge_markdown::suggestion::remap_rows(
+    crate::suggestion::remap_rows(
       rendered,
       text,
       |row| self.hidden.contains(&row),
@@ -168,12 +168,7 @@ fn render_fence(
       Some(b'+') => RowChange::Added,
       _ => RowChange::Context,
     };
-    metadata.gutter.push(Gutter {
-      position: row.position,
-      placement: Default::default(),
-      chunk: summary_columns(change, lines, 3),
-      priority: 100,
-    });
+    metadata.gutter.push(line_numbers(row.position, change, lines));
   }
   if let Some(language) = language {
     for row in sides {
@@ -254,40 +249,16 @@ fn render_run(
       let group = cursor
         .group(display.group_index)
         .ok_or(ContractError("missing fragment group"))?;
-      let gutters = metadata.gutter.len();
-      let spans = metadata.visible_decoration.len();
-      let backgrounds = metadata.decoration.len();
-      append_display_row(
+      let mut end = rows[index].position;
+      end.column += rows[index].text.len();
+      decorate_change(
         metadata,
-        position.row,
         &display,
         group,
-        RowSyntax {
-          old: None,
-          new: None,
-          hide_delimiter_changes: false,
-        },
-        None,
-        0,
+        TextRange { start: rows[index].position, end },
+        position,
+        change,
       )?;
-      // The literal sign occupies one byte. Only verified hunk headers supply
-      // numbers.
-      metadata.gutter.remove(gutters);
-      // Fold previews retain only decorations wholly inside one physical row.
-      for background in &mut metadata.decoration[backgrounds..] {
-        background.range.start = rows[index].position;
-        background.range.end = rows[index].position;
-        background.range.end.column += rows[index].text.len();
-        background.priority = 91;
-      }
-      for gutter in &mut metadata.gutter[gutters..] {
-        gutter.position.column += position.column + 1;
-      }
-      for span in &mut metadata.visible_decoration[spans..] {
-        span.range.start.column += position.column + 1;
-        span.range.end.column += position.column + 1;
-      }
-      mark(&mut metadata.visible_decoration, position, 1, change.style().2, 110);
     }
     if chunk.state == DisplayState::Complete {
       break;

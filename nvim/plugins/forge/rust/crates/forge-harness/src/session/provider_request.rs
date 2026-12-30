@@ -1,9 +1,9 @@
 //! Build provider requests using the session's current settings and task.
 
 use {
-  super::{command_records::CommandRecords, provider::ProviderPrompt, questions::SessionQuestions, tools::ToolContext, *},
+  super::{provider::ProviderPrompt, tools::ToolContext, *},
   crate::{
-    history::live_session::RuntimeSnapshot,
+    history::live_session::TaskState,
     plan::{PlanAuthoringScope, PlanDocument},
   },
 };
@@ -12,11 +12,11 @@ use {
 /// earlier request's context. Native admission seals any later task or question
 /// overrides into the same receipt.
 pub(crate) fn input_submission_request(
-  session: &SessionRuntime,
+  session: &Execution,
   input: ProviderInput,
   mode: PromptMode,
 ) -> Result<ProviderRequest> {
-  let questions = session.view.get::<SessionQuestions>().snapshot();
+  let questions = session.state.questions.snapshot();
   let input = input.with_open_questions(questions.prompt_questions());
   Ok(ProviderRequest {
     send_tracker: forge_provider_api::submission::SendTracker::default(),
@@ -24,12 +24,12 @@ pub(crate) fn input_submission_request(
     workspace: session.info.workspace.clone(),
     input,
     mode,
-    model: session.info.model.clone(),
-    effort: session.info.effort.clone(),
-    context_window: session.info.context_window.clone(),
-    service_tier: session.info.service_tier,
-    access: session.info.access.clone(),
-    approval_mode: session.info.approval_mode,
+    model: session.info.settings.model.clone(),
+    effort: session.info.settings.effort.clone(),
+    context_window: session.info.settings.context_window.clone(),
+    service_tier: session.info.settings.service_tier,
+    access: session.info.settings.access.clone(),
+    approval_mode: session.info.settings.approval_mode,
     provider_session_id: session
       .info
       .provider_session_id
@@ -39,13 +39,13 @@ pub(crate) fn input_submission_request(
     submission: None,
     pending_inputs: Default::default(),
     pending_message_ids: Default::default(),
-    check_shell: session.info.shell,
+    check_shell: session.info.settings.shell,
   })
 }
 
 /// Apply request attachments, access restrictions and model overrides.
 pub(crate) fn provider_request(
-  session: &SessionRuntime,
+  session: &Execution,
   input: ProviderInput,
   mode: PromptMode,
 ) -> Result<ProviderRequest> {
@@ -60,7 +60,7 @@ pub(crate) fn provider_request(
     let model = selection
       .model
       .clone()
-      .unwrap_or_else(|| session.info.model.clone());
+      .unwrap_or_else(|| session.info.settings.model.clone());
     if model != request.model {
       request.context_window = None;
     }
@@ -74,7 +74,7 @@ pub(crate) fn provider_request(
 /// Apply the write restriction of question discussions to the request's
 /// selected access.
 pub(super) fn prompt_access(
-  session: &SessionRuntime,
+  session: &Execution,
   mut access: crate::session::AccessPolicy,
 ) -> crate::session::AccessPolicy {
   if session.question_model.is_some() {
@@ -86,7 +86,7 @@ pub(super) fn prompt_access(
 
 /// Capture permissions and tool access only for a turn that will run.
 pub(crate) fn provider_prompt(
-  session: &SessionRuntime,
+  session: &Execution,
   input: ProviderInput,
   mode: PromptMode,
 ) -> Result<ProviderPrompt> {
@@ -108,7 +108,7 @@ pub(crate) fn provider_prompt(
     request.access.effective_read_roots = Some(Arc::new(roots));
   }
   let handoff = if session.provider_fork {
-    let store = crate::history::ReadStore::current(&session.view.data_root)?;
+    let store = crate::history::ReadStore::current(&session.state.data_root)?;
     crate::history::fork_handoff::load(&store, &session.info.id)?.map(Arc::new)
   }
   else {
@@ -121,13 +121,13 @@ pub(crate) fn provider_prompt(
   })
 }
 
-fn tool_context(session: &SessionRuntime, mode: PromptMode) -> Result<ToolContext> {
-  let (generation, runtime) = session.view.session.callback_snapshot()?;
+fn tool_context(session: &Execution, mode: PromptMode) -> Result<ToolContext> {
+  let (generation, runtime) = session.state.committed.callback_snapshot()?;
   let task = runtime.task.as_ref();
   let tools = ToolContext {
-    session_permissions: Some(session.view.get::<Approvals>().clone()),
-    session: Some(session.view.session.clone()),
-    opening: Arc::downgrade(session.view.get::<CommandRecords>()),
+    session_permissions: Some(session.state.approvals.clone()),
+    session: Some(session.state.committed.clone()),
+    opening: Arc::downgrade(&session.state.commands),
     task_permit: task.map(|task| task.permit()),
     task_generation: Some(generation),
     ..ToolContext::inactive(mode)
@@ -138,11 +138,11 @@ fn tool_context(session: &SessionRuntime, mode: PromptMode) -> Result<ToolContex
   let prompt_task = task_section(session, mode, &runtime, authoring.as_ref())?.map(Arc::new);
   let exchange = session.exchange.as_ref();
   Ok(ToolContext {
-    questions: Some(session.view.get::<SessionQuestions>().clone()),
+    questions: Some(session.state.questions.clone()),
     question_events: session.question_events.clone(),
     question_exchange_id: exchange.map(|exchange| exchange.exchange_id.clone()),
     question_discussion: session.question_model.is_some(),
-    submission_cancelled: Some(session.turn_cancellation.submission_flag()),
+    submission_cancelled: Some(session.state.cancellation.submission_flag()),
     checkpoint: exchange.and_then(|exchange| exchange.tool_gate.clone()),
     plan_state: plan.map(|plan| plan.state),
     plan_document: document,
@@ -157,14 +157,13 @@ fn tool_context(session: &SessionRuntime, mode: PromptMode) -> Result<ToolContex
   })
 }
 
-fn read_plan_draft(session: &SessionRuntime, plan: Option<&PlanRecord>) -> Result<Option<PlanDocument>> {
+fn read_plan_draft(session: &Execution, plan: Option<&PlanRecord>) -> Result<Option<PlanDocument>> {
   let Some(plan) = plan
   else {
     return Ok(None);
   };
   match session
-    .view
-    .get::<PlanFileStore>()
+    .state.files
     .read_working_document(&session.info.id, &plan.id)
   {
     Ok(document) => Ok(Some(document)),
@@ -180,9 +179,9 @@ fn read_plan_draft(session: &SessionRuntime, plan: Option<&PlanRecord>) -> Resul
 }
 
 fn plan_authoring(
-  session: &SessionRuntime,
+  session: &Execution,
   mode: PromptMode,
-  runtime: &RuntimeSnapshot,
+  runtime: &TaskState,
   document: Option<&PlanDocument>,
 ) -> Result<Option<PlanAuthoringScope>> {
   if session.question_model.is_some() {
@@ -208,10 +207,10 @@ fn plan_authoring(
     .filter(|plan| plan.state != crate::plan::PlanState::ConfiguringChecks);
   Ok(plan.map(|plan| {
     PlanAuthoringScope::new(
-      session.view.get::<PlanFileStore>().clone(),
+      session.state.files.clone(),
       session.info.id.clone(),
       plan.id.clone(),
-      session.info.access.write_access,
+      session.info.settings.access.write_access,
       document.map(|draft| draft.design.line_width),
     )
   }))
@@ -220,9 +219,9 @@ fn plan_authoring(
 /// Keep paused tasks visible even when the new prompt is an ordinary chat
 /// message.
 fn task_section(
-  session: &SessionRuntime,
+  session: &Execution,
   mode: PromptMode,
-  runtime: &RuntimeSnapshot,
+  runtime: &TaskState,
   authoring: Option<&PlanAuthoringScope>,
 ) -> Result<Option<forge_provider_api::forge::Task>> {
   use forge_provider_api::forge::{GoalTask, PlanTask, Task};

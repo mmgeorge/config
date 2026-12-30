@@ -39,6 +39,8 @@ pub(in crate::history) struct RollbackChanges {
   pub(in crate::history) question_sessions: Vec<String>,
   /// Retired standalone notice row IDs and original operation identities.
   pub(in crate::history) retired_notices: Vec<(i64, String)>,
+  /// Exchange IDs retired from the rewound session.
+  pub(in crate::history) retired_exchanges: Vec<String>,
 }
 
 impl PreparedRollback {
@@ -86,6 +88,11 @@ impl PreparedRollback {
       exchange_key.record_rollback(connection, disposition, now)?;
     }
     let mut changes = retire_pending_work(connection, &scope, writer)?;
+    changes.retired_exchanges = scope
+      .iter()
+      .filter(|entry| entry.session_id == session.id)
+      .map(|entry| entry.id.clone())
+      .collect();
     if let Some(root) = self.roots.first()
       && let Some(first) = scope.iter().find(|entry| entry.id == *root)
     {
@@ -245,6 +252,7 @@ fn retire_pending_work(
     removed_inputs: removed,
     question_sessions: recipients.into_iter().map(str::to_owned).collect(),
     retired_notices: Vec::new(),
+    retired_exchanges: Vec::new(),
   })
 }
 

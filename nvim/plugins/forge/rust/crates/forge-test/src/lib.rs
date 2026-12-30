@@ -25,7 +25,7 @@ use {
   forge_git::store::RepositoryStore,
   forge_harness::{
     error::{Context, Result},
-    harness::sessions::HarnessHost,
+    harness::sessions::HarnessService,
     history::HistoryStore,
     session::{Exchange, InitializeRequest},
   },
@@ -33,15 +33,15 @@ use {
 };
 
 /// Exercise service routing without a host process or editor connection.
-pub fn service() -> Arc<HarnessHost> {
+pub fn service() -> Arc<HarnessService> {
   service_with(&MockProvider::default())
 }
 
-pub fn service_with(providers: &MockProvider) -> Arc<HarnessHost> {
+pub fn service_with(providers: &MockProvider) -> Arc<HarnessService> {
   Arc::new(build_service(providers))
 }
 
-fn build_service(providers: &MockProvider) -> HarnessHost {
+fn build_service(providers: &MockProvider) -> HarnessService {
   let syntax = forge_syntax::syntax::SourceAnalysis::new(std::sync::Arc::new(
     forge_syntax::workers::AnalysisPool::new(forge_syntax::workers::PoolLimits {
       workers: 1,
@@ -53,7 +53,7 @@ fn build_service(providers: &MockProvider) -> HarnessHost {
     syntax.clone(),
     syntax.pool(),
   );
-  HarnessHost::new(providers.source(), Arc::new(RepositoryStore::default()), diff, syntax, None, None)
+  HarnessService::new(providers.source(), Arc::new(RepositoryStore::default()), diff, syntax, None, None)
 }
 
 pub fn initialize(fixture: &tempfile::TempDir) -> Result<InitializeRequest> {

@@ -1,4 +1,3 @@
-use crate::session::provider::SessionProvider;
 #[cfg(test)]
 use crate::history::HistoryStore;
 use {
@@ -8,7 +7,7 @@ use {
     history::{PruneHistory, PruneReport, prune_history_until},
     protocol::{RuntimeMethod, configuration::ConfigurationAction, session::InitializeSession},
     session::{
-      InitializeRequest, SessionRuntime, SessionQueue, SessionUnavailableError, WorkspaceRuntime,
+      InitializeRequest, Execution, SessionUnavailableError, WorkspaceRuntime,
       event::provider_error,
       timeline::{SessionTimeline, SharedTimeline, ViewRequest},
     },
@@ -34,7 +33,7 @@ use {
     },
     time::Duration,
   },
-  tokio::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard},
+  tokio::sync::{Mutex, RwLock, RwLockReadGuard},
 };
 
 /// Keep omitted keys distinct from explicitly supplied nulls in RPC parameters.
@@ -76,10 +75,10 @@ struct CommandIdentity {
 }
 
 impl CommandIdentity {
-  fn validate_epoch(&self, handle: &SessionHandle) -> Result<()> {
+  fn validate_epoch(&self, handle: &Session) -> Result<()> {
     if let Some(epoch) = &self.runtime_epoch {
       ensure!(
-        epoch == handle.context.view.runtime_epoch(),
+        epoch == handle.state.runtime_epoch(),
         "command belongs to a previous host lifetime"
       );
     }
@@ -90,7 +89,7 @@ impl CommandIdentity {
 /// Session registered by initialization, with the event position read before
 /// its snapshot.
 struct StartedSession {
-  handle: Arc<SessionHandle>,
+  handle: Arc<Session>,
   event_cursor: crate::protocol::input::EventCursor<uuid::Uuid>,
   reply: Value,
 }
@@ -128,10 +127,10 @@ fn mock_session(root: &Path, client_id: &str) -> InitializeRequest {
 
 mod active_request;
 mod request_queue;
-mod session_handle;
-use session_handle::SessionHandle;
-mod session_registry;
-use session_registry::SessionRegistry;
+mod session;
+pub(crate) use session::Session;
+mod open_sessions;
+use open_sessions::SessionEntries;
 mod fork;
 use fork::start_session_fork;
 mod delete_session;
@@ -184,7 +183,7 @@ enum InitializationMode {
 }
 
 /// Route work to independent sessions and manage shared host resources.
-pub struct HarnessHost {
+pub struct HarnessService {
   check_commands: Arc<dyn crate::session::checks::CheckCommandExecutor>,
   /// Adapter declarations supplied by the executable.
   providers: forge_provider_api::registry::ProviderCatalog,
@@ -193,8 +192,16 @@ pub struct HarnessHost {
   repositories: Arc<RepositoryStore>,
   diff: Arc<DiffEngine>,
   syntax: Arc<SourceAnalysis>,
-  markdown_math: Option<Arc<crate::markdown_math::MarkdownMath>>,
-  registry: Mutex<Option<Arc<SessionRegistry>>>,
+  markdown_math: Option<Arc<forge_markdown::math::MarkdownMath>>,
+  workspace: Mutex<Option<Arc<InitializedWorkspace>>>,
+  sessions: RwLock<SessionEntries>,
+  openings: request_queue::SessionLocks,
+  /// Serialize lookup and creation of discussion reservations.
+  thread_open: Mutex<()>,
+  /// Editor sender for calls without a request, such as an origin message.
+  client_sink: std::sync::Mutex<Option<outbound::Sender>>,
+  /// First full initialization, which may follow services-only startup.
+  initial_session_id: std::sync::OnceLock<String>,
   requests: request_queue::RequestQueue,
   utility_providers: utility_provider::UtilityProviders,
   utility: commit_message::UtilityAdmission,
@@ -202,6 +209,11 @@ pub struct HarnessHost {
   stop_pruning: Arc<AtomicBool>,
   accepting: AtomicBool,
   activity: RwLock<()>,
+}
+
+struct InitializedWorkspace {
+  runtime: Arc<WorkspaceRuntime>,
+  initialize: InitializeRequest,
 }
 
 struct SettingsCommands(forge_provider_api::registry::ProviderCatalog);
@@ -232,7 +244,7 @@ impl SettingsCommands {
   }
 }
 
-impl<E> Commands<E> for HarnessHost
+impl<E> Commands<E> for HarnessService
 where
   E: From<HarnessError> + From<DecodeError> + From<DeliveryError>,
 {
@@ -296,7 +308,7 @@ where
   }
 }
 
-impl HarnessHost {
+impl HarnessService {
   /// Validate the provider before updating preferences with or without an
   /// initialized workspace.
   fn provider_preference(
@@ -332,16 +344,16 @@ impl HarnessHost {
       | crate::workspace::WorkspaceKind::Untracked(path) => path,
     };
     let workspace = workspace.to_string_lossy();
-    let registry = self.registry.lock().await.clone();
-    if let Some(registry) = registry.filter(|registry| {
-      let root = Path::new(&registry.initialize.data_root);
+    let initialized = self.workspace.lock().await.clone();
+    if let Some(initialized) = initialized.filter(|initialized| {
+      let root = Path::new(&initialized.initialize.data_root);
       root == config.data_root
         || dunce::canonicalize(root)
           .ok()
           .zip(dunce::canonicalize(&config.data_root).ok())
           .is_some_and(|(left, right)| left == right)
     }) {
-      config.provider = registry
+      config.provider = initialized
         .runtime
         .configured_provider_launch_for_workspace(config.provider, &workspace)?;
     }
@@ -360,7 +372,7 @@ impl HarnessHost {
   /// batch.
   fn schedule_syntax(
     &self,
-    handle: &Arc<SessionHandle>,
+    handle: &Arc<Session>,
     timeline: &mut crate::session::timeline::SessionTimeline,
   ) {
     use crate::session::timeline::syntax::{self, SyntaxSource};
@@ -379,11 +391,11 @@ impl HarnessHost {
       else {
         return;
       };
-      let workspace = PathBuf::from(&handle.get::<SessionProvider>().catalog.read().await.workspace);
-      let session = handle.context.view.session_id().to_owned();
-      let output = handle.context.output.clone();
-      let timeline = handle.get::<SharedTimeline>().clone();
-      let data_root = handle.context.view.data_root.clone();
+      let workspace = PathBuf::from(&handle.state.provider.catalog.read().await.workspace);
+      let session = handle.state.session_id().to_owned();
+      let output = handle.state.output.clone();
+      let timeline = handle.state.timeline.clone();
+      let data_root = handle.state.data_root.clone();
       drop(handle);
       let mut token = Some(token);
       let result: Result<()> = async {
@@ -450,7 +462,7 @@ impl HarnessHost {
     repositories: Arc<RepositoryStore>,
     diff: Arc<DiffEngine>,
     syntax: Arc<SourceAnalysis>,
-    markdown_math: Option<Arc<crate::markdown_math::MarkdownMath>>,
+    markdown_math: Option<Arc<forge_markdown::math::MarkdownMath>>,
     default_log_level: Option<forge_trace::LogLevel>,
   ) -> Self {
     let source = source.into();
@@ -464,7 +476,12 @@ impl HarnessHost {
       diff,
       syntax,
       markdown_math,
-      registry: Mutex::new(None),
+      workspace: Mutex::new(None),
+      sessions: RwLock::default(),
+      openings: Default::default(),
+      thread_open: Mutex::new(()),
+      client_sink: std::sync::Mutex::new(None),
+      initial_session_id: std::sync::OnceLock::new(),
       requests: Default::default(),
       utility_providers: utility_provider::UtilityProviders::new(provider_instances),
       utility: Default::default(),
@@ -493,7 +510,7 @@ impl HarnessHost {
   /// Start shared services or a session, attach the requested view, and reply.
   /// Admission is held until the reply is sent.
   async fn initialize_session(
-    &self,
+    self: &Arc<Self>,
     request_id: u64,
     request: InitializeSession,
     sink: &outbound::Sender,
@@ -579,14 +596,15 @@ impl HarnessHost {
     let saved = request.params.get("_command").is_none();
     let output = match method {
       RuntimeMethod::SessionPreview if saved => {
-        let (_activity, registry) = self.admit_initialized(&sender).await?;
-        let root = PathBuf::from(&registry.initialize.data_root);
+        let (_activity, workspace) = self.admit_initialized(&sender).await?;
+        let root = PathBuf::from(&workspace.initialize.data_root);
         Some(saved_transcript::preview(&self.repositories.reads, root, request.take_params()?).await?)
       },
       RuntimeMethod::SessionTranscriptGet if saved => {
-        let (_activity, registry) = self.admit_initialized(&sender).await?;
+        let (_activity, workspace) = self.admit_initialized(&sender).await?;
         let session = session_id.context("an explicit session_id is required")?;
-        let opened = saved_transcript::transcript(registry, session, request.take_params()?).await?;
+        let opened =
+          saved_transcript::transcript(self, workspace, session, request.take_params()?).await?;
         Some(CommandOutput::encode(opened)?)
       },
       _ if method != RuntimeMethod::SessionStop && access == SessionAccess::Required => {
@@ -611,9 +629,9 @@ impl HarnessHost {
     turn: crate::session::RequestTurn,
   ) -> Result<Option<CommandOutput>> {
     let question = QuestionPayload::decode(method, &mut request)?;
-    let (_activity, registry) = self.admit_initialized(sink).await?;
+    let (_activity, workspace) = self.admit_initialized(sink).await?;
     let session_id = session_id.context("an explicit session_id is required")?;
-    let handle = registry.open_session(&session_id).await?;
+    let handle = self.open_session(&session_id).await?;
     ensure!(!handle.input_stopping.load(Ordering::Acquire), SessionUnavailableError::Closing);
     if let Some(identity) = request.take_command::<CommandIdentity>()? {
       identity.validate_epoch(&handle)?;
@@ -621,22 +639,22 @@ impl HarnessHost {
         request.supply_operation_id(&identity.id)?;
       }
     }
-    active_request::respond(&handle, &registry, &self.syntax, method, request, question, sink, turn)
+    active_request::respond(self, &workspace.runtime.lsp, &handle, method, request, question, sink, turn)
       .await
   }
 
   async fn admit_initialized(
     &self,
     sink: &outbound::Sender,
-  ) -> Result<(RwLockReadGuard<'_, ()>, Arc<SessionRegistry>)> {
+  ) -> Result<(RwLockReadGuard<'_, ()>, Arc<InitializedWorkspace>)> {
     let activity = self.admit().await?;
-    let registry = self.registry().await?;
-    registry.runtime.lsp.attach(sink.clone());
-    Ok((activity, registry))
+    let workspace = self.workspace().await?;
+    workspace.runtime.lsp.attach(sink.clone());
+    Ok((activity, workspace))
   }
 
   /// Close sessions, generation jobs and providers under one deadline. If shutdown
-  /// times out, keep the registry and unfinished joins for another shutdown
+  /// times out, keep the sessions and unfinished joins for another shutdown
   /// attempt.
   pub async fn shutdown(&self, timeout: Duration) -> Result<()> {
     self.accepting.store(false, Ordering::Release);
@@ -672,37 +690,53 @@ impl HarnessHost {
   /// leases.
   async fn shutdown_sessions(&self, deadline: tokio::time::Instant) -> Result<()> {
     tokio::time::timeout_at(deadline, async {
-      let registry = self.registry.lock().await.clone();
-      if let Some(registry) = &registry {
-        registry.runtime.lsp.close();
-        stop_registered_sessions(registry).await?;
+      let workspace = self.workspace.lock().await.clone();
+      if let Some(workspace) = workspace {
+        workspace.runtime.lsp.close();
+        self.stop_open_sessions().await?;
       }
       let _quiescence = self.activity.write().await;
-      let mut registry_slot = self.registry.lock().await;
-      if let Some(registry) = registry_slot.as_ref() {
+      let mut workspace_slot = self.workspace.lock().await;
+      if let Some(workspace) = workspace_slot.as_ref() {
         // A request admitted before shutdown could attach a writer after the
         // first close.
-        registry.runtime.lsp.close();
-        registry.release_client_sink();
-        let sessions = stop_registered_sessions(registry).await?;
-        registry
+        workspace.runtime.lsp.close();
+        self.release_client_sink();
+        let sessions = self.stop_open_sessions().await?;
+        workspace
           .runtime
           .shutdown()
           .await
           .context("collect Harness provider runtime")?;
         for handle in sessions {
-          handle.release_session().await?;
+          handle.release_session()?;
         }
-        let trace = registry.runtime.trace();
+        let trace = workspace.runtime.trace();
         tokio::task::spawn_blocking(move || trace.close())
           .await
           .context("collect Harness trace writer")??;
       }
-      registry_slot.take();
+      *self.sessions.write().await = SessionEntries::default();
+      workspace_slot.take();
       Ok(())
     })
     .await
     .context("Harness shutdown deadline expired before all sessions stopped")?
+  }
+
+  async fn stop_open_sessions(&self) -> Result<Vec<Arc<Session>>> {
+    let sessions: Vec<_> = self.sessions.read().await.handles.values().cloned().collect();
+    // Close admission for every session before waiting on any session's work.
+    for handle in &sessions {
+      handle.begin_shutdown();
+    }
+    for handle in &sessions {
+      handle.close_for_shutdown().await?;
+    }
+    for handle in &sessions {
+      handle.finish_shutdown().await?;
+    }
+    Ok(sessions)
   }
 
   async fn admit(&self) -> Result<RwLockReadGuard<'_, ()>> {
@@ -712,9 +746,9 @@ impl HarnessHost {
     Ok(activity)
   }
 
-  async fn registry(&self) -> Result<Arc<SessionRegistry>> {
+  async fn workspace(&self) -> Result<Arc<InitializedWorkspace>> {
     self
-      .registry
+      .workspace
       .lock()
       .await
       .clone()
@@ -722,7 +756,7 @@ impl HarnessHost {
   }
 
   async fn initialize(
-    &self,
+    self: &Arc<Self>,
     initialize: InitializeRequest,
     mode: InitializationMode,
   ) -> Result<Initialized> {
@@ -737,85 +771,76 @@ impl HarnessHost {
         path.parent().context("missing Forge config directory")?,
       )?;
     }
-    let mut harness = self.registry.lock().await;
-    if let Some(registry) = harness.as_ref() {
+    let mut workspace = self.workspace.lock().await;
+    if let Some(current) = workspace.as_ref() {
       ensure!(
-        registry.initialize.data_root == initialize.data_root
-          && registry.initialize.workspace == initialize.workspace,
+        current.initialize.data_root == initialize.data_root
+          && current.initialize.workspace == initialize.workspace,
         "runtime is already initialized for a different workspace or data root"
       );
       if mode == InitializationMode::Services {
         return Ok(Initialized::Services);
       }
-      ensure!(registry.initial_session_id.get().is_none(), "Harness is already initialized");
+      ensure!(self.initial_session_id.get().is_none(), "Harness is already initialized");
     }
-    let repository = self
-      .repositories
-      .open(PathBuf::from(&initialize.workspace))
-      .await?;
-    let workspace_kind = repository
-      .as_ref()
-      .and_then(|repository| repository.identity.worktree_root.clone())
-      .map(crate::workspace::WorkspaceKind::Git)
-      .unwrap_or_else(|| {
-        crate::workspace::WorkspaceKind::Untracked(PathBuf::from(&initialize.workspace))
-      });
-    let runtime = if let Some(registry) = harness.as_ref() {
-      registry.runtime.clone()
+    let runtime = if let Some(current) = workspace.as_ref() {
+      current.runtime.clone()
     }
     else {
-      let request = initialize.clone();
-      let providers = self.provider_instances.clone();
-      let repositories = Arc::clone(&self.repositories);
-      let diff = Arc::clone(&self.diff);
-      let syntax = Arc::clone(&self.syntax);
-      let check_commands = self.check_commands.clone();
-      tokio::task::spawn_blocking(move || {
-        WorkspaceRuntime::initialize(
-          providers,
-          &request,
-          workspace_kind,
-          repositories,
-          diff,
-          syntax,
-          check_commands,
-        )
-      })
-      .await
-      .context("Harness runtime initialization worker failed")??
+      self.initialize_workspace(&initialize).await?
     };
-    if harness.is_none()
+    if workspace.is_none()
       && let Some(level) = self.default_log_level
     {
       runtime.trace().configure_default(level)?;
     }
-    if let Some(root) = &initialize.config_dir {
-      let root = dunce::canonicalize(root).context("config_dir does not exist")?;
-      let workspace = match runtime.workspace_kind() {
-        crate::workspace::WorkspaceKind::Git(path)
-        | crate::workspace::WorkspaceKind::Untracked(path) => path,
-      };
-      let settings = runtime
-        .settings_cache
-        .workspace(&workspace.to_string_lossy(), initialize.provider.kind.as_str())?;
-      if settings.config_root.as_ref() != Some(&root) {
-        crate::settings::SettingsStore::open(Path::new(&initialize.data_root))?
-          .configure_catalog(&root)?;
-      }
-    }
+    configure_catalog(&runtime, &initialize)?;
     if mode == InitializationMode::Services {
-      *harness = Some(SessionRegistry::new(None, runtime, initialize));
+      self.ensure_open()?;
+      self.install_workspace(&mut workspace, runtime, initialize);
       return Ok(Initialized::Services);
     }
-    // Services-only initialization may already have resolved sessions in this
-    // registry, each holding its session lock. Selecting one of them adopts its
-    // live handle, because a second session state would collide with this
-    // process's own lock.
-    let existing = harness.clone();
-    let force_new_session = initialize.new_session_name.is_some();
-    let mut adopted = match (&existing, &initialize.session_id) {
-      (Some(registry), Some(session_id)) if !force_new_session => registry.get(session_id).await,
-      _ => None,
+    let started = self.open_initial_session(&initialize, &runtime, mode).await?;
+    self.install_workspace(&mut workspace, runtime, initialize);
+    Ok(Initialized::Session(Box::new(started)))
+  }
+
+  async fn initialize_workspace(&self, initialize: &InitializeRequest) -> Result<Arc<WorkspaceRuntime>> {
+    let workspace_path = PathBuf::from(&initialize.workspace);
+    let repository = self.repositories.open(workspace_path.clone()).await?;
+    let workspace_kind = repository
+      .as_ref()
+      .and_then(|repository| repository.identity.worktree_root.clone())
+      .map(crate::workspace::WorkspaceKind::Git)
+      .unwrap_or(crate::workspace::WorkspaceKind::Untracked(workspace_path));
+    let request = initialize.clone();
+    let providers = self.provider_instances.clone();
+    let repositories = Arc::clone(&self.repositories);
+    let diff = Arc::clone(&self.diff);
+    let syntax = Arc::clone(&self.syntax);
+    let check_commands = self.check_commands.clone();
+    tokio::task::spawn_blocking(move || {
+      WorkspaceRuntime::initialize(providers, &request, workspace_kind, repositories, diff, syntax, check_commands)
+    })
+    .await
+    .context("Harness runtime initialization worker failed")?
+  }
+
+  async fn open_initial_session(
+    &self,
+    initialize: &InitializeRequest,
+    runtime: &Arc<WorkspaceRuntime>,
+    mode: InitializationMode,
+  ) -> Result<StartedSession> {
+    let addressed = initialize.session_id.as_deref().filter(|_| initialize.new_session_name.is_none());
+    let mut opening = match addressed {
+      Some(id) => Some(self.openings.for_session(id).lock_owned().await),
+      None => None,
+    };
+    // Reuse any session opened after services-only initialization.
+    let mut adopted = match addressed {
+      Some(id) => self.find_session(id).await,
+      None => None,
     };
     if adopted.is_none() {
       let startup_request = initialize.clone();
@@ -827,18 +852,24 @@ impl HarnessHost {
         else {
           crate::session::SessionOpening::Resume
         };
-        SessionRuntime::open(startup_request, startup_runtime, opening)
+        Execution::open(startup_request, startup_runtime, opening)
       })
       .await
       .context("Harness session startup worker failed")?;
       match live {
-        Ok(live) => adopted = Some(SessionHandle::start(live)),
+        Ok(live) => {
+          self.ensure_open()?;
+          adopted = Some(Session::start(live)?);
+        },
         Err(error) => {
-          // The default selection can pick a session this registry already
-          // owns.
-          let owned = match (&existing, error.kind()) {
-            (Some(registry), crate::error::HarnessError::SessionLeaseConflictError(conflict)) => {
-              registry.get(&conflict.session_id).await
+          // Default selection can pick an opening already owned by Harness.
+          let owned = match error.kind() {
+            crate::error::HarnessError::SessionLeaseConflictError(conflict) => {
+              if addressed != Some(conflict.session_id.as_str()) {
+                drop(opening.take());
+                opening = Some(self.openings.for_session(&conflict.session_id).lock_owned().await);
+              }
+              self.find_session(&conflict.session_id).await
             },
             _ => None,
           };
@@ -847,42 +878,40 @@ impl HarnessHost {
       }
     }
     let handle = adopted.expect("session selection produced a handle");
+    ensure!(!handle.input_stopping.load(Ordering::Acquire), SessionUnavailableError::Closing);
     // Events after this position reach the view, so none can fall between it
     // and the snapshot.
-    let event_cursor = handle.context.output.event_cursor();
+    let event_cursor = handle.state.output.event_cursor();
     let snapshot = handle.attachment_snapshot()?;
     // Detect serialization failures before registering the session.
     let reply = serde_json::to_value(&snapshot)?;
-    match &existing {
-      // Retain existing session handles when attaching another view.
-      Some(registry) => {
-        registry
-          .sessions
-          .write()
-          .await
-          .handles
-          .entry(snapshot.session.details.id.clone())
-          .or_insert_with(|| handle.clone());
-        registry
-          .initial_session_id
-          .set(snapshot.session.details.id.clone())
-          .map_err(|_| {
-            crate::error::HarnessError::Rejected("Harness is already initialized".to_owned())
-          })?;
-      },
-      None => {
-        *harness = Some(SessionRegistry::new(
-          Some((snapshot.session.details.id.clone(), handle.clone())),
-          runtime,
-          initialize,
-        ));
-      },
+    {
+      let mut sessions = self.sessions.write().await;
+      self.ensure_open()?;
+      let id = snapshot.session.details.id.clone();
+      ensure!(!sessions.stopped_epochs.contains_key(&id), "Harness session is stopped. Resume it before using it.");
+      sessions.handles.entry(id.clone()).or_insert_with(|| handle.clone());
+      self.initial_session_id.get_or_init(|| id);
     }
-    Ok(Initialized::Session(Box::new(StartedSession {
+    drop(opening);
+    Ok(StartedSession {
       handle,
       event_cursor,
       reply,
-    })))
+    })
+  }
+
+  fn install_workspace(
+    self: &Arc<Self>,
+    workspace: &mut Option<Arc<InitializedWorkspace>>,
+    runtime: Arc<WorkspaceRuntime>,
+    initialize: InitializeRequest,
+  ) {
+    if workspace.is_none() {
+      let origin = Arc::downgrade(self);
+      runtime.origin_sessions.get_or_init(|| origin);
+      *workspace = Some(Arc::new(InitializedWorkspace { runtime, initialize }));
+    }
   }
 
   /// Use the addressed session until its reply has left the timeline lock.
@@ -892,13 +921,13 @@ impl HarnessHost {
     request: ViewRequest,
   ) -> Result<SessionViewReply> {
     let _activity = self.admit().await?;
-    let registry = self.registry().await?;
+    let workspace = self.workspace().await?;
     let session_id = session_id.context("an explicit session_id is required")?;
-    let (session, timeline) = registry.transcript(&session_id, request.document()).await?;
+    let (session, timeline) = self.transcript(&session_id, request.document()).await?;
     if let Some(result) = crate::session::timeline::diff_view::update(
       timeline.clone(),
       &request,
-      PathBuf::from(&registry.initialize.data_root),
+      PathBuf::from(&workspace.initialize.data_root),
       self.diff.clone(),
       self.syntax.clone(),
       self.repositories.clone(),
@@ -910,15 +939,15 @@ impl HarnessHost {
     let Some(session) = session
     else {
       let closing = matches!(request, ViewRequest::Close { .. });
-      let reply = view::render_transcript(self, &registry, None, &timeline, request).await?;
+      let reply = view::render_transcript(self, &workspace, None, &timeline, request).await?;
       if closing {
-        registry.release_closed_timelines().await;
+        self.release_closed_timelines().await;
       }
       return Ok(reply);
     };
     Ok(match request {
       ViewRequest::Recap { model } => SessionViewReply::Generated {
-        text: view::generate_recap(self, &registry, &session, model).await?,
+        text: view::generate_recap(self, &workspace.runtime, &session, model).await?,
       },
       ViewRequest::SessionName {
         generation,
@@ -926,7 +955,7 @@ impl HarnessHost {
       } => SessionViewReply::Generated {
         text: view::generate_session_name(
           self,
-          &registry,
+          &workspace.runtime,
           &session,
           *generation,
           opening_exchange_id,
@@ -945,7 +974,7 @@ impl HarnessHost {
           terminal: [],
         },
       },
-      request => view::render_view(self, &registry, &session, request).await?,
+      request => view::render_view(self, &workspace, &session, request).await?,
     })
   }
 
@@ -956,9 +985,9 @@ impl HarnessHost {
     input: forge_buffer::input::DocumentInput,
   ) -> Result<forge_diff::saved_source::SavedDiffSource> {
     let _activity = self.admit().await?;
-    let registry = self.registry().await?;
+    let workspace = self.workspace().await?;
     let session_id = session_id.context("an explicit session_id is required")?;
-    let (_session, timeline) = registry
+    let (_session, timeline) = self
       .transcript(&session_id, Some(&input.document))
       .await?;
     let action = timeline.update(|timeline| timeline.action(input))?;
@@ -968,7 +997,7 @@ impl HarnessHost {
     };
     crate::session::timeline::saved_diff::load(
       source,
-      Path::new(&registry.initialize.data_root),
+      Path::new(&workspace.initialize.data_root),
       &self.repositories.reads,
       &self.diff,
     )
@@ -977,19 +1006,19 @@ impl HarnessHost {
 
 }
 
-async fn stop_registered_sessions(registry: &SessionRegistry) -> Result<Vec<Arc<SessionHandle>>> {
-  let sessions: Vec<_> = registry.sessions.read().await.handles.values().cloned().collect();
-  // Close admission for every session before waiting on any session's work.
-  for handle in &sessions {
-    handle.begin_shutdown();
+fn configure_catalog(runtime: &WorkspaceRuntime, initialize: &InitializeRequest) -> Result<()> {
+  let Some(root) = &initialize.config_dir
+  else {
+    return Ok(());
+  };
+  let root = dunce::canonicalize(root).context("config_dir does not exist")?;
+  let workspace = runtime.workspace_kind().path().to_string_lossy();
+  let settings = runtime.settings_cache.workspace(&workspace, initialize.provider.kind.as_str())?;
+  if settings.config_root.as_ref() != Some(&root) {
+    crate::settings::SettingsStore::open(Path::new(&initialize.data_root))?
+      .configure_catalog(&root)?;
   }
-  for handle in &sessions {
-    handle.close_for_shutdown().await?;
-  }
-  for handle in &sessions {
-    handle.finish_shutdown().await?;
-  }
-  Ok(sessions)
+  Ok(())
 }
 
 /// Decode user answers at the protocol boundary. Batch receipts belong to the
@@ -1016,11 +1045,11 @@ impl QuestionPayload {
 }
 
 async fn respond_question(
-  handle: &SessionHandle,
+  handle: &Session,
   question: QuestionPayload,
   turn: crate::session::RequestTurn,
 ) -> Result<CommandOutput> {
-  let events = handle.sender.question_events();
+  let events = handle.question_events();
   let answer = match question {
     QuestionPayload::Batch(batch) => events
       .change_ordered(crate::session::QuestionChange::batch(batch), turn)
@@ -1041,13 +1070,13 @@ async fn respond_question(
 }
 
 async fn respond_plan_answer(
-  handle: &SessionHandle,
+  handle: &Session,
   request: Request,
   turn: crate::session::RequestTurn,
 ) -> Result<CommandOutput> {
   let answer = crate::plan_answer::PlanQuestionAnswerRequest::parse(&request);
   let result = match answer {
-    Ok(answer) => handle.sender.question_events().answer_plan_ordered(answer, turn).await,
+    Ok(answer) => handle.question_events().answer_plan_ordered(answer, turn).await,
     Err(error) => Err(crate::session::QuestionEventError::PlanAnswer(error)),
   };
   match result {
@@ -1057,7 +1086,7 @@ async fn respond_plan_answer(
 }
 
 async fn resume_session(
-  registry: Arc<SessionRegistry>,
+  host: &HarnessService,
   request: Request,
   message_sink: &outbound::Sender,
 ) -> Result<()> {
@@ -1065,18 +1094,12 @@ async fn resume_session(
     .decode_params()
     .context("session.resume requires session_id")?;
   let attachment = attachment::requested(&request)?;
-  let handle = registry
+  let handle = host
     .resolve_reopening(&params.session_id, attachment.is_some())
     .await?;
-  let event_cursor = handle.context.output.event_cursor();
+  let event_cursor = handle.state.output.event_cursor();
   let snapshot = handle.attachment_snapshot()?;
   attachment::send_attached(&handle, request.id, message_sink, event_cursor, snapshot, attachment).await
-}
-
-async fn lock_session(handle: &SessionHandle) -> Result<MutexGuard<'_, SessionRuntime>> {
-  tokio::time::timeout(Duration::from_secs(10), handle.context.live.lock())
-    .await
-    .context("Session maintenance did not release the session lock within 10 seconds")
 }
 
 #[cfg(test)]
@@ -1091,16 +1114,16 @@ pub mod fixtures {
 
   /// Install a fixture check executor before opening interactive sessions.
   pub fn with_check_commands(
-    mut host: HarnessHost,
+    mut host: HarnessService,
     executor: Arc<dyn crate::session::checks::CheckCommandExecutor>,
-  ) -> HarnessHost {
+  ) -> HarnessService {
     host.check_commands = executor;
     host
   }
 
   /// Generate isolated text with the production settings and cancellation path.
   pub async fn generate_text(
-    host: &HarnessHost,
+    host: &HarnessService,
     config: TextGenerationConfig,
     workspace: &str,
     purpose: crate::session::provider::TextGeneration,

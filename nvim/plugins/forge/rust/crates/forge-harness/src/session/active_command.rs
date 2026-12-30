@@ -1,11 +1,10 @@
 //! Track the active session command and its next result.
 
-use crate::session::input::SessionInputQueue;
 use super::{
   command::{Command, ConfigurationChange, PermissionChange},
   command_queue::QueuedCommand,
   input_command::{AttachmentAvailability, InputCommandRun},
-  context::SessionContext,
+  SessionState,
   task_command::{TaskCommandEvent, TaskCommandRun},
   turn_command::{TurnCommandEvent, TurnCommandRun},
   turn_stop::TurnStatus,
@@ -66,39 +65,36 @@ impl ActiveCommand {
   /// Install the domain stage after the command's active revision commits.
   pub(super) fn start(
     command: QueuedCommand,
-    services: &SessionContext,
+    shared: &SessionState,
     has_request: bool,
   ) -> Self {
     match &command.request.command {
       Command::Task(_) => {
-        Self::Task(Box::new(TaskCommandRun::start(command, services.command_lock.clone())))
+        Self::Task(Box::new(TaskCommandRun::start(command, shared.command_lock.clone())))
       },
       Command::Input { .. } => {
-        Self::Input(InputCommandRun::start(command, services.get::<SessionInputQueue>().workspace()))
+        Self::Input(InputCommandRun::start(command, shared.inputs.workspace()))
       },
       Command::ConfigureSession(ConfigurationChange::Permission(
         PermissionChange::SetCheckEditing { enabled },
       )) => {
-        let current = services
-          .view
-          .check_editing
-          .load(std::sync::atomic::Ordering::Acquire);
+        let current = shared.check_editing.load(std::sync::atomic::Ordering::Acquire);
         if !has_request || *enabled == current {
           return Self::Configuration(command);
         }
-        Self::Turn(Box::new(TurnCommandRun::start(command, services)))
+        Self::Turn(Box::new(TurnCommandRun::start(command, shared)))
       },
       Command::Rollback(_)
       | Command::CompactContext(_)
       | Command::ConfigureSession(
         ConfigurationChange::Settings(_)
         | ConfigurationChange::Permission(PermissionChange::ExecutionPolicy { .. }),
-      ) => Self::Turn(Box::new(TurnCommandRun::start(command, services))),
+      ) => Self::Turn(Box::new(TurnCommandRun::start(command, shared))),
       Command::ConfigureSession(ConfigurationChange::Permission(
         PermissionChange::ToggleTuiTest,
       )) => Self::Configuration(command),
       Command::CancelExchange(request) if !request.steering.is_empty() => {
-        Self::Turn(Box::new(TurnCommandRun::start(command, services)))
+        Self::Turn(Box::new(TurnCommandRun::start(command, shared)))
       },
       Command::CancelExchange(_) => unreachable!("the session handles Stop directly"),
     }

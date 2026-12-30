@@ -183,7 +183,7 @@ mod tests {
       review: None,
       generation: Default::default(),
     };
-    let (_root, _store, tasks) = crate::history::live_session::Session::test_goal();
+    let (_root, _store, tasks) = crate::history::live_session::CommittedSession::test_goal();
     let task = tasks.task()?.unwrap();
     let request = ExecuteSelection::default();
     let existing = PlanExecutionSelection::capture(&plan, Some(&task), request.clone())?;

@@ -134,7 +134,7 @@ surface closes or changes context. A preview needs only the host connection.
 source. It returns a styled buffer block and the same generation so the
 editor can discard results from earlier content.
 
-[Preview handler](../../rust/crates/forge-host/src/markdown/preview.rs) · [Source styling](../../rust/crates/forge-host/src/markdown/source_style.rs)
+[Preview rendering](../../rust/crates/forge-markdown/src/preview.rs) · [Source styling](../../rust/crates/forge-markdown/src/source_style.rs)
 
 ### Progress and cancellation
 

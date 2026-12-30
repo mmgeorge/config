@@ -42,7 +42,7 @@ pub(crate) use {
 };
 
 pub(super) fn update_exchange(
-  session: &mut SessionRuntime,
+  session: &mut Execution,
   request: &mut InputRequest,
   event: ExchangeEvent,
 ) -> Result<ExchangeAction> {
@@ -71,7 +71,7 @@ pub(super) fn update_exchange(
 /// Process earlier provider events before committing a checkpoint or a terminal
 /// result.
 fn advance_exchange(
-  session: &mut SessionRuntime,
+  session: &mut Execution,
   request: &mut InputRequest,
   step: Box<ExchangeStep>,
 ) -> Result<ExchangeAction> {
@@ -104,7 +104,7 @@ fn advance_exchange(
 }
 
 fn update_turn(
-  session: &mut SessionRuntime,
+  session: &mut Execution,
   request: &mut InputRequest,
   event: ExchangeEvent,
 ) -> Result<ExchangeAction> {
@@ -118,7 +118,7 @@ fn update_turn(
     .context("the turn ended during its event")?;
   if result.is_ok() && !running.turn.answered() {
     todos::retain_current(
-      &session.provider_runtime.provider,
+      &session.provider_handle(),
       active.record(),
       &running.turn,
       &mut running.todos,
@@ -133,7 +133,7 @@ fn update_turn(
 
 /// Keep an exchange that waits for its next turn. Release one that ended with
 /// its input.
-pub(super) fn release_exchange_after(session: &mut SessionRuntime, request: &InputRequest) {
+pub(super) fn release_exchange_after(session: &mut Execution, request: &InputRequest) {
   if request.running().is_some()
     && session
       .exchange
@@ -326,7 +326,7 @@ pub(super) enum PromptFailure {
 /// Attribute late events to their invocation without consuming the current
 /// prompt.
 fn apply_invocation_event(
-  session: &mut SessionRuntime,
+  session: &mut Execution,
   active: &mut ActiveExchange,
   running: &RunningTurn,
   provider_event: HarnessEvent,
@@ -361,7 +361,7 @@ fn apply_invocation_event(
 
 /// Apply a root event and collect any editor updates for the session loop.
 fn apply_root_event(
-  session: &mut SessionRuntime,
+  session: &mut Execution,
   active: &mut ActiveExchange,
   running: &mut RunningTurn,
   event_item: QueueItem,
@@ -433,7 +433,7 @@ fn apply_root_event(
 
 /// Release tools as soon as the opening checkpoint has been saved.
 fn save_ready_checkpoint(
-  session: &mut SessionRuntime,
+  session: &mut Execution,
   active: &mut ActiveExchange,
 ) -> Result<ExchangeAction> {
   if let Some(checkpoint) = active.checkpoint.take() {

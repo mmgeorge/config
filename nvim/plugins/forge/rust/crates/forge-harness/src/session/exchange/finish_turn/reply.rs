@@ -4,7 +4,7 @@ use super::*;
 
 /// Prepare the final updates and any source revisions the reply references.
 pub(super) fn prepare_reply(
-  session: &mut SessionRuntime,
+  session: &mut Execution,
   finishing: &mut Finishing<'_>,
 ) -> Result<(PendingUpdates, Option<Box<crate::session::timeline::linked_diff::Capture>>)> {
   let mut events = std::mem::take(&mut finishing.input.events);
@@ -44,11 +44,11 @@ pub(super) fn prepare_reply(
 /// Preserve the distinction between a refused send, a pause and user
 /// cancellation.
 pub(super) fn turn_reply(
-  session: &SessionRuntime,
+  session: &Execution,
   finishing: &Finishing<'_>,
 ) -> Result<(), PromptFailure> {
   match &finishing.finished.outcome {
-    Err(ProviderError::Interrupted) if session.provider_runtime.provider.session_lost() => {
+    Err(ProviderError::Interrupted) if session.provider_handle().session_lost() => {
       Err(PromptFailure::ReturnToQueue("Provider session binding was lost".into()))
     },
     Err(ProviderError::Interrupted) => Err(PromptFailure::Interrupted),
@@ -60,7 +60,7 @@ pub(super) fn turn_reply(
   }
 }
 
-fn finish_input(session: &mut SessionRuntime, input: &mut Input) -> Result<()> {
+fn finish_input(session: &mut Execution, input: &mut Input) -> Result<()> {
   if let Some(discussion) = input.question_discussion.take() {
     crate::session::exchange::start::question::finish_question_discussion(session, discussion)?;
   }
@@ -68,7 +68,7 @@ fn finish_input(session: &mut SessionRuntime, input: &mut Input) -> Result<()> {
 }
 
 fn prepare_linked_diff(
-  session: &SessionRuntime,
+  session: &Execution,
   exchange: &Exchange,
 ) -> Option<Box<crate::session::timeline::linked_diff::Capture>> {
   let crate::workspace::WorkspaceKind::Git(workspace) = &session.runtime.workspace_kind
@@ -89,7 +89,7 @@ fn prepare_linked_diff(
 /// Stop accepting input, then return unsent steering before acknowledging the
 /// turn.
 pub(super) fn prepare_acknowledgment(
-  session: &mut SessionRuntime,
+  session: &mut Execution,
   finishing: &mut Finishing<'_>,
 ) -> Result<TurnAcknowledgment> {
   let running = &mut *finishing.running;
@@ -104,7 +104,7 @@ pub(super) fn prepare_acknowledgment(
 }
 
 fn settlement_requirement(
-  session: &SessionRuntime,
+  session: &Execution,
   finished: &FinishedTurn,
   running: &RunningTurn,
 ) -> Result<SettlementRequirement> {
@@ -118,9 +118,9 @@ fn settlement_requirement(
     requirement = SettlementRequirement::CancelledBeforeSend;
   }
   if matches!(finished.outcome, Err(ProviderError::Interrupted | ProviderError::Cancelled))
-    && session.provider_runtime.provider.session_lost()
+    && session.provider_handle().session_lost()
   {
-    return Ok(SettlementRequirement::LostBinding(session.provider_runtime.provider.clone()));
+    return Ok(SettlementRequirement::LostBinding(session.provider_handle()));
   }
   Ok(requirement)
 }

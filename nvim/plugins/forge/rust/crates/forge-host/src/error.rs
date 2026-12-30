@@ -6,13 +6,6 @@ pub enum HostError {
   /// A failed final send must never trigger a second reply.
   #[error(transparent)]
   Delivery(#[from] forge_protocol::DeliveryError),
-  /// An external operation failed.
-  #[error("{operation}: {source}")]
-  External {
-    operation: &'static str,
-    #[source]
-    source: Box<dyn std::error::Error + Send + Sync>,
-  },
   /// The editor and host must agree on the initialization schema.
   #[error("Forge client and host wire versions differ. Rebuild Forge and restart the client.")]
   ProtocolMismatch,
@@ -22,16 +15,13 @@ pub enum HostError {
   /// A route rejected the request with a client-visible error code.
   #[error("{message}")]
   Rpc { code: &'static str, message: String },
-  /// Syntax analysis rejected or could not complete the requested source
-  /// analysis.
-  #[error(transparent)]
-  Syntax(#[from] forge_syntax::syntax::SyntaxError),
   /// Diff analysis rejected or could not complete the requested comparison.
   #[error("diff analysis failed: {0:?}")]
   Diff(#[from] forge_diff::engine::EngineError),
-  /// Markdown code styling failed while preserving the rendered source.
   #[error(transparent)]
-  CodeDecoration(#[from] forge_diff_view::code::CodeDecorationError),
+  Markdown(#[from] forge_markdown::MarkdownError),
+  #[error(transparent)]
+  Diagram(#[from] forge_diagram::DiagramError),
   /// The operation failed with a more specific cause.
   #[error("{message}")]
   Context { message: String, source: Box<Self> },
@@ -44,8 +34,6 @@ pub enum HostError {
   },
   #[error("{0}")]
   Io(#[from] std::io::Error),
-  #[error("{0}")]
-  Source(#[from] forge_syntax::source::SourceError),
   #[error("{0}")]
   Text(#[from] forge_spelling::TextError),
   #[error("{0}")]

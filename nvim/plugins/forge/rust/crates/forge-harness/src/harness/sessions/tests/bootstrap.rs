@@ -1,6 +1,5 @@
-use crate::session::input::SessionInputQueue;
 use {
-  super::super::{HarnessHost, InitializationMode, InitializeRequest, Initialized, SessionHandle},
+  super::super::{HarnessService, InitializationMode, InitializeRequest, Initialized, Session},
   crate::{error::{Context, HarnessError, Result}, protocol::input::ApplyInput},
   forge_diff::engine::DiffEngine,
   forge_git::store::RepositoryStore,
@@ -15,14 +14,14 @@ use {
 
 /// Drive sessions directly without an editor connection.
 pub(crate) struct SessionFixture {
-  host: Arc<HarnessHost>,
+  host: Arc<HarnessService>,
   handlers: HashMap<&'static str, Handler<HarnessError>>,
 }
 
 impl std::ops::Deref for SessionFixture {
-  type Target = HarnessHost;
+  type Target = HarnessService;
 
-  fn deref(&self) -> &HarnessHost {
+  fn deref(&self) -> &HarnessService {
     &self.host
   }
 }
@@ -34,7 +33,7 @@ impl SessionFixture {
     diff: Arc<DiffEngine>,
     syntax: Arc<SourceAnalysis>,
   ) -> Self {
-    let host = Arc::new(HarnessHost::new(providers, repository, diff, syntax, None, None));
+    let host = Arc::new(HarnessService::new(providers, repository, diff, syntax, None, None));
     let mut handlers = HashMap::new();
     host.clone().register(|method, handler| {
       assert!(handlers.insert(method, handler).is_none(), "duplicate Forge command: {method}");
@@ -120,14 +119,14 @@ pub(super) fn initialize(fixture: &tempfile::TempDir, command: &str) -> Initiali
 /// suspended queue.
 pub(super) async fn submit_input(
   service: &SessionFixture,
-  handle: &SessionHandle,
+  handle: &Session,
   session_id: &str,
   request_id: u64,
   input_id: &str,
   text: &str,
   sink: &forge_protocol::outbound::Sender,
 ) -> Result<()> {
-  let pause_revision = handle.get::<SessionInputQueue>().snapshot()?.pause_revision;
+  let pause_revision = handle.state.inputs.snapshot()?.pause_revision;
   service
     .handle_request(
       Some(session_id.to_owned()),

@@ -9,17 +9,17 @@ use super::{
 /// ownership.
 pub(super) fn apply_configuration(
   command: &QueuedCommand,
-  live: &mut crate::session::SessionRuntime,
+  live: &mut crate::session::Execution,
 ) -> Result<ConfigurationOutcome, ConfigurationCommitError> {
   let outcome = commit_configuration(command, live)?;
   let snapshot = live
-    .view
+    .state
     .snapshot()
     .map_err(ConfigurationCommitError::Snapshot)?;
-  live.output
+  live.state.output
     .send(
       forge_protocol::message::SessionEvent::new(
-        live.view.session_id().into(),
+        live.state.session_id().into(),
         forge_protocol::contract::SessionEventName::SessionConfigured,
         crate::session::event::EventDetails::Configuration {
           snapshot: &snapshot,
@@ -35,7 +35,7 @@ pub(super) fn apply_configuration(
 /// Apply the local policy before sending the updated view.
 fn commit_configuration(
   command: &QueuedCommand,
-  live: &mut crate::session::SessionRuntime,
+  live: &mut crate::session::Execution,
 ) -> Result<ConfigurationOutcome, ConfigurationCommitError> {
   let change = match &command.request.command {
     Command::ConfigureSession(change) => change,
@@ -57,7 +57,7 @@ fn commit_configuration(
       })
     },
     ConfigurationChange::Permission(PermissionChange::ToggleTuiTest) => {
-      let enabled = toggle_tui_test(&live.view)
+      let enabled = toggle_tui_test(&live.state)
         .map_err(ConfigurationCommitError::Settings)?;
       Ok(ConfigurationOutcome::TuiTest { enabled })
     },
@@ -69,7 +69,7 @@ fn commit_configuration(
 }
 
 /// Toggle the session's persisted tui-test setting.
-fn toggle_tui_test(view: &super::SessionView) -> crate::error::Result<bool> {
+fn toggle_tui_test(view: &super::SessionState) -> crate::error::Result<bool> {
   use crate::error::Context;
   let session = crate::history::ReadStore::current(&view.data_root)?
     .load_session(view.session_id())?

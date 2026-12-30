@@ -1,12 +1,9 @@
 //! Select pending task work from committed task state at the exchange boundary.
 
 use {
-  super::context::SessionContext,
+  super::SessionState,
   crate::{
-    session::{
-      input::{InputKind, InputMessage, ScheduleError},
-      questions::SessionQuestions,
-    },
+    session::input::{InputKind, InputMessage, ScheduleError},
     task::{Task, TaskStatus},
   },
 };
@@ -14,14 +11,14 @@ use {
 /// Select the task's exact pending instruction, ready for the shared native
 /// receipt path.
 pub(super) fn pending(
-  services: &SessionContext,
+  shared: &SessionState,
   task: Option<&Task>,
 ) -> Result<Option<InputMessage>, ScheduleError> {
   let Some(task) = task.filter(|task| task.status() == TaskStatus::Running)
   else {
     return Ok(None);
   };
-  if services.get::<SessionQuestions>().blocks_task_work().map_err(ScheduleError::Queue)? {
+  if shared.questions.blocks_task_work().map_err(ScheduleError::Queue)? {
     return Ok(None);
   }
   let (id, instruction, display, kind) = if let Some(entry) = task.pending_entry() {
@@ -35,9 +32,8 @@ pub(super) fn pending(
     })
   }
   else if let Some((turn, pending_input)) = task.pending_follow_up() {
-    if !services
-      .view
-      .session
+    if !shared
+      .committed
       .task_source_complete(turn)
       .map_err(ScheduleError::Queue)?
     {

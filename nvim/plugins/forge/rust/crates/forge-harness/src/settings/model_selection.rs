@@ -85,16 +85,16 @@ impl ValidatedModelSelection {
   /// Commit a validated selection and remove observations tied to the previous
   /// model controls.
   pub(crate) fn apply(&self, session: &mut SessionDetails) {
-    if session.model != self.model
-      || session.effort != self.effort
-      || session.service_tier != self.service_tier
-      || session.context_window.is_some()
+    if session.settings.model != self.model
+      || session.settings.effort != self.effort
+      || session.settings.service_tier != self.service_tier
+      || session.settings.context_window.is_some()
     {
       session.context_usage = None;
     }
-    session.select_model(self.model.clone(), self.model_label.clone());
-    session.effort = self.effort.clone();
-    session.context_window = None;
-    session.service_tier = self.service_tier;
+    session.settings.select_model(self.model.clone(), self.model_label.clone());
+    session.settings.effort = self.effort.clone();
+    session.settings.context_window = None;
+    session.settings.service_tier = self.service_tier;
   }
 }

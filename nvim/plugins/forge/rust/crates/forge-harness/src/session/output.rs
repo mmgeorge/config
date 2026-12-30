@@ -13,17 +13,18 @@ use {
     event::ProviderDiagnostic,
     input::InputUpdate,
     questions::QuestionEvent,
+    reconnect::{ReconnectError, ReconnectRequest},
     timeline::{SessionTimeline, TimelineChange},
     updates::{OutputUpdate, RefreshKey, SessionUpdate},
   },
   crate::protocol::input::EventCursor,
-  forge_protocol::{contract::SessionEventName, message::SessionEvent, outbound},
+  forge_protocol::{CommandOutput, contract::SessionEventName, message::SessionEvent, outbound},
   futures_util::future::BoxFuture,
   std::{
     collections::{BTreeMap, VecDeque},
-    future::{pending, poll_fn},
+    future::poll_fn,
     sync::{
-      Arc, Mutex, MutexGuard, Weak,
+      Mutex, MutexGuard,
       atomic::{AtomicBool, AtomicU64, Ordering},
     },
     task::Poll,
@@ -33,10 +34,11 @@ use {
     sync::{Notify, mpsc::error::TrySendError},
     time::Instant,
   },
+  tracing::Instrument,
   uuid::Uuid,
 };
 
-const RECONNECT_LEASE_DURATION: Duration = Duration::from_secs(30);
+const RECONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Identify a question update that can be retried by its producer.
 pub(super) enum QuestionEventKey {
@@ -49,11 +51,9 @@ pub(super) enum QuestionEventKey {
 pub(crate) enum OutputError {
   #[error("reconnect response lease expired before confirmation")]
   ReconnectExpired,
-  #[error("session output is already reserved")]
-  OutputBusy,
   #[error("editor event identity refers to different content")]
   IdentityConflict,
-  #[error("editor event or lease belongs to another session")]
+  #[error("editor event belongs to another session")]
   SessionMismatch,
   #[error("editor event sequence is exhausted")]
   SequenceExhausted,
@@ -138,11 +138,6 @@ impl SessionOutput {
       diagnostic,
     )?)?;
     Ok(())
-  }
-
-  /// Get the session ID for event producers.
-  pub(super) fn session_id(&self) -> &str {
-    &self.session
   }
 
   /// Attach the connection's event writer independently of an RPC request.
@@ -321,55 +316,44 @@ impl SessionOutput {
     }
   }
 
-  /// Pause event output while the reconnect response is captured and sent.
-  pub(super) fn lease_reconnect(self: &Arc<Self>) -> Result<ReconnectLease, OutputError> {
-    let mut output = self.output()?;
-    if output.reconnect.is_some() || output.sending.is_some() {
-      return Err(OutputError::OutputBusy);
-    }
-    let id = Uuid::new_v4();
-    output.reconnect = Some(ReconnectReservation {
-      id,
-      deadline: Instant::now() + RECONNECT_LEASE_DURATION,
-    });
-    self.changed.notify_one();
-    Ok(ReconnectLease {
-      output: Arc::downgrade(self),
-      id,
-    })
-  }
-
-  /// Attach the reconnecting writer while its snapshot still holds the output
-  /// lease.
-  pub(crate) fn confirm_reconnect(
+  /// Capture and queue a reconnect response. Give the request back if another
+  /// send must finish first.
+  pub(super) fn reconnect(
     &self,
-    lease: &ReconnectLease,
-    transport: Option<outbound::Sender>,
-  ) -> Result<(), OutputError> {
-    if !std::ptr::eq(lease.output.as_ptr(), self) {
-      return Err(OutputError::SessionMismatch);
+    request: ReconnectRequest,
+    capture: impl FnOnce(EventCursor<Uuid>) -> Result<CommandOutput, ReconnectError>,
+  ) -> Option<ReconnectRequest> {
+    if request.completion.is_closed() {
+      return None;
     }
-    let mut output = self.output()?;
-    if !output.reconnect.is_some_and(|reservation| {
-      reservation.id == lease.id && Instant::now() < reservation.deadline
-    }) {
-      return Err(OutputError::ReconnectExpired);
+    {
+      let Ok(mut output) = self.output()
+      else {
+        let _ = request.completion.send(Err(OutputError::Unavailable.into()));
+        return None;
+      };
+      if !matches!(output.sending, Sending::Idle) {
+        return Some(request);
+      }
+      output.sending = Sending::Capturing;
     }
-    if let Some(transport) = transport {
-      output.transport = Some(transport);
-    }
-    Ok(())
-  }
-
-  /// Release an expired reconnect lease without waiting on the editor.
-  pub(super) async fn reconnect_lease_expiry(&self) {
-    let reservation = self.output().ok().and_then(|output| output.reconnect);
-    let Some(reservation) = reservation
-    else {
-      return pending().await;
+    let _capture = ReconnectCapture(self);
+    let deadline = Instant::now() + RECONNECT_TIMEOUT;
+    let response = match capture(self.event_cursor()) {
+      Ok(response) => response,
+      Err(error) => {
+        let _ = request.completion.send(Err(error));
+        return None;
+      },
     };
-    tokio::time::sleep_until(reservation.deadline).await;
-    self.release_reconnect(reservation.id);
+    let Ok(mut output) = self.output()
+    else {
+      let _ = request.completion.send(Err(OutputError::Unavailable.into()));
+      return None;
+    };
+    output.sending = Sending::Running(Box::pin(send_reconnect(request, response, deadline)));
+    self.changed.notify_one();
+    None
   }
 
   /// Wait for a producer, attachment or reconnect to make output available.
@@ -417,7 +401,7 @@ impl SessionOutput {
       else {
         return Poll::Pending;
       };
-      let Some(send) = output.sending.as_mut()
+      let Sending::Running(send) = &mut output.sending
       else {
         return Poll::Pending;
       };
@@ -426,9 +410,18 @@ impl SessionOutput {
         return Poll::Pending;
       };
       // The reconnect baseline covers events whose send has started.
-      output.sending = None;
-      if let Err(error) = result {
-        tracing::warn!(session_id = %self.session, %error, "editor event send failed");
+      output.sending = Sending::Idle;
+      match result {
+        SendOutcome::Event(Err(error)) => {
+          tracing::warn!(session_id = %self.session, %error, "editor event send failed");
+        },
+        SendOutcome::Reconnect { request, result: Some(result) } => {
+          if result.is_ok() {
+            output.transport = Some(request.transport);
+          }
+          let _ = request.completion.send(result);
+        },
+        SendOutcome::Event(Ok(())) | SendOutcome::Reconnect { result: None, .. } => {},
       }
       Poll::Ready(())
     })
@@ -546,7 +539,9 @@ impl SessionOutput {
     match self.offer(&transport, event, sequence) {
       Ok(()) => self.changed.notify_one(),
       Err(TrySendError::Full(event)) => {
-        output.sending = Some(Box::pin(async move { transport.send(event).await }));
+        output.sending = Sending::Running(Box::pin(async move {
+          SendOutcome::Event(transport.send(event).await)
+        }));
         self.sequence.store(sequence, Ordering::Release);
       },
       Err(TrySendError::Closed(event)) => return Some(event),
@@ -565,15 +560,6 @@ impl SessionOutput {
     Ok(())
   }
 
-  fn release_reconnect(&self, id: Uuid) {
-    if let Ok(mut output) = self.output()
-      && output.reconnect.is_some_and(|current| current.id == id)
-    {
-      output.reconnect = None;
-      self.changed.notify_one();
-    }
-  }
-
   fn check_session(&self, update: &OutputUpdate) -> Result<(), OutputError> {
     let session_id = match update {
       OutputUpdate::Document(change) => &change.session_id,
@@ -586,16 +572,16 @@ impl SessionOutput {
   }
 }
 
-/// Pause events until the reconnect response is sent or abandoned.
-pub(crate) struct ReconnectLease {
-  output: Weak<SessionOutput>,
-  id: Uuid,
-}
+/// Resume publication if snapshot capture fails before queuing the response.
+struct ReconnectCapture<'a>(&'a SessionOutput);
 
-impl Drop for ReconnectLease {
+impl Drop for ReconnectCapture<'_> {
   fn drop(&mut self) {
-    if let Some(output) = self.output.upgrade() {
-      output.release_reconnect(self.id);
+    if let Ok(mut output) = self.0.output()
+      && matches!(output.sending, Sending::Capturing)
+    {
+      output.sending = Sending::Idle;
+      self.0.changed.notify_one();
     }
   }
 }
@@ -604,8 +590,7 @@ impl Drop for ReconnectLease {
 struct Output {
   closed: bool,
   transport: Option<outbound::Sender>,
-  reconnect: Option<ReconnectReservation>,
-  sending: Option<BoxFuture<'static, std::io::Result<()>>>,
+  sending: Sending,
   /// Only required events rejected by immediate admission or produced while
   /// detached.
   required: VecDeque<SessionEvent>,
@@ -625,8 +610,7 @@ impl Output {
   }
 
   fn can_send(&self) -> bool {
-    self.reconnect.is_none()
-      && self.sending.is_none()
+    matches!(self.sending, Sending::Idle)
       && self
         .transport
         .as_ref()
@@ -639,10 +623,35 @@ struct Refresh {
   event: SessionEvent,
 }
 
-#[derive(Clone, Copy)]
-struct ReconnectReservation {
-  id: Uuid,
+#[derive(Default)]
+enum Sending {
+  #[default]
+  Idle,
+  Capturing,
+  Running(BoxFuture<'static, SendOutcome>),
+}
+
+enum SendOutcome {
+  Event(std::io::Result<()>),
+  Reconnect {
+    request: ReconnectRequest,
+    result: Option<Result<(), ReconnectError>>,
+  },
+}
+
+async fn send_reconnect(
+  mut request: ReconnectRequest,
+  response: CommandOutput,
   deadline: Instant,
+) -> SendOutcome {
+  let send = response.send(request.id, &request.transport).instrument(request.span.clone());
+  let result = tokio::select! {
+    biased;
+    _ = request.completion.closed() => None,
+    _ = tokio::time::sleep_until(deadline) => Some(Err(OutputError::ReconnectExpired.into())),
+    result = send => Some(result.map_err(Into::into)),
+  };
+  SendOutcome::Reconnect { request, result }
 }
 
 #[cfg(test)]

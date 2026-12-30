@@ -1,15 +1,11 @@
 //! Record the progress of a planning turn.
 
-use crate::{
-  plan::PlanFileStore,
-  session::questions::SessionQuestions,
-};
 use super::*;
 
 /// Record a planning turn's progress once, even if a newer provider result
 /// repeats the steps.
 pub(super) fn record_planning_progress(
-  session: &mut SessionRuntime,
+  session: &mut Execution,
   finishing: &mut Finishing<'_>,
 ) -> Result<()> {
   let Some(planning) = finishing.input.planning.as_ref()
@@ -21,12 +17,12 @@ pub(super) fn record_planning_progress(
 
 /// Retain progress from the recorded planning response for exchange close.
 fn record_plan_progress(
-  session: &mut SessionRuntime,
+  session: &mut Execution,
   context: &start::PlanningContext,
   exchange: &Exchange,
 ) -> Result<()> {
   let turn = goal::latest_turn(exchange);
-  let Some(current) = session.view.session.task()?
+  let Some(current) = session.state.committed.task()?
   else {
     return Ok(());
   };
@@ -45,7 +41,7 @@ fn record_plan_progress(
   if context.discussion && plan.artifact.state == PlanState::AwaitingReview {
     return Ok(());
   }
-  if session.view.get::<SessionQuestions>().snapshot().required_pending() {
+  if session.state.questions.snapshot().required_pending() {
     return Ok(());
   }
   // Incomplete turns cannot advance check setup or planning.
@@ -55,16 +51,16 @@ fn record_plan_progress(
   let configured = context.configures_checks
     && (crate::session::project_checks::advance_configured_plan_now(session, Some(turn.clone()))?
       || !crate::session::project_checks::plan_is_configuring_checks(session)?);
-  let Some(current) = session.view.session.task()?
+  let Some(current) = session.state.committed.task()?
   else {
     return Ok(());
   };
-  let plan_file = session.view.get::<PlanFileStore>();
+  let plan_file = &session.state.files;
   let document = plan_file.read_working_document(&session.info.id, &context.plan_id)?;
   let progressed =
     configured || (!context.configures_checks && document.version != context.before_version);
   let (draft_changed, _) = plan_file.authoring_progress(&session.info.id, &document)?;
-  match session.view.session.record_task_turn(
+  match session.state.committed.record_task_turn(
     &current.permit(),
     &exchange.id,
     turn,

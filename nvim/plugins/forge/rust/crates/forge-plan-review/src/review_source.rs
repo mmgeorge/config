@@ -5,11 +5,11 @@ use {
   },
   crate::error::{Context, Result},
   forge_buffer::{identity::BlockId, width::WidthProfile},
-  forge_diff_view::{
+  forge_diff_view::presentation::file_review::ReviewProgress,
+  forge_markdown::{
     code::{CodeDecorationError, MarkdownCodeSource},
-    presentation::file_review::ReviewProgress,
+    markdown::MarkdownRenderer,
   },
-  forge_markdown::markdown::MarkdownRenderer,
   forge_syntax::{
     source::SourceSide,
     syntax::{HighlightedSource, ParseRequest, SourceAnalysis, SyntaxLanguage},

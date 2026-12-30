@@ -552,8 +552,8 @@ async fn opening_another_provider_leaves_the_source_turn_live() -> Result<()> {
     ..NewSessionRequest::default()
   };
   let other = test.client.rpc(Some(&test.session), request).await?;
-  assert_eq!(other.session.details.model, "alternate-model");
-  assert_eq!(other.session.details.effort, "high");
+  assert_eq!(other.session.details.settings.model, "alternate-model");
+  assert_eq!(other.session.details.settings.effort, "high");
   assert!(matches!(
     test.client.state(&test.session).await?.status,
     SessionStatus::Working { .. }

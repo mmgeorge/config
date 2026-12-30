@@ -1,4 +1,4 @@
-//! Read session state and transcript entries for the editor.
+//! Share live session data between the command loop and concurrent readers.
 
 use {
   super::{
@@ -44,13 +44,29 @@ pub(super) struct TimelineSnapshot {
   pub(super) retired_notices: Arc<BTreeSet<i64>>,
 }
 
-/// Build current session and timeline views without locking the session update
-/// loop.
-pub(crate) struct SessionView {
-  /// Shared with history writers even while the provider holds the runtime lock.
-  pub(crate) session: Arc<crate::history::live_session::Session>,
-  /// Services installed when this session opened.
-  pub(super) services: super::service::ServiceRegistry,
+/// Data shared across the opening. Keeping the inbox sender out of this state
+/// lets the loop observe the last client dropping its session.
+pub(crate) struct SessionState {
+  /// Committed facts shared with history writers.
+  pub(crate) committed: Arc<crate::history::live_session::CommittedSession>,
+  pub(crate) approvals: Arc<Approvals>,
+  pub(crate) submissions: Arc<provider::submission::SubmissionStore>,
+  pub(crate) lsp: Arc<LspSelection>,
+  pub(crate) timeline: Arc<SharedTimeline>,
+  pub(crate) commands: Arc<command_records::CommandRecords>,
+  pub(crate) history: crate::history::writer::HistoryWriter,
+  pub(crate) inputs: Arc<SessionInputQueue>,
+  pub(crate) checks: Arc<CheckSupervisor>,
+  pub(crate) files: Arc<PlanFileStore>,
+  pub(crate) questions: Arc<SessionQuestions>,
+  pub(crate) name: name::SessionName,
+  pub(crate) provider: Arc<provider::SessionProvider>,
+  pub(crate) reviews: crate::plan::review_document::PlanReviewStore,
+  pub(crate) output: Arc<SessionOutput>,
+  pub(crate) cancellation: Arc<TurnCancellation>,
+  pub(crate) provider_slot: Arc<provider_slot::ProviderSlot>,
+  pub(crate) command_lock: Arc<tokio::sync::Semaphore>,
+  pub(crate) shutdown_failure: tokio::sync::watch::Sender<Option<String>>,
   pub(crate) activity: RwLock<crate::session::ActivitySnapshot>,
   pub(crate) status_thoughts: AtomicBool,
   /// An accepted manual compaction waiting for the current work to finish.
@@ -65,12 +81,7 @@ pub(crate) struct SessionView {
   pub(super) reserved_session: RwLock<Option<SessionDetails>>,
 }
 
-impl SessionView {
-  /// Borrow the service installed for this session.
-  pub(crate) fn get<T: Send + Sync + 'static>(&self) -> &Arc<T> {
-    self.services.get::<T>()
-  }
-
+impl SessionState {
   /// Check that Stop still refers to the work selected by the editor.
   pub(crate) fn matches_stop(&self, target: &super::command::StopTarget, operation: Option<uuid::Uuid>) -> bool {
     use super::command::StopTarget;
@@ -94,15 +105,14 @@ impl SessionView {
           .read()
           .unwrap_or_else(std::sync::PoisonError::into_inner);
         activity.last_operation_id == *previous_operation
-          && matches!(self.get::<CheckSupervisor>().active(), Ok(None))
+          && matches!(self.checks.active(), Ok(None))
       },
       StopTarget::Checks {
         operation: selected,
         run,
       } => {
         (operation.is_none() || operation == *selected)
-          && self
-            .get::<CheckSupervisor>()
+          && self.checks
             .active()
             .is_ok_and(|current| current.as_deref() == Some(run))
       },
@@ -177,13 +187,13 @@ impl SessionView {
   }
 
   pub(crate) fn input_readiness(&self) -> Result<InputReadiness> {
-    let pending_approvals = self.get::<Approvals>().pending_exchange_ids()?;
+    let pending_approvals = self.approvals.pending_exchange_ids()?;
     let (awaiting_answer, has_approval) =
-      self.session.input_waiting(&pending_approvals)?;
+      self.committed.input_waiting(&pending_approvals)?;
     Ok(InputReadiness {
       awaiting_answer,
       has_approval,
-      checks_running: self.get::<CheckSupervisor>().active()?.is_some(),
+      checks_running: self.checks.active()?.is_some(),
     })
   }
 
@@ -229,7 +239,7 @@ impl SessionView {
     if self.compaction_waiting.load(Ordering::Acquire) {
       return Ok(hand_off());
     }
-    let input = self.get::<SessionInputQueue>().snapshot()?;
+    let input = self.inputs.snapshot()?;
     if input.messages.is_empty() && task.is_none() {
       return Ok(status);
     }
@@ -239,12 +249,12 @@ impl SessionView {
     else {
       return Ok(status);
     };
-    let questions = self.get::<SessionQuestions>();
+    let questions = &self.questions;
     let task_successor = crate::session::input::task_successor_pending(
       task,
       questions,
       gates,
-      |turn| self.session.task_source_complete(turn),
+      |turn| self.committed.task_source_complete(turn),
     )?;
     if task_successor || crate::session::input::successor_turn_pending(&input, gates) {
       return Ok(hand_off());
@@ -253,7 +263,7 @@ impl SessionView {
   }
 
   pub(crate) fn session_id(&self) -> &str {
-    self.session.session_id()
+    self.committed.session_id()
   }
 
   /// Reflect a committed TUI setting in the opening snapshot.
@@ -314,11 +324,11 @@ impl SessionView {
   ) -> Result<TimelineSnapshot> {
     let status_thoughts = self.status_thoughts.load(Ordering::Relaxed);
     let (settings, ask_model) = self.snapshot_settings(session, None)?;
-    let live_session = &self.session;
-    let runtime = live_session.runtime()?;
-    let questions = self.get::<SessionQuestions>().snapshot();
-    let checks = self.get::<CheckSupervisor>().snapshot(true)?;
-    let timeline = self.get::<SharedTimeline>();
+    let live_session = &self.committed;
+    let runtime = live_session.task_state()?;
+    let questions = self.questions.snapshot();
+    let checks = self.checks.snapshot(true)?;
+    let timeline = &self.timeline;
     let mut exchanges = load_exchanges(store, &session.id, retained, timeline, &questions)?;
     let plans = store.list_plan(&session.id)?;
     let exchange_status = ExchangeStatus::retained(timeline, runtime.active_plan(), &exchanges)?;
@@ -336,7 +346,7 @@ impl SessionView {
       store,
       &session.id,
       &mut exchanges,
-      self.get::<PlanFileStore>(),
+      &self.files,
       &plans,
     )?;
     let entries = build_entries(exchanges, checks.history, notices, &children)?;
@@ -368,7 +378,7 @@ impl SessionView {
   pub(crate) fn live_thread_exchange(
     &self,
   ) -> Result<Option<(String, crate::session::ExchangeState)>> {
-    self.get::<SharedTimeline>().read(|timeline| {
+    self.timeline.read(|timeline| {
       timeline
         .unfinished_exchange()
         .map(|exchange| (exchange.id.clone(), exchange.state()))
@@ -380,20 +390,7 @@ impl SessionView {
     &self,
     width: &forge_buffer::width::WidthProfile,
   ) -> Result<Option<crate::protocol::thread::InlineThreadStatus>> {
-    self.get::<SharedTimeline>().read(|timeline| timeline.inline_thread_status(width))?
-  }
-
-  /// Read the last exchange ID used to capture rollback authority.
-  pub(crate) fn latest_rollback_exchange_id(&self) -> Result<String> {
-    let store = crate::history::ReadStore::current(&self.data_root)?;
-    store.read_snapshot(|| {
-      store
-        .load_session(self.session_id())?
-        .context("session context does not exist")?;
-      store
-        .latest_exchange_id(self.session_id())?
-        .context("exchange history is empty")
-    })
+    self.timeline.read(|timeline| timeline.inline_thread_status(width))?
   }
 
   /// Borrow the files and identifiers used by plan operations.
@@ -401,13 +398,13 @@ impl SessionView {
     super::plan_review::SessionPlans::new(
       self.session_id(),
       &self.data_root,
-      self.get::<PlanFileStore>(),
+      &self.files,
     )
   }
 
   /// Describe the plan's execution for a review the user opens or refreshes.
   pub(crate) async fn execution_review(&self, plan_id: &str) -> Result<Option<String>> {
-    let files = Arc::clone(self.get::<PlanFileStore>());
+    let files = Arc::clone(&self.files);
     let data_root = self.data_root.clone();
     let session_id = self.session_id().to_owned();
     let plan_id = plan_id.to_owned();
@@ -451,12 +448,12 @@ impl SessionView {
     let opening_state = self.opening_settings(source)?;
     let status_thoughts = self.status_thoughts.load(Ordering::Relaxed);
     let (settings, ask_model) = self.snapshot_settings(&session, opening_state.as_deref())?;
-    session.approval_timeout = self.get::<Approvals>().approval_timeout()?;
+    session.settings.approval_timeout = self.approvals.approval_timeout()?;
     // A replacement session can pause a saved task before its next durable
     // change.
-    let runtime = self.session.runtime()?;
-    let questions = self.get::<SessionQuestions>().snapshot();
-    let checks = self.get::<CheckSupervisor>().snapshot(false)?;
+    let runtime = self.committed.task_state()?;
+    let questions = self.questions.snapshot();
+    let checks = self.checks.snapshot(false)?;
     let (root, plan_list) = if source.uses_opening_settings() {
       (None, Vec::new())
     }
@@ -464,7 +461,7 @@ impl SessionView {
       (status_root(store, &session.id)?, store.list_plan(&session.id)?)
     };
     let plan = runtime.active_plan();
-    let timeline = self.get::<SharedTimeline>();
+    let timeline = &self.timeline;
     let exchange_status = match source {
       SnapshotSource::Opening(exchange) => ExchangeStatus::of(plan, Some(exchange)),
       SnapshotSource::Live => ExchangeStatus::live(timeline, plan)?,
@@ -506,7 +503,7 @@ impl SessionView {
       &session,
       &settings,
       self.subagent_tools.load(Ordering::Relaxed),
-      self.get::<LspSelection>().enabled(),
+      self.lsp.enabled(),
     );
     Ok(LiveSessionSnapshot {
       activity: self
@@ -517,11 +514,11 @@ impl SessionView {
       questions,
       ask_model,
       access_preference: crate::session::AccessPolicy {
-        sandbox: settings.sandbox_override.unwrap_or(session.access.sandbox),
-        ..session.access.clone()
+        sandbox: settings.sandbox_override.unwrap_or(session.settings.access.sandbox),
+        ..session.settings.access.clone()
       },
       sandbox_override: settings.sandbox_override,
-      access_abbreviation: session.access.abbreviation().into(),
+      access_abbreviation: session.settings.access.abbreviation().into(),
       permission_state,
       status_thoughts,
       show_token_usage: settings.show_token_usage,
@@ -569,7 +566,7 @@ impl SessionView {
     &self,
     exchange: Option<&Exchange>,
   ) -> Result<phase::SessionPhase> {
-    let runtime = self.session.runtime()?;
+    let runtime = self.committed.task_state()?;
     let status = ExchangeStatus::of(runtime.active_plan(), exchange);
     self.session_phase(status, &runtime, None, None)
   }
@@ -579,13 +576,13 @@ impl SessionView {
   fn session_phase(
     &self,
     exchange: ExchangeStatus,
-    runtime: &crate::history::live_session::RuntimeSnapshot,
+    runtime: &crate::history::live_session::TaskState,
     compaction_started_at_ms: Option<i64>,
     required: Option<&questions::QuestionRecord>,
   ) -> Result<phase::SessionPhase> {
     let task = runtime.task.as_ref();
     let checks_pending = match exchange.waiting_exchange() {
-      Some(id) => self.get::<CheckSupervisor>().has_pending_checks(id)?,
+      Some(id) => self.checks.has_pending_checks(id)?,
       None => false,
     };
     let phase = exchange.phase(
@@ -650,7 +647,7 @@ impl SessionView {
     source: SnapshotSource<'_>,
   ) -> Result<Vec<crate::session::provider::ApprovalRequestPresentation>> {
     let opening = source.uses_opening_settings();
-    let pending = self.get::<Approvals>().pending_presentations()?;
+    let pending = self.approvals.pending_presentations()?;
     let mut approvals = Vec::new();
     for request in pending {
       let Some(id) = request.exchange_id.as_deref()
@@ -669,7 +666,7 @@ impl SessionView {
 
   /// List live children in creation and storage ID order.
   fn children(&self) -> Result<Vec<Arc<agents::Agent>>> {
-    let mut children: Vec<_> = self.get::<SharedTimeline>().read(|timeline| {
+    let mut children: Vec<_> = self.timeline.read(|timeline| {
       timeline
       .agent_records()
       .values()
@@ -687,7 +684,7 @@ impl SessionView {
   ) -> Result<Vec<ArtifactSummary>> {
     if let Some(state) = opening {
       let mut artifacts = state.artifacts.clone();
-      self.session.include_plan_artifacts(&mut artifacts)?;
+      self.committed.include_plan_artifacts(&mut artifacts)?;
       return Ok(artifacts);
     }
     Ok(
@@ -761,7 +758,7 @@ impl SessionMetadata {
     PermissionState {
       sandbox: status(
         saved.initial_permissions().access.sandbox,
-        session.access.sandbox,
+        session.settings.access.sandbox,
         (!self.capability.supports_sandbox()).then_some("Provider does not support sandboxing"),
       ),
       subagent_tools: agents,

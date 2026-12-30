@@ -3,8 +3,8 @@
 use super::*;
 
 /// Get the plan the current task drafts or implements.
-fn current_plan_record(session: &SessionRuntime) -> Result<Option<PlanRecord>> {
-  Ok(session.view.session.runtime()?.active_plan().cloned())
+fn current_plan_record(session: &Execution) -> Result<Option<PlanRecord>> {
+  Ok(session.state.committed.task_state()?.active_plan().cloned())
 }
 
 /// Point the plan at the submission or amendment that replaces its reviewed
@@ -15,7 +15,7 @@ fn current_plan_record(session: &SessionRuntime) -> Result<Option<PlanRecord>> {
 /// approval an automatic task can record, or none while any feedback has yet to
 /// reach the planner.
 pub(super) fn replace_reviewed_revision(
-  session: &SessionRuntime,
+  session: &Execution,
   plan: &mut PlanRecord,
   submitted: &mut crate::plan::PlanRevisionWrite,
   revision: u32,
@@ -23,10 +23,9 @@ pub(super) fn replace_reviewed_revision(
 ) -> Result<Option<crate::task::SubmittedApproval>> {
   // The history names the replaced revision, so read it before the record moves
   // on.
-  let sent = session.view.get::<PlanFileStore>().review_comment_history(plan)?;
+  let sent = session.state.files.review_comment_history(plan)?;
   let comments = session
-    .view
-    .get::<PlanFileStore>()
+    .state.files
     .review_comment_snapshot(&session.info.id, &plan.id)?;
   let has_unsent_comment = comments.has_unsent_comment(&sent);
   let unplaced = comments.carry_unsent(&sent, submitted, |body, attachments| {
@@ -60,7 +59,7 @@ pub(super) fn replace_reviewed_revision(
 /// itself. Either way the prompt delivered them, which this records, so a later
 /// model revision retires them instead of replaying them at acceptance.
 pub(super) fn plan_turn_input(
-  session: &SessionRuntime,
+  session: &Execution,
   input: ProviderInput,
   mode: PromptMode,
 ) -> Result<ProviderInput> {
@@ -71,7 +70,7 @@ pub(super) fn plan_turn_input(
   if PlanPrompt::is_revision_request(input.turn())
     && let Some(plan) = current_plan_record(session)?
   {
-    session.view.get::<PlanFileStore>().record_sent_review(&plan)?;
+    session.state.files.record_sent_review(&plan)?;
   }
   Ok(input)
 }
@@ -79,7 +78,7 @@ pub(super) fn plan_turn_input(
 /// Collect the review comments and edits pending on the plan under review, and
 /// record that the prompt about to carry them delivered them.
 fn pending_plan_review(
-  session: &SessionRuntime,
+  session: &Execution,
 ) -> Result<Option<forge_provider_api::forge::PendingPlanReview>> {
   let Some(plan) = current_plan_record(session)?
   else {
@@ -90,7 +89,7 @@ fn pending_plan_review(
     return Ok(None);
   };
   let reviewed = session
-    .view
+    .state
     .plans()
     .capture_plan_review(&plan.id, digest)
     .context("read the review pending on the discussed plan")?;
@@ -112,7 +111,7 @@ fn pending_plan_review(
     plan.manual_changes.clone(),
   );
   if review.is_some() {
-    session.view.get::<PlanFileStore>().record_sent_review(&plan)?;
+    session.state.files.record_sent_review(&plan)?;
   }
   Ok(review)
 }

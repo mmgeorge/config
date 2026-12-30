@@ -55,7 +55,7 @@ impl CompactionJob {
 /// Validate native compaction prerequisites before interrupting current
 /// exchange work.
 pub(in crate::session) fn check_manual_compaction(
-  session: &SessionRuntime,
+  session: &Execution,
 ) -> Result<(), crate::session::command::ContextCompactionError> {
   if !session.capability.native_compact {
     return Err(crate::session::command::ContextCompactionError::Unsupported);
@@ -72,7 +72,7 @@ pub(in crate::session) fn check_manual_compaction(
 /// exchange still runs, the attempt is recorded inside it and its stop label is
 /// released; otherwise the attempt is a session-wide row.
 pub(in crate::session) fn begin_manual_compaction(
-  session: &mut SessionRuntime,
+  session: &mut Execution,
   interrupted: Option<&crate::session::provider::ExchangeId>,
 ) -> Result<(CompactionJob, PendingUpdates)> {
   crate::error::ensure!(
@@ -110,7 +110,7 @@ pub(in crate::session) fn begin_manual_compaction(
     )?,
   };
   let interrupted = if let Some(id) = interrupted {
-    let current = session.view.get::<SharedTimeline>().read(|timeline| timeline.unfinished_exchange().cloned())?;
+    let current = session.state.timeline.read(|timeline| timeline.unfinished_exchange().cloned())?;
     if let Some(exchange) = current.filter(|exchange| {
       exchange.id == id.as_str() && exchange.state() == crate::session::ExchangeState::Running
     }) {
@@ -142,7 +142,7 @@ pub(in crate::session) fn begin_manual_compaction(
       }
     },
   };
-  let task = session.view.session.task()?.map(|task| task.permit());
+  let task = session.state.committed.task()?.map(|task| task.permit());
   session.compactions.active = Some(ActiveCompaction {
     record: record.clone(),
     compaction: compaction.clone(),
@@ -150,7 +150,7 @@ pub(in crate::session) fn begin_manual_compaction(
   let mut state = ManualCompaction {
     provider_session_id,
     task,
-    events: session.view.get::<crate::session::provider::SessionProvider>().events.current(),
+    events: session.state.provider.events.current(),
     compaction,
     record,
   };
@@ -179,7 +179,7 @@ pub(in crate::session) fn begin_manual_compaction(
   };
   Ok((
     CompactionJob {
-      provider: session.provider_runtime.provider.clone(),
+      provider: session.provider_handle(),
       request,
       state,
     },
@@ -189,7 +189,7 @@ pub(in crate::session) fn begin_manual_compaction(
 
 /// Save the provider result before updating current context metadata.
 pub(in crate::session) fn save_manual_compaction_result(
-  session: &mut SessionRuntime,
+  session: &mut Execution,
   result: &CompactionResult,
 ) -> Result<(PendingUpdates, Option<crate::error::HarnessError>)> {
   let CompactionResult { state, output } = result;
@@ -211,7 +211,7 @@ pub(in crate::session) fn save_manual_compaction_result(
       return finish_failed_compaction(session, state, error.clone().into());
     },
   };
-  let current_task = session.view.session.task()?;
+  let current_task = session.state.committed.task()?;
   let current_session = match &state.task {
     Some(permit) => permit.validate(current_task.as_ref()),
     None if current_task.is_none() => Ok(()),
@@ -223,7 +223,7 @@ pub(in crate::session) fn save_manual_compaction_result(
     crate::error::ensure!(
       Arc::ptr_eq(
         &state.events,
-        &session.view.get::<crate::session::provider::SessionProvider>().events.current(),
+        &session.state.provider.events.current(),
       )
         && session.info.provider_session_id.as_deref() == Some(state.provider_session_id.as_str()),
       "provider thread changed during compaction"
@@ -262,7 +262,7 @@ pub(in crate::session) fn save_manual_compaction_result(
 }
 
 fn finish_failed_compaction(
-  session: &mut SessionRuntime,
+  session: &mut Execution,
   state: &ManualCompaction,
   error: crate::error::HarnessError,
 ) -> Result<(PendingUpdates, Option<crate::error::HarnessError>)> {
@@ -276,7 +276,7 @@ fn finish_failed_compaction(
 
 /// Read fields supplied by progress events while the provider was running.
 fn saved_manual_compaction(
-  session: &SessionRuntime,
+  session: &Execution,
   state: &ManualCompaction,
 ) -> Result<Option<crate::session::provider::CompactionResult>> {
   if let Some(active) = session
@@ -312,7 +312,7 @@ fn saved_manual_compaction(
 /// Write the attempt's current state to its row, replacing what notifications
 /// recorded.
 fn save_manual_compaction(
-  session: &mut SessionRuntime,
+  session: &mut Execution,
   row: &CompactionRow,
   compaction: &Compaction,
 ) -> Result<()> {
@@ -352,7 +352,7 @@ fn save_manual_compaction(
 }
 
 fn render_manual_compaction(
-  session: &mut SessionRuntime,
+  session: &mut Execution,
   state: &ManualCompaction,
 ) -> Result<TimelineChange> {
   match &state.record {

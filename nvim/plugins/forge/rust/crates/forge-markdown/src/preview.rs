@@ -1,13 +1,17 @@
 use {
-  crate::error::{Result, ensure},
-  forge_buffer::{block::BufferBlock, identity::BlockId, width::WidthProfile},
-  forge_diff_view::{code::analyze_code, view::suggestion::SuggestionPages},
-  forge_markdown::{
+  crate::{
+    code::analyze_code,
+    error::{MarkdownError, Result},
     markdown::{
       MarkdownCode, MarkdownLink, MarkdownRenderer, MarkdownSourceRange, RenderedMarkdown,
     },
-    suggestion::SuggestionTarget,
+    math::MarkdownMath,
+    suggestion::{
+      self, SuggestionTarget,
+      preview::{SuggestionPages, SuggestionStore, embed_preview},
+    },
   },
+  forge_buffer::{block::BufferBlock, identity::BlockId, width::WidthProfile},
   forge_protocol::{
     contract::RequestEventName,
     message::RequestEvent,
@@ -89,7 +93,7 @@ pub(super) struct PreviewResult {
   code: Vec<MarkdownCode>,
   /// Preview rows and the verified edit, present for a valid suggestion.
   #[serde(skip_serializing_if = "Option::is_none")]
-  suggestion: Option<forge_markdown::suggestion::RenderedSuggestion>,
+  suggestion: Option<suggestion::RenderedSuggestion>,
 }
 
 /// Turn a valid reply suggestion into preview rows when the card supplied its
@@ -104,27 +108,32 @@ fn apply_suggestion(
   else {
     return Ok(None);
   };
-  ensure!(context.base.is_some() == retained.is_some(), "expired suggestion generation");
+  if context.base.is_some() != retained.is_some() {
+    return Err(MarkdownError::Rejected("expired suggestion generation".into()));
+  }
   let Some(target) = resolved_target
   else {
-    ensure!(retained.is_none(), "suggestion target changed");
+    if retained.is_some() {
+      return Err(MarkdownError::Rejected("suggestion target changed".into()));
+    }
     return Ok(None);
   };
   let pages = context.pages.max(1);
-  ensure!(
-    pages == retained.map_or(1, |stream| stream.pages() + 1),
-    "stale suggestion extent"
-  );
-  let next = forge_diff_view::view::suggestion::embed_preview(rendered, target, retained, pages)?;
-  ensure!(retained.is_none() || next.is_some(), "suggestion fence changed");
+  if pages != retained.map_or(1, |stream| stream.pages() + 1) {
+    return Err(MarkdownError::Rejected("stale suggestion extent".into()));
+  }
+  let next = embed_preview(rendered, target, retained, pages)?;
+  if retained.is_some() && next.is_none() {
+    return Err(MarkdownError::Rejected("suggestion fence changed".into()));
+  }
   Ok(next.filter(|_| !rendered.block.metadata.section.is_empty()))
 }
 
 /// Project editor-owned source without opening a session or persisting a
 /// document.
 pub(super) async fn render(
-  markdown_math: &forge_harness::markdown_math::MarkdownMath,
-  previews: &forge_diff_view::view::suggestion::SuggestionStore,
+  markdown_math: &MarkdownMath,
+  previews: &SuggestionStore,
   syntax: &Arc<SourceAnalysis>,
   diff: &Arc<forge_diff::engine::DiffEngine>,
   context: &RequestContext,
@@ -137,10 +146,11 @@ pub(super) async fn render(
     width,
     suggestion,
   } = request;
-  ensure!(
-    generation <= forge_buffer::MAX_COUNTER,
-    "Markdown preview generation exceeds the wire range"
-  );
+  if generation > forge_buffer::MAX_COUNTER {
+    return Err(MarkdownError::Rejected(
+      "Markdown preview generation exceeds the wire range".into(),
+    ));
+  }
   let mut rendered = MarkdownRenderer::render(id.clone(), &source, &width)?;
   if !markdown_math.is_settled(&rendered.math) {
     #[derive(Serialize)]
@@ -178,11 +188,11 @@ pub(super) async fn render(
     && context.base.is_none()
     && let Some(workspace) = &context.workspace
     && let Some(target) = &target
-    && let forge_markdown::suggestion::SuggestionOutcome::Proposed(edit) =
-      forge_markdown::suggestion::interpret(&rendered.suggestion_fence, target)
+    && let suggestion::SuggestionOutcome::Proposed(edit) =
+      suggestion::interpret(&rendered.suggestion_fence, target)
   {
-    let id = forge_markdown::suggestion::target_id(&rendered.block.id);
-    let preview = forge_harness::session::timeline::resolve_suggestion(
+    let id = suggestion::target_id(&rendered.block.id);
+    let preview = suggestion::resolve_suggestion(
       &edit,
       &id,
       Some(workspace),
@@ -262,7 +272,7 @@ mod tests {
         .unwrap();
     assert_eq!(next.pages(), 2);
 
-    let store = forge_diff_view::view::suggestion::SuggestionStore::default();
+    let store = SuggestionStore::default();
     let id = original.block.id;
     store.publish(id.clone(), None, 1, Some(stream)).unwrap();
     store.publish(id.clone(), Some(1), 2, Some(next)).unwrap();

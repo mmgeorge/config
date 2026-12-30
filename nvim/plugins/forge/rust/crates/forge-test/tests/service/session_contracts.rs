@@ -67,7 +67,7 @@ async fn access_configuration_is_atomic_persistent_and_independent_of_approvals(
   let host = service();
   let mut client = Client::new(&host);
   let (session, history) = client.open_with(options).await?;
-  let mut policy = client.state(&session).await?.session.details.access;
+  let mut policy = client.state(&session).await?.session.details.settings.access;
   policy.sandbox = false;
   client
     .rpc(Some(&session), ConfigureSession::default().access(policy).session_policy())
@@ -75,9 +75,9 @@ async fn access_configuration_is_atomic_persistent_and_independent_of_approvals(
   let saved = history
     .load_session(&session)?
     .context("missing saved session")?.details;
-  assert!(!saved.access.sandbox);
-  assert_eq!(saved.access.writable_directory.len(), 1);
-  assert_eq!(saved.approval_mode, ApprovalMode::Ask);
+  assert!(!saved.settings.access.sandbox);
+  assert_eq!(saved.settings.access.writable_directory.len(), 1);
+  assert_eq!(saved.settings.approval_mode, ApprovalMode::Ask);
   assert_eq!(
     history
       .load_preference(&saved.workspace, &saved.provider)?
@@ -102,7 +102,7 @@ async fn access_configuration_is_atomic_persistent_and_independent_of_approvals(
     .await
     .expect_err("an empty effort should fail request decoding");
   assert!(matches!(invalid_effort.kind(), HarnessError::Json(_)));
-  let mut changed_access = saved.access.clone();
+  let mut changed_access = saved.settings.access.clone();
   changed_access.writable_directory.clear();
   let invalid_access = ConfigureSession::default()
     .access(changed_access)
@@ -115,8 +115,8 @@ async fn access_configuration_is_atomic_persistent_and_independent_of_approvals(
       .is_some_and(|error| error.message.contains("change extra directories"))
   );
   let current = client.state(&session).await?.session.details;
-  assert_eq!(current.approval_mode, ApprovalMode::Allow);
-  assert_eq!(current.access, saved.access);
+  assert_eq!(current.settings.approval_mode, ApprovalMode::Allow);
+  assert_eq!(current.settings.access, saved.settings.access);
   host.shutdown(Duration::from_secs(5)).await
 }
 
@@ -219,7 +219,7 @@ async fn embedded_dispatch_reserves_order_before_polling() -> Result<()> {
   }
   independent.await?;
   assert_eq!(client.state(&other).await?.session.details.name, "Juneberry");
-  assert_ne!(client.state(source).await?.session.details.approval_mode, ApprovalMode::Allow);
+  assert_ne!(client.state(source).await?.session.details.settings.approval_mode, ApprovalMode::Allow);
   first.await?;
   last.await?;
 
@@ -231,7 +231,7 @@ async fn embedded_dispatch_reserves_order_before_polling() -> Result<()> {
   assert_eq!(configured.state, ConfigurationState::Completed);
   let session = client.state(source).await?.session.details;
   assert_eq!(session.name, "Amber plum");
-  assert_eq!(session.approval_mode, ApprovalMode::Allow);
+  assert_eq!(session.settings.approval_mode, ApprovalMode::Allow);
   fixture.shutdown().await
 }
 
@@ -337,8 +337,8 @@ async fn yolo_restores_sandbox_only_where_supported() -> Result<()> {
       let stored = history
         .load_session(&session)?
         .context("missing saved session")?.details;
-      assert_eq!(stored.access.sandbox, sandbox, "{}", registration.id);
-      assert_eq!(stored.approval_mode, approval);
+      assert_eq!(stored.settings.access.sandbox, sandbox, "{}", registration.id);
+      assert_eq!(stored.settings.approval_mode, approval);
     }
     host.shutdown(Duration::from_secs(5)).await?;
   }

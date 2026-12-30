@@ -1,9 +1,3 @@
-use crate::session::timeline::SharedTimeline;
-use {
-  crate::session::checks::CheckSupervisor,
-  crate::session::input::SessionInputQueue,
-  crate::session::provider::SessionProvider,
-};
 use {
   super::*,
   crate::{
@@ -23,7 +17,7 @@ use {
 async fn abort_before_poll_releases_output_with_a_live_handle() -> Result<()> {
   let root = tempfile::tempdir()?;
   let live = crate::session::test::initialize(mock_session(root.path(), "orchard"))?;
-  let handle = SessionHandle::start(live);
+  let handle = Session::start(live)?;
   let (sender, mut receiver) = outbound::channel();
   handle.attach_editor(&sender)?;
   drop(sender);
@@ -41,14 +35,14 @@ async fn abort_before_poll_releases_output_with_a_live_handle() -> Result<()> {
 async fn abort_during_send_releases_output_with_a_live_handle() -> Result<()> {
   let (_root, handle) = super::question_event_test::question_session().await?;
   let (sender, mut receiver) = outbound::channel();
-  let session = handle.context.view.session_id();
+  let session = handle.state.session_id();
   let event = provider_error(session, "Irrigation scheduled", None);
   for _ in 0..forge_protocol::MAX_PENDING_FRAMES {
     assert!(sender.try_send(event.clone()).is_ok());
   }
   handle.attach_editor(&sender)?;
   drop(sender);
-  let output = &handle.context.output;
+  let output = &handle.state.output;
   output.send(event)?;
   tokio::time::timeout(Duration::from_secs(1), async {
     while output.event_cursor().sequence == 0 {
@@ -66,7 +60,7 @@ async fn abort_during_send_releases_output_with_a_live_handle() -> Result<()> {
   Ok(())
 }
 
-async fn abort_session_loop(handle: &SessionHandle) {
+async fn abort_session_loop(handle: &Session) {
   let task = handle.session_task.try_lock().unwrap().take().expect("session loop");
   task.abort();
   assert!(task.await.expect_err("loop should be cancelled").is_cancelled());
@@ -95,11 +89,11 @@ fn session_test_diagnostic(message: impl Into<String>) -> forge_provider_api::Ad
 }
 
 fn install_event_provider(
-  live: &mut SessionRuntime,
+  live: &mut Execution,
   native: &Arc<crate::session::provider::test_support::EventFixtureProvider>,
 ) -> Arc<crate::session::provider::Provider> {
   let provider = crate::session::provider::test_support::host_fixture_provider(
-    &live.view().data_root,
+    &live.state.data_root,
     native.clone(),
   );
   live.set_provider_for_test(provider.clone());
@@ -109,7 +103,7 @@ fn install_event_provider(
 /// Send the first prompt and wait for its exchange and provider events to
 /// settle.
 async fn open_root_binding(
-  handle: &Arc<SessionHandle>,
+  handle: &Arc<Session>,
   provider: &crate::session::provider::test_support::EventFixtureProvider,
   thread: &ThreadIdentity,
   message_sink: &forge_protocol::outbound::Sender,
@@ -123,8 +117,8 @@ async fn open_root_binding(
   }
   .await;
   handle.attach_input(message_sink)?;
-  let store = HistoryStore::read_only(&handle.context.view.data_root)?;
-  let session = handle.context.view.session_id();
+  let store = HistoryStore::read_only(&handle.state.data_root)?;
+  let session = handle.state.session_id();
   let prior_exchange_count = store.list_exchange(session)?.len();
   handle
     .input_request(
@@ -138,8 +132,7 @@ async fn open_root_binding(
   async {
     loop {
       let settled = {
-        let live = handle.context.live.lock().await;
-        let snapshot = live.snapshot()?;
+        let snapshot = handle.attachment_snapshot()?;
         let exchanges = store.list_exchange(session)?;
         matches!(snapshot.status, SessionPhase::Idle)
           && exchanges.len() == prior_exchange_count + 1
@@ -148,8 +141,8 @@ async fn open_root_binding(
             .is_some_and(|exchange| exchange.state() == crate::session::ExchangeState::Complete)
       };
       if settled
-        && handle.get::<SessionInputQueue>().snapshot()?.messages.is_empty()
-        && !handle.get::<SessionProvider>().events.current().has_pending()?
+        && handle.state.inputs.snapshot()?.messages.is_empty()
+        && !handle.state.provider.events.current().has_pending()?
         && provider.event_sink(thread).await.is_ok()
       {
         break Ok::<(), crate::error::HarnessError>(());
@@ -160,10 +153,10 @@ async fn open_root_binding(
   .await
 }
 
-/// Drain bounded provider intake while execution owns the session state, then
-/// publish in source order.
-#[tokio::test]
-async fn provider_events_do_not_wait_for_session_state() -> Result<()> {
+/// Accept native observations during a history commit, then publish them in
+/// source order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn provider_events_are_accepted_during_a_history_commit() -> Result<()> {
   let fixture = tempfile::tempdir()?;
   let mut live =
     crate::session::test::initialize(mock_session(fixture.path(), "provider-event-fixture"))?;
@@ -187,12 +180,11 @@ async fn provider_events_do_not_wait_for_session_state() -> Result<()> {
     },
   );
   install_event_provider(&mut live, &provider);
-  let handle = SessionHandle::start(live);
+  let handle = Session::start(live)?;
   let (message_sink, mut output) = forge_protocol::outbound::channel();
   handle.attach_editor(&message_sink)?;
   open_root_binding(&handle, &provider, &thread, &message_sink).await?;
-  let state_guard = handle.context.live.lock().await;
-  let exchange = HistoryStore::read_only(&handle.context.view.data_root)?
+  let exchange = HistoryStore::read_only(&handle.state.data_root)?
     .latest_exchange(&session_id)?
     .context("settled exchange missing")?;
   let turn = exchange
@@ -208,6 +200,19 @@ async fn provider_events_do_not_wait_for_session_state() -> Result<()> {
   // its last sender would be an unexpected disconnect, not a drained session.
   let provider_sink = provider.event_sink(&thread).await?;
   let session_sink = provider_sink.clone();
+  let (committing, commit_started) = tokio::sync::oneshot::channel();
+  let (finish_commit, wait_for_commit) = std::sync::mpsc::channel::<()>();
+  handle.inspect(move |live| {
+    let mut commit = Some((committing, wait_for_commit));
+    crate::session::test::fixture_connection(live).commit_hook(Some(move || {
+      if let Some((committing, wait_for_commit)) = commit.take() {
+        let _ = committing.send(());
+        let _ = tokio::task::block_in_place(|| wait_for_commit.recv());
+      }
+      false
+    }))?;
+    Ok(())
+  }).await?;
   let producer = tokio::spawn(async move {
     let thread_id = scope.thread_id().clone();
     provider_sink
@@ -229,6 +234,7 @@ async fn provider_events_do_not_wait_for_session_state() -> Result<()> {
         }),
       })
       .await?;
+    commit_started.await.context("compaction commit did not start")?;
     provider_sink
       .register_child_turn(turn.clone())?
       .send_wait(forge_provider_api::AdapterActivity::Thread {
@@ -252,13 +258,20 @@ async fn provider_events_do_not_wait_for_session_state() -> Result<()> {
         .send_wait(session_test_diagnostic(format!("provider-event-{sequence}")))
         .await?;
     }
-    Ok::<_, crate::session::provider::ProviderError>(())
+    Ok::<_, crate::error::HarnessError>(())
   });
-  producer.await??;
-  assert!(handle.get::<SessionProvider>().events.current().has_pending()?);
-  // The connection can still send the first prompt's messages. Only the
-  // fixture's own observations need the session state and must wait for
-  // its release.
+  tokio::time::timeout(Duration::from_secs(2), producer)
+    .await
+    .context("provider intake blocked on the compaction commit")???;
+  // A wake from the opening turn may still be pending. Wait for the listener
+  // to transfer an observation while the loop is blocked in the commit.
+  let events = handle.state.provider.events.current();
+  while !events.has_pending()? && !events.is_closed() {
+    events.notified().await?;
+  }
+  assert!(events.has_pending()?);
+  // Earlier output can still reach the connection while the new observations
+  // wait for the compaction commit.
   while let Ok((message, _)) = output.try_recv() {
     let outbound::Message::SessionEvent(event) = message else { continue };
     let fixture_diagnostic = super::tests::output::diagnostic(&event)
@@ -266,10 +279,10 @@ async fn provider_events_do_not_wait_for_session_state() -> Result<()> {
     let payload: &serde_json::value::RawValue = event.decode_payload()?;
     assert!(
       !fixture_diagnostic && !payload.get().contains("\"saved-compaction\""),
-      "observations published before the session lock was released: {event:?}"
+      "observations published before the compaction committed: {event:?}"
     );
   }
-  drop(state_guard);
+  drop(finish_commit);
 
   async {
     let mut expected_sequence = 0;
@@ -301,7 +314,7 @@ async fn provider_events_do_not_wait_for_session_state() -> Result<()> {
     Ok::<_, crate::error::HarnessError>(())
   }
   .await?;
-  let store = HistoryStore::read_only(&handle.context.view.data_root)?;
+  let store = HistoryStore::read_only(&handle.state.data_root)?;
   let thread_id = thread.thread_id();
   let persisted = crate::history::compaction::load_session(
     &store,
@@ -423,6 +436,9 @@ async fn shutdown_drains_background_terminal_evidence_before_releasing_lease() -
   );
   let weak_provider = Arc::downgrade(&provider);
   let shutdown_recorded = recorded.clone();
+  let (evidence_sent, evidence_ready) = tokio::sync::oneshot::channel();
+  let (finish_close, wait_for_close) = tokio::sync::oneshot::channel::<()>();
+  let close_barrier = std::sync::Mutex::new(Some((evidence_sent, wait_for_close)));
   provider.with_session_close(move |_| {
     let provider = weak_provider
       .upgrade()
@@ -432,6 +448,7 @@ async fn shutdown_drains_background_terminal_evidence_before_releasing_lease() -
       .unwrap()
       .clone()
       .expect("input request registered its background item");
+    let close_barrier = close_barrier.lock().unwrap().take();
     async move {
       let writer = provider.invocation_sink(&scope).await?;
       for event in [
@@ -454,12 +471,16 @@ async fn shutdown_drains_background_terminal_evidence_before_releasing_lease() -
           })
           .await?;
       }
+      if let Some((evidence_sent, wait_for_close)) = close_barrier {
+        let _ = evidence_sent.send(());
+        let _ = wait_for_close.await;
+      }
       Ok(())
     }
   });
   install_event_provider(&mut live, &provider);
   let execution = live.provider_threads();
-  let handle = SessionHandle::start(live);
+  let handle = Session::start(live)?;
   let (message_sink, mut output) = forge_protocol::outbound::channel();
   let reader = tokio::spawn(async move {
     while output.recv().await.is_some() {}
@@ -468,14 +489,14 @@ async fn shutdown_drains_background_terminal_evidence_before_releasing_lease() -
   handle.attach_input(&message_sink)?;
   let mut input = ApplyInput::submit("background-input", "Run background command")?.operation;
   input.id = "submit-background-command".into();
-  handle.get::<SessionInputQueue>().apply(input)?;
+  handle.state.inputs.apply(input)?;
   let exchange_id = tokio::time::timeout(std::time::Duration::from_secs(2), async {
     loop {
       let scope = recorded.lock().unwrap().clone();
       // Native completion does not close the exchange while a certified
       // terminal lives.
       if let Some(scope) = scope {
-        let completed = handle.get::<SharedTimeline>().read(|timeline| {
+        let completed = handle.state.timeline.read(|timeline| {
           timeline.live_exchange(scope.exchange_id.as_str()).is_some_and(|exchange| {
             if !exchange.turn.iter().any(|turn| turn.completed_at_ms().is_some()) {
               return false;
@@ -495,8 +516,8 @@ async fn shutdown_drains_background_terminal_evidence_before_releasing_lease() -
   .context("background exchange's native turn did not settle")??;
   use crate::session::command::{CancellationOutcome, Command, CommandOutcome};
   let stopped = handle
-    .sender
-    .execute_command(Command::CancelExchange(Default::default()))
+
+    .execute_unidentified(Command::CancelExchange(Default::default()))
     .await?;
   assert!(
     matches!(stopped.outcome, CommandOutcome::Cancelled(CancellationOutcome::Cancelled { exchange })
@@ -504,40 +525,25 @@ async fn shutdown_drains_background_terminal_evidence_before_releasing_lease() -
   );
   let released = tokio::time::timeout(
     std::time::Duration::from_secs(2),
-    handle.context.provider_slot.acquire(),
+    handle.state.provider_slot.acquire(),
   )
   .await
   .context("native Stop did not release its exchange")??;
   drop(released);
-  let state_guard = handle.context.live.lock().await;
   let closing_session = handle.clone();
   let thread_session = crate::session::provider::SessionId::from(session_id.as_str());
   let shutdown = tokio::spawn(async move {
     execution.retire_for_shutdown(&thread_session).await?;
     closing_session.finish_session_task().await?;
-    closing_session.context.live.lock().await.release_lease()?;
+    closing_session.release_lease();
     Ok::<_, crate::error::HarnessError>(())
   });
-  while !handle.get::<SessionProvider>().events.current().has_pending()? {
-    if shutdown.is_finished() {
-      drop(state_guard);
-      shutdown.await.context("shutdown worker failed")??;
-      crate::error::bail!("shutdown finished without publishing terminal evidence");
-    }
-    tokio::task::yield_now().await;
-  }
-  if shutdown.is_finished() {
-    drop(state_guard);
-    let outcome = shutdown.await.context("shutdown worker failed")?;
-    crate::error::bail!(
-      "shutdown released the session lease before queued evidence drained: {outcome:?}"
-    );
-  }
+  evidence_ready.await.context("provider closed without publishing terminal evidence")?;
   assert!(crate::history::session_lease::session_locked(
     &HistoryStore::read_only(&data_root)?,
     &session_id
   )?);
-  drop(state_guard);
+  drop(finish_close);
   shutdown.await??;
 
   let store = HistoryStore::read_only(&data_root)?;
@@ -553,7 +559,7 @@ async fn shutdown_drains_background_terminal_evidence_before_releasing_lease() -
 
 struct BackgroundTerminalFixture {
   _workspace: tempfile::TempDir,
-  handle: Arc<SessionHandle>,
+  handle: Arc<Session>,
   native: Arc<crate::session::provider::test_support::EventFixtureProvider>,
   finish_first_turn: Arc<Notify>,
   calls: tokio::sync::mpsc::UnboundedReceiver<crate::session::provider::InvocationScope>,
@@ -626,7 +632,7 @@ impl BackgroundTerminalFixture {
       },
     );
     install_event_provider(&mut live, &native);
-    let handle = SessionHandle::start(live);
+    let handle = Session::start(live)?;
     let (sink, mut output) = forge_protocol::outbound::channel();
     let errors = Arc::new(std::sync::Mutex::new(Vec::new()));
     let reported_errors = errors.clone();
@@ -661,7 +667,7 @@ impl BackgroundTerminalFixture {
   }
 
   fn submit(&self, id: &str) -> Result<()> {
-    let queue = self.handle.get::<SessionInputQueue>();
+    let queue = &self.handle.state.inputs;
     let mut input = ApplyInput::queue(id, id)?.operation;
     input.pause_revision = queue.snapshot()?.pause_revision;
     queue.apply(input)?;
@@ -689,7 +695,7 @@ impl BackgroundTerminalFixture {
   ) -> Result<Arc<crate::session::Exchange>> {
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
       loop {
-        if let Some(exchange) = self.handle.get::<SharedTimeline>().read(|timeline| {
+        if let Some(exchange) = self.handle.state.timeline.read(|timeline| {
           timeline.live_exchange(scope.exchange_id.as_str()).filter(|exchange| ready(exchange)).cloned()
         })? {
           return Ok(exchange);
@@ -710,7 +716,7 @@ impl BackgroundTerminalFixture {
     expected: &str,
     ready: impl Fn(&crate::session::Exchange) -> bool,
   ) -> Result<crate::session::Exchange> {
-    let store = HistoryStore::read_only(&self.handle.context.view.data_root)?;
+    let store = HistoryStore::read_only(&self.handle.state.data_root)?;
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
       loop {
         if let Some(exchange) = store.load_exchange(scope.exchange_id.as_str())?
@@ -792,17 +798,14 @@ impl BackgroundTerminalFixture {
       Ok(())
     }
 
-    {
-      let live = self.handle.context.live.lock().await;
-      install(crate::session::test::fixture_connection(&live))?;
-    }
+    self.handle.inspect(|live| install(crate::session::test::fixture_connection(live))).await?;
     let writer =
-      crate::history::writer::HistoryWriter::for_root(&self.handle.context.view.data_root)?;
+      crate::history::writer::HistoryWriter::for_root(&self.handle.state.data_root)?;
     let lease = writer.lease()?;
     let connection = crate::history::test::fixture_connection(&lease);
     install(connection)?;
     drop(lease);
-    let reader = crate::history::ReadStore::current(&self.handle.context.view.data_root)?;
+    let reader = crate::history::ReadStore::current(&self.handle.state.data_root)?;
     install(crate::history::test::fixture_connection(&reader))?;
     Ok(())
   }
@@ -834,7 +837,7 @@ async fn background_terminals_keep_their_exchange_open() -> Result<()> {
     .live_exchange_when(&first, "two admitted terminals", |exchange| exchange.tools().count() == 2)
     .await?;
   let finish_check = crate::session::checks::hold_tool_check(
-    fixture.handle.get::<CheckSupervisor>().clone(),
+    fixture.handle.state.checks.clone(),
     &exchange,
     "background-owed-check",
   )?;
@@ -852,19 +855,19 @@ async fn background_terminals_keep_their_exchange_open() -> Result<()> {
 
   let execution = tokio::time::timeout(
     std::time::Duration::from_secs(2),
-    fixture.handle.context.provider_slot.acquire(),
+    fixture.handle.state.provider_slot.acquire(),
   )
   .await
   .context("the completed native turn did not release pending check results")??;
   assert_eq!(
-    crate::session::exchange::open_exchange::waiting_exchange_id(
-      &*fixture.handle.context.live.lock().await
-    ),
+    fixture.handle.inspect(|live| Ok(
+      crate::session::exchange::open_exchange::waiting_exchange_id(live).map(str::to_owned)
+    )).await?.as_deref(),
     Some(first.exchange_id.as_str()),
   );
   finish_check()?;
   let writer =
-    crate::history::writer::HistoryWriter::for_root(&fixture.handle.context.view.data_root)?;
+    crate::history::writer::HistoryWriter::for_root(&fixture.handle.state.data_root)?;
   let pending = writer
     .pending(first.thread().session_id().as_str())
     .context("check recipient")?;
@@ -899,10 +902,6 @@ async fn background_terminals_keep_their_exchange_open() -> Result<()> {
   fixture
     .tool_event(&first, "terminal-b", successful_terminal_exit())
     .await?;
-  let next = fixture
-    .next_call("the queued prompt after both exits")
-    .await?;
-  assert_ne!(next.exchange_id, first.exchange_id);
   let finished = fixture
     .exchange_when(&first, "the original exchange close", |exchange| exchange.is_finished())
     .await?;
@@ -914,6 +913,10 @@ async fn background_terminals_keep_their_exchange_open() -> Result<()> {
     fixture.errors.lock().expect("fixture error list"),
   );
   assert_eq!(finished.turn.len(), 2);
+  let next = fixture
+    .next_call("the queued prompt after both exits")
+    .await?;
+  assert_ne!(next.exchange_id, first.exchange_id);
   fixture.finish().await
 }
 
@@ -965,8 +968,8 @@ async fn stop_releases_background_terminal_wait() -> Result<()> {
     std::time::Duration::from_secs(2),
     fixture
       .handle
-      .sender
-      .execute_command(Command::CancelExchange(CancelExchangeRequest::default())),
+
+      .execute_unidentified(Command::CancelExchange(CancelExchangeRequest::default())),
   )
   .await
   .context("Stop waited for its outstanding native interrupt")??;

@@ -349,13 +349,17 @@ pub(crate) fn resume_workspace(
     repository,
     &settings,
   )?;
-  if row.task.is_some() && detach_task {
+  let detached_task = row.task.is_some() && detach_task;
+  if detached_task {
     session::set_task(&transaction, &view.id, None, view.updated_at_ms)?;
   }
   row.workspace_path.clone_from(&view.workspace);
   save_session_settings(&transaction, &row, view)?;
   transaction.commit()?;
-  store.refresh_live_session(&view.id)
+  if detached_task {
+    store.refresh_live_session(&view.id)?;
+  }
+  Ok(())
 }
 
 /// Cache the workspace and repository for the first exchange of a new session.
@@ -410,7 +414,7 @@ pub(crate) fn create_standalone_discussion(
     .context("discussion has no owner")?;
   ensure!(
     view.purpose == crate::session::record::SessionPurpose::InlineDiscussion
-      && view.access.write_access == forge_provider_api::access::WriteScope::Off,
+      && view.settings.access.write_access == forge_provider_api::access::WriteScope::Off,
     "standalone discussion must be read-only and interactive"
   );
   let transaction = store
@@ -450,7 +454,6 @@ pub(crate) fn save_configured_session(
     session::set_settings_overrides(&transaction, &view.id, &layer)?;
   }
   transaction.commit()?;
-  store.refresh_live_session(&view.id)?;
   Ok(row.name)
 }
 
@@ -869,7 +872,7 @@ mod tests {
     assert!(store.release_session_lease("session", "previous").is_err());
     assert!(save_configured_session(&mut store, &current, "previous", None).is_err());
     assert!(store.delete_session("session").is_err());
-    current.model = "updated".into();
+    current.settings.model = "updated".into();
     save_configured_session(&mut store, &current, "current", None)?;
     store.release_session_lease("session", "current")?;
     acquire_session_settings(&mut other, "session", "successor")?;
@@ -880,7 +883,7 @@ mod tests {
 
     let reopened = HistoryStore::open(root.path())?;
     let resumed = reopened.load_session("session")?.unwrap().details;
-    assert_eq!(resumed.model, "updated");
+    assert_eq!(resumed.settings.model, "updated");
     assert_eq!(resumed.provider_session_id.as_deref(), Some("native-history"));
     assert_eq!(reopened.list_session(None)?.len(), 1);
     Ok(())
@@ -907,13 +910,13 @@ mod tests {
     transaction.commit()?;
     store.lock_session("source", "client")?;
 
-    source.details.model = "orchard".into();
+    source.details.settings.model = "orchard".into();
     let patch = PortableSettings {
       show_exchange_timestamps: Some(true),
       ..Default::default()
     };
     save_configured_session(&mut store, &source.details, "client", Some(&patch))?;
-    assert_eq!(store.load_session("source")?.unwrap().details.model, "orchard");
+    assert_eq!(store.load_session("source")?.unwrap().details.settings.model, "orchard");
 
     let mut child = super::super::to_row(&session("child", "workspace"));
     child.parent = SessionParent::Aside("source".into());

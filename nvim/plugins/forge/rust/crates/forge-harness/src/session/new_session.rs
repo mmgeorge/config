@@ -80,10 +80,10 @@ impl NewSessionModel {
   /// as a preference.
   pub(super) fn apply(self, session: &mut SessionDetails) {
     // Inherited context and speed can name controls from another model.
-    session.context_window = None;
-    session.service_tier = ServiceTier::Standard;
-    session.select_model(self.id, self.label);
-    session.effort = self.effort;
+    session.settings.context_window = None;
+    session.settings.service_tier = ServiceTier::Standard;
+    session.settings.select_model(self.id, self.label);
+    session.settings.effort = self.effort;
   }
 }
 
@@ -98,19 +98,18 @@ pub(super) fn from_source(
   native_compact: bool,
 ) -> SessionDetails {
   let inherited_model =
-    preference.map_or_else(|| source.model.clone(), |value| value.model.clone());
-  let same_model = inherited_model == source.model;
+    preference.map_or_else(|| source.settings.model.clone(), |value| value.model.clone());
+  let same_model = inherited_model == source.settings.model;
   let model_setting = preference.and_then(|value| value.model_setting.get(&inherited_model));
   let context_window = model_setting
     .map(|setting| setting.context_window.clone())
-    .unwrap_or_else(|| same_model.then(|| source.context_window.clone()).flatten());
+    .unwrap_or_else(|| same_model.then(|| source.settings.context_window.clone()).flatten());
   let model_label = model_setting
     .and_then(|setting| setting.label.clone())
-    .or_else(|| same_model.then(|| source.model_label.clone()).flatten());
+    .or_else(|| same_model.then(|| source.settings.model_label.clone()).flatten());
   let session_id = Uuid::new_v4().to_string();
   SessionDetails {
     aside: None,
-    git_checkpoints_disabled: false,
     purpose: crate::session::SessionPurpose::Chat,
     primary_agent_id: forge_provider_api::identity::primary_agent_id(&session_id),
     id: session_id,
@@ -123,29 +122,32 @@ pub(super) fn from_source(
     provider: source.provider,
     provider_session_id: None,
     provider_checkpoint_id: None,
-    model: inherited_model,
-    model_label,
-    provider_label: source.provider_label,
-    resolved_model: None,
-    effort: preference.map_or_else(|| source.effort.clone(), |value| value.effort.clone()),
-    plan_executor: preference.map_or(source.plan_executor, |value| value.plan_executor.clone()),
-    approval_timeout: source.approval_timeout,
-    tool_timeout: source.tool_timeout,
-    context_window,
-    service_tier: if same_model {
-      source.service_tier
-    }
-    else {
-      Default::default()
+    settings: crate::session::EffectiveSettings {
+      git_checkpoints_disabled: false,
+      model: inherited_model,
+      model_label,
+      provider_label: source.settings.provider_label,
+      resolved_model: None,
+      effort: preference.map_or_else(|| source.settings.effort.clone(), |value| value.effort.clone()),
+      plan_executor: preference.map_or(source.settings.plan_executor, |value| value.plan_executor.clone()),
+      approval_timeout: source.settings.approval_timeout,
+      tool_timeout: source.settings.tool_timeout,
+      context_window,
+      service_tier: if same_model {
+        source.settings.service_tier
+      }
+      else {
+        Default::default()
+      },
+      access: Default::default(),
+      shell: preference.map_or(source.settings.shell, |value| value.shell),
+      approval_mode: ApprovalMode::Ask,
+      native_fork: false,
+      native_compact,
     },
-    access: Default::default(),
-    shell: preference.map_or(source.shell, |value| value.shell),
-    approval_mode: ApprovalMode::Ask,
     created_at_ms: now_ms,
     updated_at_ms: now_ms,
     lease_owner: Some(client_id.to_owned()),
-    native_fork: false,
-    native_compact,
     context_usage: None,
   }
 }

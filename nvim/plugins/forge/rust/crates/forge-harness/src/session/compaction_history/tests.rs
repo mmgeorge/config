@@ -78,7 +78,7 @@ async fn compaction_updates_context_only_after_commit_and_keeps_one_row() -> Res
     None,
     ContextSample::Measured(500),
   );
-  let measure = |exchange: &mut Exchange, live: &mut SessionRuntime, used| {
+  let measure = |exchange: &mut Exchange, live: &mut Execution, used| {
     exchange.record_context_sample(
       &address.scope,
       &address.thread_id,

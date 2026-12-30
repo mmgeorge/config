@@ -108,23 +108,23 @@ async fn selecting_a_model_only_changes_the_new_session() -> Result<()> {
         source_session_id: Some(source.clone()),
         ..NewSessionRequest::default()
       },
-      before.model.as_str(),
-      before.effort.as_str(),
+      before.settings.model.as_str(),
+      before.settings.effort.as_str(),
     ),
   ] {
     let session = test.client.rpc(Some(source), params).await?.session.details;
-    assert_eq!(session.model, model);
-    assert_eq!(session.effort, effort);
+    assert_eq!(session.settings.model, model);
+    assert_eq!(session.settings.effort, effort);
     let saved = store
       .load_session(&session.id)?
       .context("new session missing")?.details;
-    assert_eq!(saved.model, model);
-    assert_eq!(saved.effort, effort);
+    assert_eq!(saved.settings.model, model);
+    assert_eq!(saved.settings.effort, effort);
   }
   assert_eq!(store.load_preference(&before.workspace, "mock")?, preferences);
   let after = store.load_session(source)?.context("source missing")?.details;
-  assert_eq!(after.model, before.model);
-  assert_eq!(after.effort, before.effort);
+  assert_eq!(after.settings.model, before.settings.model);
+  assert_eq!(after.settings.effort, before.settings.effort);
   test.shutdown().await
 }
 

@@ -8,9 +8,9 @@ use {
   },
   crate::{
     session::{
-      Exchange, SessionView, SharedTimeline,
+      Exchange,
       command_records::CommandRecords,
-      context::SessionContext,
+      SessionState,
       provider::{ExchangeId, InvocationScope, ThreadScope},
       question_event::{QuestionEventError, QuestionTool},
       tasks::TaskCallbackPermit,
@@ -183,10 +183,10 @@ impl QuestionChange {
   /// Replay a question change or apply it under the current admission.
   pub(in crate::session) fn apply(
     self,
-    services: &SessionContext,
+    shared: &SessionState,
     admission: QuestionToolAdmission<'_>,
   ) -> Result<QuestionSnapshot, QuestionEventError> {
-    let store = services.get::<SessionQuestions>();
+    let store = &shared.questions;
     if let Some(snapshot) = self.replay(store)? {
       return Ok(snapshot);
     }
@@ -196,8 +196,8 @@ impl QuestionChange {
       QuestionMutation::Tool {
         command, permit, call,
       } => {
-        validate_live_call(Some(&call), admission, &services.view)?;
-        Self::apply_tool(store, services.get::<CommandRecords>(), command, &permit)
+        validate_live_call(Some(&call), admission, shared)?;
+        Self::apply_tool(store, &shared.commands, command, &permit)
       },
     }
   }
@@ -473,21 +473,20 @@ impl QuestionToolAdmission<'_> {
   pub(in crate::session) fn apply(
     self,
     request: QuestionTool,
-    services: &SessionContext,
+    shared: &SessionState,
     waits: &mut QuestionWaits,
   ) -> bool {
-    let view = &services.view;
-    let questions = view.get::<SessionQuestions>();
+    let questions = &shared.questions;
     match request {
-      QuestionTool::Change { change, reply } => respond(reply, change.apply(services, self)),
+      QuestionTool::Change { change, reply } => respond(reply, change.apply(shared, self)),
       QuestionTool::Create {
         mut creation,
         reply,
       } => {
         let result = match creation.replay(questions) {
           Ok(Some(ids)) => Ok(ids),
-          Ok(None) => validate_live_call(creation.call(), self, view)
-            .and_then(|()| validate_creation(&mut creation, services))
+          Ok(None) => validate_live_call(creation.call(), self, shared)
+            .and_then(|()| validate_creation(&mut creation, shared))
             .and_then(|()| creation.publish(questions)),
           Err(error) => Err(error),
         };
@@ -495,9 +494,9 @@ impl QuestionToolAdmission<'_> {
       },
       QuestionTool::Wait { creation, reply } => {
         let result = match creation.replay_wait(questions) {
-          Ok(Some(ids)) => register_wait(waits, creation, Some(ids), services),
-          Ok(None) => validate_live_call(creation.call(), self, view)
-            .and_then(|()| register_wait(waits, creation, None, services)),
+          Ok(Some(ids)) => register_wait(waits, creation, Some(ids), shared),
+          Ok(None) => validate_live_call(creation.call(), self, shared)
+            .and_then(|()| register_wait(waits, creation, None, shared)),
           Err(error) => Err(error),
         };
         respond(reply, result)
@@ -510,14 +509,14 @@ fn register_wait(
   waits: &mut QuestionWaits,
   mut creation: QuestionCreation,
   existing: Option<Vec<QuestionId>>,
-  services: &SessionContext,
+  shared: &SessionState,
 ) -> Result<QuestionWait, QuestionEventError> {
   waits.check_registration()?;
-  let questions = services.get::<SessionQuestions>();
+  let questions = &shared.questions;
   let local = match existing {
     Some(ids) => LocalQuestionWait::register(questions, ids).map_err(QuestionEventError::State)?,
     None => {
-      validate_creation(&mut creation, services)?;
+      validate_creation(&mut creation, shared)?;
       creation.prepare_wait(questions)?
     },
   };
@@ -526,15 +525,14 @@ fn register_wait(
 
 fn validate_creation(
   creation: &mut QuestionCreation,
-  services: &SessionContext,
+  shared: &SessionState,
 ) -> Result<(), QuestionEventError> {
-  creation.validate_task(services.get::<CommandRecords>())?;
-  let view = &services.view;
-  view.get::<SharedTimeline>().read(|timeline| {
+  creation.validate_task(&shared.commands)?;
+  shared.timeline.read(|timeline| {
     let source = timeline
       .exchange(creation.exchange.as_str())
       .ok_or(QuestionEventError::TargetMissing)?;
-    creation.validate_source(source, view.session_id())
+    creation.validate_source(source, shared.session_id())
   }).map_err(QuestionEventError::State)?
 }
 
@@ -543,7 +541,7 @@ fn validate_creation(
 fn validate_live_call(
   call: Option<&QuestionToolCall>,
   admission: QuestionToolAdmission<'_>,
-  view: &SessionView,
+  shared: &SessionState,
 ) -> Result<(), QuestionEventError> {
   let QuestionToolAdmission::Open { scope: live_scope } = admission
   else {
@@ -558,11 +556,11 @@ fn validate_live_call(
       Err(QuestionEventError::ForeignScope)
     };
   };
-  view.get::<SharedTimeline>().read(|timeline| {
+  shared.timeline.read(|timeline| {
     let source = timeline
       .exchange(call.scope().exchange_id.as_str())
       .ok_or(QuestionEventError::TargetMissing)?;
-    validate_live_source(call.scope(), live_scope, view.session_id(), source)
+    validate_live_source(call.scope(), live_scope, shared.session_id(), source)
   }).map_err(QuestionEventError::State)?
 }
 

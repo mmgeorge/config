@@ -245,10 +245,10 @@ async fn attached_provider_switch_starts_with_fresh_access() -> Result<()> {
   .await?;
   let destination = opened.id;
   assert_ne!(destination, source.id);
-  assert_eq!(source.access.write_access, WriteScope::Full);
-  assert_eq!(opened.access.write_access, WriteScope::Workspace);
-  assert_eq!(opened.access.read_access, DirectoryScope::Workspace);
-  assert_eq!(opened.approval_mode, ApprovalMode::Ask);
+  assert_eq!(source.settings.access.write_access, WriteScope::Full);
+  assert_eq!(opened.settings.access.write_access, WriteScope::Workspace);
+  assert_eq!(opened.settings.access.read_access, DirectoryScope::Workspace);
+  assert_eq!(opened.settings.approval_mode, ApprovalMode::Ask);
   test
     .client
     .submit(&destination, "catalog", "Sort the index")
@@ -258,8 +258,8 @@ async fn attached_provider_switch_starts_with_fresh_access() -> Result<()> {
     .store
     .load_session(&destination)?
     .context("missing destination")?.details;
-  assert_eq!(saved.access.write_access, WriteScope::Workspace);
-  assert_eq!(saved.approval_mode, ApprovalMode::Ask);
+  assert_eq!(saved.settings.access.write_access, WriteScope::Workspace);
+  assert_eq!(saved.settings.approval_mode, ApprovalMode::Ask);
   assert_eq!(saved.provider, "claude");
   let first_turn = turns.try_recv()?;
   assert_eq!(first_turn.input.label(), "Sort the index");
@@ -281,11 +281,11 @@ async fn fork_starts_with_workspace_access_after_source_elevation() -> Result<()
     .await?;
   let child = fork(&mut test.client, &test.store, &test.session, ForkSession::default()).await?;
   let child = test.store.load_session(&child)?.context("missing child")?.details;
-  assert_eq!(child.access.read_access, DirectoryScope::Workspace);
-  assert_eq!(child.access.write_access, WriteScope::Workspace);
-  assert_eq!(child.approval_mode, ApprovalMode::Ask);
+  assert_eq!(child.settings.access.read_access, DirectoryScope::Workspace);
+  assert_eq!(child.settings.access.write_access, WriteScope::Workspace);
+  assert_eq!(child.settings.approval_mode, ApprovalMode::Ask);
   let source = test.client.state(&test.session).await?;
-  assert_eq!(source.session.details.access.write_access, WriteScope::Full);
+  assert_eq!(source.session.details.settings.access.write_access, WriteScope::Full);
   test.shutdown().await
 }
 
@@ -520,12 +520,12 @@ async fn standalone_provider_matches_new_chat_and_cannot_change_on_retry() -> Re
     .context("missing discussion")?.details;
   let new = test.store.load_session(&new.id)?.context("missing chat")?.details;
   assert_eq!(saved.provider, "claude");
-  assert_eq!(saved.model, "alternate-model");
+  assert_eq!(saved.settings.model, "alternate-model");
   assert_eq!(saved.provider, new.provider);
-  assert_eq!(saved.model, new.model);
-  assert_eq!(saved.effort, new.effort);
-  assert_eq!(saved.service_tier, new.service_tier);
-  assert_eq!(saved.context_window, new.context_window);
+  assert_eq!(saved.settings.model, new.settings.model);
+  assert_eq!(saved.settings.effort, new.settings.effort);
+  assert_eq!(saved.settings.service_tier, new.settings.service_tier);
+  assert_eq!(saved.settings.context_window, new.settings.context_window);
   opening.provider = Some("copilot".into());
   let error = test.client.rpc(None, opening).await.unwrap_err();
   assert!(format!("{error:#}").contains("conflicts with the existing"));
@@ -552,7 +552,7 @@ async fn standalone_discussion_reuses_the_read_only_reservation() -> Result<()> 
   )]
   let store = HistoryStore::read_only(&root.path().join("data"))?;
   let saved = store.load_session(id)?.context("discussion not saved")?.details;
-  assert_eq!(saved.access.write_access, WriteScope::Off);
+  assert_eq!(saved.settings.access.write_access, WriteScope::Off);
   assert_eq!(saved.purpose, SessionPurpose::InlineDiscussion);
   let mut conflicting = opening.clone();
   conflicting.reservation.opening_input_id = "different-opening".into();
@@ -571,8 +571,8 @@ async fn standalone_discussion_reuses_the_read_only_reservation() -> Result<()> 
   let writable = store
     .load_session(id)?
     .context("discussion missing after permission change")?.details;
-  assert_eq!(writable.access.write_access, WriteScope::Workspace);
-  assert_eq!(writable.approval_mode, saved.approval_mode);
+  assert_eq!(writable.settings.access.write_access, WriteScope::Workspace);
+  assert_eq!(writable.settings.approval_mode, saved.settings.approval_mode);
   host.shutdown(Duration::from_secs(5)).await?;
   let reopened = service();
   forge_test::initialize_services(&reopened, initialize(&root)?).await?;
@@ -581,7 +581,7 @@ async fn standalone_discussion_reuses_the_read_only_reservation() -> Result<()> 
       session_id: id.into(),
     })
     .await?;
-  assert_eq!(resumed.session.details.access.write_access, WriteScope::Workspace);
+  assert_eq!(resumed.session.details.settings.access.write_access, WriteScope::Workspace);
   reopened.shutdown(Duration::from_secs(5)).await
 }
 

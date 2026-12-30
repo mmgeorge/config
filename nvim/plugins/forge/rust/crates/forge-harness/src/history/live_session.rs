@@ -1,12 +1,4 @@
-//! Live task, plan and exchange state shared by every handle in one host.
-//!
-//! Bind once while opening a session. Read session state without SQLite I/O.
-//! Writers refresh the cache after committing and before returning. If that
-//! update fails, the cache rejects reads until it reloads the committed task
-//! and question state. The same commit boundary owns active task, plan status,
-//! execution status, and configuration state. Rendering and dispatch read these
-//! values without reopening storage. Historical content remains in SQLite and
-//! is loaded only by explicit history queries.
+//! Task, plan and exchange facts shared by history handles for an open session.
 
 use {
   super::{
@@ -32,7 +24,7 @@ struct SessionState {
   awaiting_answer: bool,
   refresh_error: Option<Arc<crate::HarnessError>>,
   exchange: HashMap<String, bool>,
-  runtime: Arc<RuntimeSnapshot>,
+  runtime: Arc<TaskState>,
   task_generation: u64,
   plan_artifact_changes: HashMap<String, Option<crate::plan::ArtifactSummary>>,
   task_notices: TaskNotices,
@@ -114,12 +106,20 @@ impl TaskNotices {
       }
     }
   }
+
+  fn retire(&mut self, retired: Vec<(i64, String)>) {
+    for (row, item) in retired {
+      self.standalone.remove(&item);
+      if !self.retired.contains(&row) {
+        Arc::make_mut(&mut self.retired).insert(row);
+      }
+    }
+  }
 }
 
-/// Task, plan and configuration values read together without loading historical
-/// output.
+/// Task and plan values read together without loading historical output.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct RuntimeSnapshot {
+pub(crate) struct TaskState {
   /// Current task and its in-memory execution evidence.
   pub(crate) task: Option<Task>,
   execution_plan: Option<Arc<PlanRecord>>,
@@ -128,7 +128,7 @@ pub(crate) struct RuntimeSnapshot {
   pub(super) task_payload: Option<Arc<str>>,
 }
 
-impl RuntimeSnapshot {
+impl TaskState {
   /// Borrow the draft carried by the task or the plan retained for execution.
   pub(crate) fn active_plan(&self) -> Option<&PlanRecord> {
     plan_for_task(self.task.as_ref(), self.execution_plan.as_deref())
@@ -146,24 +146,30 @@ impl RuntimeSnapshot {
   }
 }
 
-/// Share live task and exchange state across storage handles.
-pub(crate) struct Session {
+/// Share committed task, plan and exchange facts across storage handles.
+pub(crate) struct CommittedSession {
   session_id: String,
   task_mutation: Mutex<()>,
-  configuration_lane: Arc<tokio::sync::Mutex<()>>,
-  configuration_uncertain: std::sync::atomic::AtomicBool,
   state: Mutex<SessionState>,
   pub(crate) changed: Arc<tokio::sync::Notify>,
 }
 
-/// Publish the active plan and all plan facts changed by the same task commit.
-pub(super) struct CommittedPlans<'a> {
+/// Publish the task and its dependent facts from one committed transaction.
+#[derive(Default)]
+pub(super) struct TaskPublication<'a> {
+  pub(super) active: Option<Task>,
+  pub(super) payload: Option<String>,
   pub(super) execution_plan: Option<Arc<PlanRecord>>,
-  pub(super) committed: &'a [crate::plan::PlanRecord],
+  pub(super) plans: &'a [PlanRecord],
   pub(super) lifecycle: &'a [crate::plan::PlanLifecycleRecord],
+  pub(super) notices: &'a [forge_exchange::timeline::SessionEventRecord],
+  pub(super) terminal: Option<super::terminal::TerminalNoticeChange>,
+  pub(super) retired_questions: BTreeSet<String>,
+  pub(super) retired_exchanges: Vec<String>,
+  pub(super) retired_notices: Vec<(i64, String)>,
 }
 
-impl Session {
+impl CommittedSession {
   /// Commit a task and its related records under the captured task condition.
   pub(crate) fn commit_task<'exchange, Output>(
     &self,
@@ -207,16 +213,9 @@ impl Session {
     })
   }
 
-  /// Combine the latest session settings with the live task, including any pause on reopen.
-  pub(crate) fn to_record(
-    &self,
-    details: crate::session::SessionDetails,
-  ) -> Result<crate::session::SessionRecord> {
-    Ok(details.with_task(self.task()?))
-  }
-
-  fn open(store: &HistoryStore, session_id: &str, mut runtime: RuntimeSnapshot) -> Result<Self> {
+  fn open(store: &HistoryStore, session_id: &str, mut runtime: TaskState) -> Result<Self> {
     if let Some(task) = &mut runtime.task {
+      // Invalidate pre-open selections without changing the saved predecessor.
       task.pause_on_reopen()?;
     }
     let completed_task_source = match runtime
@@ -238,8 +237,6 @@ impl Session {
     Ok(Self {
       session_id: session_id.to_owned(),
       task_mutation: Mutex::new(()),
-      configuration_lane: Arc::new(tokio::sync::Mutex::new(())),
-      configuration_uncertain: std::sync::atomic::AtomicBool::new(false),
       state: Mutex::new(SessionState {
         awaiting_answer: plan_waits_for_input(runtime.task.as_ref()),
         refresh_error: None,
@@ -289,28 +286,25 @@ impl Session {
   }
 
   /// Replace live workflow state after its guarded history transaction commits.
-  pub(super) fn update_task(
-    &self,
-    task: Option<Task>,
-    plans: CommittedPlans<'_>,
-    task_payload: Option<String>,
-    notices: &[forge_exchange::timeline::SessionEventRecord],
-    terminal: Option<super::terminal::TerminalNoticeChange>,
-    retired_questions: &BTreeSet<String>,
-  ) -> Result<()> {
+  pub(super) fn publish_task(&self, committed: TaskPublication<'_>) -> Result<()> {
     let mut state = self.lock()?;
     state.ensure_available()?;
     let was_waiting = state.awaiting_answer;
-    let task_changed = state.runtime.task_payload.as_deref() != task_payload.as_deref();
-    self.advance_task_generation(&mut state, task.as_ref())?;
-    for id in retired_questions {
-      if let Some(waiting) = state.exchange.get_mut(id) {
+    let task_changed = state.runtime.task_payload.as_deref() != committed.payload.as_deref();
+    self.advance_task_generation(&mut state, committed.active.as_ref())?;
+    for id in committed.retired_questions {
+      if let Some(waiting) = state.exchange.get_mut(&id) {
         *waiting = false;
       }
     }
-    let plan = plan_for_task(task.as_ref(), plans.execution_plan.as_deref());
+    for id in &committed.retired_exchanges {
+      state.exchange.remove(id);
+      state.task_notices.close_exchange(id);
+    }
+    state.task_notices.retire(committed.retired_notices);
+    let plan = plan_for_task(committed.active.as_ref(), committed.execution_plan.as_deref());
     let revision_request = plan.and_then(|plan| {
-      plans
+      committed
         .lifecycle
         .iter()
         .rfind(|record| is_revision_request(plan, record))
@@ -324,13 +318,13 @@ impl Session {
             .cloned()
         })
     });
-    state.runtime = Arc::new(RuntimeSnapshot {
-      task,
-      execution_plan: plans.execution_plan,
+    state.runtime = Arc::new(TaskState {
+      task: committed.active,
+      execution_plan: committed.execution_plan,
       revision_request,
-      task_payload: task_payload.map(Arc::from),
+      task_payload: committed.payload.map(Arc::from),
     });
-    for plan in plans.committed {
+    for plan in committed.plans {
       state
         .plan_artifact_changes
         .insert(plan.id.clone(), plan.artifact_summary());
@@ -345,10 +339,10 @@ impl Session {
     {
       state.completed_task_source = None;
     }
-    for event in notices {
+    for event in committed.notices {
       state.insert_task_notice(event.clone());
     }
-    if let Some(terminal) = terminal {
+    if let Some(terminal) = committed.terminal {
       state.apply_terminal_disposition(&self.session_id, &terminal.id, terminal.detail);
     }
     state.refresh_awaiting_answer();
@@ -458,52 +452,10 @@ impl Session {
   }
 
   /// Publish standalone notice retirements acknowledged by the history writer.
+  #[cfg(test)]
   pub(crate) fn retire_task_notices(&self, retired: Vec<(i64, String)>) -> Result<()> {
-    let mut state = self.lock()?;
-    for (row, item) in retired {
-      state.task_notices.standalone.remove(&item);
-      if !state.task_notices.retired.contains(&row) {
-        Arc::make_mut(&mut state.task_notices.retired).insert(row);
-      }
-    }
+    self.lock()?.task_notices.retire(retired);
     Ok(())
-  }
-
-  /// Share one configuration write lane among all controllers of this session.
-  pub(crate) fn configuration_lane(&self) -> Arc<tokio::sync::Mutex<()>> {
-    self.configuration_lane.clone()
-  }
-
-  /// Block configuration writes until the old provider generation is explicitly
-  /// replaced.
-  pub(crate) fn mark_configuration_uncertain(&self) {
-    self
-      .configuration_uncertain
-      .store(true, std::sync::atomic::Ordering::Release);
-    self.changed.notify_one();
-  }
-
-  /// Reject configuration writes while the previous provider's outcome is
-  /// uncertain.
-  pub(crate) fn ensure_configuration_certain(&self) -> Result<()> {
-    if self.configuration_is_uncertain() {
-      return Err(forge_provider_api::error::ProviderError::MutationUnconfirmed.into());
-    }
-    Ok(())
-  }
-
-  pub(crate) fn configuration_is_uncertain(&self) -> bool {
-    self
-      .configuration_uncertain
-      .load(std::sync::atomic::Ordering::Acquire)
-  }
-
-  /// Allow configuration writes again after replacing the provider.
-  pub(crate) fn clear_configuration_uncertainty(&self) {
-    self
-      .configuration_uncertain
-      .store(false, std::sync::atomic::Ordering::Release);
-    self.changed.notify_one();
   }
 
   /// Serialize task authority changes with their dependent filesystem commits.
@@ -547,7 +499,7 @@ impl Session {
   }
 
   /// Get the current committed task and plan state.
-  pub(crate) fn runtime(&self) -> Result<Arc<RuntimeSnapshot>> {
+  pub(crate) fn task_state(&self) -> Result<Arc<TaskState>> {
     let state = self.lock()?;
     state.ensure_available()?;
     Ok(Arc::clone(&state.runtime))
@@ -555,7 +507,7 @@ impl Session {
 
   /// Capture task and plan state with the callback generation under the
   /// mutation gate.
-  pub(crate) fn callback_snapshot(&self) -> Result<(u64, Arc<RuntimeSnapshot>)> {
+  pub(crate) fn callback_snapshot(&self) -> Result<(u64, Arc<TaskState>)> {
     self.with_task_mutation(|| {
       let state = self.lock()?;
       state.ensure_available()?;
@@ -630,7 +582,7 @@ impl Session {
   fn replace_runtime(
     &self,
     state: &mut SessionState,
-    mut runtime: RuntimeSnapshot,
+    mut runtime: TaskState,
   ) -> Result<bool> {
     if runtime.task_payload == state.runtime.task_payload {
       let current = Arc::make_mut(&mut state.runtime);
@@ -801,7 +753,7 @@ pub(crate) fn update_exchange_cache(
   session.update_exchange(exchange)
 }
 
-fn read_runtime(store: &HistoryStore, session_id: &str) -> Result<RuntimeSnapshot> {
+fn read_runtime(store: &HistoryStore, session_id: &str) -> Result<TaskState> {
   let task_payload = super::plan::read_task_payload(&store.connection, session_id)?;
   let task: Option<Task> = task_payload
     .as_deref()
@@ -814,7 +766,7 @@ fn load_plans(
   store: &HistoryStore,
   task: Option<Task>,
   task_payload: Option<String>,
-) -> Result<RuntimeSnapshot> {
+) -> Result<TaskState> {
   let execution_plan = match task.as_ref().map(|task| &task.workflow) {
     Some(WorkflowSnapshot::Implement { execution }) => {
       store.load_plan(&execution.record.plan_id)?.map(Arc::new)
@@ -832,7 +784,7 @@ fn load_plans(
     .map(Arc::new),
     None => None,
   };
-  Ok(RuntimeSnapshot {
+  Ok(TaskState {
     task,
     execution_plan,
     revision_request,
@@ -872,18 +824,18 @@ mod tests {
     let cache = store.live_session(&session.details.id)?;
     let publish_task = |task: Option<Task>, retired: &BTreeSet<String>| {
       let payload = task.as_ref().map(crate::codec::to_string).transpose()?;
-      cache.update_task(
-        task,
-        CommittedPlans {
-          execution_plan: None,
-          committed: &[],
-          lifecycle: &[],
-        },
+      cache.publish_task(TaskPublication {
+        active: task,
         payload,
-        &[],
-        None,
-        retired,
-      )
+        execution_plan: None,
+        plans: &[],
+        lifecycle: &[],
+        notices: &[],
+        terminal: None,
+        retired_questions: retired.clone(),
+        retired_exchanges: Vec::new(),
+        retired_notices: Vec::new(),
+      })
     };
 
     assert_waiting(&cache, false)?;
@@ -906,7 +858,7 @@ mod tests {
     Task::plan(plan, 1)
   }
 
-  fn assert_waiting(cache: &Session, expected: bool) -> Result<()> {
+  fn assert_waiting(cache: &CommittedSession, expected: bool) -> Result<()> {
     let actual = cache.awaiting_answer()?;
     assert_eq!(actual, expected);
     assert_eq!(actual, cache.lock()?.derive_awaiting_answer());

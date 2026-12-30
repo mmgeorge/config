@@ -1,7 +1,7 @@
 use {
   crate::{
     error::{Context, HarnessError, Result, ensure},
-    history::live_session::Session,
+    history::live_session::CommittedSession,
     session::command_records::CommandRecords,
     task::{TaskId, TaskPermit},
   },
@@ -52,7 +52,7 @@ impl TaskCallbackState {
 /// separately on each request.
 #[derive(Clone)]
 pub(crate) struct TaskCallbackPermit {
-  session: Arc<Session>,
+  session: Arc<CommittedSession>,
   opening: Weak<CommandRecords>,
   permit: Option<TaskPermit>,
   state: Option<Arc<TaskCallbackState>>,
@@ -62,7 +62,7 @@ pub(crate) struct TaskCallbackPermit {
 impl TaskCallbackPermit {
   /// Bind the selected task revision to the session that admitted the callback.
   pub(crate) fn capture(
-    session: Arc<Session>,
+    session: Arc<CommittedSession>,
     opening: Weak<CommandRecords>,
     permit: Option<TaskPermit>,
     state: Option<Arc<TaskCallbackState>>,
@@ -117,7 +117,7 @@ impl TaskCallbackPermit {
   }
 
   /// Borrow the session that admitted this callback.
-  pub(crate) fn session(&self) -> &Session {
+  pub(crate) fn session(&self) -> &CommittedSession {
     &self.session
   }
 

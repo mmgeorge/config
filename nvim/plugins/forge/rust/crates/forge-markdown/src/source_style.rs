@@ -1,5 +1,5 @@
 use {
-  crate::error::{Result, ensure},
+  crate::error::{MarkdownError, Result},
   forge_buffer::{block::BufferBlock, identity::BlockId},
   forge_syntax::{
     source::{Representation, SourceVersion},
@@ -58,11 +58,14 @@ pub(super) async fn style(
     generation,
     source,
   } = request;
-  ensure!(
-    generation <= forge_buffer::MAX_COUNTER,
-    "Markdown source style generation exceeds the wire range"
-  );
-  ensure!(!source.contains('\0'), "Markdown source contains NUL");
+  if generation > forge_buffer::MAX_COUNTER {
+    return Err(MarkdownError::Rejected(
+      "Markdown source style generation exceeds the wire range".into(),
+    ));
+  }
+  if source.contains('\0') {
+    return Err(MarkdownError::Rejected("Markdown source contains NUL".into()));
+  }
   id.validate()?;
   let syntax = analysis
     .analyze(ParseRequest {
@@ -72,8 +75,7 @@ pub(super) async fn style(
       deadline: Some(Instant::now() + SYNTAX_DEADLINE),
     })
     .await
-    .map_err(crate::HostError::from)
-    .map_err(|failure| failure.context("Markdown source style analysis failed"))?;
+    .map_err(MarkdownError::SourceStyleSyntax)?;
   let block = forge_diff_view::blocks::markdown_source_block(id, &source, &syntax)?;
   Ok(SourceStyleResult { generation, block })
 }

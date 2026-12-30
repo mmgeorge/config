@@ -1,7 +1,5 @@
 //! Decode cancellation requests and await the session's result.
 
-use crate::session::timeline::SharedTimeline;
-use crate::session::input::SessionInputQueue;
 use {
   super::*,
   forge_protocol::CommandOutput,
@@ -104,16 +102,15 @@ fn stop_target(request: &Request) -> Result<CancelExchangeRequest> {
 
 /// Acknowledge the committed Stop outcome.
 pub(super) async fn stop(
-  handle: &SessionHandle,
+  handle: &Session,
   StopCommand { id, stop }: StopCommand,
   sender: &outbound::Sender,
   turn: crate::session::RequestTurn,
 ) -> Result<CommandOutput> {
   handle.attach_editor(sender)?;
   if let Some((stopped, input)) =
-    handle
-      .get::<SessionInputQueue>()
-      .stop_provisional(id.as_str(), &stop, || handle.context.view.matches_stop(&stop.target, None))?
+    handle.state.inputs
+      .stop_provisional(id.as_str(), &stop, || handle.state.matches_stop(&stop.target, None))?
   {
     let outcome = CommandOutcome::Cancelled(if stopped {
       CancellationOutcome::Stopped
@@ -124,7 +121,7 @@ pub(super) async fn stop(
     // Provisional Stop leaves no command row. The queue revision and receipt ID
     // still prevent a retry from cancelling later input.
     if stopped {
-      handle.context.output.input_changed(&crate::session::input::InputUpdate {
+      handle.state.output.input_changed(&crate::session::input::InputUpdate {
         operation_id: Some(id.as_str().to_owned()),
         revision: input.revision,
         pause_revision: input.pause_revision,
@@ -138,7 +135,7 @@ pub(super) async fn stop(
   let result = execute_stop(handle, id, stop, sender, turn).await;
   let response = match result {
     Ok(result) => {
-      let input = handle.get::<SessionInputQueue>().snapshot()?;
+      let input = handle.state.inputs.snapshot()?;
       cancel_receipt(result.id.as_str(), result.outcome, result.sequence, result.revision, input)
     },
     Err(error) => return Ok(CommandOutput::failure(error.code(), error.to_string())),
@@ -183,20 +180,19 @@ fn cancel_receipt(
 /// Send Stop to the session and await cancellation of the turn and its request
 /// check.
 async fn execute_stop(
-  handle: &SessionHandle,
+  handle: &Session,
   id: CommandId,
   request: CancelExchangeRequest,
   messages: &outbound::Sender,
   turn: crate::session::RequestTurn,
 ) -> std::result::Result<CommandResult, ExecuteCommandError> {
   handle
-    .sender
-    .execute_ordered(
-      CommandRequest {
+    .submit_command(
+      Arc::new(CommandRequest {
         id,
         command: Command::CancelExchange(request),
-      },
-      messages.clone(),
+      }),
+      Some(messages.clone()),
       turn,
     )
     .await
@@ -205,7 +201,7 @@ async fn execute_stop(
 /// Interrupt the root invocation when the session handles pending user
 /// steering.
 pub(super) async fn interrupt(
-  handle: &SessionHandle,
+  handle: &Session,
   id: CommandId,
   sender: &outbound::Sender,
   turn: crate::session::RequestTurn,
@@ -217,8 +213,7 @@ pub(super) async fn interrupt(
       command: Command::CancelExchange(cancel),
     };
     match handle
-      .sender
-      .execute_ordered(command, sender.clone(), turn)
+      .submit_command(Arc::new(command), Some(sender.clone()), turn)
       .await
     {
       Ok(result) => InterruptReceipt { outcome: result.outcome },
@@ -234,7 +229,7 @@ pub(super) async fn interrupt(
 /// Select admitted or queued user steers and steers awaiting an echo for the
 /// root request.
 pub(super) fn capture_steering_interrupt(
-  handle: &SessionHandle,
+  handle: &Session,
 ) -> Result<Option<CancelExchangeRequest>> {
   let target = handle
     .parent_input
@@ -244,9 +239,9 @@ pub(super) fn capture_steering_interrupt(
   else {
     return Ok(None);
   };
-  let admitted = handle.sender.admitted_prompts()?;
-  let queue = handle.get::<SessionInputQueue>().snapshot()?;
-  let steering = handle.get::<SharedTimeline>().read(|timeline| {
+  let admitted = handle.state.commands.admitted_prompts()?;
+  let queue = handle.state.inputs.snapshot()?;
+  let steering = handle.state.timeline.read(|timeline| {
     crate::session::input::interrupt_candidates(
       Some(exchange_id),
       timeline

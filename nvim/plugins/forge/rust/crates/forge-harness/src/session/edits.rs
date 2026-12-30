@@ -1,7 +1,7 @@
 //! Order successful workspace mutations across a root invocation and its
 //! children.
 use {
-  super::{Exchange, SessionRuntime, SharedTimeline, TimelineChange},
+  super::{Exchange, Execution, SharedTimeline, TimelineChange},
   crate::error::Result,
   forge_exchange::{
     HostFileChange,
@@ -178,7 +178,7 @@ impl PendingEditPatch {
 
 /// Merge a native file change after its exact turn and item have been admitted.
 pub(super) fn record_edit(
-  session: &mut SessionRuntime,
+  session: &mut Execution,
   exchange: &Exchange,
   call: &ToolAddress,
   lifecycle: ToolLifecycle,
@@ -234,7 +234,7 @@ pub(super) fn record_edit(
 }
 
 /// Merge a committed host callback and record any native item it describes.
-pub(super) fn record_lsp_edit(session: &mut SessionRuntime, change: &HostFileChange) {
+pub(super) fn record_lsp_edit(session: &mut Execution, change: &HostFileChange) {
   let Some(root) = session
     .edits
     .as_mut()

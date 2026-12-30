@@ -1,5 +1,5 @@
 use {
-  super::{Arc, Path, PathBuf, CommandOutput, Result, SessionRegistry},
+  super::{Arc, CommandOutput, HarnessService, InitializedWorkspace, Path, PathBuf, Result},
   crate::{
     error::SessionNotFoundError,
     history::ReadStore,
@@ -32,25 +32,25 @@ pub(super) async fn preview(
 /// Open a read-only transcript, or read its history again if the editor
 /// already shows it.
 pub(super) async fn transcript(
-  registry: Arc<SessionRegistry>,
+  host: &HarnessService,
+  workspace: Arc<InitializedWorkspace>,
   session_id: String,
   request: TranscriptRequest,
 ) -> Result<SavedTranscript> {
   let view = request.attachment;
-  let retained = registry.sessions.read().await.saved_timeline(&view.document_id);
+  let retained = host.saved_timeline(&view.document_id).await;
   let timeline = retained
     .clone()
     .unwrap_or_else(|| Arc::new(SharedTimeline::new(SessionTimeline::new(session_id.clone()))));
   let opened = {
     let timeline = timeline.clone();
-    let registry = registry.clone();
     tokio::task::spawn_blocking(move || {
-      SavedTranscript::open(&registry, &session_id, &timeline, view)
+      SavedTranscript::open(&workspace, &session_id, &timeline, view)
     })
     .await??
   };
   if retained.is_none() {
-    registry.sessions.write().await.saved_timelines.push(timeline);
+    host.sessions.write().await.saved_timelines.push(timeline);
   }
   Ok(opened)
 }
@@ -67,16 +67,16 @@ pub(crate) struct SavedTranscript {
 
 impl SavedTranscript {
   fn open(
-    registry: &SessionRegistry,
+    initialized: &InitializedWorkspace,
     session_id: &str,
     timeline: &SharedTimeline,
     view: Attachment,
   ) -> Result<Self> {
-    let root = Path::new(&registry.initialize.data_root);
+    let root = Path::new(&initialized.initialize.data_root);
     let store = ReadStore::current(root)?;
     let session = SessionNotFoundError::require(store.load_session(session_id)?, session_id)?;
     let details = &session.details;
-    let workspace = registry.runtime.workspace_kind().path();
+    let workspace = initialized.runtime.workspace_kind().path();
     crate::error::ensure!(
       crate::workspace::same(&details.workspace, &workspace.to_string_lossy()),
       "session uses a different workspace"

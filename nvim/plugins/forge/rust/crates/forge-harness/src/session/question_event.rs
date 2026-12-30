@@ -13,7 +13,7 @@ use {
 };
 
 /// Carry a typed question request and its caller's result channel.
-pub(super) enum QuestionRequest {
+pub(crate) enum QuestionRequest {
   AnswerPlan {
     answer: crate::plan_answer::PlanQuestionAnswerRequest,
     reply: oneshot::Sender<Result<crate::plan_answer::PlanAnswerReceipt, QuestionEventError>>,
@@ -26,7 +26,7 @@ pub(super) enum QuestionRequest {
 }
 
 /// Keep a tool callback queued until the session has handled earlier commands.
-pub(super) enum QuestionTool {
+pub(crate) enum QuestionTool {
   /// Apply a model-owned revision, reply, or withdrawal under its original
   /// call.
   Change {

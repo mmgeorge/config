@@ -3,9 +3,9 @@ use {
   crate::{
     error::{Context, Result},
     session::{
-      SessionRuntime, SessionDetails,
+      EffectiveSettings, Execution,
       command::{ConfigurationError, SelectionChange, SettingsFields},
-      provider::{ProviderModel, ServiceTier, approval::Approvals},
+      provider::{ProviderModel, ServiceTier},
     },
   },
   forge_provider_api::capability::{CapabilityApplication, CapabilityId},
@@ -31,7 +31,7 @@ pub(crate) enum SettingsActivation {
 pub(crate) struct ValidatedSettings {
   pub(super) baseline: Arc<SettingsBaseline>,
   pub(super) params: SettingsFields,
-  pub(super) configured: Box<SessionDetails>,
+  pub(super) configured: EffectiveSettings,
   access: Option<crate::session::AccessPolicy>,
   pub(super) change: ConfigurationChange,
   pub(super) question_model: Option<crate::settings::AskModel>,
@@ -69,7 +69,7 @@ impl ValidatedSettings {
       .access
       .as_ref()
       .map(|access| access.sandbox)
-      .filter(|value| *value != self.baseline.session.access.sandbox);
+      .filter(|value| *value != self.baseline.settings.access.sandbox);
     if let Some(selection) = fields.sandbox_override {
       patch.sandbox_override = selection.value;
       patch.clear_sandbox_override = selection.value.is_none();
@@ -89,34 +89,16 @@ impl ValidatedSettings {
     self.resources_changed
   }
 
-  /// Preserve recent observations while applying only configuration fields.
-  pub(super) fn rebase(&mut self, current: &SessionDetails) {
-    let mut rebased = current.clone();
-    let selected = self.configured.as_ref();
-    rebased.model = selected.model.clone();
-    rebased.model_label = selected.model_label.clone();
-    rebased.resolved_model = if selected.model == self.baseline.session.model {
-      current.resolved_model.clone()
+  /// Preserve observations made while the provider applied this selection.
+  pub(super) fn rebase(&mut self, current: &EffectiveSettings) {
+    let selected = &mut self.configured;
+    selected.provider_label.clone_from(&current.provider_label);
+    selected.native_fork = current.native_fork;
+    selected.native_compact = current.native_compact;
+    selected.git_checkpoints_disabled = current.git_checkpoints_disabled;
+    if selected.model == self.baseline.settings.model {
+      selected.resolved_model.clone_from(&current.resolved_model);
     }
-    else {
-      selected.resolved_model.clone()
-    };
-    rebased.effort = selected.effort.clone();
-    rebased.context_window = selected.context_window.clone();
-    if rebased.model != current.model
-      || rebased.resolved_model != current.resolved_model
-      || rebased.context_window != current.context_window
-    {
-      rebased.context_usage = None;
-    }
-    rebased.service_tier = selected.service_tier;
-    rebased.access = selected.access.clone();
-    rebased.approval_mode = selected.approval_mode;
-    rebased.plan_executor = selected.plan_executor.clone();
-    rebased.shell = selected.shell;
-    rebased.approval_timeout = selected.approval_timeout;
-    rebased.tool_timeout = selected.tool_timeout;
-    *self.configured = rebased;
   }
 }
 
@@ -194,12 +176,12 @@ impl ConfigurationChange {
 /// Capture a settings patch with resolved defaults and the current session
 /// baseline.
 pub(crate) fn draft_settings(
-  session: &SessionRuntime,
+  session: &Execution,
   mut params: SettingsFields,
 ) -> Result<Box<SettingsDraft>> {
   let change = ConfigurationChange::resolve(&params)?;
   if let Some(access) = &params.access {
-    let current = &session.info.access;
+    let current = &session.info.settings.access;
     crate::error::ensure!(
       access.readable_directory == current.readable_directory
         && access.writable_directory == current.writable_directory
@@ -227,7 +209,7 @@ pub(crate) fn draft_settings(
 /// Validate a draft against the current session settings and provider model
 /// catalog.
 pub(crate) fn validate_settings(
-  session: &SessionRuntime,
+  session: &Execution,
   draft: Box<SettingsDraft>,
   models: &[ProviderModel],
 ) -> Result<Box<ValidatedSettings>> {
@@ -239,7 +221,7 @@ pub(crate) fn validate_settings(
     params,
     defaults,
   } = *draft;
-  let mut configured = Box::new(session.info.clone());
+  let mut configured = session.info.settings.clone();
   let resources_changed = !changed_resources.is_empty();
   let access = validate_host_settings(session, &mut configured, &params, defaults.as_ref())?;
   super::model::check_model_capabilities(session, &params)?;
@@ -251,7 +233,7 @@ pub(crate) fn validate_settings(
     configured.access = resolve_configured_access(session, access)?;
   }
   let activation =
-    plan_settings_activation(session, &baseline.session, &configured, changed_resources)?;
+    plan_settings_activation(session, &baseline.settings, &configured, changed_resources)?;
   Ok(Box::new(ValidatedSettings {
     activation,
     update_model_preference,
@@ -269,14 +251,13 @@ pub(crate) fn validate_settings(
 }
 
 fn validate_host_settings(
-  session: &SessionRuntime,
-  configured: &mut SessionDetails,
+  session: &Execution,
+  configured: &mut EffectiveSettings,
   params: &SettingsFields,
   defaults: Option<&crate::settings::PortableSettings>,
 ) -> Result<Option<crate::session::AccessPolicy>> {
   configured.approval_timeout = session
-    .view
-    .get::<Approvals>()
+    .state.approvals
     .approval_timeout()?;
   let access = params
     .access
@@ -299,7 +280,7 @@ fn validate_host_settings(
 }
 
 fn resolve_configured_access(
-  session: &SessionRuntime,
+  session: &Execution,
   access: &crate::session::AccessPolicy,
 ) -> Result<crate::session::AccessPolicy> {
   // Preserve the sandbox preference for providers that cannot enforce it.
@@ -314,9 +295,9 @@ fn resolve_configured_access(
 }
 
 fn plan_settings_activation(
-  session: &SessionRuntime,
-  previous: &SessionDetails,
-  configured: &SessionDetails,
+  session: &Execution,
+  previous: &EffectiveSettings,
+  configured: &EffectiveSettings,
   changed_resources: Vec<CapabilityId>,
 ) -> Result<SettingsActivation> {
   let baseline;
@@ -324,7 +305,7 @@ fn plan_settings_activation(
     Some(manifest) => manifest,
     None => {
       baseline = forge_provider_api::CapabilityManifest::from_descriptor(
-        session.provider_runtime.provider.descriptor().clone(),
+        session.provider_handle().descriptor().clone(),
       );
       &baseline
     },
@@ -339,7 +320,7 @@ fn plan_settings_activation(
 
 /// Resolve an inherited permission before classifying its effect on native
 /// execution.
-fn resolve_sandbox_override(session: &SessionRuntime, params: &mut SettingsFields) -> Result<()> {
+fn resolve_sandbox_override(session: &Execution, params: &mut SettingsFields) -> Result<()> {
   let Some(selection) = params.sandbox_override
   else {
     return Ok(());
@@ -355,7 +336,7 @@ fn resolve_sandbox_override(session: &SessionRuntime, params: &mut SettingsField
   let enabled = match selection.value {
     Some(value) => value,
     None => {
-      crate::settings::SettingsStore::read_only(&session.view.data_root)?
+      crate::settings::SettingsStore::read_only(&session.state.data_root)?
         .through_scope(
           &session.info.workspace,
           crate::settings::SettingScope::Workspace,
@@ -369,20 +350,20 @@ fn resolve_sandbox_override(session: &SessionRuntime, params: &mut SettingsField
   };
   params
     .access
-    .get_or_insert_with(|| session.info.access.clone())
+    .get_or_insert_with(|| session.info.settings.access.clone())
     .sandbox = enabled;
   Ok(())
 }
 
 fn configuration_defaults(
-  session: &SessionRuntime,
+  session: &Execution,
   params: &mut SettingsFields,
 ) -> Result<Option<crate::settings::PortableSettings>> {
   let Some(revision) = params.settings_revision
   else {
     return Ok(None);
   };
-  let settings = crate::settings::SettingsStore::read_only(&session.view.data_root)?.get(
+  let settings = crate::settings::SettingsStore::read_only(&session.state.data_root)?.get(
     &session.info.workspace,
     &session.info.id,
     &session.info.provider,
@@ -396,15 +377,15 @@ fn configuration_defaults(
   params.access = Some(
     session
       .capability
-      .resolve_access(desired.session_access(&session.info)),
+      .resolve_access(desired.session_access(&session.info.settings)),
   );
   Ok(Some(desired))
 }
 
 /// Choose the strictest timing among the settings that actually changed.
 fn settings_activation(
-  previous: &SessionDetails,
-  selected: &SessionDetails,
+  previous: &EffectiveSettings,
+  selected: &EffectiveSettings,
   mut changed: Vec<CapabilityId>,
   manifest: &forge_provider_api::CapabilityManifest,
 ) -> SettingsActivation {
@@ -419,7 +400,7 @@ fn settings_activation(
   SettingsActivation::HostOnly
 }
 
-fn model_changes(previous: &SessionDetails, selected: &SessionDetails, changed: &mut Vec<CapabilityId>) {
+fn model_changes(previous: &EffectiveSettings, selected: &EffectiveSettings, changed: &mut Vec<CapabilityId>) {
   if selected.model != previous.model
     || selected.resolved_model != previous.resolved_model
     || selected.context_window != previous.context_window
@@ -474,7 +455,7 @@ mod tests {
     let workspace = crate::session::test::repository();
     let data = tempfile::tempdir()?;
     let live = crate::session::test::fixture_state(workspace.path(), data.path());
-    let mut descriptor = live.provider_runtime.provider.descriptor().clone();
+    let mut descriptor = live.provider_handle().descriptor().clone();
     descriptor.capability.catalog.mcp = true;
     descriptor.capability.catalog.skill = true;
     descriptor.capability.integration.applications =
@@ -489,8 +470,8 @@ mod tests {
       .insert(format!("native:{}:greenhouse", live.info.provider), false);
     let activation = |previous: &PortableSettings, desired: &PortableSettings| {
       settings_activation(
-        &live.info,
-        &live.info,
+        &live.info.settings,
+        &live.info.settings,
         ResourceSelection::from(previous).changes(&live.info.provider, desired),
         &manifest,
       )

@@ -5,7 +5,7 @@ use {
   crate::{
     error::{Context, Result},
     history::HistoryStore,
-    session::{AccessPolicy, ApprovalMode, InitializeRequest, SessionRuntime, provider::ProviderLaunch},
+    session::{AccessPolicy, ApprovalMode, InitializeRequest, Execution, provider::ProviderLaunch},
     settings::{PortableSettings, SettingScope, SettingsStore},
   },
   std::path::Path,
@@ -22,13 +22,13 @@ fn workspace_resume_drops_source_directory_grants() -> Result<()> {
   let initial = request(source.path(), data.path());
   grant_directory(&initial, grant.path())?;
   let live = open(initial, 100)?;
-  assert_eq!(live.snapshot()?.session.details.access.writable_directory.len(), 1);
+  assert_eq!(live.snapshot()?.session.details.settings.access.writable_directory.len(), 1);
   let mut resume = request(destination.path(), data.path());
   resume.session_id = Some(live.snapshot()?.session.details.id);
   resume.new_session_name = None;
   drop(live);
   let moved = open(resume, 110)?.snapshot()?.session.details;
-  assert!(moved.access.writable_directory.is_empty());
+  assert!(moved.settings.access.writable_directory.is_empty());
   Ok(())
 }
 
@@ -94,7 +94,7 @@ fn explicit_session_initialization_validates_before_leasing_and_resumes_exact_id
   let resumed = open(request, 140)?.snapshot()?.session.details;
   assert_eq!(resumed.id, source.id);
   assert_eq!(resumed.name, "source");
-  assert_eq!(resumed.approval_mode, ApprovalMode::Ask);
+  assert_eq!(resumed.settings.approval_mode, ApprovalMode::Ask);
   assert_eq!(history.list_session(None)?.len(), 2);
   Ok(())
 }
@@ -123,6 +123,6 @@ fn request(workspace: &Path, data: &Path) -> InitializeRequest {
 }
 
 /// Open the session at the supplied timestamp.
-fn open(request: InitializeRequest, now: i64) -> Result<SessionRuntime> {
+fn open(request: InitializeRequest, now: i64) -> Result<Execution> {
   initialize_with_clock(request, Box::new(FixedClock(now)))
 }

@@ -29,7 +29,7 @@ pub enum PlanReviewError {
   Source(#[from] forge_syntax::source::SourceError),
   /// Syntax decorations could not be prepared for review.
   #[error("{0}")]
-  Decoration(#[from] forge_diff_view::code::CodeDecorationError),
+  Decoration(#[from] forge_markdown::code::CodeDecorationError),
   /// A review source was not valid UTF-8.
   #[error("{0}")]
   Utf8(#[from] std::string::FromUtf8Error),

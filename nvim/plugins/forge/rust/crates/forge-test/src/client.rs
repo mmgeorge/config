@@ -7,7 +7,7 @@ use {
   },
   forge_harness::{
     error::{Context, HarnessError, Result},
-    harness::sessions::HarnessHost,
+    harness::sessions::HarnessService,
     history::HistoryStore,
     protocol::{
       input::{ApplyInput, CancelReceipt, CancelTurn, InputSnapshot},
@@ -33,7 +33,7 @@ type Handlers = HashMap<&'static str, Handler<HarnessError>>;
 /// Send requests over one client connection through the production service
 /// router.
 pub struct Client {
-  pub service: Arc<HarnessHost>,
+  pub service: Arc<HarnessService>,
   pub sink: outbound::Sender,
   handlers: Handlers,
   output: outbound::Receiver,
@@ -43,7 +43,7 @@ pub struct Client {
 
 /// Open a session over a connection that closes after the reply.
 pub async fn open_session(
-  host: &Arc<HarnessHost>,
+  host: &Arc<HarnessService>,
   initialize: InitializeRequest,
 ) -> Result<Response> {
   initialize_once(host, initialize, false).await
@@ -51,13 +51,13 @@ pub async fn open_session(
 
 /// Start shared services over a connection that closes after the reply.
 pub async fn initialize_services(
-  host: &Arc<HarnessHost>,
+  host: &Arc<HarnessService>,
   initialize: InitializeRequest,
 ) -> Result<Response> {
   initialize_once(host, initialize, true).await
 }
 
-fn handlers(host: &Arc<HarnessHost>) -> Handlers {
+fn handlers(host: &Arc<HarnessService>) -> Handlers {
   let mut handlers = Handlers::new();
   host.clone().register(|method, handler| {
     assert!(handlers.insert(method, handler).is_none(), "duplicate Forge command: {method}");
@@ -66,7 +66,7 @@ fn handlers(host: &Arc<HarnessHost>) -> Handlers {
 }
 
 async fn initialize_once(
-  host: &Arc<HarnessHost>,
+  host: &Arc<HarnessService>,
   initialize: InitializeRequest,
   services_only: bool,
 ) -> Result<Response> {
@@ -81,7 +81,7 @@ async fn initialize_once(
 
 impl Client {
   /// Open a connection with its own request IDs and pending frames.
-  pub fn new(service: &Arc<HarnessHost>) -> Self {
+  pub fn new(service: &Arc<HarnessService>) -> Self {
     let (sink, output) = outbound::channel();
     Self {
       service: service.clone(),

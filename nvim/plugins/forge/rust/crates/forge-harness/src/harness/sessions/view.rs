@@ -3,9 +3,9 @@
 use {
   super::*,
   crate::{
-    plan::review_document::{PlanReviewStore, ReviewOpen},
+    plan::review_document::ReviewOpen,
     session::{
-      provider::{SessionProvider, terminal_status::BackgroundTerminalStatus},
+      provider::terminal_status::BackgroundTerminalStatus,
       timeline::{SessionTimeline, TranscriptSync, ViewReply, ViewRequest, diff_view::DiffUpdate},
     },
   },
@@ -58,13 +58,13 @@ impl SessionViewReply {
 }
 
 pub(super) async fn render_view(
-  host: &HarnessHost,
-  registry: &SessionRegistry,
-  session: &Arc<SessionHandle>,
+  host: &HarnessService,
+  workspace: &InitializedWorkspace,
+  session: &Arc<Session>,
   request: ViewRequest,
 ) -> Result<SessionViewReply> {
-  let session_view = &session.context.view;
-  let reviews = session.get::<PlanReviewStore>();
+  let session_view = &session.state;
+  let reviews = &session.state.reviews;
   match &request {
     ViewRequest::PlanOpen {
       expanded_files,
@@ -159,25 +159,25 @@ pub(super) async fn render_view(
     },
     _ => {},
   }
-  let timeline = session.get::<SharedTimeline>();
-  render_transcript(host, registry, Some(session), timeline, request).await
+  let timeline = &session.state.timeline;
+  render_transcript(host, workspace, Some(session), timeline, request).await
 }
 
 /// Serve a transcript document. Without a live `session`, the editor asks for
 /// highlighting.
 pub(super) async fn render_transcript(
-  host: &HarnessHost,
-  registry: &SessionRegistry,
-  session: Option<&Arc<SessionHandle>>,
+  host: &HarnessService,
+  initialized: &InitializedWorkspace,
+  session: Option<&Arc<Session>>,
   timeline: &SharedTimeline,
   request: ViewRequest,
 ) -> Result<SessionViewReply> {
-  let data_root = Path::new(&registry.initialize.data_root);
+  let data_root = Path::new(&initialized.initialize.data_root);
   let result = match request {
     ViewRequest::Highlight { document } => {
       let workspace = match session {
-        Some(session) => PathBuf::from(&session.get::<SessionProvider>().catalog.read().await.workspace),
-        None => registry.runtime.workspace_kind().path().to_owned(),
+        Some(session) => PathBuf::from(&session.state.provider.catalog.read().await.workspace),
+        None => initialized.runtime.workspace_kind().path().to_owned(),
       };
       crate::session::timeline::syntax::highlight(
         timeline,
@@ -247,14 +247,14 @@ pub(super) async fn render_transcript(
 
 /// Name the captured opening or the current session using the Utility provider.
 pub(super) async fn generate_session_name(
-  host: &HarnessHost,
-  registry: &SessionRegistry,
-  session: &SessionHandle,
+  host: &HarnessService,
+  runtime: &WorkspaceRuntime,
+  session: &Session,
   mut generation: TextGenerationConfig,
   opening_exchange_id: Option<String>,
 ) -> Result<String> {
-  let data_root = session.context.view.data_root.clone();
-  let session_id = session.context.view.session_id().to_owned();
+  let data_root = session.state.data_root.clone();
+  let session_id = session.state.session_id().to_owned();
   let outline = tokio::task::spawn_blocking(move || {
     let store = crate::history::ReadStore::current(&data_root)?;
     match opening_exchange_id {
@@ -264,16 +264,13 @@ pub(super) async fn generate_session_name(
   })
   .await
   .context("read the session naming outline")??;
-  let workspace = session
-    .get::<SessionProvider>()
+  let workspace = session.state.provider
     .catalog
     .read()
     .await
     .workspace
     .clone();
-  generation.provider = registry
-    .runtime
-    .configured_provider_launch(generation.provider);
+  generation.provider = runtime.configured_provider_launch(generation.provider);
   host
     .utility_providers
     .generate(
@@ -288,33 +285,32 @@ pub(super) async fn generate_session_name(
 
 /// Generate a recap from indexed history with the requested model.
 pub(super) async fn generate_recap(
-  host: &HarnessHost,
-  registry: &SessionRegistry,
-  session: &SessionHandle,
+  host: &HarnessService,
+  runtime: &WorkspaceRuntime,
+  session: &Session,
   model: String,
 ) -> Result<String> {
   let history = {
-    let store = crate::history::ReadStore::current(&session.context.view.data_root)?;
+    let store = crate::history::ReadStore::current(&session.state.data_root)?;
     crate::session::provider::text_generation::indexed_recap(
       &store,
-      session.context.view.session_id(),
+      session.state.session_id(),
     )?
   };
-  let workspace = session
-    .get::<SessionProvider>()
+  let workspace = session.state.provider
     .catalog
     .read()
     .await
     .workspace
     .clone();
   let provider = session.provider_handle().descriptor().kind.clone();
-  let launch = registry.runtime.provider_launch(provider.as_str())?;
+  let launch = runtime.provider_launch(provider.as_str())?;
   let generation = TextGenerationConfig {
-    provider: registry.runtime.configured_provider_launch(launch),
+    provider: runtime.configured_provider_launch(launch),
     model,
     reasoning_effort: None,
     service_tier: Default::default(),
-    data_root: session.context.view.data_root.clone(),
+    data_root: session.state.data_root.clone(),
   };
   host
     .utility_providers
@@ -323,8 +319,8 @@ pub(super) async fn generate_recap(
 }
 
 /// Ask the owning provider to terminate only the addressed terminal.
-pub(super) async fn terminate_terminal(session: &SessionHandle, id: String) -> Result<()> {
-  let request = session.get::<SessionProvider>().catalog.read().await.clone();
+pub(super) async fn terminate_terminal(session: &Session, id: String) -> Result<()> {
+  let request = session.state.provider.catalog.read().await.clone();
   tokio::time::timeout(
     Duration::from_secs(8),
     session
@@ -337,7 +333,7 @@ pub(super) async fn terminate_terminal(session: &SessionHandle, id: String) -> R
 }
 
 /// Read current terminal status when the binding supports background terminals.
-pub(super) async fn terminals(session: &SessionHandle) -> Result<Option<BackgroundTerminalStatus>> {
+pub(super) async fn terminals(session: &Session) -> Result<Option<BackgroundTerminalStatus>> {
   if !session
     .provider_handle()
     .descriptor()

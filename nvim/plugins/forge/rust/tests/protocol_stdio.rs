@@ -8,10 +8,8 @@ use {
     width::WidthProfile,
   },
   forge_harness::session::provider::mock_response::{MockReply, MockResponseCommand},
-  forge_host::{
-    handshake::{HandshakeRequest, HandshakeResponse, VersionMismatch},
-    markdown::{PreviewRequest, SourceStyleRequest},
-  },
+  forge_host::handshake::{HandshakeRequest, HandshakeResponse, VersionMismatch},
+  forge_markdown::{PreviewRequest, SourceStyleRequest},
   forge_protocol::{message::Response, outbound},
   forge_test::protocol::input::GetState,
   support::{HostRequest, SessionOpening, credit, handshake_request, initialize, result, routed},
@@ -174,7 +172,7 @@ async fn prune_preserves_a_live_session_and_works_before_harness_opens() {
 async fn diagram_render_uses_only_the_host_handshake() {
   use {
     base64::{Engine, engine::general_purpose::STANDARD},
-    forge_host::diagram::{RenderRequest, RenderResult},
+    forge_diagram::{RenderRequest, RenderResult},
   };
 
   let mut host = HostProcess::start().await;
@@ -246,7 +244,7 @@ async fn stdio_and_embedded_configuration_preserve_the_request_id_and_update_ses
   let response = client.response(id).await.unwrap();
   assert_eq!(response.id, id);
   let embedded_reply: ConfigurationReceipt = result(&response);
-  let embedded_policy = client.state(&embedded.session).await.unwrap().session.details.approval_mode;
+  let embedded_policy = client.state(&embedded.session).await.unwrap().session.details.settings.approval_mode;
   embedded.shutdown().await.unwrap();
 
   let workspace = tempfile::tempdir().unwrap();
@@ -262,7 +260,7 @@ async fn stdio_and_embedded_configuration_preserve_the_request_id_and_update_ses
   assert_eq!(embedded_reply.state, ConfigurationState::Completed);
   assert_eq!(stdio_reply.state, embedded_reply.state);
   assert_eq!(embedded_policy, ApprovalMode::Allow);
-  assert_eq!(stdio_state.session.details.approval_mode, embedded_policy);
+  assert_eq!(stdio_state.session.details.settings.approval_mode, embedded_policy);
   assert!(host.finish().await.1.success());
 }
 

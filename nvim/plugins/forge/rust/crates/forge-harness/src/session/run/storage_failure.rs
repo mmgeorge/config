@@ -2,31 +2,27 @@
 
 use {
   super::{
-    EVENT_BUDGET, ExchangeWake, InputEnd, RunningInput, SESSION_FAILED, SessionContext,
+    EVENT_BUDGET, ExchangeWake, InputEnd, RunningInput, SESSION_FAILED, SessionState,
     SessionLoop, Wake, editor_updates::send_updates, finish_ended_input, handlers,
   },
-  crate::{
-    history::writer::HistoryWriter,
-    session::{
-      ExchangeEvent, provider::{ProviderError, approval::Approvals},
-      questions::QuestionToolAdmission, turn_interrupt::TurnInterrupt,
-    },
+  crate::session::{
+    ExchangeEvent, provider::ProviderError, questions::QuestionToolAdmission,
+    turn_interrupt::TurnInterrupt,
   },
 };
 
 /// Reject new work and retain outstanding operations for cleanup after storage
 /// fails.
-pub(super) async fn handle(runner: &mut SessionLoop, env: &SessionContext, step: u64) {
-  let failed = runner.queue.commands.storage_unavailable() || history_write_failed(env, step);
+pub(super) async fn handle(runner: &mut SessionLoop, env: &SessionState, step: u64) {
+  let failed = runner.commands.storage_unavailable() || history_write_failed(env, step);
   if failed {
     runner
-      .queue
       .commands
       .retention_failed(env.session_id(), step);
     env.provider_slot.close();
     stop_after_storage_failure(runner, env, step).await;
   }
-  if runner.queue.drained || failed {
+  if runner.drained || failed {
     for _ in 0..EVENT_BUDGET {
       let Some(request) = runner.questions.tools.pop_front()
       else {
@@ -37,7 +33,7 @@ pub(super) async fn handle(runner: &mut SessionLoop, env: &SessionContext, step:
   }
 }
 
-async fn stop_after_storage_failure(runner: &mut SessionLoop, env: &SessionContext, step: u64) {
+async fn stop_after_storage_failure(runner: &mut SessionLoop, env: &SessionState, step: u64) {
   let session_id = env.session_id();
   if let Some(command) = runner.command.as_mut() {
     command
@@ -47,20 +43,18 @@ async fn stop_after_storage_failure(runner: &mut SessionLoop, env: &SessionConte
   if let Some(mut turn) = runner.running_input.take() {
     retain_failed_turn_wake(runner, env, step, &mut turn).await;
     runner.provider.begin_stop(env);
-    let live = env.live.lock().await;
     let target = turn
       .request
       .as_ref()
       .and_then(|request| request.interrupt_target());
-    let interrupt = TurnInterrupt::select(target, None, &live, env);
-    drop(live);
+    let interrupt = TurnInterrupt::select(target, None, &runner.live, env);
     runner.cleanup.turns.spawn(finish_ended_input(
       Some(turn),
       crate::error::HarnessError::Rejected(
         "session state cannot be committed after storage failure".to_owned(),
       ),
       InputEnd::Unhandled(interrupt),
-      env.get::<Approvals>().clone(),
+      env.approvals.clone(),
       session_id.to_owned(),
     ));
   }
@@ -81,7 +75,7 @@ async fn stop_after_storage_failure(runner: &mut SessionLoop, env: &SessionConte
 /// invocation.
 async fn retain_failed_turn_wake(
   runner: &mut SessionLoop,
-  env: &SessionContext,
+  env: &SessionState,
   step: u64,
   turn: &mut RunningInput,
 ) {
@@ -93,7 +87,7 @@ async fn retain_failed_turn_wake(
   };
   match input {
     ExchangeWake::Update(update) => {
-      send_updates(&mut runner.queue.commands, [*update], env, step).await;
+      send_updates(&mut runner.commands, [*update], env, step).await;
     },
     ExchangeWake::Event(event) => match *event {
       ExchangeEvent::ToolCallback(request) => request.reject(ProviderError::MutationUnconfirmed),
@@ -104,8 +98,8 @@ async fn retain_failed_turn_wake(
 
 /// Check for output already shown to the editor that the history writer could
 /// not save.
-fn history_write_failed(env: &SessionContext, step: u64) -> bool {
-  let Some(failure) = env.get::<HistoryWriter>().failure(env.session_id())
+fn history_write_failed(env: &SessionState, step: u64) -> bool {
+  let Some(failure) = env.history.failure(env.session_id())
   else {
     return false;
   };

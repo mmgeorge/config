@@ -1,6 +1,6 @@
 //! Pause or cancel the current turn for a command, queued input or shutdown.
 //!
-//! The session selects the work, collects it outside the session lock, then
+//! The session selects the work, collects it in a worker, then
 //! resumes or closes the exchange. If the caller leaves early, [`StoppedWork`]
 //! keeps its unfinished work.
 
@@ -8,11 +8,10 @@ mod stopped_work;
 
 pub(super) use stopped_work::{StoppedWork, Unrecorded};
 use crate::session::checks::CheckSupervisor;
-use crate::session::input::SessionInputQueue;
 use crate::session::provider::SessionProvider;
 use {
   super::{
-    Exchange, ExchangeActivity, ExchangeEvent, SessionRuntime, StopReason,
+    Exchange, ExchangeActivity, ExchangeEvent, Execution, StopReason,
     command::{CommandError, CommandId, InputRevision},
     error::{OperationError, StopError},
     exchange::{StopUpdate, pending_close::PendingClose},
@@ -20,7 +19,7 @@ use {
       ExchangeId, InvocationScope, ProviderError, ProviderReadGuard, ThreadIdentity, ThreadScope,
       threads::ExchangeCollection as CollectedTurn,
     },
-    context::SessionContext,
+    SessionState,
     turn_interrupt::TurnInterrupt,
     updates::{PendingCleanup, SessionUpdate},
   },
@@ -44,13 +43,13 @@ pub(super) struct StopResources {
 }
 
 impl StopResources {
-  pub(super) fn new(context: &SessionContext) -> Self {
+  pub(super) fn new(context: &SessionState) -> Self {
     Self {
       session_id: context.session_id().to_owned(),
-      provider: Arc::clone(context.get()),
+      provider: context.provider.clone(),
       output: Arc::clone(&context.output),
-      permissions: Arc::clone(context.get()),
-      checks: Arc::clone(context.get()),
+      permissions: context.approvals.clone(),
+      checks: context.checks.clone(),
     }
   }
 }
@@ -267,26 +266,26 @@ impl TurnStop {
   pub(super) fn for_command(
     id: CommandId,
     purpose: StopPurpose,
-    services: &SessionContext,
+    shared: &SessionState,
     permit: Option<OwnedSemaphorePermit>,
   ) -> Self {
-    Self::start(StopSource::Command(id), purpose, services, permit)
+    Self::start(StopSource::Command(id), purpose, shared, permit)
   }
 
-  pub(super) fn for_shutdown(services: &SessionContext) -> Self {
-    Self::start(StopSource::Shutdown(uuid::Uuid::new_v4()), StopPurpose::Cancel, services, None)
+  pub(super) fn for_shutdown(shared: &SessionState) -> Self {
+    Self::start(StopSource::Shutdown(uuid::Uuid::new_v4()), StopPurpose::Cancel, shared, None)
   }
 
   fn start(
     source: StopSource,
     purpose: StopPurpose,
-    services: &SessionContext,
+    shared: &SessionState,
     permit: Option<OwnedSemaphorePermit>,
   ) -> Self {
     let timing = StopTiming::new(&source, purpose, tokio::time::Instant::now());
     let stage = match permit {
       Some(permit) => StopStage::Begin(Ok(Some(permit))),
-      None => StopStage::Acquiring(Box::pin(acquire_command(services.command_lock.clone()))),
+      None => StopStage::Acquiring(Box::pin(acquire_command(shared.command_lock.clone()))),
     };
     Self {
       source,
@@ -398,13 +397,13 @@ impl TurnStop {
   fn scope<'a>(
     &'a mut self,
     status: TurnStatus,
-    live: &'a mut SessionRuntime,
-    services: &'a SessionContext,
+    live: &'a mut Execution,
+    shared: &'a SessionState,
     events: &'a mut Vec<OutputUpdate>,
   ) -> StopScope<'a> {
     StopScope {
       live,
-      services,
+      shared,
       status,
       source: &self.source,
       selected: &mut self.selected,
@@ -419,12 +418,12 @@ impl TurnStop {
     &mut self,
     event: StopEvent,
     status: TurnStatus,
-    live: &mut SessionRuntime,
-    services: &SessionContext,
+    live: &mut Execution,
+    shared: &SessionState,
   ) -> Result<StopProgress, OperationError> {
     let mut events = Vec::new();
     match event {
-      StopEvent::Slow => events.push(self.report_slow(services)?),
+      StopEvent::Slow => events.push(self.report_slow(shared)?),
       StopEvent::Overdue => return Err(self.timeout(live)),
       StopEvent::Begin | StopEvent::Ready => {
         let stage = std::mem::replace(&mut self.stage, StopStage::WaitingForTurn);
@@ -432,7 +431,7 @@ impl TurnStop {
           self.stage = StopStage::Released;
           return Ok(StopProgress::Finished(outcome));
         }
-        let mut scope = self.scope(status, live, services, &mut events);
+        let mut scope = self.scope(status, live, shared, &mut events);
         match scope.advance(stage) {
           Ok(next) => self.stage = next,
           Err(error) => {
@@ -447,7 +446,7 @@ impl TurnStop {
     Ok(StopProgress::Waiting { events })
   }
 
-  pub(super) fn timeout(&mut self, live: &mut SessionRuntime) -> OperationError {
+  pub(super) fn timeout(&mut self, live: &mut Execution) -> OperationError {
     if let Some(StopTiming {
       limit: Limit::Work(error),
       ..
@@ -463,7 +462,7 @@ impl TurnStop {
   }
 
   /// Show that the turn did not stop in time.
-  fn record_timeout(&mut self, live: &mut SessionRuntime) -> Result<(), StopError> {
+  fn record_timeout(&mut self, live: &mut Execution) -> Result<(), StopError> {
     if let Some(interrupt) = &self.selected.interrupt {
       super::exchange::events::record_collection_timeout(live, interrupt.exchange_id())
         .map_err(stop_error)?;
@@ -501,7 +500,7 @@ impl TurnStop {
     self.began() && self.source.stops_checks(self.selected.purpose)
   }
 
-  fn report_slow(&mut self, services: &SessionContext) -> Result<OutputUpdate, StopError> {
+  fn report_slow(&mut self, shared: &SessionState) -> Result<OutputUpdate, StopError> {
     let timing = self.timing.as_mut();
     let cleanup = timing
       .and_then(StopTiming::report_slow)
@@ -510,7 +509,7 @@ impl TurnStop {
       operation_id: self.source.operation_id(),
       cleanup,
     }
-    .output_update(services.view.session_id())
+    .output_update(shared.session_id())
     .map_err(|error| StopError::Domain(error.into()))
   }
 }
@@ -532,8 +531,8 @@ async fn wait_until(
 
 /// The session state one step of the stop can read and change.
 struct StopScope<'a> {
-  live: &'a mut SessionRuntime,
-  services: &'a SessionContext,
+  live: &'a mut Execution,
+  shared: &'a SessionState,
   status: TurnStatus,
   source: &'a StopSource,
   selected: &'a mut SelectedTurn,
@@ -643,7 +642,7 @@ impl StopScope<'_> {
     self.suspend_input()?;
     let checks = if self.source.stops_checks(purpose) {
       self
-        .services.get::<CheckSupervisor>()
+        .shared.checks
         .cancel_active_for_collection()
         .map_err(stop_error)?
     }
@@ -661,9 +660,9 @@ impl StopScope<'_> {
       .selected
       .turn_events
       .push_back(ExchangeEvent::Stop(StopUpdate::Started(purpose.reason())));
-    self.services.cancellation.block_submissions();
+    self.shared.cancellation.block_submissions();
     Ok(Some(RunningWork {
-      resources: StopResources::new(self.services),
+      resources: StopResources::new(self.shared),
       checks,
       cancel_approvals: purpose != StopPurpose::WriteScope,
       provider_guard: self.selected.provider_guard.clone(),
@@ -680,14 +679,14 @@ impl StopScope<'_> {
       .ok_or(StopError::Uncertain)?;
     let provider = match &self.selected.provider_guard {
       Some(guard) => guard.provider.clone(),
-      None => self.services.get::<SessionProvider>().snapshot(),
+      None => self.shared.provider.snapshot(),
     };
     Ok(Arc::new(TurnInterrupt::new(
       engine,
       scope,
       None,
       provider,
-      Some(StopResources::new(self.services)),
+      Some(StopResources::new(self.shared)),
     )))
   }
 
@@ -703,12 +702,12 @@ impl StopScope<'_> {
     };
     let lost = super::stop::cancel_open_questions(self.live).map_err(stop_error)?;
     let notices = super::stop::report_lost_questions(self.live, &lost).map_err(stop_error)?;
-    super::task_command::refresh_task_notices(&self.services.view, &self.services.output, notices);
+    super::task_command::refresh_task_notices(&self.shared, &self.shared.output, notices);
     let update = self
-      .services.get::<SessionInputQueue>()
+      .shared.inputs
       .suspend(command)
       .map_err(stop_error)?;
-    let event = update.event(self.services.session_id());
+    let event = update.event(self.shared.session_id());
     self.events.push(
       event
         .map_err(|error| StopError::Domain(error.into()))?
@@ -740,7 +739,7 @@ impl StopScope<'_> {
     self
       .timing
       .take_if(|timing| matches!(timing.limit, Limit::Stop { .. }));
-    self.services.cancellation.arm();
+    self.shared.cancellation.arm();
     self
       .events
       .extend(super::provider_events::drain_session_events(self.live).map_err(stop_error)?);
@@ -762,7 +761,7 @@ impl StopScope<'_> {
   /// Cancel the exchange. Return whether it still needs its checkpoints before
   /// it can close.
   fn cancel_exchange(&mut self) -> Result<bool, StopError> {
-    self.services.cancellation.arm();
+    self.shared.cancellation.arm();
     let target = self.selected.exchange_id();
     let (closing, events) =
       super::stop::cancel_pending_work(self.live, target).map_err(stop_error)?;
@@ -778,7 +777,7 @@ impl StopScope<'_> {
   fn close(
     &mut self,
     advance: impl FnOnce(
-      &mut SessionRuntime,
+      &mut Execution,
       &mut Arc<Exchange>,
       &mut Vec<OutputUpdate>,
     ) -> crate::error::Result<PendingClose>,
@@ -824,7 +823,7 @@ impl SelectedTurn {
 
   fn record_close_error(
     &mut self,
-    live: &mut SessionRuntime,
+    live: &mut Execution,
     error: &crate::HarnessError,
   ) -> crate::error::Result<()> {
     match self.closing.take() {

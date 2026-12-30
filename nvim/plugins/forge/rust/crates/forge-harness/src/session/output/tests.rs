@@ -5,24 +5,26 @@ use {
     session::{
       ContextUsage,
       phase::SessionPhase,
+      reconnect::{ReconnectError, ReconnectRequest},
       timeline::{SessionTimeline, StatusState},
       updates::{OutputUpdate, SessionUpdate},
     },
   },
   forge_protocol::{
+    CommandOutput,
     MAX_PENDING_FRAMES,
     contract::SessionEventName,
     message::SessionEvent,
     outbound,
   },
   futures_util::FutureExt,
-  std::sync::Arc,
+  tokio::sync::oneshot,
 };
 
 /// Send a blocked answer after the replacement connection's snapshot cursor.
 #[tokio::test]
 async fn reconnect_preserves_unsent_answer_after_its_cursor() -> Result<()> {
-  let output = Arc::new(SessionOutput::new("garden")?);
+  let output = SessionOutput::new("garden")?;
   let (sender, mut old) = outbound::channel();
   output.attach(sender.clone())?;
   output.send(update("soil tested")?)?;
@@ -31,19 +33,21 @@ async fn reconnect_preserves_unsent_answer_after_its_cursor() -> Result<()> {
 
   send_answer(&output)?;
   send_answer(&output)?;
-  let lease = output.lease_reconnect()?;
-  let cursor = output.event_cursor();
-  assert_eq!(cursor.sequence, 1);
-  assert!(!output.retention_failed());
-
   let (sender, mut connected) = outbound::channel();
-  output.confirm_reconnect(&lease, Some(sender))?;
+  let (request, completion) = reconnect_request(sender);
+  assert!(output.reconnect(request, |cursor| Ok(CommandOutput::encode(cursor)?)).is_none());
   output.drive(true)?;
   assert!(connected.try_recv().is_err());
-  drop(lease);
+  output.next_send().await;
+  completion.await?.expect("reconnect succeeded");
   output.drive(true)?;
 
+  let (outbound::Message::Response(response), _) = connected.try_recv()? else {
+    panic!("expected the snapshot before any live event");
+  };
+  let cursor = response.decode_result::<EventCursor<uuid::Uuid>>()?.expect("snapshot cursor");
   assert_eq!(output.event_cursor().epoch, cursor.epoch);
+  assert_eq!(cursor.sequence, 1);
   assert_eq!(read(&mut connected)?, ordered(&output, 2, answer()?)?);
   output.drive(true)?;
   assert!(connected.try_recv().is_err());
@@ -141,28 +145,32 @@ fn blocked_usage_cannot_overtake_rollback() -> Result<()> {
 /// Keep a failed send out of reconnect output even when the producer retries.
 #[tokio::test]
 async fn interrupted_send_reconnects_without_replaying_the_started_event() -> Result<()> {
-  let output = Arc::new(SessionOutput::new("garden")?);
+  let output = SessionOutput::new("garden")?;
   let (sender, receiver) = outbound::channel();
   output.attach(sender.clone())?;
   fill(&sender)?;
   send_answer(&output)?;
   output.drive(true)?;
   assert!(output.next_send().now_or_never().is_none());
-  assert!(matches!(output.lease_reconnect(), Err(OutputError::OutputBusy)));
+  let (sender, mut receiver_after_reconnect) = outbound::channel();
+  let (request, completion) = reconnect_request(sender);
+  let request = output.reconnect(request, |_| panic!("capture must wait for the send")).expect("pending reconnect");
   drop(receiver);
   output.next_send().await;
 
-  let lease = output.lease_reconnect()?;
-  assert_eq!(output.event_cursor().sequence, 1);
+  assert!(output.reconnect(request, |cursor| {
+    assert_eq!(cursor.sequence, 1);
+    Ok(CommandOutput::encode(cursor)?)
+  }).is_none());
   send_answer(&output)?;
   output.send(update("next")?)?;
-  let (sender, mut receiver) = outbound::channel();
-  output.confirm_reconnect(&lease, Some(sender))?;
-  drop(lease);
+  output.next_send().await;
+  completion.await?.expect("reconnect succeeded");
+  assert!(matches!(receiver_after_reconnect.try_recv()?, (outbound::Message::Response(_), _)));
   output.drive(true)?;
-  assert_eq!(read(&mut receiver)?, ordered(&output, 2, update("next")?)?);
+  assert_eq!(read(&mut receiver_after_reconnect)?, ordered(&output, 2, update("next")?)?);
   output.drive(true)?;
-  assert!(receiver.try_recv().is_err());
+  assert!(receiver_after_reconnect.try_recv().is_err());
   Ok(())
 }
 
@@ -230,20 +238,49 @@ async fn handoff_waits_for_transcript_before_later_results() -> Result<()> {
   Ok(())
 }
 
-/// Reject confirmations for abandoned reconnect responses.
+/// Let subsequent events reach the original writer after a blocked reconnect.
+/// Control writer capacity directly to exercise expiry before the snapshot can
+/// be offered.
 #[tokio::test(start_paused = true)]
-async fn reconnect_lease_expiration_rejects_late_confirmation() -> Result<()> {
-  let output = Arc::new(SessionOutput::new("garden")?);
-  let expired = output.lease_reconnect()?;
-  output.reconnect_lease_expiry().await;
-  let current = output.lease_reconnect()?;
-  assert!(matches!(
-    output.confirm_reconnect(&expired, None),
-    Err(OutputError::ReconnectExpired)
-  ));
-  drop(expired);
-  assert!(matches!(output.lease_reconnect(), Err(OutputError::OutputBusy)));
-  output.confirm_reconnect(&current, None)?;
+async fn reconnect_timeout_keeps_the_old_writer() -> Result<()> {
+  let output = SessionOutput::new("garden")?;
+  let (sender, mut old) = outbound::channel();
+  output.attach(sender)?;
+  let (sender, mut replacement) = outbound::channel();
+  fill(&sender)?;
+  let (request, completion) = reconnect_request(sender);
+  assert!(output.reconnect(request, |cursor| Ok(CommandOutput::encode(cursor)?)).is_none());
+  output.send(update("still connected")?)?;
+  assert!(old.try_recv().is_err());
+
+  output.next_send().await;
+  assert!(matches!(completion.await?, Err(ReconnectError::Editor(OutputError::ReconnectExpired))));
+  drain_filler(&mut replacement)?;
+  output.drive(true)?;
+  assert_eq!(read(&mut old)?, ordered(&output, 1, update("still connected")?)?);
+  assert!(replacement.try_recv().is_err());
+  Ok(())
+}
+
+/// Dropping a reply while the writer is full must leave the original writer
+/// attached. Capacity must become available only after the wait is cancelled.
+#[tokio::test]
+async fn abandoned_reconnect_keeps_the_old_writer() -> Result<()> {
+  let output = SessionOutput::new("garden")?;
+  let (sender, mut old) = outbound::channel();
+  output.attach(sender)?;
+  let (sender, mut replacement) = outbound::channel();
+  fill(&sender)?;
+  let (request, completion) = reconnect_request(sender);
+  assert!(output.reconnect(request, |cursor| Ok(CommandOutput::encode(cursor)?)).is_none());
+  assert!(output.next_send().now_or_never().is_none());
+
+  drop(completion);
+  drain_filler(&mut replacement)?;
+  output.next_send().await;
+  output.send(update("still connected")?)?;
+  assert_eq!(read(&mut old)?, ordered(&output, 1, update("still connected")?)?);
+  assert!(replacement.try_recv().is_err());
   Ok(())
 }
 
@@ -287,6 +324,19 @@ pub(super) fn ordered(
 fn send_answer(output: &SessionOutput) -> Result<()> {
   output.send_question(QuestionEventKey::PlanQuestionAnswer("seed-choice".into()), answer()?)?;
   Ok(())
+}
+
+fn reconnect_request(
+  transport: outbound::Sender,
+) -> (ReconnectRequest, oneshot::Receiver<Result<(), ReconnectError>>) {
+  let (completion, receiver) = oneshot::channel();
+  let request = ReconnectRequest {
+    id: 1,
+    transport,
+    span: tracing::Span::none(),
+    completion,
+  };
+  (request, receiver)
 }
 
 fn answer() -> serde_json::Result<SessionEvent> {

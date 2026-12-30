@@ -1,5 +1,4 @@
 use {
-  crate::session::questions::SessionQuestions,
   super::{
     super::{
       OutputUpdate, ExchangeState, InputRequest, PromptMode,
@@ -10,7 +9,6 @@ use {
     test_support::{fixture_state, repository},
   },
   crate::error::{Context, Result},
-  crate::session::timeline::SharedTimeline,
   std::sync::Arc,
 };
 
@@ -38,13 +36,11 @@ async fn detached_required_answer_resumes_the_original_exchange() -> Result<()> 
       1,
     )
     .await?;
-
     crate::session::exchange::open_exchange::start_exchange(&mut live, &mut original, 1)?;
     crate::session::exchange::timeline_updates::update_live_exchange(&live, original.clone())?;
 
     let optional = live
-      .view
-      .get::<SessionQuestions>()
+      .state.questions
       .ask("optional-tool", &original.id, QuestionOrigin::Tool(None), vec![QuestionDraft {
         header: "Notes".into(),
         question: "Anything else?".into(),
@@ -53,8 +49,7 @@ async fn detached_required_answer_resumes_the_original_exchange() -> Result<()> 
       }])?
       .remove(0);
     let question_id = live
-      .view
-      .get::<SessionQuestions>()
+      .state.questions
       .ask("required-tool", &original.id, QuestionOrigin::Tool(None), vec![QuestionDraft {
         header: "Format".into(),
         question: "Which format?".into(),
@@ -75,8 +70,8 @@ async fn detached_required_answer_resumes_the_original_exchange() -> Result<()> 
     };
     if answer_before_turn_end {
       let answer = Arc::new(std::sync::Mutex::new(Some(answer.clone())));
-      let questions = live.view.get::<SessionQuestions>().clone();
-      let descriptor = live.provider_runtime.provider.descriptor().clone();
+      let questions = live.state.questions.clone();
+      let descriptor = live.provider_handle().descriptor().clone();
       let provider = EventFixtureProvider::new(descriptor, move |request, _, start, _| {
         let answer = answer.clone();
         let questions = questions.clone();
@@ -102,7 +97,7 @@ async fn detached_required_answer_resumes_the_original_exchange() -> Result<()> 
           )
         }
       });
-      live.set_provider_for_test(host_fixture_provider(&live.view.data_root, provider));
+      live.set_provider_for_test(host_fixture_provider(&live.state.data_root, provider));
     }
     let events = crate::session::exchange::local::run_interaction(
       &mut live,
@@ -140,11 +135,10 @@ async fn detached_required_answer_resumes_the_original_exchange() -> Result<()> 
     );
 
     if !answer_before_turn_end {
-      live.view.get::<SessionQuestions>().apply(answer)?;
+      live.state.questions.apply(answer)?;
     }
     let packet = live
-      .view
-      .get::<SessionQuestions>()
+      .state.questions
       .pending_replies()?
       .into_iter()
       .find(|message| message.kind == QuestionMessageKind::Answer)
@@ -174,8 +168,7 @@ async fn detached_required_answer_resumes_the_original_exchange() -> Result<()> 
     assert_eq!(exchanges[0].turn.len(), 2);
     assert!(
       live
-        .view
-        .get::<SessionQuestions>()
+        .state.questions
         .snapshot()
         .questions
         .iter()
@@ -254,7 +247,7 @@ async fn restarted_steering_leaves_status_before_the_next_provider_event() -> Re
   exchange.pause_for_restart(4)?;
   crate::session::exchange::timeline_updates::update_live_exchange(&state, exchange)?;
   let document = DocumentId("meadow".into());
-  let timeline = state.view.get::<SharedTimeline>().clone();
+  let timeline = state.state.timeline.clone();
   let opened = timeline.update(|timeline| timeline.open(
     document.clone(),
     ViewId("map".into()),

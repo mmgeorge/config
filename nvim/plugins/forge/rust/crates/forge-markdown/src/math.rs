@@ -1,12 +1,12 @@
 use {
-  crate::error::{Context, Result, ensure},
-  forge_markdown::markdown::MarkdownFormula,
+  crate::{error::{MarkdownError, Result}, markdown::MarkdownFormula},
   futures_util::stream::{FuturesUnordered, StreamExt},
   std::{
     collections::{HashMap, HashSet},
     future::Future,
+    io,
     path::{Path, PathBuf},
-    process::Stdio,
+    process::{ExitStatus, Stdio},
     sync::{Arc, Mutex, OnceLock},
     time::Duration,
   },
@@ -50,14 +50,14 @@ impl Default for MarkdownMath {
 impl MarkdownMath {
   /// Check the converter arguments without starting a process.
   pub fn validate_command(command: &[String]) -> Result<()> {
-    ensure!(
-      command.iter().all(|argument| !argument.contains('\0')),
-      "Markdown math converter arguments contain NUL"
-    );
-    ensure!(
-      command.first().is_some_and(|path| Path::new(path).is_absolute()),
-      "Markdown math converter requires an absolute executable path"
-    );
+    if command.iter().any(|argument| argument.contains('\0')) {
+      return Err(MarkdownError::Rejected("Markdown math converter arguments contain NUL".into()));
+    }
+    if !command.first().is_some_and(|path| Path::new(path).is_absolute()) {
+      return Err(MarkdownError::Rejected(
+        "Markdown math converter requires an absolute executable path".into(),
+      ));
+    }
     Ok(())
   }
 
@@ -72,15 +72,11 @@ impl MarkdownMath {
         executable,
         arguments: command.collect(),
       })
-      .map_err(|_| {
-        crate::error::HarnessError::Rejected(
-          "Markdown math converter already configured".to_owned(),
-        )
-      })
+      .map_err(|_| MarkdownError::Rejected("Markdown math converter already configured".into()))
   }
 
   /// Get whether every nonempty formula already has a settled conversion.
-  pub fn is_settled(&self, formulas: &[MarkdownFormula]) -> bool {
+  pub(crate) fn is_settled(&self, formulas: &[MarkdownFormula]) -> bool {
     if self.command.get().is_none() {
       return true;
     }
@@ -118,7 +114,7 @@ impl MarkdownMath {
   ) -> HashMap<String, String>
   where
     Convert: Fn(&'source str) -> Output,
-    Output: Future<Output = Result<String>>,
+    Output: Future<Output = std::result::Result<String, ConverterError>>,
   {
     let mut pending = FuturesUnordered::new();
     let mut seen = HashSet::new();
@@ -148,7 +144,7 @@ impl MarkdownMath {
     convert: impl FnOnce() -> Output,
   ) -> Option<String>
   where
-    Output: Future<Output = Result<String>>,
+    Output: Future<Output = std::result::Result<String, ConverterError>>,
   {
     let conversion = {
       let mut conversions = self
@@ -173,7 +169,24 @@ impl MarkdownMath {
   }
 }
 
-async fn run(command: &ConverterCommand, expression: &str) -> Result<String> {
+#[derive(Debug, thiserror::Error)]
+enum ConverterError {
+  #[error("{operation}: {source}")]
+  Io { operation: &'static str, source: io::Error },
+  #[error("open Markdown math converter stdin")]
+  MissingInput,
+  #[error("converter exited with {status}: {stderr}")]
+  Exit { status: ExitStatus, stderr: String },
+  #[error("converter output is not UTF-8: {0}")]
+  Encoding(#[from] std::string::FromUtf8Error),
+  #[error("converter produced empty or invalid Markdown text")]
+  InvalidText,
+}
+
+async fn run(
+  command: &ConverterCommand,
+  expression: &str,
+) -> std::result::Result<String, ConverterError> {
   let mut process = Command::new(&command.executable);
   #[cfg(windows)]
   process.creation_flags(windows::Win32::System::Threading::CREATE_NO_WINDOW.0);
@@ -184,30 +197,32 @@ async fn run(command: &ConverterCommand, expression: &str) -> Result<String> {
     .stderr(Stdio::piped())
     .kill_on_drop(true)
     .spawn()
-    .context("spawn Markdown math converter")?;
-  let mut input = child
-    .stdin
-    .take()
-    .context("open Markdown math converter stdin")?;
+    .map_err(|source| ConverterError::Io { operation: "spawn Markdown math converter", source })?;
+  let mut input = child.stdin.take().ok_or(ConverterError::MissingInput)?;
   let (written, output) = tokio::join!(
     async move { input.write_all(expression.as_bytes()).await },
     child.wait_with_output()
   );
-  let output = output.context("read Markdown math converter output")?;
-  ensure!(
-    output.status.success(),
-    "converter exited with {}: {}",
-    output.status,
-    String::from_utf8_lossy(&output.stderr).trim()
-  );
-  written.context("write Markdown math converter input")?;
-  let converted = String::from_utf8(output.stdout).context("converter output is not UTF-8")?;
+  let output = output.map_err(|source| ConverterError::Io {
+    operation: "read Markdown math converter output",
+    source,
+  })?;
+  if !output.status.success() {
+    return Err(ConverterError::Exit {
+      status: output.status,
+      stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+    });
+  }
+  written.map_err(|source| ConverterError::Io {
+    operation: "write Markdown math converter input",
+    source,
+  })?;
+  let converted = String::from_utf8(output.stdout)?;
   let converted = converted.replace("\r\n", "\n");
   let converted = converted.trim_end_matches('\n');
-  ensure!(
-    !converted.trim().is_empty() && !converted.contains(['\r', '\0']),
-    "converter produced empty or invalid Markdown text"
-  );
+  if converted.trim().is_empty() || converted.contains(['\r', '\0']) {
+    return Err(ConverterError::InvalidText);
+  }
   Ok(converted.to_owned())
 }
 
@@ -229,7 +244,7 @@ mod tests {
         calls.fetch_add(1, Ordering::Relaxed);
         tokio::task::yield_now().await;
         if failure {
-          crate::error::bail!("converter unavailable");
+          return Err(ConverterError::InvalidText);
         }
         Ok("λ".to_owned())
       }

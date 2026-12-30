@@ -14,17 +14,14 @@ use {
     text::BufferText,
     width::{LayoutWidth, WidthProfile},
   },
-  forge_diff_view::{
-    blocks::{GapExtent, append_gap_row, append_syntax_row, line_number},
-    code::{CodeCaptures, MarkdownCodeSource},
-    view::suggestion::{self, Preview, SuggestionPages},
-  },
+  forge_diff_view::blocks::{GapExtent, append_gap_row, append_syntax_row, line_number},
   forge_markdown::{
+    code::{CodeCaptures, MarkdownCodeSource},
     markdown::{
       LinkedCodeFence, LinkedDiffFence, MarkdownCode, MarkdownCodeRow, MarkdownFormula,
       MarkdownLink, MarkdownLinkKind, RenderedMarkdown,
     },
-    suggestion::{RenderedSuggestion, SuggestionTarget},
+    suggestion::{RenderedSuggestion, SuggestionTarget, preview::{self, Preview, SuggestionPages}},
   },
   forge_syntax::{
     source::{Representation, SourceVersion},
@@ -833,7 +830,7 @@ impl SuggestionSource {
     let retained = self.pages.lock().unwrap().clone();
     let pages = match (&self.preview, retained.as_ref()) {
       (Some((_, preview)), None) => preview.render(message, &self.target, self.extent)?,
-      _ => suggestion::embed_preview(message, &self.target, retained.as_ref(), self.extent)?,
+      _ => preview::embed_preview(message, &self.target, retained.as_ref(), self.extent)?,
     };
     if let Some(pages) = pages
       && (self.extent > 1 || !message.block.metadata.section.is_empty())
@@ -913,7 +910,7 @@ fn embed_comparisons(
       priority: 110,
     });
     if result.is_ok() {
-      forge_diff_view::view::illustration::embed(rendered, code)?;
+      forge_markdown::illustration::embed(rendered, code)?;
     }
     inserted = true;
   }

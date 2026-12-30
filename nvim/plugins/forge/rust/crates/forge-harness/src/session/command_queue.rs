@@ -3,14 +3,14 @@
 use {
   super::{
     command::{Command, CommandId, CommandRequest, CommandResult, ExecuteCommandError},
-    command_records::{CommandRecord, CommandRecordError, CommandRecords, CommandState},
+    command_records::{Admission, CommandRecord, CommandRecordError, CommandRecords, CommandState},
   },
   std::{collections::BTreeMap, sync::Arc},
   tokio::sync::oneshot,
 };
 
 /// Send the recorded command result to one caller.
-pub(super) type CommandReply = oneshot::Sender<Result<CommandResult, ExecuteCommandError>>;
+pub(crate) type CommandReply = oneshot::Sender<Result<CommandResult, ExecuteCommandError>>;
 
 /// Bind a stop to the session operation and the native invocation known at
 /// admission.
@@ -24,12 +24,11 @@ pub(super) struct StopTargetId {
 pub(super) struct CommandQueue {
   records: Arc<CommandRecords>,
   pending: BTreeMap<u64, QueuedCommand>,
-  availability: tokio::sync::watch::Sender<QueueAvailability>,
   output: std::sync::Arc<super::output::SessionOutput>,
 }
 
 impl CommandQueue {
-  /// CommandIntake serializes sequence assignment with queue insertion. Once
+  /// Session admission serializes sequence assignment with queue insertion. Once
   /// the session handles Stop, every earlier unapplied submit is already in
   /// this FIFO.
   pub(super) fn discard_before_stop(
@@ -98,24 +97,17 @@ impl CommandQueue {
     }
   }
 
-  pub(super) fn admission_state(&self) -> tokio::sync::watch::Receiver<QueueAvailability> {
-    self.availability.subscribe()
-  }
-
   /// Fence admission and fail pending reply waiters when committed output
   /// cannot be retained.
   pub(super) fn retention_failed(&mut self, session: &str, step: u64) {
-    if matches!(*self.availability.borrow(), QueueAvailability::StorageUnavailable) {
-      return;
+    if self.records.fail_admission() {
+      tracing::error!(session, step, "command retention failed");
     }
-    tracing::error!(session, step, "command retention failed");
-    self
-      .availability
-      .send_replace(QueueAvailability::StorageUnavailable);
+    // The producer may have fenced admission before reporting the failure.
     self.fail_pending(ExecuteCommandError::OutcomeUncommitted);
   }
 
-  /// Start the FIFO with the command records shared with intake.
+  /// Start the FIFO with the session's shared command records.
   pub(super) fn new(
     records: Arc<CommandRecords>,
     output: std::sync::Arc<super::output::SessionOutput>,
@@ -123,7 +115,6 @@ impl CommandQueue {
     Self {
       records,
       pending: BTreeMap::new(),
-      availability: tokio::sync::watch::channel(QueueAvailability::Open).0,
       output,
     }
   }
@@ -133,18 +124,18 @@ impl CommandQueue {
     &mut self,
     id: &CommandId,
     stop_target: Option<StopTargetId>,
-    reply: CommandReply,
+    reply: Option<CommandReply>,
     active: Option<&mut QueuedCommand>,
     session: &str,
     step: u64,
   ) {
     if self.storage_unavailable() {
       self.retention_failed(session, step);
-      let _ = reply.send(Err(ExecuteCommandError::OutcomeUncommitted));
+      respond(reply, Err(ExecuteCommandError::OutcomeUncommitted));
       return;
     }
-    if matches!(*self.availability.borrow(), QueueAvailability::Closing) {
-      let _ = reply.send(Err(ExecuteCommandError::SessionClosed));
+    if self.records.admission() == Admission::Closing {
+      respond(reply, Err(ExecuteCommandError::SessionClosed));
       return;
     }
     let Some(record) = self.records.lookup(id)
@@ -154,12 +145,12 @@ impl CommandQueue {
     };
     if record.is_finished() {
       let outcome = record.into_result().expect("finished command has a result");
-      let _ = reply.send(outcome.map_err(ExecuteCommandError::Failed));
+      respond(reply, outcome.map_err(ExecuteCommandError::Failed));
       return;
     }
     let destination = active.or_else(|| self.pending.get_mut(&record.sequence));
     if let Some(command) = destination {
-      command.waiters.push(reply);
+      command.waiters.extend(reply);
       return;
     }
     if !matches!(record.state, CommandState::Queued { .. }) {
@@ -170,7 +161,7 @@ impl CommandQueue {
       request: record.request,
       sequence: record.sequence,
       stop_target,
-      waiters: vec![reply],
+      waiters: reply.into_iter().collect(),
       admitted_at: tokio::time::Instant::now(),
     });
   }
@@ -212,8 +203,7 @@ impl CommandQueue {
     session: &str,
     step: u64,
   ) -> Option<QueuedCommand> {
-    if self.storage_unavailable() || !matches!(*self.availability.borrow(), QueueAvailability::Open)
-    {
+    if self.records.admission() != Admission::Open || self.output.retention_failed() {
       return None;
     }
     let mut command = match selected_stop {
@@ -277,9 +267,7 @@ impl CommandQueue {
     session: &str,
     step: u64,
   ) {
-    self
-      .availability
-      .send_replace(QueueAvailability::StorageUnavailable);
+    self.records.fail_admission();
     tracing::error!(session, step, %error, "command outcome could not be committed");
     let failure = ExecuteCommandError::OutcomeUncommittedWithCause(std::sync::Arc::new(error));
     command.fail_waiters(failure.clone());
@@ -288,10 +276,9 @@ impl CommandQueue {
 
   /// Release waiters while the host retires the session queue.
   pub(super) fn close(&mut self, session: &str, step: u64) {
-    if matches!(*self.availability.borrow(), QueueAvailability::StorageUnavailable) {
+    if !self.records.close_admission() {
       return;
     }
-    self.availability.send_replace(QueueAvailability::Closing);
     while let Some((_, command)) = self.pending.pop_first() {
       self.finish(command, Err(super::command::CommandError::SessionClosing), session, step);
     }
@@ -308,26 +295,23 @@ impl CommandQueue {
 
   /// Report runnable work without exposing mutable queue contents.
   pub(super) fn has_pending(&self) -> bool {
-    matches!(*self.availability.borrow(), QueueAvailability::Open) && !self.pending.is_empty()
+    self.records.admission() == Admission::Open && !self.pending.is_empty()
   }
 
   /// Keep active resource collection running while live waiters learn storage
   /// failed.
   pub(super) fn storage_unavailable(&self) -> bool {
-    matches!(*self.availability.borrow(), QueueAvailability::StorageUnavailable)
-      || self.output.retention_failed()
+    self.records.admission() == Admission::StorageUnavailable || self.output.retention_failed()
   }
 
   /// Close admission if an accepted command lost its record or active queue
   /// entry.
-  fn reject_missing_record(&mut self, reply: CommandReply) {
-    self
-      .availability
-      .send_replace(QueueAvailability::StorageUnavailable);
+  fn reject_missing_record(&mut self, reply: Option<CommandReply>) {
+    self.records.fail_admission();
     let failure = ExecuteCommandError::OutcomeUncommittedWithCause(std::sync::Arc::new(
       CommandRecordError::NotActive,
     ));
-    let _ = reply.send(Err(failure.clone()));
+    respond(reply, Err(failure.clone()));
     self.fail_pending(failure);
   }
 
@@ -337,6 +321,11 @@ impl CommandQueue {
     for mut command in std::mem::take(&mut self.pending).into_values() {
       command.fail_waiters(error.clone());
     }
+  }
+}
+fn respond(reply: Option<CommandReply>, outcome: Result<CommandResult, ExecuteCommandError>) {
+  if let Some(reply) = reply {
+    let _ = reply.send(outcome);
   }
 }
 
@@ -399,11 +388,4 @@ impl QueuedCommand {
       let _ = reply.send(Err(error.clone()));
     }
   }
-}
-
-#[derive(Clone, Copy)]
-pub(super) enum QueueAvailability {
-  Open,
-  Closing,
-  StorageUnavailable,
 }

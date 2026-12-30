@@ -190,7 +190,7 @@ impl StoppedWork {
   /// Clear the stop label that the failed owner can no longer clear.
   pub(in crate::session) fn finish_collection(
     &self,
-    live: &mut SessionRuntime,
+    live: &mut Execution,
   ) -> Result<Vec<OutputUpdate>, StopError> {
     crate::session::stop::finish_turn_collection(
       live,
@@ -204,7 +204,7 @@ impl StoppedWork {
   /// can retry it.
   pub(in crate::session) fn record_unfinished_close(
     &mut self,
-    live: &mut SessionRuntime,
+    live: &mut Execution,
   ) -> crate::error::Result<()> {
     self.selected.record_close_error(
       live,
@@ -217,8 +217,8 @@ impl StoppedWork {
   /// Save the results that arrived after the caller had its answer.
   pub(in crate::session) fn save_results(
     &mut self,
-    live: &mut SessionRuntime,
-    services: &SessionContext,
+    live: &mut Execution,
+    shared: &SessionState,
   ) -> Result<Vec<SessionUpdate>, StopError> {
     match self.change.take() {
       None => Ok(Vec::new()),
@@ -228,7 +228,7 @@ impl StoppedWork {
       },
       Some(Unrecorded::Rollback(job)) => {
         let (result, updates) = job
-          .save(live, services)
+          .save(live, shared)
           .map_err(|error| StopError::UncertainProvider(worker_failure(error)))?;
         if matches!(result, Err(RollbackError::RecoveryRequired)) {
           return Err(stop_error(RollbackError::RecoveryRequired.into()));

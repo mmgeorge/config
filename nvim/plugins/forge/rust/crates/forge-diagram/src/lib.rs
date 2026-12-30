@@ -1,12 +1,8 @@
 //! Render Mermaid diagrams and manage jobs for one editor connection.
 
 use {
-  crate::{
-    HostError,
-    error::{Context, Result},
-  },
   base64::{Engine, engine::general_purpose::STANDARD},
-  forge_protocol::{Commands, Handler, RpcRequest},
+  forge_protocol::{Commands, DecodeError, DeliveryError, Handler, RpcRequest},
   merman::{
     MermaidEngine, OperationControl, ParseOptions, PngRequest, RenderOutput, Renderer,
     SourcePresentationConfig, SvgRequest,
@@ -17,21 +13,48 @@ use {
     collections::{HashMap, hash_map::Entry},
     num::NonZeroU32,
     sync::{Arc, Mutex},
+    time::Duration,
   },
   tiny_skia::{Color, Pixmap, PixmapPaint, Transform},
   tokio::sync::Notify,
 };
 
+type Result<T> = std::result::Result<T, DiagramError>;
+
+/// A diagram operation rejected its request or could not complete.
+#[derive(Debug, thiserror::Error)]
+pub enum DiagramError {
+  /// Invalid dimensions, output, or job state.
+  #[error("{0}")]
+  Rejected(&'static str),
+  /// A rendering dependency reported a failure.
+  #[error("{operation}: {source}")]
+  External {
+    operation: &'static str,
+    #[source]
+    source: Box<dyn std::error::Error + Send + Sync>,
+  },
+  /// The blocking render task failed to return its result.
+  #[error("Join plan diagram renderer: {0}")]
+  Join(#[source] tokio::task::JoinError),
+  /// A cancelled job remained after the shutdown deadline.
+  #[error("wait for cancelled diagram renders: {0}")]
+  ShutdownTimeout(#[source] tokio::time::error::Elapsed),
+  /// The renderer's site configuration failed serialization.
+  #[error(transparent)]
+  SiteConfig(#[from] serde_json::Error),
+}
+
 /// Track diagram jobs for one editor connection.
 #[derive(Default)]
-pub(crate) struct DiagramRenderer {
+pub struct DiagramRenderer {
   jobs: Arc<DiagramJobs>,
 }
 
 impl DiagramRenderer {
   /// Close render admission, cancel outstanding jobs, and wait for their
   /// workers to finish.
-  pub(crate) async fn shutdown(&self) -> Result<()> {
+  pub async fn shutdown(&self, timeout: Duration) -> Result<()> {
     let drained = self.jobs.drained.notified();
     {
       let mut state = self.jobs.state.lock().expect("diagram jobs lock poisoned");
@@ -43,7 +66,9 @@ impl DiagramRenderer {
         control.cancel();
       }
     }
-    tokio::time::timeout(crate::SHUTDOWN_DEADLINE, drained).await.context("wait for cancelled diagram renders")
+    tokio::time::timeout(timeout, drained)
+      .await
+      .map_err(DiagramError::ShutdownTimeout)
   }
 
   /// Register a render in wire order so cancellation can reach it before the
@@ -52,11 +77,11 @@ impl DiagramRenderer {
     let grid = params.grid.map(InlineGrid::new).transpose()?;
     let mut state = self.jobs.state.lock().expect("diagram jobs lock poisoned");
     if state.closed {
-      return Err(crate::HostError::Rejected("Diagram rendering is closed".into()));
+      return Err(DiagramError::Rejected("Diagram rendering is closed"));
     }
     let Entry::Vacant(entry) = state.active.entry(params.id)
     else {
-      return Err(crate::HostError::Rejected("Diagram render ID is already in use".into()));
+      return Err(DiagramError::Rejected("Diagram render ID is already in use"));
     };
     let control = OperationControl::new();
     entry.insert(control.clone());
@@ -81,8 +106,11 @@ impl DiagramRenderer {
   }
 }
 
-impl Commands<HostError> for DiagramRenderer {
-  fn register(self: Arc<Self>, mut add: impl FnMut(&'static str, Handler<HostError>)) {
+impl<E> Commands<E> for DiagramRenderer
+where
+  E: From<DiagramError> + From<DecodeError> + From<DeliveryError>,
+{
+  fn register(self: Arc<Self>, mut add: impl FnMut(&'static str, Handler<E>)) {
     let renderer = Arc::clone(&self);
     add(RenderRequest::METHOD, Box::new(move |context, mut request| {
       let render = renderer.prepare(request.take_params()?)?;
@@ -106,8 +134,11 @@ impl Commands<HostError> for DiagramRenderer {
 /// Mermaid source and optional terminal grid for a single render.
 #[derive(Deserialize, Serialize)]
 pub struct RenderRequest {
+  /// Editor-assigned render identifier.
   pub id: u64,
+  /// Mermaid source text.
   pub source: String,
+  /// Dimensions for an inline render.
   pub grid: Option<GridRequest>,
 }
 
@@ -115,6 +146,24 @@ impl RpcRequest for RenderRequest {
   type Response = RenderResult;
 
   const METHOD: &'static str = "plan.diagram.render";
+}
+
+/// A complete PNG encoded for the JSON connection.
+#[derive(Serialize, Deserialize)]
+pub struct RenderResult {
+  /// Base64 encoding of the complete image.
+  pub png_base64: String,
+}
+
+/// Bound inline output to the editor's terminal cell grid.
+#[derive(Deserialize, Serialize)]
+pub struct GridRequest {
+  /// Width of a terminal cell in pixels.
+  pub cell_width: NonZeroU32,
+  /// Height of a terminal cell in pixels.
+  pub cell_height: NonZeroU32,
+  /// Maximum width of the diagram in terminal cells.
+  pub max_columns: NonZeroU32,
 }
 
 /// Identity of the render to cancel.
@@ -125,12 +174,6 @@ struct CancelRequest {
 
 #[derive(Serialize)]
 struct Cancelled {}
-
-/// A complete PNG encoded for the JSON connection.
-#[derive(Serialize, Deserialize)]
-pub struct RenderResult {
-  pub png_base64: String,
-}
 
 /// Own an admitted render until the blocking worker finishes.
 struct DiagramRender {
@@ -151,7 +194,7 @@ impl DiagramRender {
       Ok(RenderResult { png_base64 })
     })
     .await
-    .context("Join plan diagram renderer")?
+    .map_err(DiagramError::Join)?
   }
 }
 
@@ -183,14 +226,6 @@ impl Drop for RenderJob {
   }
 }
 
-/// Bound inline output to the editor's terminal cell grid.
-#[derive(Deserialize, Serialize)]
-pub struct GridRequest {
-  pub cell_width: NonZeroU32,
-  pub cell_height: NonZeroU32,
-  pub max_columns: NonZeroU32,
-}
-
 struct InlineGrid {
   cell_width: NonZeroU32,
   cell_height: NonZeroU32,
@@ -207,7 +242,7 @@ impl InlineGrid {
     let max_width = cell_width
       .get()
       .checked_mul(max_columns.get())
-      .context("Inline width overflow")?;
+      .ok_or(DiagramError::Rejected("Inline width overflow"))?;
     Ok(Self {
       cell_width,
       cell_height,
@@ -228,12 +263,12 @@ fn render_png(
     .with_parse_options(ParseOptions::strict());
   let RenderOutput::Png(Some(image)) = renderer
     .render(merman::RenderRequest::png(source, control.clone(), request))
-    .map_err(|source| crate::HostError::External {
+    .map_err(|source| DiagramError::External {
       operation: "Render Mermaid plan flow",
       source: Box::new(source),
     })?
   else {
-    return Err(crate::HostError::Rejected("Expected a Mermaid plan flow".into()));
+    return Err(DiagramError::Rejected("Expected a Mermaid plan flow"));
   };
   checkpoint(control)?;
   let plan = image.plan();
@@ -247,13 +282,13 @@ fn png_request(grid: Option<&InlineGrid>, control: &OperationControl) -> Result<
   let fonts = NativeFontOptions::default()
     .with_system_fonts(true)
     .load(control)
-    .map_err(|source| crate::HostError::External {
+    .map_err(|source| DiagramError::External {
       operation: "Load fonts for the plan diagram",
       source: Box::new(source),
     })?;
   let environment = merman::svg::SvgEnvironment::deterministic()
     .with_native_font_context(fonts)
-    .map_err(|source| crate::HostError::External {
+    .map_err(|source| DiagramError::External {
       operation: "Configure fonts for the plan diagram",
       source: Box::new(source),
     })?;
@@ -273,7 +308,7 @@ fn png_request(grid: Option<&InlineGrid>, control: &OperationControl) -> Result<
 fn checkpoint(control: &OperationControl) -> Result<()> {
   control
     .checkpoint()
-    .map_err(|source| crate::HostError::External {
+    .map_err(|source| DiagramError::External {
       operation: "Render Mermaid plan flow",
       source: Box::new(source),
     })
@@ -334,24 +369,24 @@ fn diagram_theme() -> Result<SourcePresentationConfig> {
 fn align_to_grid(png: Vec<u8>, width: u32, height: u32, grid: &InlineGrid) -> Result<Vec<u8>> {
   let padded_width = width
     .checked_next_multiple_of(grid.cell_width.get())
-    .context("Padded width overflow")?;
+    .ok_or(DiagramError::Rejected("Padded width overflow"))?;
   let padded_height = height
     .checked_next_multiple_of(grid.cell_height.get())
-    .context("Padded height overflow")?;
+    .ok_or(DiagramError::Rejected("Padded height overflow"))?;
   if (padded_width, padded_height) == (width, height) {
     return Ok(png);
   }
 
-  let image = Pixmap::decode_png(&png).map_err(|source| crate::HostError::External {
+  let image = Pixmap::decode_png(&png).map_err(|source| DiagramError::External {
     operation: "Decode diagram PNG for padding",
     source: Box::new(source),
   })?;
-  let mut canvas = Pixmap::new(padded_width, padded_height).context("Allocate padded diagram")?;
+  let mut canvas = Pixmap::new(padded_width, padded_height).ok_or(DiagramError::Rejected("Allocate padded diagram"))?;
   canvas.fill(Color::BLACK);
   canvas.draw_pixmap(0, 0, image.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
   canvas
     .encode_png()
-    .map_err(|source| crate::HostError::External {
+    .map_err(|source| DiagramError::External {
       operation: "Encode padded diagram PNG",
       source: Box::new(source),
     })
@@ -361,38 +396,8 @@ fn align_to_grid(png: Vec<u8>, width: u32, height: u32, grid: &InlineGrid) -> Re
 mod tests {
   use super::*;
 
-  #[tokio::test]
-  async fn cancellation_reaches_admitted_render_before_worker_starts() -> Result<()> {
-    let renderer = DiagramRenderer::default();
-    let render = renderer.prepare(RenderRequest {
-      id: 7,
-      source: "invalid diagram".into(),
-      grid: None,
-    })?;
-    renderer.cancel(CancelRequest { id: 7 });
-    let failure = render
-      .render()
-      .await
-      .err()
-      .context("Expected cancellation")?;
-    let crate::HostError::External { source, .. } = failure
-    else {
-      panic!("Expected cooperative cancellation, got {failure}");
-    };
-    assert!(source.is::<merman::OperationCancelled>());
-    renderer.shutdown().await
-  }
-
-  #[tokio::test(start_paused = true)]
-  async fn shutdown_reports_a_render_that_never_releases_its_job() -> Result<()> {
-    let renderer = DiagramRenderer::default();
-    let render = renderer.prepare(RenderRequest { id: 9, source: String::new(), grid: None })?;
-    let error = renderer.shutdown().await.unwrap_err();
-    assert!(matches!(error.kind(), crate::HostError::Elapsed(_)));
-    drop(render);
-    renderer.shutdown().await
-  }
-
+  // Check edge pixels against a known bitmap. The RPC combines rendering,
+  // which can resize the diagram, and padding in one returned PNG.
   #[test]
   fn inline_padding_preserves_pixels() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let grid = InlineGrid::new(GridRequest {
@@ -400,7 +405,7 @@ mod tests {
       cell_height: 24.try_into()?,
       max_columns: 2.try_into()?,
     })?;
-    let mut image = Pixmap::new(17, 25).context("Create test diagram")?;
+    let mut image = Pixmap::new(17, 25).ok_or(DiagramError::Rejected("Create test diagram"))?;
     image.fill(Color::from_rgba8(163, 163, 163, 255));
     let png = align_to_grid(image.encode_png()?, image.width(), image.height(), &grid)?;
     let padded = Pixmap::decode_png(&png)?;

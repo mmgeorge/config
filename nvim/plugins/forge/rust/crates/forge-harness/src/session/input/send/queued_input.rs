@@ -1,8 +1,6 @@
 //! Decide whether a claimed input can still be sent.
 
 use {
-
-  crate::session::input::SessionInputQueue,
   crate::{
     history::pending::PendingMessage,
     session::{
@@ -16,7 +14,7 @@ use {
           InputSubmissions,
         },
       },
-      context::SessionContext,
+      SessionState,
     },
   },
   std::sync::Arc,
@@ -57,7 +55,7 @@ impl QueuedInput {
     &self,
     reason: String,
     submissions: &mut InputSubmissions,
-    services: &SessionContext,
+    shared: &SessionState,
   ) -> Result<Option<InputUpdate>, InputSubmissionError> {
     if let Some(id) = submissions.registered_input(&self.input) {
       return submissions.apply(
@@ -66,10 +64,10 @@ impl QueuedInput {
           result: InputSendResult::Failed(reason),
           unsent_steer: false,
         },
-        services,
+        shared,
       );
     }
-    let update = services.get::<SessionInputQueue>()
+    let update = shared.inputs
       .transition(
         self.input.id.as_str(),
         InputMatch::Claimed(self.input.revision),
@@ -81,7 +79,7 @@ impl QueuedInput {
       )
       .map_err(InputSubmissionError::Queue)?;
     if self.direct_source() {
-      submissions::pause_task(services, &self.message.kind)?;
+      submissions::pause_task(shared, &self.message.kind)?;
     }
     Ok(update)
   }
@@ -89,12 +87,12 @@ impl QueuedInput {
   /// Check whether the session can still send this input.
   pub(super) fn interruption(
     &self,
-    services: &SessionContext,
+    shared: &SessionState,
     session_closing: bool,
   ) -> Result<Option<InputAbandonment>, OperationError> {
     let direct = self.direct_source();
     if self.steering
-      && let Some(reason) = self.steering_block_reason(services, direct)?
+      && let Some(reason) = self.steering_block_reason(shared, direct)?
     {
       return Ok(Some(reason));
     }
@@ -102,7 +100,7 @@ impl QueuedInput {
       false
     }
     else {
-      let (status, suspended) = services.get::<SessionInputQueue>()
+      let (status, suspended) = shared.inputs
         .status(self.input.id.as_str())
         .map_err(OperationError::Domain)?;
       if status != Some(InputStatus::Sending) {
@@ -110,14 +108,14 @@ impl QueuedInput {
       }
       suspended
     };
-    if *services.cancellation.subscribe().borrow() {
+    if *shared.cancellation.subscribe().borrow() {
       return Ok(Some(InputAbandonment::Cancelled));
     }
     if session_closing || suspended {
       return Ok(Some(InputAbandonment::ReturnToQueue));
     }
     if !self.steering
-      && !can_send(&services.view, &self.message, direct).map_err(OperationError::Domain)?
+      && !can_send(shared, &self.message, direct).map_err(OperationError::Domain)?
     {
       return Ok(Some(InputAbandonment::Superseded));
     }
@@ -128,20 +126,20 @@ impl QueuedInput {
   /// draft.
   fn steering_block_reason(
     &self,
-    services: &SessionContext,
+    shared: &SessionState,
     direct: bool,
   ) -> Result<Option<InputAbandonment>, OperationError> {
-    if !can_send(&services.view, &self.message, direct).map_err(OperationError::Domain)? {
+    if !can_send(shared, &self.message, direct).map_err(OperationError::Domain)? {
       return Ok(Some(InputAbandonment::Superseded));
     }
     let suspended = !direct
-      && services.get::<SessionInputQueue>()
+      && shared.inputs
         .is_suspended()
         .map_err(OperationError::Domain)?;
     Ok(
       (suspended
-        || *services.cancellation.subscribe().borrow()
-        || services.view.session.configuration_is_uncertain())
+        || *shared.cancellation.subscribe().borrow()
+        || shared.provider.configuration_is_uncertain())
       .then_some(InputAbandonment::ReturnToQueue),
     )
   }
