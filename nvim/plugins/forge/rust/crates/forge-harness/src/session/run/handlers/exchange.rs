@@ -426,7 +426,7 @@ fn report_stop_failure(
     .collect::<Vec<_>>();
   if !failures.is_empty() {
     crate::session::turn_interrupt::report_interrupt(
-      env.get::<SessionProvider>(),
+      &env.output,
       "stop_host_cleanup_failed",
       &format!("Forge could not finish host cleanup after Stop. {}", failures.join(". ")),
       Some(crate::session::event::Severity::Error),

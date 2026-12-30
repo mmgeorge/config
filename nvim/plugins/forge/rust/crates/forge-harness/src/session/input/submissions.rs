@@ -1,11 +1,11 @@
 //! Track each submitted input until the queue and provider have settled it.
 
 use {
-  crate::history::writer::HistoryWriter,
+  crate::history::{pending::PendingRemoval, writer::HistoryWriter},
   crate::session::input::SessionInputQueue,
-  crate::session::tasks::SessionTasks,
   super::{
-    InputKind, InputKindExt as _, InputMatch, InputMessage, InputRoute, InputStatus, InputUpdate,
+    InputKind, InputKindExt as _, InputMatch, InputMessage, InputRoute, InputStatus, InputTransition,
+    InputUpdate,
     can_send,
   },
   crate::session::{
@@ -332,9 +332,7 @@ fn task_permit_for_input(
     return Ok(None);
   };
   Ok(
-    services
-      .get::<SessionTasks>()
-      .current()
+    services.view.session.task()
       .map_err(InputSubmissionError::Task)?
       .filter(|task| &task.revision == revision)
       .map(|task| task.permit()),
@@ -524,7 +522,7 @@ impl TrackedSubmission {
       && retirement == SubmissionRetirement::Cancelled
     {
       services.get::<SessionInputQueue>()
-        .follow_up_if_current(self.input.id.as_str(), self.guard())
+        .transition(self.input.id.as_str(), self.guard(), InputTransition::FollowUp)
         .map_err(InputSubmissionError::Queue)?
         .ok_or(InputSubmissionError::StaleInput)?
     }
@@ -629,14 +627,13 @@ impl TrackedSubmission {
     status: Option<InputStatus>,
     error: Option<String>,
   ) -> Result<InputUpdate, InputSubmissionError> {
+    let transition = status.map_or(InputTransition::Remove, |status| InputTransition::Status {
+      status,
+      submission_id: Some(self.submission.id().into()),
+      error,
+    });
     let update = services.get::<SessionInputQueue>()
-      .set_status_if_current(
-        self.input.id.as_str(),
-        self.guard(),
-        status,
-        Some(self.submission.id().into()),
-        error,
-      )
+      .transition(self.input.id.as_str(), self.guard(), transition)
       .map_err(InputSubmissionError::Queue)?
       .ok_or(InputSubmissionError::StaleInput)?;
     self.queue_bound = true;
@@ -685,8 +682,8 @@ impl TrackedSubmission {
       let id = self.input.id.as_str();
       services
         .get::<HistoryWriter>()
-        .exclusive(|_| services.get::<SessionInputQueue>().pending.remove_with_view(id))
-        .map_err(|error| InputSubmissionError::Queue(error.into()))?;
+        .exclusive(|_| services.get::<SessionInputQueue>().pending.remove(id, PendingRemoval::Both))
+        .map_err(InputSubmissionError::Queue)?;
     }
     if let Some((kind, revision, id)) = self.source.kind().task_input() {
       let now = now_ms()?;
@@ -695,7 +692,7 @@ impl TrackedSubmission {
       services
         .get::<HistoryWriter>()
         .exclusive(|store| {
-          services.get::<SessionTasks>().acknowledge_input(
+          services.view.session.acknowledge_input(
             store,
             kind,
             revision,
@@ -727,7 +724,7 @@ pub(super) fn pause_task(
   };
   services
     .get::<HistoryWriter>()
-    .exclusive(|store| match services.get::<SessionTasks>().pause(store, revision, now_ms()?) {
+    .exclusive(|store| match services.view.session.pause(store, revision, now_ms()?) {
       Ok(_) => Ok(()),
       Err(error) if matches!(error.kind(), crate::error::HarnessError::StaleTaskError(_)) => Ok(()),
       Err(error) => Err(InputSubmissionError::Task(error)),

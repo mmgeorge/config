@@ -4,7 +4,7 @@ use {
   super::{QuestionState, SessionQuestions},
   crate::{
     error::{Context, Result},
-    history::pending_messages::{PendingInputs, PendingMessage, QuestionSource},
+    history::pending::{PendingInputs, PendingMessage, PendingRemoval, PendingSource, QuestionSource},
     session::provider::ProviderInput,
   },
   std::collections::BTreeSet,
@@ -25,7 +25,7 @@ pub(super) struct PendingChanges {
 impl PendingChanges {
   /// Stage removal of every queued batch that addresses the revised question.
   pub(super) fn invalidate(&mut self, inputs: &PendingInputs, question_id: &str) {
-    for message in inputs.question_replies() {
+    for message in inputs.snapshot(|message| matches!(message.source, PendingSource::Question(_))) {
       if message.input.replies().is_some_and(|replies| {
         replies.iter().any(|reply| reply.question_id == question_id)
       }) {
@@ -37,7 +37,7 @@ impl PendingChanges {
   /// Apply the additions and removals after the operation commits.
   pub(super) fn publish(self, inputs: &PendingInputs) {
     for id in self.removed {
-      inputs.remove(&id);
+      inputs.remove(&id, PendingRemoval::Input);
     }
     for message in self.enqueued {
       inputs.publish(message);

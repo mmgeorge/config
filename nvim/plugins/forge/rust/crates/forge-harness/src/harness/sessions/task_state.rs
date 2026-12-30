@@ -1,6 +1,6 @@
 use {
   crate::plan::review_document::PlanReviewStore,
-  crate::session::tasks::SessionTasks,
+
 };
 use {
   super::*,
@@ -47,7 +47,7 @@ pub(super) async fn apply_task(
   use crate::session::command::{Command, CommandId, CommandRequest, TaskCommand};
   let id = CommandId::new(command.operation_id.clone())?;
   let result = async {
-    let current = handle.get::<SessionTasks>().current().map_err(|_| {
+    let current = handle.context.view.session.task().map_err(|_| {
       ExecuteCommandError::Failed(CommandError::Task(TaskCommandError::StateUnavailable))
     })?;
     let source_plan = match (&command.action, TaskCommand::source_plan_id(&command.action)) {
@@ -77,11 +77,7 @@ pub(super) async fn apply_task(
           .or_else(|| current.as_ref().and_then(|task| task.plan_id()));
         match selected {
           Some(id) => crate::history::ReadStore::current(&session_view.data_root)
-            .and_then(|store| {
-              store
-                .load_plan(id)
-                .map_err(forge_history::StorageError::from)
-            })
+            .and_then(|store| store.load_plan(id))
             .map_err(|_| {
               ExecuteCommandError::Failed(CommandError::Task(TaskCommandError::StateUnavailable))
             })?,
@@ -89,11 +85,7 @@ pub(super) async fn apply_task(
         }
       },
       (_, Some(plan)) => crate::history::ReadStore::current(&session_view.data_root)
-        .and_then(|store| {
-          store
-            .load_plan(plan)
-            .map_err(forge_history::StorageError::from)
-        })
+        .and_then(|store| store.load_plan(plan))
         .map_err(|_| {
           ExecuteCommandError::Failed(CommandError::Task(TaskCommandError::StateUnavailable))
         })?,
@@ -130,7 +122,7 @@ pub(super) async fn apply_task(
       let session = store
         .load_session(session_view.session_id())?
         .context("task session is missing")?;
-      let workspace = std::path::Path::new(&session.workspace);
+      let workspace = std::path::Path::new(&session.details.workspace);
       for (text, selections) in selected {
         let sources = crate::attachment::render_source_references(workspace, selections)?;
         if !text.is_empty() {
@@ -235,7 +227,7 @@ fn select_answered_plan(
       .review_questions()
       .context("selected review questions are missing")?,
   )?;
-  let current = handle.get::<SessionTasks>().current()?;
+  let current = handle.context.view.session.task()?;
   let selection = PlanExecutionSelection::capture_answered(&plan, current.as_ref(), questions)?;
   ensure!(answers_target(&selection, target), "selected question set changed");
   Ok(selection)
@@ -259,7 +251,7 @@ pub(super) async fn apply_plan_edit(
     plan.session_id == handle.context.view.session_id(),
     "plan belongs to another session"
   );
-  let current = handle.get::<SessionTasks>().current()?;
+  let current = handle.context.view.session.task()?;
   let edit = PlanEdit::capture(&plan, current.as_ref(), intent)?;
   match handle
     .execute_command(
@@ -306,13 +298,13 @@ pub(super) struct PlanEditMessage {
   plan_id: Option<String>,
   expected_version: u64,
   digest: Option<String>,
-  change: crate::session::command::PlanEditChange,
+  change: crate::plan::PlanEditChange,
 }
 
 impl PlanEditMessage {
   /// Decode the requested change and expected plan version.
   pub(super) fn decode(method: RuntimeMethod, request: &Request) -> Result<Self> {
-    use crate::session::command::PlanEditChange;
+    use crate::plan::PlanEditChange;
     #[derive(serde::Deserialize)]
     struct Fields {
       plan_id: Option<String>,
@@ -394,15 +386,13 @@ async fn refresh_edited_review(
       .context("edited plan has no review digest")?,
   )?;
   source.execution_review = handle.context.view.execution_review(&plan.id).await?;
-  let expected_version = handle.get::<PlanReviewStore>().prepare_update(document, &mut source)?;
-  source.analyze(syntax, || {
-    validate()?;
-    Ok(())
-  }).await?;
-  validate()?;
   handle
     .get::<PlanReviewStore>()
-    .update(document, source, expected_version)
+    .refresh(document, source, syntax, || {
+      validate()?;
+      Ok(())
+    })
+    .await
     .map_err(crate::HarnessError::from)
 }
 
@@ -436,16 +426,13 @@ impl CapturedReview {
     else {
       return Ok(None);
     };
-    if let Some(annotation) = draft_annotation {
-      let digest =
-        draft_source_digest.context("plan annotation capture requires its saved source digest")?;
-      handle
-        .get::<PlanReviewStore>()
-        .save_annotations(&input.document, &digest, annotation)?;
-    }
     Ok(Some(Self {
       document: input.document.clone(),
-      submission: handle.get::<PlanReviewStore>().submission(input)?,
+      submission: handle.get::<PlanReviewStore>().capture_submission(
+        input,
+        draft_annotation,
+        draft_source_digest.as_deref(),
+      )?,
     }))
   }
 

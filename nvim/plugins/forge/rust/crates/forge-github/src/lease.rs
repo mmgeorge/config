@@ -12,14 +12,14 @@ use {
 /// not remove it after releasing ownership, because another process can already
 /// hold a descriptor to that file.
 #[derive(Debug)]
-pub struct RepositoryLease {
+pub(crate) struct RepositoryLease {
   _file: File,
 }
 
 /// Retains deletion exclusion and exclusive ownership of one repository refresh
 /// category.
 #[derive(Debug)]
-pub struct RepositoryRefreshLease {
+pub(crate) struct RepositoryRefreshLease {
   _refresh: RepositoryLease,
   _operation: RepositoryLease,
 }
@@ -27,19 +27,19 @@ pub struct RepositoryRefreshLease {
 impl RepositoryLease {
   /// Acquires shared operation ownership without waiting for a deleting
   /// repository.
-  pub fn operation(directory: &Path) -> Result<Self> {
+  pub(crate) fn operation(directory: &Path) -> Result<Self> {
     Self::acquire(directory, false, ".forge-issues.lock")
   }
 
   /// Acquires exclusive deletion ownership, returning Busy while operations
   /// retain leases.
-  pub fn deletion(directory: &Path) -> Result<Self> {
+  pub(crate) fn deletion(directory: &Path) -> Result<Self> {
     Self::acquire(directory, true, ".forge-issues.lock")
   }
 
   /// Excludes another cooperating sync while allowing short detail and state
   /// transactions.
-  pub fn sync(directory: &Path) -> Result<RepositoryRefreshLease> {
+  pub(crate) fn sync(directory: &Path) -> Result<RepositoryRefreshLease> {
     let operation = Self::operation(directory)?;
     let sync = Self::acquire(directory, true, ".forge-issue-sync.lock")?;
     Ok(RepositoryRefreshLease {
@@ -50,7 +50,7 @@ impl RepositoryLease {
 
   /// Excludes another metadata refresh without blocking issue sync or detail
   /// reads.
-  pub fn metadata(directory: &Path) -> Result<RepositoryRefreshLease> {
+  pub(crate) fn metadata(directory: &Path) -> Result<RepositoryRefreshLease> {
     let operation = Self::operation(directory)?;
     let refresh = Self::acquire(directory, true, ".forge-metadata.lock")?;
     Ok(RepositoryRefreshLease {

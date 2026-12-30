@@ -26,8 +26,7 @@ mod write_selection;
 pub use {
   forge_buffer::BodyState,
   service::{
-    DiscussionPlacement, DiscussionSource, FileBodyUpdate, SourceLineReply,
-    StatusOpenTarget, StatusService,
+    FileBodyUpdate, SourceLineReply, StatusOpenTarget, StatusService,
   },
 };
 pub(crate) use write_selection::StatusAction;

@@ -141,7 +141,7 @@ pub fn receipt(outcome: &WriteOutcome) -> WriteReceipt {
 }
 
 /// Send one output chunk within the write's progress delivery deadline.
-pub(crate) async fn send_progress(
+pub(super) async fn send_progress(
   sink: &outbound::Sender,
   request_id: u64,
   operation_id: u64,

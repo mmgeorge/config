@@ -257,7 +257,7 @@ impl SessionFixture {
       fork: true,
       ..NewSessionRequest::default()
     };
-    let session = self.client.rpc(Some(&self.session), request).await?.session;
+    let session = self.client.rpc(Some(&self.session), request).await?.session.details;
     forge_harness::ensure!(
       session.provider == provider,
       "unexpected fork provider: {}",

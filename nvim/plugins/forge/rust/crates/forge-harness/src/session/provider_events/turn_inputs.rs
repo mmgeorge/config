@@ -14,7 +14,7 @@ use {
     input::{InputRoute, PromptId},
     turn::{TurnOutcome, TurnState},
   },
-  forge_history::pending_messages::{PendingInputs, PendingMessage, PendingSource},
+  crate::history::pending::{PendingInputs, PendingMessage, PendingRemoval, PendingSource},
   forge_provider_api::{InvocationScope, ItemEvent, ItemStart, SubmissionId, TurnAddress},
   forge_thread_identity::ThreadScope,
   std::sync::Arc,
@@ -97,7 +97,7 @@ pub(super) fn confirm_message_input(
         ),
       );
     }
-    pending.remove(input_id);
+    pending.remove(input_id, PendingRemoval::Input);
   }
   Ok(())
 }
@@ -146,7 +146,7 @@ pub(super) fn start_turn_inputs(
     None => RestartedInputs::default(),
   };
   for id in pending_message_ids.iter().chain(&restarted.adopted) {
-    pending.remove(id);
+    pending.remove(id, PendingRemoval::Input);
   }
   crate::history::turn_start::stage_started_turn(
     store,
@@ -189,7 +189,7 @@ pub(super) fn complete_turn_inputs(
   )?;
   store.stage_steers(&exchange.id, rows);
   for id in pending_message_ids {
-    pending.remove(id);
+    pending.remove(id, PendingRemoval::Input);
   }
   Ok(prepared)
 }
@@ -243,7 +243,7 @@ fn confirm_carried_inputs(
         DeferredSteerRow::consumed(&edit.turn.scope, prompt, id, Some(submission), now_ms),
       );
     }
-    pending.remove(id);
+    pending.remove(id, PendingRemoval::Input);
   }
   Ok(())
 }

@@ -4,7 +4,7 @@ use {
   super::{HistoryStore, state},
   crate::{
     error::{Context, Result},
-    session_info::SessionInfo,
+    session::record::SessionRecord,
   },
   std::fs,
 };
@@ -61,7 +61,7 @@ impl SessionMetadataWriter {
     expected_name: Option<&str>,
     opening_exchange_id: Option<&str>,
     now_ms: i64,
-  ) -> Result<SessionInfo> {
+  ) -> Result<SessionRecord> {
     let lease = self
       .lease
       .upgrade()
@@ -155,7 +155,7 @@ pub(super) fn lock_session_file(store: &HistoryStore, session_id: &str) -> Resul
     Ok(()) => {},
     Err(fs::TryLockError::WouldBlock) => {
       return Err(
-        crate::session_info::SessionLeaseConflictError {
+        crate::session::record::SessionLeaseConflictError {
           session_id: session_id.to_owned(),
         }
         .into(),

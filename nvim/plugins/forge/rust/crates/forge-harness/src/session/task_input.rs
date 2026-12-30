@@ -1,15 +1,11 @@
 //! Select pending task work from committed task state at the exchange boundary.
 
-use crate::history::session_cache::SessionCache;
-use crate::session::input::SessionInputQueue;
-use crate::session::provider::submission::SubmissionStore;
-use crate::session::questions::SessionQuestions;
-use crate::session::tasks::SessionTasks;
 use {
   super::context::SessionContext,
   crate::{
-    session::input::{
-      InputKind, InputMessage, InputUpdate, ScheduleError,
+    session::{
+      input::{InputKind, InputMessage, ScheduleError},
+      questions::SessionQuestions,
     },
     task::{Task, TaskStatus},
   },
@@ -40,7 +36,8 @@ pub(super) fn pending(
   }
   else if let Some((turn, pending_input)) = task.pending_follow_up() {
     if !services
-      .get::<SessionCache>()
+      .view
+      .session
       .task_source_complete(turn)
       .map_err(ScheduleError::Queue)?
     {
@@ -76,29 +73,4 @@ pub(super) fn pending(
     })
     .with_turn(instruction.clone()),
   ))
-}
-
-/// Prevent interrupted task startup from becoming an automatic readiness resend
-/// after recovery.
-pub(super) fn restore_pending_entry(
-  services: &SessionContext,
-) -> crate::error::Result<Option<InputUpdate>> {
-  let view = &services.view;
-  let task = services.get::<SessionTasks>().current()?;
-  let Some(entry) = task.as_ref().and_then(Task::pending_entry)
-  else {
-    return Ok(None);
-  };
-  if services
-    .get::<SubmissionStore>()
-    .latest_input(view.session_id(), entry.id.as_str())?
-    .is_some()
-  {
-    return Ok(None);
-  }
-  let queue = services.get::<SessionInputQueue>();
-  if queue.snapshot()?.suspended || queue.resumed_recovery_hold(entry.id.as_str())? {
-    return Ok(None);
-  }
-  queue.suspend(true, Some(entry.id.as_str())).map(Some)
 }

@@ -218,16 +218,6 @@ struct CachedPresentation {
 }
 
 impl PresentationCache {
-  pub(crate) fn entry_count(&self) -> usize {
-    self
-      .files
-      .lock()
-      .expect("presentation cache poisoned")
-      .values()
-      .map(Vec::len)
-      .sum()
-  }
-
   fn get(&self, path: &str, text: &str, calls: &[FunctionBody]) -> Option<Arc<CallPresentation>> {
     let mut files = self.files.lock().ok()?;
     let entry = files

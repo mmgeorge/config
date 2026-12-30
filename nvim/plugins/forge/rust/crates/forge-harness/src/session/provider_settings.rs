@@ -10,7 +10,7 @@ use {
   crate::{
     error::Result,
     session::{
-      Session, SessionInfo, command::ConfigurationError, provider::Provider, timeline::SharedTimeline,
+      SessionRuntime, SessionDetails, command::ConfigurationError, provider::Provider, timeline::SharedTimeline,
       updates::SessionUpdate,
     },
   },
@@ -45,7 +45,7 @@ pub(super) use {
 struct SettingsBaseline {
   /// Keep startup catalog corrections paused while this edit is active.
   _catalog_guard: tokio::sync::watch::Receiver<()>,
-  session: SessionInfo,
+  session: SessionDetails,
   task: Option<crate::task::Task>,
   provider: Arc<Provider>,
   /// The settings revision a `settings_revision` application command must still
@@ -58,17 +58,17 @@ struct SettingsBaseline {
 }
 
 impl SettingsBaseline {
-  fn capture(session: &Session, required_revision: Option<u64>) -> Result<Arc<Self>> {
+  fn capture(session: &SessionRuntime, required_revision: Option<u64>) -> Result<Arc<Self>> {
     Ok(Arc::new(Self {
       _catalog_guard: session.configuration_readers.subscribe(),
       session: session.info.clone(),
-      task: session.view.get::<crate::session::tasks::SessionTasks>().current()?,
+      task: session.view.session.task()?,
       provider: Arc::clone(&session.provider_runtime.provider),
       required_revision,
     }))
   }
 
-  fn validate(&self, session: &Session) -> Result<()> {
+  fn validate(&self, session: &SessionRuntime) -> Result<()> {
     let expected = &self.session;
     let current = &session.info;
     crate::error::ensure!(
@@ -87,7 +87,7 @@ impl SettingsBaseline {
         && current.approval_timeout == expected.approval_timeout
         && current.tool_timeout == expected.tool_timeout
         && crate::task::Task::matches_snapshot(
-          session.view.get::<crate::session::tasks::SessionTasks>().current()?.as_ref(),
+          session.view.session.task()?.as_ref(),
           self.task.as_ref()
         ),
       "session settings changed during provider work"
@@ -105,7 +105,7 @@ impl SettingsBaseline {
 /// Append committed settings changes and get input to resume the selected
 /// exchange, if eligible.
 pub(crate) fn finish_configuration(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   command: Option<&crate::session::command::CommandId>,
   target: Option<&crate::session::provider::ExchangeId>,
   policy_baseline: Option<&PolicyBaseline>,

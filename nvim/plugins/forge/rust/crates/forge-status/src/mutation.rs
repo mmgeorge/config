@@ -787,8 +787,6 @@ pub(crate) async fn admit_mutation(
   if !private_path.is_empty() {
     let directory = service
       .ignored_directory
-      .lock()
-      .expect("ignored directory lock")
       .clone()
       .context("Forge ignored-path persistence is unavailable")?;
     let root = repository

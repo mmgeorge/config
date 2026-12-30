@@ -63,13 +63,18 @@ The [GitHub request and result schemas](github-schemas.md) define remote reads, 
 | `github.review.draft.save` | [github](github.md#githubreviewdraftsave) | Session ID forbidden |
 | `github.review.mutate` | [github](github.md#githubreviewmutate) | Session ID forbidden |
 | `github.review.submission.context` | [github](github.md#githubreviewsubmissioncontext) | Session ID forbidden |
+| `history.prune` | [host](host.md#historyprune) | Session ID forbidden |
 | `host.initialize` | [host](host.md#hostinitialize) | Session ID forbidden |
 | `host.shutdown` | [host](host.md#hostshutdown) | Session ID forbidden |
 | `host.trace.configure` | [host](host.md#hosttraceconfigure) | Optional explicit session ID |
 | `host.trace.status` | [host](host.md#hosttracestatus) | Optional explicit session ID |
 | `host.transport.consumed` | [host](host.md#hosttransportconsumed) | Session ID forbidden |
+| `markdown.preview` | [Lua client](lua-client.md#markdown-previews) | Session ID forbidden |
+| `markdown.source_style` | [Lua client](lua-client.md#markdown-previews) | Session ID forbidden |
 | `permissions.document.open` | [shared](shared.md#permissionsdocumentopen) | Optional explicit session ID |
 | `permissions.document.save` | [shared](shared.md#permissionsdocumentsave) | Optional explicit session ID |
+| `plan.diagram.cancel` | [host](host.md#plandiagramrender-and-plandiagramcancel) | Session ID forbidden |
+| `plan.diagram.render` | [host](host.md#plandiagramrender-and-plandiagramcancel) | Session ID forbidden |
 | `provider.model.jumplist.get` | [shared](shared.md#providermodeljumplistget) | Optional explicit session ID |
 | `provider.model.jumplist.set` | [shared](shared.md#providermodeljumplistset) | Optional explicit session ID |
 | `provider.model.pin.list` | [shared](shared.md#providermodelpinlist) | Optional explicit session ID |
@@ -78,6 +83,7 @@ The [GitHub request and result schemas](github-schemas.md) define remote reads, 
 | `repository.revision.list` | [repository](repository.md#repositoryrevisionlist) | Session ID forbidden |
 | `repository.source.document` | [repository](repository.md#repositorysourcedocument) | Session ID forbidden |
 | `repository.status.context` | [repository](repository.md#repositorystatuscontext) | Session ID forbidden |
+| `repository.status.discussion` | [repository](repository.md#repositorystatusdiscussion) | Session ID forbidden |
 | `repository.status.document` | [repository](repository.md#repositorystatusdocument) | Session ID forbidden |
 | `repository.status.navigate` | [repository](repository.md#repositorystatusnavigate) | Session ID forbidden |
 | `repository.write` | [repository](repository.md#repositorywrite) | Session ID forbidden |
@@ -94,6 +100,7 @@ The [GitHub request and result schemas](github-schemas.md) define remote reads, 
 | `session.active.configure` | [session](session.md#sessionactiveconfigure) | Required explicit session ID |
 | `session.delete` | [session](session.md#sessiondelete) | Required explicit session ID |
 | `session.active.document` | [session](session.md#sessionactivedocument) | Required explicit session ID |
+| `session.diff.open` | [session](session.md#sessiondiffopen) | Required explicit session ID |
 | `session.exchange.answer.get` | [session](session.md#sessionexchangeanswerget) | Required explicit session ID |
 | `session.status.question.list` | [session](session.md#sessionstatusquestionlist) | Required explicit session ID |
 | `session.active.status.question.save` | [session](session.md#sessionactivestatusquestionsave) | Required explicit session ID |

@@ -2,7 +2,7 @@
 
 use {
   super::super::{checks::pending_check_result, messages::SelectedMessage, *},
-  crate::history::pending_messages::PendingInputs,
+  crate::history::pending::PendingInputs,
   crate::session::{
     checks::tool_runs::{CheckRequest, CheckRequestError},
     input::{InputStatus, SessionInputQueue},
@@ -122,7 +122,7 @@ pub(in crate::session::run) fn start_checks(
 fn start_check(
   runner: &mut SessionLoop,
   request: CheckRequest,
-  session: &mut Session,
+  session: &mut SessionRuntime,
   env: &SessionContext,
 ) {
   let events = match crate::session::provider_events::drain_session_events(session) {

@@ -1554,15 +1554,6 @@ pub(crate) struct ResolutionCache {
   proposed: std::sync::Mutex<Option<Arc<DeclarationResolver>>>,
 }
 
-impl ResolutionCache {
-  pub(crate) fn entry_count(&self) -> usize {
-    [&self.baseline, &self.proposed]
-      .into_iter()
-      .filter(|slot| slot.lock().expect("resolution cache poisoned").is_some())
-      .count()
-  }
-}
-
 /// Identify the submitted declarations a validation report describes.
 pub fn fingerprint(design: &DeclarationDesign) -> Result<String> {
   let parsed = design.parsed()?;

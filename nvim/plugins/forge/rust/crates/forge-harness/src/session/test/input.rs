@@ -5,10 +5,10 @@ use {
   },
   crate::{
     error::{Context, Result, ensure},
-    history::pending_messages::PendingInputs,
+    history::pending::PendingInputs,
     session::{
       command::InputId,
-      input::{InputAction, InputMessage, InputOperation, InputRoute, SessionInputQueue},
+      input::{InputAction, InputClaimMode, InputMessage, InputOperation, InputRoute, SessionInputQueue},
       provider::{ThreadScope, test_support::host_fixture_provider},
       timeline::SharedTimeline,
     },
@@ -202,7 +202,7 @@ fn admit_steering(
     .find(|message| message.id.as_str() == id)
     .context("steer is missing from the queue")?;
   let claimed = queue
-    .claim(id, message.revision, InputRoute::Steering)?
+    .claim(id, message.revision, InputClaimMode::Steering)?
     .context("steer could not claim delivery")?;
   let prompt_id = claimed
     .message
@@ -341,7 +341,7 @@ async fn goal_change_steering_expires_with_the_original_turn() -> Result<()> {
   for accepted in [false, true] {
     let submission = live
       .view.get::<crate::session::provider::submission::SubmissionStore>()
-      .prepare_input_request(&request, SubmissionPolicy::Transient(InputId::fresh()))?;
+      .prepare(&request, SubmissionPolicy::Transient(InputId::fresh()))?;
     let send = target.steer(submission.clone(), text.into());
     tokio::pin!(send);
     assert!(futures_util::poll!(send.as_mut()).is_pending());
@@ -486,7 +486,7 @@ async fn assert_deferred_steering(input: ProviderInput) -> Result<()> {
                     .context("check has no open exchange")?;
                 result.exchange_id = exchange.id.clone();
                 input = ProviderInput::kind(forge_provider_api::forge::TurnKind::CheckResult { result });
-                let pending = crate::history::pending_messages::PendingMessage::prepare(
+                let pending = crate::history::pending::PendingMessage::prepare(
                     "boundary-message".into(), session_id.clone(), &input,
                 )?;
                 history.lease()?.claim_pending(view.get::<PendingInputs>(), pending)?;

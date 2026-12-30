@@ -11,8 +11,8 @@ use {
 };
 
 mod api;
-pub use api::{
-  CreationContext, GithubClient, ReviewReceipt, UploadedImage,
+pub(crate) use api::{
+  GithubClient, ReviewReceipt, UploadedImage,
   project_change::{ProjectChange, ProjectChangeResult, ProjectEditOutcome},
   projects,
 };
@@ -24,7 +24,7 @@ pub(crate) use api::{
 /// Repository collections available for GitHub field suggestions.
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum ChoiceField {
+pub(crate) enum ChoiceField {
   /// Users GitHub lists as assignable in the repository.
   Assignees,
   /// Repository collaborators and visible teams with repository access.
@@ -40,29 +40,29 @@ pub enum ChoiceField {
 /// Read-only issue page request. Incremental refresh includes closed issues in
 /// either scope.
 #[derive(Clone, Debug)]
-pub struct IssuePageRequest {
+pub(crate) struct IssuePageRequest {
   pub(crate) repository: GithubRepositoryId,
   pub(crate) scope: SyncScope,
-  pub incremental: bool,
-  pub since: Option<String>,
-  pub include_open: bool,
-  pub include_closed: bool,
-  pub cursor: Option<String>,
-  pub closed_cursor: Option<String>,
+  pub(crate) incremental: bool,
+  pub(crate) since: Option<String>,
+  pub(crate) include_open: bool,
+  pub(crate) include_closed: bool,
+  pub(crate) cursor: Option<String>,
+  pub(crate) closed_cursor: Option<String>,
 }
 
 /// One issue detail read with explicit remote identity.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct IssueDetailRequest {
-  pub repository: GithubRepositoryId,
-  pub number: u64,
+pub(crate) struct IssueDetailRequest {
+  pub(crate) repository: GithubRepositoryId,
+  pub(crate) number: u64,
 }
 
 /// GitHub node identities returned together for an issue or pull request
 /// conversation.
 #[derive(Debug, Serialize)]
-pub struct ConversationHead {
+pub(crate) struct ConversationHead {
   /// Node ID of the issue or pull request.
   pub(crate) parent_node_id: String,
   /// Last visible top-level comment's node ID, or `None` for an empty
@@ -75,19 +75,19 @@ pub struct ConversationHead {
 
 /// A decoded page with explicit pagination and rate-budget state.
 #[derive(Clone, Debug)]
-pub struct IssuePage {
-  pub issues: Vec<IssueRecord>,
-  pub closed: Vec<ClosedIssue>,
-  pub next_closed_cursor: Option<String>,
-  pub next_cursor: Option<String>,
-  pub total_count: Option<u64>,
-  pub rate_remaining: Option<u64>,
+pub(crate) struct IssuePage {
+  pub(crate) issues: Vec<IssueRecord>,
+  pub(crate) closed: Vec<ClosedIssue>,
+  pub(crate) next_closed_cursor: Option<String>,
+  pub(crate) next_cursor: Option<String>,
+  pub(crate) total_count: Option<u64>,
+  pub(crate) rate_remaining: Option<u64>,
 }
 
 /// Remote failure category controlling read retry policy.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(rename_all = "snake_case")]
-pub enum RemoteFailureKind {
+pub(crate) enum RemoteFailureKind {
   Busy,
   RateLimited,
   Unauthorized,
@@ -100,12 +100,12 @@ pub enum RemoteFailureKind {
 /// page.
 #[derive(Clone, Deserialize, Serialize)]
 pub struct RemoteError {
-  pub kind: RemoteFailureKind,
-  pub message: String,
+  pub(crate) kind: RemoteFailureKind,
+  pub(crate) message: String,
   /// Retain local validation and transport errors without serializing private
   /// details.
   #[serde(skip)]
-  pub source: Option<std::sync::Arc<dyn std::error::Error + Send + Sync>>,
+  pub(crate) source: Option<std::sync::Arc<dyn std::error::Error + Send + Sync>>,
 }
 
 impl RemoteError {
@@ -126,9 +126,9 @@ impl std::fmt::Debug for RemoteError {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
-pub struct RemoteActor {
-  pub login: String,
-  pub node_id: String,
+pub(crate) struct RemoteActor {
+  pub(crate) login: String,
+  pub(crate) node_id: String,
 }
 
 impl std::fmt::Display for RemoteError {
@@ -147,7 +147,7 @@ impl std::error::Error for RemoteError {
 }
 
 /// Injectable remote requests. Dropping a returned future cancels its request.
-pub trait GithubRemote: Send + Sync {
+pub(crate) trait GithubRemote: Send + Sync {
   /// Read complete header fields, requiring a matching node ID for pull
   /// requests.
   fn read_header(

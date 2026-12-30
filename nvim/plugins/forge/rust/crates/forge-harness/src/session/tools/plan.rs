@@ -185,8 +185,8 @@ fn require_running_execution(context: &ToolContext) -> ToolResult<()> {
     context.plan_tools.is_some(),
     "the Implement task is not running. Use /task resume to continue a paused or blocked task"
   );
-  let awaiting_review = match &context.tasks {
-    Some(tasks) => tasks.current()?.is_some_and(|task| {
+  let awaiting_review = match &context.session {
+    Some(session) => session.task()?.is_some_and(|task| {
       matches!(
           &task.workflow,
           crate::task::WorkflowSnapshot::Implement { execution }

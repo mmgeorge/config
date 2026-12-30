@@ -20,7 +20,6 @@ forge-git = { workspace = true }
 forge-checkpoint = { workspace = true }
 forge-exchange = { workspace = true }
 forge-provider-api = { workspace = true }
-forge-thread-identity = { workspace = true }
 hex = { workspace = true }
 rusqlite = { workspace = true, features = ["blob", "bundled", "fallible_uint"] }
 serde = { workspace = true, features = ["derive"] }
@@ -28,8 +27,6 @@ serde_json = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
 uuid = { workspace = true, features = ["v4"] }
-tokio = { workspace = true, features = ["rt-multi-thread", "sync"] }
-tracing = { workspace = true }
 toml_edit = { version = "0.23", features = ["serde"] }
 
 [dev-dependencies]

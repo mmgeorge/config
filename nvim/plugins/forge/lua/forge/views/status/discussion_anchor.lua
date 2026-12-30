@@ -17,7 +17,7 @@ function M.capture(replica, anchor, done)
   if anchor.snapshot then done() return end
   local side = anchor.before and not anchor.after and "old" or "new"
   local address = source(replica, anchor.scope, anchor.file, anchor.generation, side)
-  rpc.repository_status_document({ operation = "capture_discussion", source = address }, function(result, failure)
+  rpc.repository_status_discussion({ operation = "capture_discussion", source = address }, function(result, failure)
     if failure or not result or not result.blob then
       done(failure or "Could not capture the reviewed file")
       return
@@ -61,7 +61,7 @@ end
 local function compare(replica, owner, group, batch, valid, done)
   local snapshot = group.snapshot
   local address = source(replica, group.scope, owner.file, owner.generation, snapshot.side)
-  rpc.repository_status_document({ operation = "map_discussion", source = address,
+  rpc.repository_status_discussion({ operation = "map_discussion", source = address,
     blob = snapshot.blob, ranges = batch.ranges }, function(result, failure)
     if not valid() then done(false) return end
     if failure or type(result) ~= "table" or type(result.ranges) ~= "table"

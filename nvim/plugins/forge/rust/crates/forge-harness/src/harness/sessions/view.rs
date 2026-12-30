@@ -3,14 +3,13 @@
 use {
   super::*,
   crate::{
-    plan::review_document::PlanReviewStore,
+    plan::review_document::{PlanReviewStore, ReviewOpen},
     session::{
       provider::{SessionProvider, terminal_status::BackgroundTerminalStatus},
       timeline::{SessionTimeline, TranscriptSync, ViewReply, ViewRequest, diff_view::DiffUpdate},
     },
   },
   forge_buffer::patch::BufferSnapshot,
-  forge_plan_review::review_document::WalkthroughResponse,
 };
 
 /// Release the timeline lock before the transport encodes a view reply.
@@ -35,7 +34,6 @@ pub enum SessionViewReply {
   },
   Diff(DiffUpdate),
   Review(ReviewResponse),
-  Walkthrough(Box<WalkthroughResponse>),
   Transcript(ViewReply),
 }
 
@@ -79,40 +77,35 @@ pub(super) async fn render_view(
       saved_source_digest,
       focused_annotation: _,
     } => {
-      let admission = reviews.admit(document.clone())?;
-      let mut source = if let Some(revision) = revision {
-        let source = session_view
-          .plans()
-          .capture_plan_revision(plan_id, *revision)?;
-        ensure!(
-          forge_plan::digest_serialized(&source.document)? == *digest,
-          "plan revision changed before opening"
-        );
-        source
-      }
-      else {
-        session_view.plans().capture_plan_review(plan_id, digest)?
+      let capture = async {
+        let mut source = if let Some(revision) = revision {
+          let source = session_view.plans().capture_plan_revision(plan_id, *revision)?;
+          ensure!(
+            forge_plan::digest_serialized(&source.document)? == *digest,
+            "plan revision changed before opening"
+          );
+          source
+        }
+        else {
+          session_view.plans().capture_plan_review(plan_id, digest)?
+        };
+        source.execution_review = session_view.execution_review(plan_id).await?;
+        Ok::<_, crate::HarnessError>(source)
       };
-      source.execution_review = session_view.execution_review(plan_id).await?;
-      admission.check()?;
-      if let Some(expected) = saved_source_digest {
-        ensure!(
-          expected == &source.saved_digest,
-          "saved plan source changed before recovering annotations"
-        );
-      }
-      source.open_files(expanded_files)?;
-      source
-        .analyze(&host.syntax, || Ok(admission.check()?))
+      let opened = reviews
+        .open(
+          ReviewOpen {
+            id: document.clone(),
+            view: view.clone(),
+            width: width.clone(),
+            expanded_files,
+            saved_source_digest: saved_source_digest.as_deref(),
+          },
+          &host.syntax,
+          capture,
+        )
         .await?;
-      admission.check()?;
-      let document = crate::plan::review_document::ReadOnlyPlanReview::new(
-        document.clone(),
-        view.clone(),
-        source,
-        width.clone(),
-      )?;
-      return Ok(SessionViewReply::Review(reviews.insert(document, admission)?));
+      return Ok(SessionViewReply::Review(ReviewResponse::OpenedReview(opened)));
     },
     ViewRequest::PlanBody {
       document,
@@ -129,12 +122,9 @@ pub(super) async fn render_view(
       input,
       selected_blocks,
     } => {
-      if matches!(input.action.as_str(), "walkthrough_next" | "walkthrough_previous") {
-        return Ok(SessionViewReply::Walkthrough(Box::new(
-          reviews.walkthrough(input, &host.syntax).await?,
-        )));
-      }
-      let result = reviews.action(input.clone(), selected_blocks.as_deref())?;
+      let result = reviews
+        .action(input.clone(), selected_blocks.as_deref(), &host.syntax)
+        .await?;
       return Ok(SessionViewReply::Review(result));
     },
     ViewRequest::PlanDefinition {

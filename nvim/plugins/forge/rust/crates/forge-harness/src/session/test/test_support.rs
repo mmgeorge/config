@@ -1,6 +1,6 @@
 use {
   super::{
-    super::{InitializeRequest, ProviderEvent, Session, SessionOpening, WorkspaceRuntime, open},
+    super::{InitializeRequest, ProviderEvent, SessionRuntime, SessionOpening, WorkspaceRuntime, open},
     FixedClock,
   },
   crate::{
@@ -42,7 +42,7 @@ pub(in crate::session) fn repository() -> tempfile::TempDir {
 pub(crate) use forge_test_support::git_repository;
 
 /// Open a session on its own workspace runtime with the system clock.
-pub(crate) fn initialize(request: InitializeRequest) -> Result<Session> {
+pub(crate) fn initialize(request: InitializeRequest) -> Result<SessionRuntime> {
   initialize_with_clock(request, Box::new(SystemClock))
 }
 
@@ -50,7 +50,7 @@ pub(crate) fn initialize(request: InitializeRequest) -> Result<Session> {
 pub(super) fn initialize_with_clock(
   request: InitializeRequest,
   clock: Box<dyn Clock>,
-) -> Result<Session> {
+) -> Result<SessionRuntime> {
   let workspace_kind = crate::workspace::resolve(Path::new(&request.workspace))?;
   let repositories = Arc::new(forge_git::store::RepositoryStore::default());
   let pool =
@@ -74,7 +74,7 @@ pub(super) fn initialize_with_clock(
 }
 
 /// Open a mock-backed owner with a fixed clock and no check commands.
-pub(in crate::session) fn fixture_state(repository: &Path, data_root: &Path) -> Session {
+pub(in crate::session) fn fixture_state(repository: &Path, data_root: &Path) -> SessionRuntime {
   crate::session::checks::configure_fixture(repository);
   initialize_with_clock(
     InitializeRequest {

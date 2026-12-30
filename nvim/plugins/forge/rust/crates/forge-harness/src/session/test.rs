@@ -31,7 +31,7 @@ impl Clock for FixedClock {
   }
 }
 
-pub(crate) fn wait_for_input(live: &mut Session, exchange: &Exchange) -> Result<()> {
+pub(crate) fn wait_for_input(live: &mut SessionRuntime, exchange: &Exchange) -> Result<()> {
   let mut active = super::exchange::open_exchange::new_active_exchange(live, exchange)?;
   active.attach(Arc::new(exchange.clone()));
   super::exchange::timeline_updates::update_shared_exchange(live, active.shared_mut())?;
@@ -41,7 +41,7 @@ pub(crate) fn wait_for_input(live: &mut Session, exchange: &Exchange) -> Result<
 }
 
 /// Borrow the session's connection for connection-local SQL instrumentation.
-pub(crate) fn fixture_connection(live: &Session) -> &rusqlite::Connection {
+pub(crate) fn fixture_connection(live: &SessionRuntime) -> &rusqlite::Connection {
   crate::history::test::fixture_connection(&live.store)
 }
 
@@ -60,7 +60,7 @@ pub(super) fn completed_interaction(
     check_scope_id: None,
     input_message_id: None,
     provider_retry: None,
-    agent_id: forge_thread_identity::primary_agent_id(session_id),
+    agent_id: forge_provider_api::identity::primary_agent_id(session_id),
     id: id.into(),
     session_id: session_id.into(),
     ordinal: 1,
@@ -228,9 +228,10 @@ fn live_exchange_performs_zero_mid_exchange_sqlite_commits_and_flushes_at_settle
   active.attach(Arc::new(exchange));
   // Deny ALL SQLite reads and writes across the entire live turn lifecycle.
   let writer = crate::history::writer::HistoryWriter::for_root(data.path())?;
-  let changes_before = writer.connection()?.total_changes();
+  let changes_before = crate::history::test::fixture_connection(&*writer.lease()?).total_changes();
   {
-    let connection = writer.connection()?;
+    let lease = writer.lease()?;
+    let connection = crate::history::test::fixture_connection(&lease);
     connection.flush_prepared_statement_cache();
     connection.authorizer(Some(deny_all_sqlite))?;
   }
@@ -537,11 +538,10 @@ fn live_exchange_performs_zero_mid_exchange_sqlite_commits_and_flushes_at_settle
       .iter()
       .any(|update| matches!(update, SessionUpdate::TurnStatus { message: None }))
   );
-  assert_eq!(writer.connection()?.total_changes(), changes_before);
+  assert_eq!(crate::history::test::fixture_connection(&*writer.lease()?).total_changes(), changes_before);
 
   // Re-enable SQLite for the single batched settlement commit.
-  writer
-    .connection()?
+  crate::history::test::fixture_connection(&*writer.lease()?)
     .authorizer(None::<fn(rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks::Authorization>)?;
   fixture_connection(&live)
     .authorizer(None::<fn(rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks::Authorization>)?;
@@ -556,7 +556,7 @@ fn live_exchange_performs_zero_mid_exchange_sqlite_commits_and_flushes_at_settle
   }))?;
   crate::history::test::close_exchange(&mut live.store, exchange)?;
   assert_eq!(close_commits.load(std::sync::atomic::Ordering::Relaxed), 1);
-  assert_eq!(writer.connection()?.total_changes(), changes_before);
+  assert_eq!(crate::history::test::fixture_connection(&*writer.lease()?).total_changes(), changes_before);
   let notices =
     forge_history::notice::current_for_exchanges(fixture_connection(&live), &[exchange
       .id
@@ -714,8 +714,10 @@ async fn an_echo_of_input_forge_did_not_send_leaves_the_exchange_unchanged() -> 
     super::provider_request::input_submission_request(&state, input, provider::PromptMode::Chat)?;
   let mut other_thread = own_thread.clone();
   other_thread.harness_session_id = "plum-session".into();
-  let other_thread = state.view.get::<crate::session::provider::submission::SubmissionStore>().prepare(&other_thread)?;
-  let other_turn = state.view.get::<crate::session::provider::submission::SubmissionStore>().prepare(&own_thread)?;
+  use crate::session::provider::submission::{SubmissionPolicy, SubmissionStore};
+  let submissions = state.view.get::<SubmissionStore>();
+  let other_thread = submissions.prepare(&other_thread, SubmissionPolicy::UnkeyedPrompt)?;
+  let other_turn = submissions.prepare(&own_thread, SubmissionPolicy::UnkeyedPrompt)?;
   other_turn.bind_steering_scope(
     other_turn.record()?.attempt_id.clone(),
     forge_provider_api::InvocationScope::new(address.scope.thread(), "plum-turn"),
@@ -793,7 +795,7 @@ fn post_settlement_native_events_are_dropped_cleanly_without_patching_sqlite() -
   super::exchange::timeline_updates::reconcile_timeline(&live)?;
 
   let writer = crate::history::writer::HistoryWriter::for_root(data.path())?;
-  let changes_before = writer.connection()?.total_changes();
+  let changes_before = crate::history::test::fixture_connection(&*writer.lease()?).total_changes();
 
   // Late tool/item/turn events for the settled exchange must not fail or commit
   // to SQLite.
@@ -841,7 +843,7 @@ fn post_settlement_native_events_are_dropped_cleanly_without_patching_sqlite() -
     );
   }
 
-  assert_eq!(writer.connection()?.total_changes(), changes_before);
+  assert_eq!(crate::history::test::fixture_connection(&*writer.lease()?).total_changes(), changes_before);
   let reopened = live
     .store
     .load_exchange(&settled.id)?

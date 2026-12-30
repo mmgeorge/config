@@ -3,7 +3,7 @@ use {
   crate::{
     error::{Context, Result},
     session::{
-      Session, SessionInfo,
+      SessionRuntime, SessionDetails,
       command::{ConfigurationError, SelectionChange, SettingsFields},
       provider::{ProviderModel, ServiceTier, approval::Approvals},
     },
@@ -31,7 +31,7 @@ pub(crate) enum SettingsActivation {
 pub(crate) struct ValidatedSettings {
   pub(super) baseline: Arc<SettingsBaseline>,
   pub(super) params: SettingsFields,
-  pub(super) configured: Box<SessionInfo>,
+  pub(super) configured: Box<SessionDetails>,
   access: Option<crate::session::AccessPolicy>,
   pub(super) change: ConfigurationChange,
   pub(super) question_model: Option<crate::settings::AskModel>,
@@ -90,7 +90,7 @@ impl ValidatedSettings {
   }
 
   /// Preserve recent observations while applying only configuration fields.
-  pub(super) fn rebase(&mut self, current: &SessionInfo) {
+  pub(super) fn rebase(&mut self, current: &SessionDetails) {
     let mut rebased = current.clone();
     let selected = self.configured.as_ref();
     rebased.model = selected.model.clone();
@@ -194,7 +194,7 @@ impl ConfigurationChange {
 /// Capture a settings patch with resolved defaults and the current session
 /// baseline.
 pub(crate) fn draft_settings(
-  session: &Session,
+  session: &SessionRuntime,
   mut params: SettingsFields,
 ) -> Result<Box<SettingsDraft>> {
   let change = ConfigurationChange::resolve(&params)?;
@@ -227,7 +227,7 @@ pub(crate) fn draft_settings(
 /// Validate a draft against the current session settings and provider model
 /// catalog.
 pub(crate) fn validate_settings(
-  session: &Session,
+  session: &SessionRuntime,
   draft: Box<SettingsDraft>,
   models: &[ProviderModel],
 ) -> Result<Box<ValidatedSettings>> {
@@ -269,15 +269,15 @@ pub(crate) fn validate_settings(
 }
 
 fn validate_host_settings(
-  session: &Session,
-  configured: &mut SessionInfo,
+  session: &SessionRuntime,
+  configured: &mut SessionDetails,
   params: &SettingsFields,
   defaults: Option<&crate::settings::PortableSettings>,
 ) -> Result<Option<crate::session::AccessPolicy>> {
   configured.approval_timeout = session
     .view
     .get::<Approvals>()
-    .approval_timeout(&session.info.id)?;
+    .approval_timeout()?;
   let access = params
     .access
     .clone()
@@ -299,7 +299,7 @@ fn validate_host_settings(
 }
 
 fn resolve_configured_access(
-  session: &Session,
+  session: &SessionRuntime,
   access: &crate::session::AccessPolicy,
 ) -> Result<crate::session::AccessPolicy> {
   // Preserve the sandbox preference for providers that cannot enforce it.
@@ -314,9 +314,9 @@ fn resolve_configured_access(
 }
 
 fn plan_settings_activation(
-  session: &Session,
-  previous: &SessionInfo,
-  configured: &SessionInfo,
+  session: &SessionRuntime,
+  previous: &SessionDetails,
+  configured: &SessionDetails,
   changed_resources: Vec<CapabilityId>,
 ) -> Result<SettingsActivation> {
   let baseline;
@@ -339,7 +339,7 @@ fn plan_settings_activation(
 
 /// Resolve an inherited permission before classifying its effect on native
 /// execution.
-fn resolve_sandbox_override(session: &Session, params: &mut SettingsFields) -> Result<()> {
+fn resolve_sandbox_override(session: &SessionRuntime, params: &mut SettingsFields) -> Result<()> {
   let Some(selection) = params.sandbox_override
   else {
     return Ok(());
@@ -375,7 +375,7 @@ fn resolve_sandbox_override(session: &Session, params: &mut SettingsFields) -> R
 }
 
 fn configuration_defaults(
-  session: &Session,
+  session: &SessionRuntime,
   params: &mut SettingsFields,
 ) -> Result<Option<crate::settings::PortableSettings>> {
   let Some(revision) = params.settings_revision
@@ -403,8 +403,8 @@ fn configuration_defaults(
 
 /// Choose the strictest timing among the settings that actually changed.
 fn settings_activation(
-  previous: &SessionInfo,
-  selected: &SessionInfo,
+  previous: &SessionDetails,
+  selected: &SessionDetails,
   mut changed: Vec<CapabilityId>,
   manifest: &forge_provider_api::CapabilityManifest,
 ) -> SettingsActivation {
@@ -419,7 +419,7 @@ fn settings_activation(
   SettingsActivation::HostOnly
 }
 
-fn model_changes(previous: &SessionInfo, selected: &SessionInfo, changed: &mut Vec<CapabilityId>) {
+fn model_changes(previous: &SessionDetails, selected: &SessionDetails, changed: &mut Vec<CapabilityId>) {
   if selected.model != previous.model
     || selected.resolved_model != previous.resolved_model
     || selected.context_window != previous.context_window

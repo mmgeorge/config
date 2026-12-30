@@ -44,7 +44,7 @@ enum ReviewBody<'a> {
 /// shapes before the general REST review record.
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(untagged)]
-pub enum ReviewReceipt {
+pub(crate) enum ReviewReceipt {
   /// Retain the complete observation that confirmed a header write.
   Header(Box<crate::header::HeaderValues>),
   PullRequest(crate::pull_request::PullRequestState),
@@ -55,7 +55,8 @@ pub enum ReviewReceipt {
 }
 
 impl ReviewReceipt {
-  pub fn review(id: u64, state: Option<String>, body: Option<String>) -> Self {
+  #[cfg(test)]
+  pub(crate) fn review(id: u64, state: Option<String>, body: Option<String>) -> Self {
     Self::Review(Box::new(RestReview {
       id: Some(id),
       state,
@@ -122,7 +123,7 @@ struct PullBase {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
-pub struct CreatedPullRequest {
+pub(crate) struct CreatedPullRequest {
   #[serde(skip_serializing_if = "Option::is_none")]
   html_url: Option<String>,
   number: u64,
@@ -139,7 +140,7 @@ pub struct CreatedPullRequest {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
-pub struct RestReview {
+pub(crate) struct RestReview {
   #[serde(deserialize_with = "Option::deserialize")]
   pub(crate) id: Option<u64>,
   #[serde(skip_serializing_if = "Option::is_none")]

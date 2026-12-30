@@ -1,11 +1,12 @@
 //! Run provider turns, apply session commands and keep the active exchange
 //! available between turns.
-use crate::history::session_cache::SessionCache;
+
+pub(crate) mod record;
 use crate::history::session::repository as session_history;
-pub use crate::session_info::{HarnessPreference, SessionInfo, SessionPurpose};
+pub use crate::session::record::{HarnessPreference, SessionDetails, SessionPurpose, SessionRecord};
 pub(crate) use crate::{
   error::SessionUnavailableError,
-  session_info::{AsideOrigin, ContextUsage, ForkCreation, ModelSetting, PlanExecutor},
+  session::record::{AsideOrigin, ContextUsage, ForkCreation, ModelSetting, PlanExecutor},
 };
 mod snapshot;
 pub(crate) use {
@@ -139,13 +140,11 @@ mod question_input;
 
 mod question_event;
 
-mod question_tool;
-
 #[cfg(test)]
-pub(crate) use question_event::QuestionOperationId;
-pub(crate) use question_event::{
-  QuestionChange, QuestionCreation, QuestionCreationOrigin, QuestionEventError, QuestionEvents,
-  QuestionToolCall,
+pub(crate) use questions::QuestionOperationId;
+pub(crate) use {
+  question_event::{QuestionEventError, QuestionEvents},
+  questions::{QuestionChange, QuestionCreation, QuestionCreationOrigin, QuestionToolCall},
 };
 
 mod command_queue;
@@ -310,7 +309,7 @@ pub(crate) struct ProvisionalFork {
 
 /// Coordinates provider turns, durable state, plan review, goals, and
 /// interaction checkpoints.
-pub struct Session {
+pub struct SessionRuntime {
   source_locations: SourceLocations,
   pub(crate) runtime: Arc<WorkspaceRuntime>,
   /// The model answering a question about the plan or a choice, until that
@@ -354,7 +353,7 @@ pub struct Session {
   removed_exchange_id: Option<forge_provider_api::ExchangeId>,
   client_id: String,
   provider_runtime: Arc<ProviderRuntime>,
-  info: SessionInfo,
+  info: SessionDetails,
   capability: ProviderCapability,
   latest_manifest: Option<forge_provider_api::CapabilityManifest>,
   last_settings_change: Option<crate::session::provider::SettingsChange>,
@@ -376,7 +375,7 @@ pub struct Session {
   turn_cancellation: Arc<TurnCancellation>,
 }
 
-impl Session {
+impl SessionRuntime {
   /// Acquire the session lease and create the state the session loop needs.
   pub(crate) fn open(
     request: InitializeRequest,
@@ -606,29 +605,12 @@ impl Session {
     Ok(snapshot)
   }
 
-  fn session_view(&self) -> Result<SessionInfo> {
-    if self.is_provisional() {
-      return self.live_session_view();
-    }
+  fn session_view(&self) -> Result<SessionRecord> {
     let mut session = self.info.clone();
-    let committed = self
-      .store
-      .load_session(&session.id)?
-      .context("observed session is missing")?;
-    session.name = committed.name;
-    session.active_task = committed.active_task;
-    Ok(session)
-  }
-
-  fn live_session_view(&self) -> Result<SessionInfo> {
-    let mut session = self.info.clone();
-    if session.id == self.view.session_id() {
-      if let Some(name) = self.view.get::<crate::session::name::SessionName>().cached_name() {
-        session.name = name;
-      }
-      session.active_task = self.view.get::<crate::session::tasks::SessionTasks>().current()?;
+    if let Some(name) = self.view.get::<crate::session::name::SessionName>().cached_name() {
+      session.name = name;
     }
-    Ok(session)
+    self.view.session.to_record(session)
   }
 
   /// Share session data that callers can read while the session is busy.
@@ -662,7 +644,7 @@ impl Session {
   }
 
   fn task_prompt_mode(&self) -> Result<PromptMode> {
-    let Some(task) = self.view.get::<crate::session::tasks::SessionTasks>().current()?
+    let Some(task) = self.view.session.task()?
     else {
       return Ok(PromptMode::Chat);
     };
@@ -685,7 +667,7 @@ impl Session {
 
   #[cfg(test)]
   fn current_execution(&self) -> Result<Option<PlanExecutionRecord>> {
-    let Some(task) = self.view.get::<crate::session::tasks::SessionTasks>().current()?
+    let Some(task) = self.view.session.task()?
     else {
       return Ok(None);
     };
@@ -717,8 +699,7 @@ impl Session {
   fn clear_name_for_removed_prompt(&mut self, removed: &Exchange) -> Result<()> {
     if self.following_usage.is_some()
       || self
-        .view
-        .get::<SessionCache>()
+        .view.session
         .has_open_exchange(Some(&removed.id))?
     {
       return Ok(());
@@ -778,7 +759,7 @@ impl Session {
   }
 
   fn save_turn_metadata(&mut self) -> Result<()> {
-    let approval_timeout = self.view.get::<Approvals>().approval_timeout(&self.info.id)?;
+    let approval_timeout = self.view.get::<Approvals>().approval_timeout()?;
     let (name, updated_at_ms) = session_history::save_completed_session_metadata(
       &self.store,
       &self.info.id,
@@ -794,16 +775,12 @@ impl Session {
   }
 
   fn save_session(&mut self) -> Result<()> {
-    self.info.approval_timeout = self.view.get::<Approvals>().approval_timeout(&self.info.id)?;
+    self.info.approval_timeout = self.view.get::<Approvals>().approval_timeout()?;
     let now_ms = self.clock.now_ms();
     self.info.acquire_lease(&self.client_id)?;
     self.info.updated_at_ms = now_ms;
-    session_history::save_leased_session(&mut self.store, &self.info, &self.client_id)?;
-    self.info.name = self
-      .store
-      .load_session(&self.info.id)?
-      .context("owned session is missing")?
-      .name;
+    self.info.name =
+      session_history::save_configured_session(&mut self.store, &self.info, &self.client_id, None)?;
     Ok(())
   }
 
@@ -814,14 +791,14 @@ impl Session {
   }
 }
 
-impl Drop for Session {
+impl Drop for SessionRuntime {
   fn drop(&mut self) {
     let _ = self.release_lease();
   }
 }
 
 fn preference_for_session(
-  session: &SessionInfo,
+  session: &SessionDetails,
   previous: Option<HarnessPreference>,
 ) -> HarnessPreference {
   let mut model_setting = previous

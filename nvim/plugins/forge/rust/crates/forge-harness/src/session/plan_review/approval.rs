@@ -1,6 +1,5 @@
 //! Record review decisions and apply them when their exchange closes.
 
-use crate::history::session_cache::SessionCache;
 use crate::plan::PlanFileStore;
 use crate::session::questions::SessionQuestions;
 use {
@@ -8,7 +7,7 @@ use {
   crate::{
     error::{Context, Result},
     plan::{PlanExecutionState, PlanLifecycleKind, PlanLifecycleRecord, PlanRecord, PlanState},
-    session::{ActiveElicitation, OutputUpdate, Exchange, Session},
+    session::{ActiveElicitation, OutputUpdate, Exchange, SessionRuntime},
   },
   std::sync::Arc,
 };
@@ -32,7 +31,7 @@ pub(in crate::session) struct RecordedPlanApproval {
 /// Returns no event when the plan has no pending review questions, such as
 /// after a refused acceptance withdrew them.
 pub(in crate::session) fn plan_review_question_event(
-  session: &Session,
+  session: &SessionRuntime,
   plan_id: &str,
 ) -> Result<Vec<OutputUpdate>> {
   // Read committed history: the question handler recorded them outside this
@@ -60,7 +59,7 @@ pub(in crate::session) fn plan_review_question_event(
 
 /// Prepare and record a review decision without changing the active task.
 pub(in crate::session) fn review_approval_record(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   exchange_id: String,
   command: &crate::session::command::CommandId,
   selection: &crate::session::command::PlanExecutionSelection,
@@ -76,7 +75,7 @@ pub(in crate::session) fn review_approval_record(
     );
     return Ok(());
   }
-  let task = session.view.get::<crate::session::tasks::SessionTasks>().current()?.context("active task missing")?;
+  let task = session.view.session.task()?.context("active task missing")?;
   let (next, records) = session.view.plans().prepare_execution(
     validated,
     session.goal_max_turns,
@@ -99,7 +98,7 @@ pub(in crate::session) fn review_approval_record(
 
 /// Reject the recorded review without affecting a different exchange.
 pub(in crate::session) fn review_approval_reject(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   exchange_id: &str,
   reason: &str,
 ) -> Result<()> {
@@ -119,7 +118,7 @@ pub(in crate::session) fn review_approval_reject(
 }
 
 /// Release the pending decision after its exchange commits.
-pub(in crate::session) fn review_approval_release(session: &mut Session, exchange_id: &str) {
+pub(in crate::session) fn review_approval_release(session: &mut SessionRuntime, exchange_id: &str) {
   if session
     .recorded_plan_approval
     .as_ref()
@@ -131,7 +130,7 @@ pub(in crate::session) fn review_approval_release(session: &mut Session, exchang
 
 /// Recheck the reviewed source and select the decision owned by this close.
 pub(in crate::session) fn approval_prepare(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   exchange: &Exchange,
   outcome: crate::session::ExchangeOutcome,
 ) -> Result<Option<crate::session::tasks::ApprovedPlanClose>> {
@@ -142,8 +141,8 @@ pub(in crate::session) fn approval_prepare(
   else {
     return submitted_approval_prepare(session, exchange, outcome);
   };
-  let runtime = session.view.get::<SessionCache>().runtime()?;
-  let current = runtime.active_task.as_ref();
+  let runtime = session.view.session.runtime()?;
+  let current = runtime.task.as_ref();
   let checked = (|| -> Result<()> {
     crate::error::ensure!(
       outcome == crate::session::ExchangeOutcome::Complete
@@ -205,7 +204,7 @@ pub(in crate::session) fn approval_prepare(
 /// Prepare automatic implementation from the revision approved by this
 /// exchange.
 fn submitted_approval_prepare(
-  live: &Session,
+  live: &SessionRuntime,
   exchange: &Exchange,
   outcome: crate::session::ExchangeOutcome,
 ) -> Result<Option<crate::session::tasks::ApprovedPlanClose>> {
@@ -215,8 +214,8 @@ fn submitted_approval_prepare(
   {
     return Ok(None);
   }
-  let runtime = live.view.get::<SessionCache>().runtime()?;
-  let Some(task) = runtime.active_task.as_ref()
+  let runtime = live.view.session.runtime()?;
+  let Some(task) = runtime.task.as_ref()
   else {
     return Ok(None);
   };
@@ -301,8 +300,7 @@ fn submitted_approval_prepare(
       approval_mode: session.approval_mode,
       executor: session.plan_executor.clone(),
     };
-    let mut session = session.clone();
-    session.active_task = Some(task.clone());
+    let session = session.clone().with_task(Some(task.clone()));
     SessionPlans::implementation_task_prepare(
       &session,
       &plan,

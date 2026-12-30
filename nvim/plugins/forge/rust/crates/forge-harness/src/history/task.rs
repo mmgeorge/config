@@ -1,5 +1,10 @@
 use {
-  super::{HistoryStore, question_cache, session_cache::SessionCache},
+  super::{
+    HistoryStore,
+    live_session::Session,
+    pending::{PendingRemoval, PendingSource},
+    question_cache,
+  },
   crate::{
     error::{Context, Result, ensure},
     task::{Task, TaskRevision, WorkflowSnapshot},
@@ -115,12 +120,11 @@ pub(crate) fn close_exchange<'exchange>(
     checkpoint,
     children,
   };
-  let cache = store.session_cache(&exchange.session_id)?;
-  let output = cache.with_task_mutation(|| {
+  let session = store.live_session(&exchange.session_id)?;
+  let output = session.with_task_mutation(|| {
     write_task(
+      &session,
       store,
-      &cache,
-      &exchange.session_id,
       TaskFence::Close(close),
       now_ms,
       |active| change(active, workspace_changed),
@@ -129,52 +133,52 @@ pub(crate) fn close_exchange<'exchange>(
   })?;
   store.pending_settlements.remove(&exchange.id);
   if matches!(exchange.state(), ExchangeState::Failed | ExchangeState::Cancelled)
-    && let Some(pending) = super::writer::HistoryWriter::started(&store.data_root)
+    && let Some(pending) = store.root.started()
       .and_then(|writer| writer.pending(&exchange.session_id))
   {
     for id in pending.steering_ids(&exchange.id) {
-      pending.remove(&id);
+      pending.remove(&id, PendingRemoval::Input);
     }
   }
   if output.is_none() {
     // A prior commit can survive a lost acknowledgement. Reload its committed
     // task state.
-    store.refresh_session_cache(&exchange.session_id)?;
+    session.refresh(store, false)?;
   }
-  super::session_cache::update_exchange_cache(store, exchange)?;
+  session.update_exchange(exchange)?;
   Ok(output.flatten())
 }
 
 /// Commit under the task mutation gate. A repeated exchange close may reuse its
 /// saved result.
 pub(super) fn write_task<'exchange, Staged, Output>(
+  session: &Session,
   store: &mut HistoryStore,
-  cache: &SessionCache,
-  session_id: &str,
   fence: TaskFence<'_>,
   now_ms: i64,
   change: impl FnOnce(&mut Option<Task>) -> Result<(Staged, TaskRecords<'exchange>)>,
   publish: impl FnOnce(Staged) -> Output,
 ) -> Result<Option<Output>> {
+  let session_id = session.session_id();
   if let Some(failure) = store.history_write_failure(session_id) {
     return Err(failure.into());
   }
-  let runtime = cache.runtime()?;
-  fence.validate(runtime.active_task.as_ref())?;
+  let runtime = session.runtime()?;
+  fence.validate(runtime.task.as_ref())?;
   let close = match &fence {
     TaskFence::Close(close) => Some(close),
     TaskFence::Revision(_) | TaskFence::Turn(_) => None,
   };
-  let mut active = runtime.active_task.clone();
+  let mut active = runtime.task.clone();
   let (output, mut records) = change(&mut active)?;
-  // The cached task keeps the checkpoint until this commit succeeds.
+  // The live task keeps the checkpoint until this commit succeeds.
   if let Some(checkpoint) = active
     .as_mut()
     .and_then(|task| task.take_unsaved_checkpoint())
   {
     records.checkpoint.push(checkpoint.as_ref().clone());
   }
-  let previous = &runtime.active_task;
+  let previous = &runtime.task;
   if let Some(rollback) = &records.rollback {
     rollback.validate_lease(store, session_id)?;
   }
@@ -225,7 +229,7 @@ pub(super) fn write_task<'exchange, Staged, Output>(
         .as_ref()
         .is_none_or(|task| task.id != previous.id || task.kind() != previous.kind())
     })
-    .and_then(|_| super::writer::HistoryWriter::started(&store.data_root))
+    .and_then(|_| store.root.started())
     .and_then(|writer| writer.pending(session_id));
   let roots = &store.plan_roots;
   let mut committed_plans = Vec::new();
@@ -246,7 +250,7 @@ pub(super) fn write_task<'exchange, Staged, Output>(
   if let Some(close) = close
     && let Err(error) = super::exchange_close::write_checkpoint_and_exchange(
       &transaction,
-      &store.session_caches,
+      &store.root,
       &store.objects,
       close.exchange,
       close.checkpoint.as_ref(),
@@ -284,7 +288,7 @@ pub(super) fn write_task<'exchange, Staged, Output>(
     .rollback
     .as_ref()
     .map(|rollback| {
-      let writer = super::writer::HistoryWriter::started(&store.data_root);
+      let writer = store.root.started();
       rollback.apply(&transaction, writer.as_ref())
     })
     .transpose()?;
@@ -301,7 +305,7 @@ pub(super) fn write_task<'exchange, Staged, Output>(
   if let Some(exchange) = records.exchange.as_deref() {
     super::exchange::writes::write_task_exchange(
       &transaction,
-      &store.session_caches,
+      &store.root,
       &store.objects,
       session_id,
       exchange,
@@ -415,8 +419,7 @@ pub(super) fn write_task<'exchange, Staged, Output>(
     let retired =
       super::plan::retire_task_questions(&transaction, session_id, previous.id.as_str())?;
     if let Some(pending_inputs) = &retiring_inputs {
-      use forge_history::pending_messages::PendingSource;
-      for message in pending_inputs.snapshot() {
+      for message in pending_inputs.snapshot(|message| matches!(message.source, PendingSource::Question(_))) {
         if matches!(&message.source, PendingSource::Question(reply)
                     if reply.task_id.as_deref() == Some(previous.id.as_str()))
         {
@@ -482,7 +485,7 @@ pub(super) fn write_task<'exchange, Staged, Output>(
     }
     for session in question_sessions {
       if let Some(refresh) =
-        question_cache::prepare_snapshot_refresh(&store.session_caches, session, &transaction)?
+        question_cache::prepare_snapshot_refresh(&store.root, session, &transaction)?
       {
         question_refreshes.push(refresh);
       }
@@ -491,7 +494,7 @@ pub(super) fn write_task<'exchange, Staged, Output>(
   else if !retired_questions.is_empty()
     && let Some(previous) = previous
     && let Some(refresh) = question_cache::prepare_task_retirement_snapshot(
-      &store.session_caches,
+      &store.root,
       session_id,
       previous.id.as_str(),
       &retired_questions,
@@ -511,25 +514,25 @@ pub(super) fn write_task<'exchange, Staged, Output>(
   }
   if let Some(pending_inputs) = retiring_inputs {
     for id in removed_replies {
-      pending_inputs.remove(&id);
+      pending_inputs.remove(&id, PendingRemoval::Input);
     }
   }
   if let Some(changes) = rollback_changes {
     super::rollback::remove_queued_inputs(changes.removed_inputs);
-    cache.retire_task_notices(changes.retired_notices)?;
+    session.retire_task_notices(changes.retired_notices)?;
   }
   for refresh in question_refreshes {
     refresh.publish();
   }
   if records.rollback.is_some() {
-    store.refresh_cached_exchanges(session_id)?;
+    session.refresh(store, true)?;
   }
   if let Some(exchange) = records.exchange.as_deref() {
-    super::session_cache::update_exchange_cache(store, exchange)?;
+    session.update_exchange(exchange)?;
   }
-  cache.update_task(
+  session.update_task(
     active,
-    super::session_cache::CommittedPlans {
+    super::live_session::CommittedPlans {
       execution_plan,
       committed: &committed_plans,
       lifecycle: &records.lifecycle,
@@ -555,22 +558,22 @@ mod tests {
     let mut store = HistoryStore::open(root.path())?;
     let session = super::super::test::session("session", "workspace");
     store.save_session(&session)?;
-    store.lock_session(&session.id, "owner")?;
-    let _cache = store.session_cache(&session.id)?;
+    store.lock_session(&session.details.id, "owner")?;
+    let live = store.live_session(&session.details.id)?;
     let files = crate::plan::PlanFileStore::new(root.path(), root.path())?;
     let document = crate::plan::test_fixture("orchard", "Plant an orchard.");
     files.create_working_document("session", "orchard", &document)?;
     let task = Task::plan(crate::plan::fixture_plan("orchard", "Plant an orchard."), 1)?;
-    store.commit_task_change("session", None, 1, |active| {
+    live.commit_task(&mut store, TaskFence::Revision(None), 1, |active| {
       *active = Some(task.clone());
-      Ok(())
+      Ok(((), TaskRecords::default()))
     })?;
     let working = files.plan_dir("session", "orchard").join("working.json");
     let submitted = files.submitted_document_path("session", "orchard", 1);
     let original = std::fs::read(&working)?;
     let submit = |store: &mut HistoryStore, files: crate::plan::PlanFileWrite| {
       let fence = TaskFence::Revision(Some(&task.revision));
-      store.commit_task("session", fence, 2, |active| {
+      live.commit_task(store, fence, 2, |active| {
         active
           .as_mut()
           .context("planning task is missing")?
@@ -630,22 +633,22 @@ mod tests {
     let mut store = HistoryStore::open(root.path())?;
     let session = super::super::test::session("session", "workspace");
     store.save_session(&session)?;
-    store.lock_session(&session.id, "owner")?;
-    let cache = store.session_cache(&session.id)?;
+    store.lock_session(&session.details.id, "owner")?;
+    let live = store.live_session(&session.details.id)?;
     let goal = Task::goal("Finish one goal".into(), TurnBudget::default(), 1);
-    store.commit_task_change(&session.id, None, 1, |active| {
+    live.commit_task(&mut store, TaskFence::Revision(None), 1, |active| {
       *active = Some(goal.clone());
-      Ok(())
+      Ok(((), TaskRecords::default()))
     })?;
-    assert_eq!(cache.runtime()?.active_task.as_ref().unwrap().revision, goal.revision);
-    drop(cache);
+    assert_eq!(live.runtime()?.task.as_ref().unwrap().revision, goal.revision);
+    drop(live);
     drop(store);
     let mut store = HistoryStore::open(root.path())?;
-    store.lock_session(&session.id, "replacement-owner")?;
-    let cache = store.session_cache(&session.id)?;
-    let recovered = cache
+    store.lock_session(&session.details.id, "replacement-owner")?;
+    let live = store.live_session(&session.details.id)?;
+    let recovered = live
       .runtime()?
-      .active_task
+      .task
       .clone()
       .context("committed goal was lost")?;
     assert_eq!(recovered.id, goal.id);
@@ -655,24 +658,25 @@ mod tests {
     );
     assert_ne!(recovered.revision, goal.revision);
     assert_eq!(recovered.status(), crate::task::TaskStatus::Paused);
-    let stored = forge_history::session::task::<crate::task::Task>(&store.connection, &session.id)?
+    let stored = forge_history::session::task::<crate::task::Task>(&store.connection, &session.details.id)?
       .context("stored goal was lost")?;
     assert_eq!(stored.revision, goal.revision);
     assert_eq!(stored.status(), crate::task::TaskStatus::Running);
-    let stale = store
-      .commit_task_change::<()>(&session.id, Some(&goal.revision), 2, |_| {
+    let stale = live
+      .commit_task::<()>(&mut store, TaskFence::Revision(Some(&goal.revision)), 2, |_| {
         crate::error::bail!("stale task passed the revision check")
       })
       .unwrap_err();
     assert!(matches!(stale.kind(), crate::HarnessError::StaleTaskError(_)));
-    store.commit_task_change(&session.id, Some(&recovered.revision), 3, |active| {
+    live.commit_task(&mut store, TaskFence::Revision(Some(&recovered.revision)), 3, |active| {
       active
         .as_mut()
         .context("missing recovered goal")?
-        .resume(None, 3)
+        .resume(None, 3)?;
+      Ok(((), TaskRecords::default()))
     })?;
     let resumed =
-      forge_history::session::task::<crate::task::Task>(&store.connection, &session.id)?
+      forge_history::session::task::<crate::task::Task>(&store.connection, &session.details.id)?
         .context("resumed goal was lost")?;
     assert_eq!(resumed.id, recovered.id);
     assert_eq!(resumed.status(), crate::task::TaskStatus::Running);
@@ -689,31 +693,31 @@ mod tests {
     let mut store = HistoryStore::open(root.path())?;
     let session = super::super::test::session("catalog", "workspace");
     store.save_session(&session)?;
-    store.lock_session(&session.id, "owner")?;
-    let cache = store.session_cache(&session.id)?;
+    store.lock_session(&session.details.id, "owner")?;
+    let live = store.live_session(&session.details.id)?;
     let goal = Task::goal("Catalog the seeds.".into(), TurnBudget::default(), 1);
-    store.commit_task_change(&session.id, None, 1, |active| {
+    live.commit_task(&mut store, TaskFence::Revision(None), 1, |active| {
       *active = Some(goal.clone());
-      Ok(())
+      Ok(((), TaskRecords::default()))
     })?;
-    let (previous, _) = cache.callback_snapshot()?;
-    store.commit_task_change(&session.id, Some(&goal.revision), 2, |active| {
+    let (previous, _) = live.callback_snapshot()?;
+    live.commit_task(&mut store, TaskFence::Revision(Some(&goal.revision)), 2, |active| {
       *active = None;
-      Ok(())
+      Ok(((), TaskRecords::default()))
     })?;
-    let (removed, _) = cache.callback_snapshot()?;
-    store.commit_task_change(&session.id, None, 3, |active| {
+    let (removed, _) = live.callback_snapshot()?;
+    live.commit_task(&mut store, TaskFence::Revision(None), 3, |active| {
       *active = Some(goal.clone());
-      Ok(())
+      Ok(((), TaskRecords::default()))
     })?;
-    let (current, _) = cache.callback_snapshot()?;
+    let (current, _) = live.callback_snapshot()?;
     assert!(previous < removed && removed < current);
     let permit = goal.permit();
     assert!(matches!(
-      cache.with_task_callback(previous, Some(&permit), || Ok(())).unwrap_err().kind(),
+      live.with_task_callback(previous, Some(&permit), || Ok(())).unwrap_err().kind(),
       crate::HarnessError::StaleTaskError(_)
     ));
-    cache.with_task_callback(current, Some(&permit), || Ok(()))?;
+    live.with_task_callback(current, Some(&permit), || Ok(()))?;
     Ok(())
   }
 }

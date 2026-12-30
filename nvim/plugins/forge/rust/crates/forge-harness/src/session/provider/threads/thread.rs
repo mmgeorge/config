@@ -8,7 +8,7 @@ use {
       ThreadIdentity, ThreadScope, TurnId, TurnReport, TurnUpdate, TurnUpdates,
       events::{NativeEventSource, QueueItem},
       lifecycle_error::turn_protocol_error,
-      submission::{SendAttempt, Submission},
+      submission::{SendAttempt, Submission, SubmissionPolicy},
     },
   },
   forge_provider_api::{
@@ -518,7 +518,7 @@ impl ThreadHandle {
     if prompt.request.submission.is_none() {
       prompt.request.submission = Some(
         store
-          .prepare(&prompt.request)
+          .prepare(&prompt.request, SubmissionPolicy::UnkeyedPrompt)
           .map_err(|_| turn_protocol_error())?,
       );
     }

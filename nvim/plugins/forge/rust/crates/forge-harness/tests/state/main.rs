@@ -9,7 +9,6 @@ mod permission;
 mod plan;
 mod plan_history;
 mod settings;
-mod timeline;
 mod transcript;
 
 fn running_exchange(

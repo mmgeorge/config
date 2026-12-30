@@ -245,7 +245,7 @@ external_sources!(
   crate::session::tools::TaskReplacedError,
   crate::session::tools::ToolError,
   forge_history::database::DatabaseError,
-  forge_history::writer::HistoryWriteError,
+  crate::history::writer::HistoryWriteError,
   forge_history::exchange::rollback::UnsettledChildError,
   forge_trace::TraceError,
   forge_protocol::timeout::InputTimeoutError,

@@ -9,7 +9,7 @@ use {
     history::writer::HistoryWriter,
     session::{
       ExchangeEvent, provider::{ProviderError, approval::Approvals},
-      question_tool::QuestionToolAdmission, turn_interrupt::TurnInterrupt,
+      questions::QuestionToolAdmission, turn_interrupt::TurnInterrupt,
     },
   },
 };

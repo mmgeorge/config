@@ -4,7 +4,7 @@ use {
     error::Result,
     history::HistoryStore,
     session::{
-      Exchange, ExchangeState, PlanRecord, timeline::SharedTimeline, checks::CheckSupervisor,
+      Exchange, ExchangeState, PlanRecord, timeline::SharedTimeline,
       phase::SessionPhase, questions::QuestionRecord,
     },
     task::{Task, TaskStatus},
@@ -77,19 +77,23 @@ impl ExchangeStatus {
     Self::sample(plan, exchange, exchange)
   }
 
-  /// Apply task, check, compaction and question state after releasing the
-  /// timeline lock.
+  /// Identify the exchange whose pending checks can keep it working.
+  pub(in crate::session) fn waiting_exchange(&self) -> Option<&str> {
+    self.waiting_with_checks.as_ref().map(|(id, _)| id.as_str())
+  }
+
+  /// Apply task, check, compaction and question state.
   pub(in crate::session) fn phase(
     self,
-    checks: &CheckSupervisor,
+    checks_pending: bool,
     task: Option<&Task>,
     compaction_started_at_ms: Option<i64>,
     plan: Option<&PlanRecord>,
     required: Option<&QuestionRecord>,
-  ) -> Result<SessionPhase> {
+  ) -> SessionPhase {
     let mut phase = self.phase;
-    if let Some((exchange_id, working)) = self.waiting_with_checks
-      && checks.has_pending_checks(&exchange_id)?
+    if checks_pending
+      && let Some((_, working)) = self.waiting_with_checks
     {
       phase = working;
     }
@@ -111,7 +115,7 @@ impl ExchangeStatus {
         exchange_id: Some(question.exchange_id.clone()),
       };
     }
-    Ok(phase)
+    phase
   }
 
   fn sample(

@@ -9,12 +9,12 @@ use {
     patch::{BufferPatch, BufferSnapshot},
   },
   forge_harness::{
-    plan::{PlanAnnotationInput, PlanFileStore, PlanRecord, PlanState, ReviewAnnotation},
+    plan::{PlanAnnotationInput, PlanRecord, PlanState, ReviewAnnotation, fixtures},
     session::timeline::ViewRequest,
   },
   forge_plan::{DeclarationDesign, DeclarationFile, FunctionBehavior, FunctionBody},
   serde::{Deserialize, Serialize},
-  std::collections::BTreeMap,
+  std::{collections::BTreeMap, path::PathBuf},
 };
 
 const ROUTE_SIGNATURE: &str = "pub fn choose_route(destination: usize);";
@@ -26,11 +26,9 @@ fn save_revision(
   root: &tempfile::TempDir,
   session: &str,
   plan: &forge_plan::document::PlanDocument,
-) -> Result<String> {
+) -> Result<(PathBuf, String)> {
   let data = root.path().join("data");
-  let files = PlanFileStore::new(&data, root.path())?;
-  let path = files.create_working_document(session, "review", plan)?;
-  let (_, _, digest) = files.submit_document_revision(session, "review", 1, 1)?;
+  let (path, digest) = fixtures::seed_submitted(&data, root.path(), session, plan, 1)?;
   let saved = PlanRecord {
     id: "review".into(),
     session_id: session.into(),
@@ -58,7 +56,7 @@ fn save_revision(
   )]
   let mut store = HistoryStore::open(&data)?;
   store.save_plan(&saved)?;
-  Ok(digest)
+  Ok((path, digest))
 }
 
 fn open(name: &str, digest: &str, plan: &forge_plan::document::PlanDocument) -> ViewRequest {
@@ -82,6 +80,7 @@ fn open(name: &str, digest: &str, plan: &forge_plan::document::PlanDocument) -> 
 
 struct Review {
   test: SessionFixture,
+  working_path: PathBuf,
   digest: String,
   plan: forge_plan::document::PlanDocument,
 }
@@ -90,8 +89,13 @@ impl Review {
   fn save(test: SessionFixture, design: DeclarationDesign) -> Result<Self> {
     let mut plan = forge_plan::document::test_fixture("review", "Review the changes.");
     plan.design = design;
-    let digest = save_revision(&test.state, &test.session, &plan)?;
-    Ok(Self { test, digest, plan })
+    let (working_path, digest) = save_revision(&test.state, &test.session, &plan)?;
+    Ok(Self {
+      test,
+      working_path,
+      digest,
+      plan,
+    })
   }
 
   async fn request(
@@ -165,10 +169,6 @@ impl Review {
       })
       .await?;
     Ok(())
-  }
-
-  fn files(&self) -> Result<PlanFileStore> {
-    PlanFileStore::new(self.test.state.path().join("data"), self.test.state.path())
   }
 
   async fn mark(
@@ -291,8 +291,8 @@ async fn unviewing_one_line_splits_the_file_across_sections_after_reopen() -> Re
 #[tokio::test]
 async fn a_comment_stays_on_a_renamed_declaration_the_open_review_never_showed() -> Result<()> {
   let mut review = file_review().await?;
-  let working = review.files()?.working_path(&review.test.session, "review");
-  let line = std::fs::read_to_string(&working)?
+  let working = &review.working_path;
+  let line = std::fs::read_to_string(working)?
     .lines()
     .position(|row| row.contains("pub fn b();"))
     .context("missing declaration row")? as u32
@@ -951,8 +951,7 @@ async fn split_behavior_progress_round_trips_by_authored_row() -> Result<()> {
   review.mark(&opened.snapshot, "viewed", &[removed]).await?;
 
   let path = review
-    .files()?
-    .working_path(&review.test.session, "review")
+    .working_path
     .with_file_name(format!("review-viewed-v2-{}.json", opened.saved_source_digest()));
   let mut persisted: SavedProgress = serde_json::from_slice(&std::fs::read(&path)?)?;
   // The authored proposal has a signature, behavior heading, then both signs
@@ -1002,8 +1001,7 @@ async fn split_behavior_progress_round_trips_by_authored_row() -> Result<()> {
 #[tokio::test]
 async fn compact_file_bodies_keep_saved_feedback_positions() -> Result<()> {
   let review = catalog_review().await?;
-  let path = review.files()?.working_path(&review.test.session, "review");
-  let markdown = std::fs::read_to_string(path)?;
+  let markdown = std::fs::read_to_string(&review.working_path)?;
   let line_of = |declaration| -> Result<u32> {
     let index = markdown
       .lines()

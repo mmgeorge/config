@@ -1,6 +1,5 @@
 //! Run an input directly for a test session without a server loop.
 
-use crate::history::session_cache::SessionCache;
 use super::*;
 
 #[derive(serde::Serialize)]
@@ -10,7 +9,7 @@ struct ProviderErrorEvent {
 }
 
 pub(in crate::session) async fn run_interaction(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   input: ProviderInput,
   mode: PromptMode,
   admission: Option<ExchangeAdmission>,
@@ -24,7 +23,7 @@ pub(in crate::session) async fn run_interaction(
 }
 
 async fn run_local_prompt(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   text: String,
   mode: PromptMode,
   admission: Option<ExchangeAdmission>,
@@ -44,7 +43,7 @@ async fn run_local_prompt(
 
 /// Drive provider jobs until the turn finishes or pauses.
 pub(in crate::session) async fn run_local_input(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   mut request: InputRequest,
   updates: updates::SessionUpdateStream,
 ) -> Result<ExchangeResult> {
@@ -80,7 +79,7 @@ pub(in crate::session) async fn run_local_input(
       .replace(&crate::session::provider::SessionId::from(session.info.id.as_str()))
       .await?;
     session.view.get::<crate::session::provider::SessionProvider>().events.replace(events);
-    session.view.get::<SessionCache>().clear_configuration_uncertainty();
+    session.view.session.clear_configuration_uncertainty();
     crate::session::provider_events::clear_effective_capabilities(session)?;
   }
   loop {

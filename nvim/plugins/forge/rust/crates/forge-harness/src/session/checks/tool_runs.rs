@@ -497,14 +497,23 @@ mod tests {
 
   fn session(
     root: &std::path::Path,
-  ) -> crate::error::Result<(crate::session::Session, InvocationScope)> {
-    crate::session::checks::configure_fixture(root);
+  ) -> crate::error::Result<(crate::session::SessionRuntime, InvocationScope)> {
+    let directory = root.join(".forge");
+    std::fs::create_dir_all(&directory)?;
+    let definitions = ["active", "fix", "last", "verify-chart"]
+      .map(|name| format!(
+        "[[checks]]\nname = '{name}'\n[checks.command]\ntype = 'lint'\n\
+         [[checks.command.check.select]]\ntype = 'all'\nargv = ['inspect']\n\
+         [[checks.command.fix.select]]\ntype = 'all'\nargv = ['repair']\n"
+      ))
+      .concat();
+    std::fs::write(directory.join("checks.toml"), definitions)?;
     let mut session = crate::session::test::initialize(crate::session::test::initialize_request(
       root,
       &root.join("data"),
       "charts",
     ))?;
-    session.store.save_session(&session.info)?;
+    session.store.save_session_details(&session.info)?;
     let mut exchange = crate::history::test::running_exchange("chart-checks");
     exchange.session_id.clone_from(&session.info.id);
     exchange.agent_id.clone_from(&session.info.primary_agent_id);
@@ -519,51 +528,28 @@ mod tests {
   }
 
   fn check_request(
-    session: &crate::session::Session,
+    session: &crate::session::SessionRuntime,
     scope: InvocationScope,
     operation: Operation,
     id: &str,
   ) -> crate::error::Result<(CheckRequest, oneshot::Receiver<Result<CheckRunIds, CheckRequestError>>)>
   {
     let runner = session.view.get::<CheckSupervisor>();
-    use super::super::explicit::{Command, Mapping, Mappings, Selector, SelectorType};
-    let mappings = |program: &str| Mappings {
-      select: vec![Mapping {
-        selector: SelectorType::All,
-        description: None,
-        argv: vec![program.into()],
-      }],
-    };
-    let definition = super::super::Definition::for_command(id, Command::Lint {
-      check: mappings("inspect"),
-      fix: Some(mappings("repair")),
-    })?;
-    let mut run = runner.new_run(
+    let prepared = runner.prepare_invocation(
       &runner.workspace,
-      crate::session::timeline::TimelinePlacement::Exchange {
-        session_id: runner.session_id.clone(),
-        exchange_id: scope.exchange_id.to_string(),
-        node_count: 0,
-      },
-      super::super::ConfigSnapshot::from_definitions(&runner.workspace, &[definition.clone()])?,
-      None,
-    )?;
-    let (command, bound) = CheckSupervisor::bind_command(
-      &runner.workspace,
-      &definition,
+      scope.exchange_id.as_str(),
       Invocation {
         check: id.into(),
         operation,
-        select: Selector::All,
+        select: super::super::explicit::Selector::All,
       },
-      format!("{}:0", run.id),
+      None,
     )?;
-    run.commands.push(command);
     let (reply, response) = oneshot::channel();
     let check = ToolCheckRequest {
       scope,
       callback_permit: None,
-      prepared: PreparedCheck { run: Arc::new(run), bound },
+      prepared,
       cancelled: tokio::sync::watch::channel(false).1,
     };
     Ok((

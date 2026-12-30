@@ -17,7 +17,7 @@ use {
 
 /// A refused steer can arrive as the opening prompt of a successor invocation.
 pub(in crate::session) fn accept_input(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   active: &mut ActiveExchange,
   running: &RunningTurn,
   input: &AcceptedInput,
@@ -41,7 +41,7 @@ pub(in crate::session) fn accept_input(
 
 /// Finish an acknowledgement after its provider invocation has closed.
 pub(super) fn accept_late_input(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   input: &AcceptedInput,
 ) -> Result<Option<TimelineChange>> {
   let id = input.scope.exchange_id.as_str();
@@ -89,7 +89,7 @@ pub(super) fn accept_late_input(
 }
 
 fn record_live_input(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   active: &mut ActiveExchange,
   input: &AcceptedInput,
 ) -> Result<TimelineChange> {
@@ -131,7 +131,7 @@ fn record_live_input(
 /// Commit the receipt before changing the live exchange, outside the timeline
 /// lock.
 fn save_input(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   exchange: &Exchange,
   input: &AcceptedInput,
   now_ms: i64,

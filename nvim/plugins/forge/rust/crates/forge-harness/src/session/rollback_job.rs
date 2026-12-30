@@ -4,7 +4,7 @@
 use crate::session::provider::SessionProvider;
 use {
   super::{
-    Exchange, HistoryDisposition, Session, exchange::undo::ThreadRewind, context::SessionContext,
+    Exchange, HistoryDisposition, SessionRuntime, exchange::undo::ThreadRewind, context::SessionContext,
     updates::SessionUpdate,
   },
   crate::{
@@ -55,7 +55,7 @@ impl RollbackRun {
   /// the rewind.
   pub(super) fn save(
     mut self,
-    live: &mut Session,
+    live: &mut SessionRuntime,
     services: &SessionContext,
   ) -> Result<
     (std::result::Result<RollbackOutcome, RollbackError>, Vec<SessionUpdate>),
@@ -71,7 +71,7 @@ impl RollbackRun {
 /// Save the rollback. The restore journal keeps a failed one available for
 /// recovery.
 fn finish(
-  live: &mut Session,
+  live: &mut SessionRuntime,
   services: &SessionContext,
   work: RollbackJobResult,
 ) -> (std::result::Result<RollbackOutcome, RollbackError>, Vec<SessionUpdate>) {
@@ -291,7 +291,7 @@ impl RestoreFiles {
 /// Validate the selected history and reserve a job after the active turn has
 /// stopped.
 pub(super) fn rollback_job(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   command: &RollbackCommand,
 ) -> std::result::Result<RollbackJob, RollbackError> {
   let work = match command {
@@ -347,7 +347,7 @@ pub(super) fn rollback_job(
 /// Record the rewind and close the restore journal before releasing the restore
 /// claim.
 fn finish_rollback(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   result: RollbackJobResult,
 ) -> std::result::Result<(RollbackOutcome, Vec<SessionUpdate>), RollbackError> {
   let (rewind, files) = match result.map_err(|failure| failure.error)? {
@@ -389,7 +389,7 @@ fn finish_rollback(
 }
 
 fn restore_files(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   preview: RestorePreview,
   resume: bool,
 ) -> std::result::Result<RestoreFiles, RollbackError> {
@@ -405,7 +405,7 @@ fn restore_files(
 }
 
 fn restore_range(
-  session: &Session,
+  session: &SessionRuntime,
   exchange_id: &str,
   history: &[Exchange],
 ) -> std::result::Result<RestoreRange, RollbackError> {
@@ -513,7 +513,7 @@ fn restore_range(
   })
 }
 
-fn restore_journal(session: &Session) -> std::result::Result<RestoreJournal, RollbackError> {
+fn restore_journal(session: &SessionRuntime) -> std::result::Result<RestoreJournal, RollbackError> {
   RestoreJournal::load(&session.store.objects, &session.info.id)
     .map_err(|_| RollbackError::SelectionUnavailable)?
     .ok_or(RollbackError::JournalMissing)
@@ -521,7 +521,7 @@ fn restore_journal(session: &Session) -> std::result::Result<RestoreJournal, Rol
 
 /// Select a native rewind when the preview still has exchanges to remove.
 fn rollback_preview_rewind(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   preview: &RestorePreview,
 ) -> std::result::Result<Option<ThreadRewind>, RollbackError> {
   if !crate::workspace::same(&preview.workspace, &session.info.workspace) {
@@ -602,7 +602,7 @@ fn preview_worker_failure(operation: &str, error: tokio::task::JoinError) -> Rol
 
 /// Capture the retained preview selected by a transport request.
 pub(crate) fn rollback_token(
-  session: &Session,
+  session: &SessionRuntime,
   preview_id: &str,
 ) -> std::result::Result<PreparedRollbackToken, RollbackError> {
   let preview = RestorePreview::load(&session.store.objects, &session.info.id, preview_id)
@@ -622,14 +622,14 @@ pub(crate) fn rollback_token(
 
 /// Capture the interrupted restore selected by the editor.
 pub(crate) fn restore_revision(
-  session: &Session,
+  session: &SessionRuntime,
 ) -> std::result::Result<RestoreRevision, RollbackError> {
   RestoreRevision::capture(&restore_journal(session)?)
 }
 
 /// Pin the rollback selection before queuing the command.
 pub(crate) fn capture_rollback(
-  session: &Session,
+  session: &SessionRuntime,
   command: &RollbackCommand,
 ) -> std::result::Result<RollbackCommand, RollbackError> {
   let mut captured = command.clone();
@@ -650,7 +650,7 @@ pub(crate) fn capture_rollback(
 }
 
 fn rollback_history(
-  session: &Session,
+  session: &SessionRuntime,
   selection: &RollbackSelection,
 ) -> std::result::Result<(Vec<Exchange>, String), RollbackError> {
   let history = session
@@ -668,7 +668,7 @@ fn rollback_history(
 }
 
 fn selected_restore_preview(
-  session: &Session,
+  session: &SessionRuntime,
   token: &PreparedRollbackToken,
 ) -> std::result::Result<RestorePreview, RollbackError> {
   let PreparedRollbackToken::Workspace {
@@ -692,7 +692,7 @@ fn selected_restore_preview(
 }
 
 /// Require any previous file restore to finish before starting workspace work.
-pub(super) fn require_restore_recovered(session: &Session) -> Result<()> {
+pub(super) fn require_restore_recovered(session: &SessionRuntime) -> Result<()> {
   check_restore_journal(&session.store, &session.info.id)
 }
 
@@ -714,7 +714,7 @@ pub(super) fn check_restore_journal(store: &HistoryStore, session_id: &str) -> R
 /// `interaction_rolled_back` as a state refresh, which never rewrites the
 /// transcript document, so the patch must travel with the event.
 pub(super) fn rolled_back_events(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   exchange_ids: &[String],
 ) -> Result<Vec<SessionUpdate>> {
   session.following_usage =

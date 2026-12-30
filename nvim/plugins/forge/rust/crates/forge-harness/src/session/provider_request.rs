@@ -1,9 +1,9 @@
 //! Build provider requests using the session's current settings and task.
 
 use {
-  super::{provider::ProviderPrompt, questions::SessionQuestions, tools::ToolContext, *},
+  super::{command_records::CommandRecords, provider::ProviderPrompt, questions::SessionQuestions, tools::ToolContext, *},
   crate::{
-    history::session_cache::RuntimeSnapshot,
+    history::live_session::RuntimeSnapshot,
     plan::{PlanAuthoringScope, PlanDocument},
   },
 };
@@ -12,7 +12,7 @@ use {
 /// earlier request's context. Native admission seals any later task or question
 /// overrides into the same receipt.
 pub(crate) fn input_submission_request(
-  session: &Session,
+  session: &SessionRuntime,
   input: ProviderInput,
   mode: PromptMode,
 ) -> Result<ProviderRequest> {
@@ -45,7 +45,7 @@ pub(crate) fn input_submission_request(
 
 /// Apply request attachments, access restrictions and model overrides.
 pub(crate) fn provider_request(
-  session: &Session,
+  session: &SessionRuntime,
   input: ProviderInput,
   mode: PromptMode,
 ) -> Result<ProviderRequest> {
@@ -74,7 +74,7 @@ pub(crate) fn provider_request(
 /// Apply the write restriction of question discussions to the request's
 /// selected access.
 pub(super) fn prompt_access(
-  session: &Session,
+  session: &SessionRuntime,
   mut access: crate::session::AccessPolicy,
 ) -> crate::session::AccessPolicy {
   if session.question_model.is_some() {
@@ -86,7 +86,7 @@ pub(super) fn prompt_access(
 
 /// Capture permissions and tool access only for a turn that will run.
 pub(crate) fn provider_prompt(
-  session: &Session,
+  session: &SessionRuntime,
   input: ProviderInput,
   mode: PromptMode,
 ) -> Result<ProviderPrompt> {
@@ -121,14 +121,13 @@ pub(crate) fn provider_prompt(
   })
 }
 
-fn tool_context(session: &Session, mode: PromptMode) -> Result<ToolContext> {
-  let permission_policy = session.view.get::<Approvals>().refreshed_policy()?;
-  let (generation, runtime) = session.view.get::<crate::session::tasks::SessionTasks>().callback_snapshot()?;
-  let task = runtime.active_task.as_ref();
+fn tool_context(session: &SessionRuntime, mode: PromptMode) -> Result<ToolContext> {
+  let (generation, runtime) = session.view.session.callback_snapshot()?;
+  let task = runtime.task.as_ref();
   let tools = ToolContext {
     session_permissions: Some(session.view.get::<Approvals>().clone()),
-    permission_policy: Some(permission_policy),
-    tasks: Some(session.view.get::<crate::session::tasks::SessionTasks>().clone()),
+    session: Some(session.view.session.clone()),
+    opening: Arc::downgrade(session.view.get::<CommandRecords>()),
     task_permit: task.map(|task| task.permit()),
     task_generation: Some(generation),
     ..ToolContext::inactive(mode)
@@ -158,7 +157,7 @@ fn tool_context(session: &Session, mode: PromptMode) -> Result<ToolContext> {
   })
 }
 
-fn read_plan_draft(session: &Session, plan: Option<&PlanRecord>) -> Result<Option<PlanDocument>> {
+fn read_plan_draft(session: &SessionRuntime, plan: Option<&PlanRecord>) -> Result<Option<PlanDocument>> {
   let Some(plan) = plan
   else {
     return Ok(None);
@@ -181,7 +180,7 @@ fn read_plan_draft(session: &Session, plan: Option<&PlanRecord>) -> Result<Optio
 }
 
 fn plan_authoring(
-  session: &Session,
+  session: &SessionRuntime,
   mode: PromptMode,
   runtime: &RuntimeSnapshot,
   document: Option<&PlanDocument>,
@@ -191,7 +190,7 @@ fn plan_authoring(
   }
   if mode == PromptMode::ExecutePlan {
     let Some(crate::task::WorkflowSnapshot::Implement { execution }) =
-      runtime.active_task.as_ref().map(|task| &task.workflow)
+      runtime.task.as_ref().map(|task| &task.workflow)
     else {
       return Ok(None);
     };
@@ -221,14 +220,14 @@ fn plan_authoring(
 /// Keep paused tasks visible even when the new prompt is an ordinary chat
 /// message.
 fn task_section(
-  session: &Session,
+  session: &SessionRuntime,
   mode: PromptMode,
   runtime: &RuntimeSnapshot,
   authoring: Option<&PlanAuthoringScope>,
 ) -> Result<Option<forge_provider_api::forge::Task>> {
   use forge_provider_api::forge::{GoalTask, PlanTask, Task};
 
-  let task = runtime.active_task.as_ref();
+  let task = runtime.task.as_ref();
   if let Some(paused) = task.and_then(paused_task) {
     return Ok(Some(Task::Paused(paused)));
   }

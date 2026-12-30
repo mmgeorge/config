@@ -108,8 +108,18 @@ macro_rules! identity {
   };
 }
 
+/// Derive the persisted identity of a session's primary agent.
+pub fn primary_agent_id(session_id: &str) -> String {
+  format!("{session_id}:agent:primary")
+}
+
 identity!(ThreadId, "Identify a host-registered provider thread.");
 impl ThreadId {
+  /// Encode the root thread issued by the host for this session.
+  pub fn root(session_id: &str) -> Result<Self, IdentityError> {
+    Self::host(session_id, &primary_agent_id(session_id))
+  }
+
   /// Derive the thread identity of an observed child agent of `self`.
   ///
   /// The host issues every root thread identity and resolves its own ownership

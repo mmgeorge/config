@@ -17,6 +17,7 @@ use {
   forge_exchange::checks::model,
 };
 mod check_progress;
+mod configuration;
 pub(crate) mod explicit;
 mod output;
 mod reservation;
@@ -37,9 +38,10 @@ pub(crate) use {
   activity::CheckStatus,
   check_progress::CheckEvent,
   config::CHECK_CONFIG_PATH,
+  configuration::Catalog,
   forge_checks::request::ConfigureChecks,
   reservation::{CheckReservation, MutationReservation},
-  supervisor::CheckSupervisorContext,
+  supervisor::{CheckSupervisor, CheckSupervisorContext},
   tools::{CheckToolContext, CheckToolLease, CheckToolScope},
 };
 pub use {
@@ -47,5 +49,4 @@ pub use {
   explicit::execute::{CheckCommandExecutor, LocalCheckCommands},
   forge_checks::request::DetailRequest,
   model::{CheckEventKind, CheckRun, CommandCheck, LiveCheckRuns},
-  supervisor::CheckSupervisor,
 };

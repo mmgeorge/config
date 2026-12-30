@@ -7,7 +7,7 @@ use {
     error::{Context, Result, ensure},
     history::{ForkRecord, HistoryStore, ListedSession, preferences},
     protocol::session::SessionScope,
-    session_info::{ForkCreation, SessionInfo},
+    session::record::{ForkCreation, SessionDetails, SessionRecord},
     settings::{PortableSettings, SessionOverrides},
     task::Task,
   },
@@ -52,7 +52,9 @@ impl ForkCheckpoints {
 /// Session metadata and settings at startup.
 pub(crate) struct SessionMetadata {
   /// Session and its runtime identity.
-  pub(crate) session: SessionInfo,
+  pub(crate) session: SessionRecord,
+  /// Exact persisted JSON used to detect concurrent writes after reopening.
+  pub(crate) task_payload: Option<String>,
   /// Explicit portable settings for this session.
   pub(crate) overrides: Option<crate::settings::PortableSettings>,
   /// Repository last recorded for the conversation.
@@ -66,12 +68,13 @@ pub(crate) struct SessionMetadata {
 impl SessionMetadata {
   /// Assemble the opening metadata before the session has a saved row.
   pub(crate) fn new(
-    session: SessionInfo,
+    session: SessionRecord,
     overrides: Option<crate::settings::PortableSettings>,
     root_history: bool,
   ) -> Self {
     Self {
       session,
+      task_payload: None,
       overrides,
       repository_id: None,
       root_history,
@@ -99,7 +102,7 @@ pub(crate) fn acquire_latest_session(
   else {
     return Ok(None);
   };
-  let id = &selected.session.id;
+  let id = &selected.session.details.id;
   store.lock_session(id, client_id)?;
   let current = store.connection.data_version()?;
   if version != current {
@@ -107,7 +110,7 @@ pub(crate) fn acquire_latest_session(
   }
   store
     .session_lease(id, client_id)?
-    .initialize_name(&selected.session.name);
+    .initialize_name(&selected.session.details.name);
   Ok(Some(selected))
 }
 
@@ -121,8 +124,15 @@ fn open_metadata(
   let overrides = row.settings.overrides.take();
   let repository_id = row.repository_id.take();
   let session = load_session_row(&store.connection, row, Some(client_id.to_owned()))?;
+  let task_payload = if session.active_task.is_some() {
+    crate::history::plan::read_task_payload(&store.connection, &session.details.id)?
+  }
+  else {
+    None
+  };
   Ok(SessionMetadata {
     session,
+    task_payload,
     overrides,
     repository_id,
     root_history,
@@ -305,18 +315,20 @@ pub(crate) fn acquire_session_settings(
   }
   store
     .session_lease(id, client_id)?
-    .initialize_name(&selected.session.name);
+    .initialize_name(&selected.session.details.name);
   Ok(selected)
 }
 
 /// Move an explicitly resumed conversation under its exclusive session lease.
 /// Keep the original workspace for the provider until the next exchange starts.
+/// Clear the task in the same transaction when the caller detaches it.
 pub(crate) fn resume_workspace(
   store: &mut HistoryStore,
-  view: &SessionInfo,
+  view: &SessionDetails,
   client_id: &str,
   previous: &str,
   repository: Option<&str>,
+  detach_task: bool,
 ) -> Result<()> {
   store.session_lease(&view.id, client_id)?;
   let transaction = store
@@ -337,19 +349,19 @@ pub(crate) fn resume_workspace(
     repository,
     &settings,
   )?;
-  if row.task.is_some() && view.active_task.is_none() {
+  if row.task.is_some() && detach_task {
     session::set_task(&transaction, &view.id, None, view.updated_at_ms)?;
   }
   row.workspace_path.clone_from(&view.workspace);
   save_session_settings(&transaction, &row, view)?;
   transaction.commit()?;
-  store.refresh_session_cache(&view.id)
+  store.refresh_live_session(&view.id)
 }
 
 /// Cache the workspace and repository for the first exchange of a new session.
 pub(crate) fn cache_new_exchange_origin(
   store: &mut HistoryStore,
-  session: &SessionInfo,
+  session: &SessionDetails,
 ) -> Result<()> {
   let workspace = canonical_workspace(&session.workspace);
   let repository = forge_history::session::row::repository_id(&workspace)?;
@@ -365,12 +377,12 @@ pub(crate) fn cache_new_exchange_origin(
 /// Insert a new session while the requesting client holds its lease.
 pub(crate) fn insert_session(
   store: &HistoryStore,
-  session: &SessionInfo,
+  session: &SessionDetails,
   client_id: &str,
 ) -> Result<()> {
   let lease = store.session_lease(&session.id, client_id)?;
   let transaction = store.connection.unchecked_transaction()?;
-  admit_session(&transaction, session)?;
+  admit_session(&transaction, session, None)?;
   transaction.commit()?;
   lease.initialize_name(&session.name);
   Ok(())
@@ -389,7 +401,7 @@ pub(crate) fn load_exchange_origin(store: &mut HistoryStore, id: &str) -> Result
 /// lease.
 pub(crate) fn create_standalone_discussion(
   store: &mut HistoryStore,
-  view: &SessionInfo,
+  view: &SessionDetails,
   reservation: &crate::history::thread::Reservation,
 ) -> Result<()> {
   let lease = store
@@ -397,14 +409,14 @@ pub(crate) fn create_standalone_discussion(
     .get(&view.id)
     .context("discussion has no owner")?;
   ensure!(
-    view.purpose == crate::session_info::SessionPurpose::InlineDiscussion
+    view.purpose == crate::session::record::SessionPurpose::InlineDiscussion
       && view.access.write_access == forge_provider_api::access::WriteScope::Off,
     "standalone discussion must be read-only and interactive"
   );
   let transaction = store
     .connection
     .transaction_with_behavior(TransactionBehavior::Immediate)?;
-  admit_session(&transaction, view)?;
+  admit_session(&transaction, view, None)?;
   crate::history::thread::reserve(
     &transaction,
     &view.id,
@@ -417,23 +429,14 @@ pub(crate) fn create_standalone_discussion(
   Ok(())
 }
 
-/// Save session metadata while the requesting client holds the session lease.
-pub(crate) fn save_leased_session(
-  store: &mut HistoryStore,
-  view: &SessionInfo,
-  client_id: &str,
-) -> Result<()> {
-  save_configured_session(store, view, client_id, None)
-}
-
-/// Save session metadata and merge explicit session overrides in one
-/// transaction.
+/// Save leased session settings and optional overrides together. Keep the name
+/// committed by the editor, which may have changed since the last snapshot.
 pub(crate) fn save_configured_session(
   store: &mut HistoryStore,
-  view: &SessionInfo,
+  view: &SessionDetails,
   client_id: &str,
   overrides: Option<&PortableSettings>,
-) -> Result<()> {
+) -> Result<String> {
   store.session_lease(&view.id, client_id)?;
   let transaction = store
     .connection
@@ -447,7 +450,8 @@ pub(crate) fn save_configured_session(
     session::set_settings_overrides(&transaction, &view.id, &layer)?;
   }
   transaction.commit()?;
-  store.refresh_session_cache(&view.id)
+  store.refresh_live_session(&view.id)?;
+  Ok(row.name)
 }
 
 /// Rename the leased session if its current name matches the optional expected
@@ -460,7 +464,7 @@ pub(in crate::history) fn rename_session(
   expected_name: Option<&str>,
   opening_exchange_id: Option<&str>,
   now_ms: i64,
-) -> Result<SessionInfo> {
+) -> Result<SessionRecord> {
   let lease = store.session_lease(id, client_id)?;
   store
     .writer()?
@@ -478,9 +482,8 @@ pub(in crate::history) fn rename_session(
         load_session_row(transaction, row, Some(client_id.to_owned()))
           .map_err(forge_history::StorageError::from)
       },
-      |view| lease.cache_name(&view.name),
+      |view| lease.cache_name(&view.details.name),
     )
-    .map_err(crate::HarnessError::from)
 }
 
 /// Clear the retracted exchange's automatic title while preserving explicit
@@ -504,7 +507,6 @@ pub(crate) fn release_automatic_session_name(
         }
       },
     )
-    .map_err(crate::HarnessError::from)
 }
 
 /// Save a confirmed provider model without reloading the session or its
@@ -535,10 +537,9 @@ pub(crate) fn save_session_native_capabilities(
   store.session_lease(id, client_id)?;
   store
     .writer()?
-    .commit_session(id, |transaction| {
+    .commit(Some(id), |transaction| {
       metadata::save_native_capabilities(transaction, id, capability, now_ms)
     })
-    .map_err(crate::HarnessError::from)
 }
 
 /// Persist the session-owned label, approval timeout, and activity time after
@@ -555,10 +556,9 @@ pub(crate) fn save_completed_session_metadata(
   let approval_timeout = serde_json::to_string(&approval_timeout)?;
   store
     .writer()?
-    .commit_session(id, |transaction| {
+    .commit(Some(id), |transaction| {
       metadata::save_final_settings(transaction, id, provider_label, &approval_timeout, now_ms)
     })
-    .map_err(crate::HarnessError::from)
 }
 
 /// Save the first provider thread for the leased session.
@@ -580,7 +580,7 @@ pub(crate) fn bind_initial_native_session(
 pub(crate) fn select_session_fork(
   store: &HistoryStore,
   source_id: &str,
-  child: &SessionInfo,
+  child: &SessionDetails,
   creation: &ForkCreation,
   selected: Option<fork::Boundary<'_>>,
   checkpoint: Option<&forge_history::fork::ForkCheckpoint>,
@@ -612,7 +612,7 @@ pub(crate) fn commit_fork(
   store: &mut HistoryStore,
   mut fork: ForkRecord,
   creation: ForkCreation,
-  session: &SessionInfo,
+  session: &SessionDetails,
   client_id: &str,
 ) -> Result<()> {
   let lease = store.session_lease(&session.id, client_id)?.clone();
@@ -629,10 +629,10 @@ pub(crate) fn commit_fork(
 pub(crate) fn create_cross_provider_fork(
   store: &mut HistoryStore,
   source_id: &str,
-  child: &SessionInfo,
+  child: &SessionDetails,
 ) -> Result<()> {
   let mut detached_source_lease = None;
-  let source_locked_elsewhere = if let Some(cache) = store.existing_session_cache(source_id)? {
+  let source_locked_elsewhere = if let Some(cache) = store.existing_live_session(source_id)? {
     ensure!(
       !cache.has_open_exchange(None)?,
       "cannot fork to another provider while the chat is working; wait for it to finish or stop it"
@@ -672,7 +672,7 @@ pub(crate) fn create_cross_provider_fork(
 fn select_fork(
   connection: &Connection,
   source_id: &str,
-  child: &SessionInfo,
+  child: &SessionDetails,
   creation: &ForkCreation,
   selected: Option<fork::Boundary<'_>>,
   checkpoint: Option<&forge_history::fork::ForkCheckpoint>,
@@ -702,7 +702,7 @@ fn select_fork(
     Some(checkpoint) => fork::Boundary::Checkpoint(checkpoint),
     None => selected.unwrap_or(default_boundary),
   };
-  let mut child = super::to_row(child);
+  let mut child = super::details_to_row(child, None);
   child.workspace_path = canonical_workspace(&child.workspace_path);
   child.parent = match creation {
     ForkCreation::Fork { .. } | ForkCreation::CrossProvider => {
@@ -745,14 +745,14 @@ pub(in crate::history) fn load(
   connection: &Connection,
   id: &str,
   client_id: Option<String>,
-) -> Result<Option<SessionInfo>> {
+) -> Result<Option<SessionRecord>> {
   session::get(connection, id)?
     .map(|row| load_session_row(connection, row, client_id))
     .transpose()
 }
 
 /// List active sessions from history for read-only inspection.
-pub(in crate::history) fn list_saved_sessions(connection: &Connection) -> Result<Vec<SessionInfo>> {
+pub(in crate::history) fn list_saved_sessions(connection: &Connection) -> Result<Vec<SessionRecord>> {
   session::list(connection, None)?
     .into_iter()
     .map(|row| load_session_row(connection, row, None))
@@ -763,7 +763,7 @@ pub(in crate::history) fn load_session_row(
   connection: &Connection,
   row: SessionRow,
   client_id: Option<String>,
-) -> Result<SessionInfo> {
+) -> Result<SessionRecord> {
   if let Some(task) = &row.task {
     validate_task(connection, &row.id, task)?;
   }
@@ -792,12 +792,13 @@ fn validate_task(connection: &Connection, id: &str, task: &Task) -> Result<()> {
 
 pub(in crate::history) fn admit_session(
   transaction: &Connection,
-  view: &SessionInfo,
+  view: &SessionDetails,
+  task: Option<&Task>,
 ) -> Result<()> {
-  let mut row = super::to_row(view);
+  let mut row = super::details_to_row(view, task);
   row.workspace_path = canonical_workspace(&view.workspace);
   ensure!(
-    view.primary_agent_id == forge_thread_identity::primary_agent_id(&view.id),
+    view.primary_agent_id == forge_provider_api::identity::primary_agent_id(&view.id),
     "session primary agent identity does not belong to this session"
   );
   ensure!(view.aside.is_none(), "fork creation requires an admitted boundary");
@@ -807,12 +808,12 @@ pub(in crate::history) fn admit_session(
 pub(in crate::history) fn save_session_settings(
   connection: &Connection,
   row: &SessionRow,
-  view: &SessionInfo,
+  view: &SessionDetails,
 ) -> Result<()> {
   ensure!(
     view.provider == row.provider
       && canonical_workspace(&view.workspace) == row.workspace_path
-      && view.primary_agent_id == forge_thread_identity::primary_agent_id(&view.id),
+      && view.primary_agent_id == forge_provider_api::identity::primary_agent_id(&view.id),
     "session identity or workspace changed"
   );
   session::set_settings(
@@ -859,26 +860,26 @@ mod tests {
     let mut store = HistoryStore::open(root.path())?;
     assert!(acquire_session_settings(&mut store, "session", "previous").is_err());
     let mut saved = session("session", "workspace");
-    saved.provider_session_id = Some("native-history".into());
+    saved.details.provider_session_id = Some("native-history".into());
     store.save_session(&saved)?;
-    let mut current = acquire_session_settings(&mut store, "session", "current")?.session;
+    let mut current = acquire_session_settings(&mut store, "session", "current")?.session.details;
     assert_eq!(current.lease_owner.as_deref(), Some("current"));
     let mut other = HistoryStore::open(root.path())?;
     assert!(acquire_session_settings(&mut other, "session", "competitor").is_err());
     assert!(store.release_session_lease("session", "previous").is_err());
-    assert!(save_leased_session(&mut store, &current, "previous").is_err());
+    assert!(save_configured_session(&mut store, &current, "previous", None).is_err());
     assert!(store.delete_session("session").is_err());
     current.model = "updated".into();
-    save_leased_session(&mut store, &current, "current")?;
+    save_configured_session(&mut store, &current, "current", None)?;
     store.release_session_lease("session", "current")?;
     acquire_session_settings(&mut other, "session", "successor")?;
-    assert!(save_leased_session(&mut store, &current, "current").is_err());
+    assert!(save_configured_session(&mut store, &current, "current", None).is_err());
     other.release_session_lease("session", "successor")?;
     drop(other);
     drop(store);
 
     let reopened = HistoryStore::open(root.path())?;
-    let resumed = reopened.load_session("session")?.unwrap();
+    let resumed = reopened.load_session("session")?.unwrap().details;
     assert_eq!(resumed.model, "updated");
     assert_eq!(resumed.provider_session_id.as_deref(), Some("native-history"));
     assert_eq!(reopened.list_session(None)?.len(), 1);
@@ -906,13 +907,13 @@ mod tests {
     transaction.commit()?;
     store.lock_session("source", "client")?;
 
-    source.model = "orchard".into();
+    source.details.model = "orchard".into();
     let patch = PortableSettings {
       show_exchange_timestamps: Some(true),
       ..Default::default()
     };
-    save_configured_session(&mut store, &source, "client", Some(&patch))?;
-    assert_eq!(store.load_session("source")?.unwrap().model, "orchard");
+    save_configured_session(&mut store, &source.details, "client", Some(&patch))?;
+    assert_eq!(store.load_session("source")?.unwrap().details.model, "orchard");
 
     let mut child = super::super::to_row(&session("child", "workspace"));
     child.parent = SessionParent::Aside("source".into());

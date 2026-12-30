@@ -1,3 +1,4 @@
+mod anchor;
 mod context;
 mod discard_lines;
 mod file_filter;
@@ -662,6 +663,12 @@ async fn pending_write_returns_its_typed_cancellation_failure() {
 }
 
 async fn fixture() -> (tempfile::TempDir, StatusService, Arc<RepositoryStore>) {
+  fixture_with_ignored_directory(None).await
+}
+
+async fn fixture_with_ignored_directory(
+  ignored_directory: Option<std::path::PathBuf>,
+) -> (tempfile::TempDir, StatusService, Arc<RepositoryStore>) {
   let directory = tempfile::tempdir().unwrap();
   init_repository(directory.path());
   set_identity(directory.path());
@@ -679,11 +686,11 @@ async fn fixture() -> (tempfile::TempDir, StatusService, Arc<RepositoryStore>) {
     .unwrap()
     .set_modified(std::time::SystemTime::now() + Duration::from_secs(3600))
     .unwrap();
-  let (service, store) = status_service();
+  let (service, store) = status_service(ignored_directory);
   (directory, service, store)
 }
 
-fn status_service() -> (StatusService, Arc<RepositoryStore>) {
+fn status_service(ignored_directory: Option<std::path::PathBuf>) -> (StatusService, Arc<RepositoryStore>) {
   let store = Arc::new(RepositoryStore::default());
   let pool =
     Arc::new(forge_syntax::workers::AnalysisPool::new(forge_syntax::workers::PoolLimits {
@@ -692,7 +699,7 @@ fn status_service() -> (StatusService, Arc<RepositoryStore>) {
     }));
   let syntax = SourceAnalysis::new(pool.clone());
   let diff = DiffEngine::new(Arc::clone(&store.analysis), syntax.clone(), pool);
-  let service = StatusService::new(Arc::clone(&store), diff, syntax);
+  let service = StatusService::new(Arc::clone(&store), diff, syntax, ignored_directory).unwrap();
   (service, store)
 }
 
@@ -719,11 +726,8 @@ async fn status_watch_reports_external_linked_worktree_index_changes() {
 
 #[tokio::test]
 async fn successive_ignores_from_one_revision_move_both_selected_paths() {
-  let (directory, service, ..) = fixture().await;
   let markers = tempfile::tempdir().unwrap();
-  service
-    .configure_ignored_directory(markers.path().into())
-    .unwrap();
+  let (directory, service, ..) = fixture_with_ignored_directory(Some(markers.path().into())).await;
   fs::write(directory.path().join("second.txt"), "second\n").unwrap();
   let snapshot = service
     .open(DocumentId("rapid-ignore".into()), directory.path().into())
@@ -2159,7 +2163,7 @@ async fn branch_review_moves_only_selected_visual_line_without_writing_index() {
   assert_eq!(reviewed.file.len(), 2);
   service.close(&initial.document);
   drop(service);
-  let (service, ..) = status_service();
+  let (service, ..) = status_service(None);
   let filtered = service
     .open_comparison(
       DocumentId("branch-review-file".into()),

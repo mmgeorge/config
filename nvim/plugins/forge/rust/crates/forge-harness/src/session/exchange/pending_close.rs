@@ -27,7 +27,7 @@ impl ClosingCheckpoint {
 
 /// Apply pending provider events and start the next checkpoint if needed.
 pub(in crate::session) fn advance_pending_close(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   exchange: &mut Arc<Exchange>,
   events: &mut Vec<OutputUpdate>,
 ) -> Result<PendingClose> {
@@ -70,7 +70,7 @@ pub(in crate::session) fn advance_pending_close(
 
 /// Persist a completed baseline only to its original exchange.
 pub(in crate::session) fn save_pending_baseline(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   exchange: &mut Arc<Exchange>,
   result: Result<crate::session::checkpoints::CheckpointRecord>,
 ) -> Result<()> {
@@ -96,7 +96,7 @@ pub(in crate::session) fn save_pending_baseline(
 
 /// Commit the capture or close with an unavailable workspace comparison.
 pub(in crate::session) fn save_closing_checkpoint(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   exchange: &mut Arc<Exchange>,
   result: Result<checkpoint_settlement::FinalCheckpointResult>,
   events: &mut Vec<OutputUpdate>,
@@ -122,7 +122,7 @@ pub(in crate::session) fn save_closing_checkpoint(
 
 /// Save an exchange that needs no closing workspace checkpoint.
 fn close_pending_without_checkpoint(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   exchange: &mut Arc<Exchange>,
   outcome: crate::session::ExchangeOutcome,
   events: &mut Vec<OutputUpdate>,
@@ -138,7 +138,7 @@ fn close_pending_without_checkpoint(
 }
 
 fn finish_pending_close(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   exchange: &mut Arc<Exchange>,
   events: &mut Vec<OutputUpdate>,
 ) -> Result<PendingClose> {
@@ -151,7 +151,7 @@ fn finish_pending_close(
 
 /// Keep the failed close in history so a later request can retry it.
 pub(in crate::session) fn record_close_error(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   exchange: &mut Arc<Exchange>,
   error: &crate::error::HarnessError,
 ) -> Result<()> {

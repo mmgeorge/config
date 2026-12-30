@@ -53,7 +53,7 @@ fn build_service(providers: &MockProvider) -> HarnessHost {
     syntax.clone(),
     syntax.pool(),
   );
-  HarnessHost::new(providers.source(), Arc::new(RepositoryStore::default()), diff, syntax)
+  HarnessHost::new(providers.source(), Arc::new(RepositoryStore::default()), diff, syntax, None, None)
 }
 
 pub fn initialize(fixture: &tempfile::TempDir) -> Result<InitializeRequest> {

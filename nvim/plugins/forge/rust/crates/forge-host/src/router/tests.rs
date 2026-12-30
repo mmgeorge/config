@@ -1,5 +1,5 @@
 use {
-  crate::{error::Result, services::Services},
+  crate::{error::Result, host::Host},
   forge_protocol::{
     contract, message::Request,
     outbound::{self, Message},
@@ -10,24 +10,24 @@ use {
 
 #[tokio::test]
 async fn every_wire_method_has_one_owner() -> Result<()> {
-  let services = Services::new(Default::default())?;
+  let host = Host::new(Default::default())?;
   let (sender, _output) = outbound::channel();
-  let services = services.connect(&sender);
-  let router = services.router();
+  let host = host.connect(&sender);
+  let router = host.router();
   let mut registered = router.handlers.keys().copied().collect::<BTreeSet<_>>();
   assert!(registered.insert("host.initialize"));
   assert!(registered.insert("host.transport.consumed"));
   let contract = contract::METHODS.iter().map(|(name, _)| *name).collect::<BTreeSet<_>>();
   assert_eq!(registered, contract);
-  services.shutdown().await
+  host.shutdown().await
 }
 
 #[tokio::test]
-async fn status_text_opens_in_the_shared_source_registry() -> Result<()> {
+async fn about_message_opens_in_the_shared_source_registry() -> Result<()> {
   let (sender, mut output) = outbound::channel();
-  let services = Services::new(Default::default())?.connect(&sender);
-  let router = services.router();
-  let open = Request::new(1, "repository.status.context", json!({
+  let host = Host::new(Default::default())?.connect(&sender);
+  let router = host.router();
+  let open = Request::new(1, "repository.source.document", json!({
     "operation": "about_message", "document": "catalog", "text": "Winter plants"
   }))?;
   router.dispatch(open, &sender)?.await;
@@ -48,7 +48,7 @@ async fn status_text_opens_in_the_shared_source_registry() -> Result<()> {
       assert_eq!(result["closed"], true);
     }
   }
-  services.shutdown().await
+  host.shutdown().await
 }
 
 #[tokio::test]
@@ -56,8 +56,8 @@ async fn status_rejects_unknown_fields_and_reports_open_progress_before_the_snap
   let root = tempfile::tempdir()?;
   forge_git::test_support::init_repository(root.path());
   let (sender, mut output) = outbound::channel();
-  let services = Services::new(Default::default())?.connect(&sender);
-  let router = services.router();
+  let host = Host::new(Default::default())?.connect(&sender);
+  let router = host.router();
   let method = "repository.status.document";
   let invalid = Request::new(1, method, json!({
     "operation": "close", "document": "garden", "extra": true
@@ -76,14 +76,14 @@ async fn status_rejects_unknown_fields_and_reports_open_progress_before_the_snap
   let close = Request::new(3, method, json!({"operation": "close", "document": "garden"}))?;
   router.dispatch(close, &sender)?.await;
   assert_eq!(reply(&mut output, 3).await["closed"], true);
-  services.shutdown().await
+  host.shutdown().await
 }
 
 #[tokio::test]
 async fn preview_release_retires_only_the_selected_generation() -> Result<()> {
   let (sender, mut output) = outbound::channel();
-  let services = Services::new(Default::default())?.connect(&sender);
-  let router = services.router();
+  let host = Host::new(Default::default())?.connect(&sender);
+  let router = host.router();
   let method = "markdown.preview";
   let render = |generation, pages, base: Option<u64>| json!({
     "id": "planting", "generation": generation,
@@ -106,7 +106,7 @@ async fn preview_release_retires_only_the_selected_generation() -> Result<()> {
   assert!(response.error().is_some());
   router.dispatch(Request::new(5, method, render(4, 2, Some(2)))?, &sender)?.await;
   assert_eq!(reply(&mut output, 5).await["generation"], 4);
-  services.shutdown().await
+  host.shutdown().await
 }
 
 async fn reply(output: &mut outbound::Receiver, id: u64) -> Value {

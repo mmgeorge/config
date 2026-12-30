@@ -5,7 +5,7 @@ pub(in crate::history) use forge_history::session::{
 use {
   crate::{
     error::{Result, ensure},
-    session_info::AsideOrigin,
+    session::record::AsideOrigin,
   },
   rusqlite::Connection,
   std::collections::HashSet,

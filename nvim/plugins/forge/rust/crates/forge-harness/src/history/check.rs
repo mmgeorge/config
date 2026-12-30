@@ -3,11 +3,18 @@
 pub(super) use forge_history::check::CheckKey;
 use {
   crate::{
-    error::Result,
-    history::{HistoryStore, pending_messages::PendingMessage},
+    error::{Context, Result},
+    history::{HistoryStore, pending::PendingMessage},
   },
-  forge_exchange::checks::CheckRun,
+  forge_exchange::{
+    checks::{
+      CheckRun,
+      result::{result, result_message_id},
+    },
+    input::ProviderInput,
+  },
   forge_history::check::runtime,
+  forge_provider_api::forge::TurnKind,
 };
 
 /// Read tool checks belonging to a stopped exchange.
@@ -26,14 +33,25 @@ pub(crate) fn start(store: &mut HistoryStore, run: &CheckRun) -> Result<()> {
   runtime::start_check(&mut store.connection, run).map_err(crate::HarnessError::from)
 }
 
-/// Commit an admitted check's result and get the message it owes its exchange.
-pub(crate) fn finish(
-  store: &mut HistoryStore,
-  run: &CheckRun,
-  owes_result: bool,
-) -> Result<Option<PendingMessage>> {
-  runtime::finish_check(&mut store.connection, &store.objects, run, owes_result)
-    .map_err(crate::HarnessError::from)
+/// Prepare any owed message before commit and release it only on success.
+pub(crate) fn finish(store: &mut HistoryStore, run: &CheckRun, owes_result: bool) -> Result<Option<PendingMessage>> {
+  let message = owes_result.then(|| prepare_message(run)).transpose()?;
+  runtime::finish_check(&mut store.connection, &store.objects, run, owes_result)?;
+  Ok(message)
+}
+
+fn prepare_message(run: &CheckRun) -> Result<PendingMessage> {
+  let exchange_id = run
+    .placement
+    .exchange_id()
+    .context("check result requires an exchange")?;
+  PendingMessage::prepare(
+    result_message_id(&run.id),
+    run.placement.session_id().to_owned(),
+    &ProviderInput::kind(TurnKind::CheckResult {
+      result: result(run, exchange_id),
+    }),
+  )
 }
 
 /// Save a finished record of a configuration change.

@@ -1,7 +1,7 @@
 use {
   forge_checks::CheckState,
   forge_history::{
-    Context, Result,
+    Result,
     check::runtime::{admit_check, finish_check, history, history_since, start_check},
     objects,
   },
@@ -34,9 +34,7 @@ fn live_check_lifecycle_and_result_commit_without_selects() -> Result<()> {
   finding.commands[0].completed_at_ms = Some(40);
   finding.commands[0].exit_code = Some(1);
   finding.completed_at_ms = Some(50);
-  let message =
-    finish_check(&mut connection, &objects, &finding, true)?.context("missing check result")?;
-  assert_eq!(message.id, format!("check-result:{}", run.id));
+  finish_check(&mut connection, &objects, &finding, true)?;
   super::allow_reads(&connection)?;
   let history = history(&connection, &objects, "session")?;
   assert_eq!(history[0].state, CheckState::Failed);

@@ -270,15 +270,9 @@ struct HandoffSteer {
 pub fn thread_has_opening(
   connection: &Connection,
   fork_session_id: &str,
-  live: &[(String, String)],
+  reserved_inputs: &[String],
 ) -> Result<bool> {
-  let queued = serde_json::to_string(
-    &live
-      .iter()
-      .filter(|(input_session, _)| input_session == fork_session_id)
-      .map(|(_, input_id)| input_id)
-      .collect::<Vec<_>>(),
-  )?;
+  let queued = serde_json::to_string(reserved_inputs)?;
   Ok(connection.query_row(
     "SELECT EXISTS (
                 SELECT 1 FROM thread
@@ -569,13 +563,9 @@ mod tests {
   fn a_pending_prompt_counts_as_an_opening_before_the_exchange_starts() -> Result<()> {
     let (connection, _) = reserved_threads()?;
     assert!(!thread_has_opening(&connection, "pending", &[])?);
-    let registry = crate::pending_messages::PendingInputRegistry::default();
-    let inputs = std::sync::Arc::default();
-    registry.attach("pending", &inputs);
-    inputs.publish_view("pending-opening".into());
-    assert!(thread_has_opening(&connection, "pending", &registry.view_inputs())?);
-    inputs.retire();
-    assert!(!thread_has_opening(&connection, "pending", &registry.view_inputs())?);
+    assert!(thread_has_opening(&connection, "pending", &["pending-opening".into()])?);
+    assert!(!thread_has_opening(&connection, "pending", &["opening".into()])?);
+    assert!(thread_has_opening(&connection, "first", &[])?);
     Ok(())
   }
 

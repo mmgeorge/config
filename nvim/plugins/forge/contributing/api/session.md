@@ -234,10 +234,10 @@ The Harness integration case `session_picker_tabs` checks that deletion closes a
 Read or operate on a session's native presentation document.
 
 - **Context:** Session lifecycle or explicit existing session.
-- **Input:** The presentation operation and its document/view/input fields, including open_diff where selected.
-- **Result and effects:** Returns presentation patches, snapshots, or a saved source-diff document.
+- **Input:** The presentation operation and its document, view, and captured input fields.
+- **Result and effects:** Returns presentation patches, snapshots, or the result of a session action.
 - **Boundary:** Only the explicit session owns the presentation request.
-- **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-host/src/router.rs`](../../rust/crates/forge-host/src/router.rs).
+- **Inspected source:** [Harness document handler](../../rust/crates/forge-harness/src/harness/sessions.rs).
 
 **Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`.
 
@@ -245,7 +245,7 @@ Read or operate on a session's native presentation document.
 
 ### Contract
 
-The `operation` discriminator selects a [PresentationRequest](operation-schemas.md), or `open_diff` with `document` and captured `input` ([DocumentInput](repository-schemas.md#documentinput)). The operation schema specifies every input field, including flattened node requests. Every document/view/target belongs to this explicit session; revisions, sequences, and node generations must come from the current projection. Stale callbacks must not substitute the active buffer's identity.
+The `operation` discriminator selects a [presentation request](operation-schemas.md). The operation schema specifies every input field, including flattened node requests. Every document, view, and target belongs to the explicit session. Use revisions, sequences, and node generations from the current presentation, and preserve the captured buffer identity in delayed callbacks.
 
 | Operation | Result and completion boundary |
 | --- | --- |
@@ -255,14 +255,13 @@ The `operation` discriminator selects a [PresentationRequest](operation-schemas.
 | `open_view`, `node`, `select_agent` | Empty object after committing the local selection or expansion. An indexed transcript fold reads its addressed content and supplies all direct children through document synchronization. Nested folds load on expansion. |
 | `resize` | `{ "updated": true }` after view width and resulting projection are retained. |
 | `close`, `close_view` | `{ "closed": true }` after the corresponding local document/view lifecycle ends. |
-| `input` | [TranscriptAction](runtime-schemas.md#transcriptaction), or `{ "kind": "diff" }` for a saved diff target. |
+| `input` | [TranscriptAction](runtime-schemas.md#transcriptaction), or `{ "kind": "diff" }` for a target you can open with [`session.diff.open`](#sessiondiffopen). |
 | `status_action` | The action captured by the separate status document, after status revision and input-sequence validation. |
 | `navigate_prompt` | Navigation result from the captured transcript input and requested direction. |
 | `tool_open` | `{ "snapshot": ..., "more": true, "title": ... }` for a new output document. |
 | `tool_demand` | [OutputDelivery](runtime-schemas.md#outputdelivery): optional patch and whether more output remains. |
 | `tool_export` | `{ "path": ... }` for the open output document's complete snapshot in an OS temporary file. Closing the output document removes the file. |
 | `highlight` | Empty object after captured syntax analysis is applied if its document generation is still current. |
-| `open_diff` | [SourceDelivery](repository-schemas.md#sourcedelivery) for complete saved diff text. |
 | `recap` | `{ "text": ... }` after the session provider summarizes the captured history with the requested model. |
 | `session_name` | `{ "text": ... }` from one Utility request. Supply `generation` and omit `opening_exchange_id` for the last 16 exchanges, up to 1,024 characters per opening and reply. Supplying the current first exchange ID selects only its opening. |
 | `background_terminals` | Provider terminal inventory, or `{ "supported": false, "reason": ..., "terminal": [] }`. |
@@ -275,6 +274,16 @@ The `operation` discriminator selects a [PresentationRequest](operation-schemas.
 | `plan_close` | Empty object after cancelling and collecting the review document's admitted local work. |
 
 Document rendering and input projection do not mutate repository source. Provider generation/terminal operations and local tool-output export have the effects described above. Request completion is separate from future transcript events or previously admitted provider work. Invalid operation fields, closed documents, stale identity/revision/sequence, unavailable source/analysis/provider capability, and I/O failures remain explicit. Buffer patches require matching document and base revision; retain the prior usable view when validation fails.
+
+## `session.diff.open`
+
+Open the saved diff selected in a session transcript.
+
+**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`.
+
+Send the destination `document` ID and the [captured transcript input](repository-schemas.md#documentinput). Harness resolves the input against the selected transcript and requires a saved diff target. The source document service opens that diff and returns [SourceOpen](repository-schemas.md#sourceopen) with its initial snapshot. Subsequent reads and close operations use [`repository.source.document`](repository.md#repositorysourcedocument).
+
+[Request fields](operation-schemas.md#sessiondiffopen) · [Host handler](../../rust/crates/forge-host/src/host.rs)
 
 ## `session.status.question.list`
 

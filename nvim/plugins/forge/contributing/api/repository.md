@@ -63,19 +63,15 @@ For a saved source comparison, `demand` accepts a revisioned
 The receiving file must have captured source. Plain text and patch-only
 documents cannot expand missing context.
 
-- **Context:** Repository resource; no session envelope.
-- **Input:** operation selects open, demand, snapshot, close_view, or close; open requires document, workspace, revision, and path.
-- **Result and effects:** Returns a source snapshot/delivery or a close result.
-- **Boundary:** The source belongs to the requested revision rather than the live buffer's latest bytes.
-- **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-host/src/router.rs`](../../rust/crates/forge-host/src/router.rs).
-
 **Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`.
 
-**Operation fields:** [typed discriminator and parameter tables](operation-schemas.md).
+**Operation fields:** [SourceRequest](native-schemas.md#sourcerequest) and [operation tables](operation-schemas.md).
 
 ### Contract
 
-The five operations and all required fields are enumerated in [SourceRequest](native-schemas.md#sourcerequest) and the [operation tables](operation-schemas.md). `open.path` is standard base64 of the repository-relative path bytes, not a display path. `workspace` is a local path string and `revision` is the requested Git revision. Invalid base64, unavailable revisions, and absent source fail explicitly.
+`open` reads the requested Git revision. Encode `path` as standard base64 of the repository-relative path bytes. `workspace` is a local path string and `revision` is the requested Git revision. Invalid base64, unavailable revisions, and absent source fail explicitly.
+
+`commit_message` takes a destination `document` ID, local `workspace`, and commit `oid`. `about_message` takes a destination `document` ID and `text`. Both return [SourceOpen](repository-schemas.md#sourceopen) for the captured message.
 
 `open` returns [SourceOpen](repository-schemas.md#sourceopen). It binds the document to immutable source bytes and returns the initial snapshot, source state, `more` flag, title, object identity, resolved revision, and optional syntax diagnostic. `demand` takes a captured [DocumentInput](native-schemas.md#documentinput) and returns [SourceDelivery](repository-schemas.md#sourcedelivery), including an optional patch. Continue while `more` is true. `snapshot` returns the current buffer snapshot. `close_view` returns `{ "closed": true }` after releasing that view. `close` returns a boolean `closed` indicating whether the document was collected.
 
@@ -89,7 +85,7 @@ Resolve or act on context from a status document.
 - **Input** uses the captured Status input or workspace with operation-specific arguments.
 - **Result and effects:** Returns context choices, results, or the requested action outcome.
 - **Boundary** depends on the captured document and view revision for row actions or the repository and checkout identity for worktrees.
-- **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-host/src/router.rs`](../../rust/crates/forge-host/src/router.rs).
+- **Inspected source:** [Status context handler](../../rust/crates/forge-status/src/rpc/context.rs).
 
 **Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`.
 
@@ -97,7 +93,7 @@ Resolve or act on context from a status document.
 
 ### Contract
 
-[StatusContextRequest](native-schemas.md#statuscontextrequest) selects the operation. `action` requires a captured [StatusInput](repository-schemas.md#statusinput) and returns the resolved context action. `issues` requires that input plus `text` (string), finishes the resulting Git write ticket, and returns the [write outcome](#repositorywrite). `commit_message` requires a destination `document` ID, local `workspace` path, and commit `oid` string. It returns [SourceOpen](repository-schemas.md#sourceopen) containing the committed message. `about_message` requires destination `document` and `text` strings and returns SourceOpen for that immutable text.
+[StatusContextRequest](native-schemas.md#statuscontextrequest) selects the operation. `action` requires a captured [StatusInput](repository-schemas.md#statusinput) and returns the resolved context action. `issues` requires that input plus `text` (string), finishes the resulting Git write ticket, and returns the [write outcome](#repositorywrite).
 
 `worktree_list` returns the canonical repository `root`, the invoking checkout
 or shared root as `source`, `bases` with full ref and commit, and live `checkouts`.
@@ -115,7 +111,17 @@ for every checkout. The preview includes push status and local changes.
 A stale selection or changed preview fails the write.
 Only `issues`, `branch_delete`, `worktree_create`, `worktree_copy` and `worktree_remove` write repository state.
 
-Target resolution checks the captured status identity and freshness. Unknown context roles, changed targets, unavailable commits, and Git/write failures fail explicitly. Source results belong to their new document and must be closed through the source-document API. These operations do not generate text with a provider or emit request progress.
+Target resolution checks the captured status identity and freshness. The service rejects unknown context roles and changed targets and reports Git failures. These operations do not generate text with a provider or emit request progress.
+
+## `repository.status.discussion`
+
+Capture the exact bytes displayed by Status or map a saved discussion to the current comparison.
+
+**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`.
+
+Select `capture_discussion` to save the selected side and receive its `blob` ID and actual `side`. Select `map_discussion` to read that blob and translate saved line ranges onto the captured comparison. Status checks the captured file generation and base commit in both operations.
+
+[Capture fields](operation-schemas.md#repositorystatusdiscussion--capture_discussion) · [Mapping fields](operation-schemas.md#repositorystatusdiscussion--map_discussion) · [Status handler](../../rust/crates/forge-status/src/service.rs)
 
 ## `repository.status.document`
 
@@ -145,7 +151,7 @@ to reveal context in a loaded file without issuing a repository write.
 - **Input:** Supply the fields for the selected operation, such as `open`, `demand`, or `reveal_line`.
 - **Result and effects:** Returns document snapshots, patches, accepted actions, or write outcomes.
 - **Boundary:** A status input action can mutate the repository; do not treat all operations as reads.
-- **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-host/src/router.rs`](../../rust/crates/forge-host/src/router.rs).
+- **Inspected source:** [Status document handler](../../rust/crates/forge-status/src/rpc/document.rs).
 
 **Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`.
 

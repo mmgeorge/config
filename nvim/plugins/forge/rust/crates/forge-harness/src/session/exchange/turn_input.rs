@@ -14,7 +14,7 @@ use {
 
 /// Record the new or resumed exchange before sending the next turn.
 pub(super) fn admit_exchange(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   text: &str,
   mode: PromptMode,
   target: TurnTarget<'_>,
@@ -84,7 +84,7 @@ pub(super) fn admit_exchange(
 }
 
 fn open_exchange(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   admission: &ExchangeAdmission,
   text: &str,
   input: &ProviderInput,
@@ -126,7 +126,7 @@ fn open_exchange(
 }
 
 fn resume_exchange(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   target: TurnTarget<'_>,
   input: &ProviderInput,
   mode: PromptMode,
@@ -209,7 +209,7 @@ fn resume_exchange(
 }
 
 fn validate_and_save_resume(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   exchange: &Exchange,
   answer: Option<&forge_exchange::question::QuestionRecord>,
   receipt: &SubmissionId,
@@ -240,12 +240,12 @@ fn validate_and_save_resume(
       prepared_question_reply(exchange, receipt, submission)?,
     )?;
   }
-  crate::history::session_cache::update_exchange_cache(&session.store, exchange)
+  crate::history::live_session::update_exchange_cache(&session.store, exchange)
 }
 
 /// Get the saved authored prompt of the exact live input being admitted.
 pub(super) fn prompt_id(
-  session: &Session,
+  session: &SessionRuntime,
   input_id: &str,
 ) -> Result<Option<crate::history::PromptId>> {
   Ok(
@@ -263,7 +263,7 @@ pub(super) fn prompt_id(
 /// Append accepted input in place when the transcript still shows the original
 /// exchange.
 fn apply_turn_input(
-  session: &Session,
+  session: &SessionRuntime,
   previous: &Arc<Exchange>,
   exchange: &mut Arc<Exchange>,
   restarted: Vec<String>,
@@ -279,7 +279,7 @@ fn apply_turn_input(
 
 /// Build the replacement from input retained by the current exchange owner.
 pub(super) fn restarted_turn_input(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   exchange: &Exchange,
   reason: String,
   selected: Option<&[crate::session::command::InputId]>,
@@ -353,7 +353,7 @@ fn with_restart_steering(
 /// Apply queued provider events before checking whether the selected inputs can
 /// restart.
 pub(in crate::session) fn pending_restart_steering(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   scope: &crate::session::provider::InvocationScope,
   exchange: &Exchange,
   queue: &crate::session::input::SessionInputQueue,
@@ -372,7 +372,7 @@ pub(in crate::session) fn pending_restart_steering(
 /// Move the selected inputs to the interrupted exchange before updating the
 /// editor.
 pub(in crate::session) fn adopt_restart_steering(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   scope: &crate::session::provider::InvocationScope,
   queue: &crate::session::input::SessionInputQueue,
   operation: &crate::session::command::CommandId,
@@ -431,7 +431,7 @@ fn prepared_question_reply<'a>(
 
 /// Close any superseded work and carry its usage into a new exchange.
 pub(super) fn new_exchange(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   text: &str,
   opening: crate::session::ExchangeOpening,
   now_ms: i64,

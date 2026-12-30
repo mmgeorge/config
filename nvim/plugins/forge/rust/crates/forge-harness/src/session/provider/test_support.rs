@@ -82,6 +82,57 @@ pub(crate) fn load_approvals(
   )))))
 }
 
+/// Wait for an unanswered approval and observe when its feedback is consumed.
+pub(crate) struct ApprovalTimeoutFixture<'a> {
+  approvals: &'a super::approval::Approvals,
+  thread: super::ThreadIdentity,
+}
+
+impl<'a> ApprovalTimeoutFixture<'a> {
+  /// Emit a managed request in the named session and wait for its deadline.
+  pub(crate) async fn expire(
+    approvals: &'a super::approval::Approvals,
+    session: &str,
+    workspace: &Path,
+  ) -> crate::error::Result<Self> {
+    use forge_provider_api::permissions::{PermissionRequest, PermissionSubject, PermissionTarget};
+    let thread = super::ThreadIdentity::root(session);
+    let (sink, _events) =
+      super::events::channel(super::InvocationScope::new(thread.clone(), "weather"));
+    let request = PermissionRequest {
+      id: "wind".into(),
+      provider: forge_provider_api::ProviderId::new("mock")?,
+      subject: PermissionSubject::Unattached,
+      reason: None,
+      target_list: vec![PermissionTarget::Mcp {
+        target: "weather/forecast".into(),
+      }],
+    };
+    let decision = approvals.authorize(
+      crate::session::ApprovalMode::Ask,
+      request,
+      Arc::new(crate::session::approvals::directory::DirectoryPolicy {
+        access: Default::default(),
+        amendment: None,
+        root_write_scope: None,
+        workspace: workspace.to_owned(),
+        session_id: session.to_owned(),
+        settings_root: None,
+      }),
+      super::approval::ApprovalRequester::managed(Some(&sink)),
+    );
+    tokio::pin!(decision);
+    assert!(futures_util::poll!(&mut decision).is_pending());
+    decision.await?;
+    Ok(Self { approvals, thread })
+  }
+
+  /// Read whether the session has yet to send expiry feedback.
+  pub(crate) fn feedback_pending(&self) -> crate::error::Result<bool> {
+    self.approvals.has_timeout_feedback(&self.thread)
+  }
+}
+
 /// Commit rules the way an approval does, without rejecting the request that
 /// supplied them.
 pub(crate) fn save_rules(

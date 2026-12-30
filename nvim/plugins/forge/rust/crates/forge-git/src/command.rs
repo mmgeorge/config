@@ -6,16 +6,20 @@ use process_wrap::tokio::{CommandWrap, KillOnDrop};
 use {
   crate::error::{Context, Result, ensure},
   std::{
+    future::Future,
     io,
+    pin::Pin,
     process::{Command, ExitStatus, Output, Stdio},
     sync::{
       Arc, OnceLock,
-      atomic::{AtomicBool, Ordering},
+      atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
   },
   tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
 };
+
+type ProgressDelivery = Pin<Box<dyn Future<Output = Result<()>> + Send>>;
 
 /// Defines diagnostic tail retention and the command deadline for native
 /// commands.
@@ -40,8 +44,37 @@ pub struct CommandProgress {
   pub bytes: Vec<u8>,
 }
 
-/// Receives admitted progress chunks.
-pub(crate) type CommandProgressSink = Arc<dyn Fn(CommandProgress) -> Result<()> + Send + Sync>;
+/// Deliver progress in sequence across all commands in one write.
+pub(crate) struct CommandProgressSink {
+  deliver: Box<dyn Fn(CommandProgress) -> ProgressDelivery + Send + Sync>,
+  stdout: AtomicU64,
+  stderr: AtomicU64,
+}
+
+impl CommandProgressSink {
+  /// Create the shared progress sender for a write.
+  pub(crate) fn new<Delivery: Future<Output = Result<()>> + Send + 'static>(
+    deliver: impl Fn(CommandProgress) -> Delivery + Send + Sync + 'static,
+  ) -> Self {
+    Self {
+      deliver: Box::new(move |chunk| Box::pin(deliver(chunk))),
+      stdout: AtomicU64::new(0),
+      stderr: AtomicU64::new(0),
+    }
+  }
+
+  async fn send(&self, stream: CommandStream, bytes: &[u8]) -> Result<()> {
+    // Commands finish collecting their single reader per stream before the next starts.
+    let counter = match stream {
+      CommandStream::Stdout => &self.stdout,
+      CommandStream::Stderr => &self.stderr,
+    };
+    let sequence = counter
+      .try_update(Ordering::Relaxed, Ordering::Relaxed, |sequence| sequence.checked_add(1))
+      .map_err(|_| crate::error::rejected!("operation progress sequence exhausted"))?;
+    (self.deliver)(CommandProgress { stream, sequence, bytes: bytes.to_vec() }).await
+  }
+}
 
 /// Collects a command from a blocking repository worker.
 ///
@@ -94,7 +127,7 @@ pub(crate) fn progress_command(
   command: &mut Command,
   limits: CommandLimits,
   input: Option<&[u8]>,
-  progress: Option<&CommandProgressSink>,
+  progress: Option<&Arc<CommandProgressSink>>,
   check: impl FnMut() -> Result<()>,
 ) -> Result<Output> {
   collect_command(
@@ -115,7 +148,7 @@ pub(crate) fn diagnostic_command(
   command: &mut Command,
   limits: CommandLimits,
   input: Option<&[u8]>,
-  progress: Option<&CommandProgressSink>,
+  progress: Option<&Arc<CommandProgressSink>>,
   check: impl FnMut() -> Result<()>,
 ) -> Result<Output> {
   collect_command(
@@ -156,7 +189,7 @@ pub(crate) fn file_command(
 #[derive(Default)]
 struct CommandStreams {
   input: Option<Vec<u8>>,
-  progress: Option<CommandProgressSink>,
+  progress: Option<Arc<CommandProgressSink>>,
   diagnostic: bool,
   destination: Option<std::fs::File>,
 }
@@ -359,12 +392,12 @@ fn spawn_reader(
   source: impl AsyncRead + Unpin + Send + 'static,
   limit: usize,
   stream: CommandStream,
-  progress: Option<CommandProgressSink>,
+  progress: Option<Arc<CommandProgressSink>>,
   diagnostic: bool,
   failed: Arc<AtomicBool>,
 ) -> tokio::task::JoinHandle<Result<Vec<u8>>> {
   tokio::spawn(async move {
-    let result = read_stream(source, limit, stream, progress.as_ref(), diagnostic).await;
+    let result = read_stream(source, limit, stream, progress.as_deref(), diagnostic).await;
     if result.is_err() {
       failed.store(true, Ordering::Release);
     }
@@ -390,7 +423,6 @@ async fn read_stream(
   };
   let mut chunk = [0; 8192];
   let mut published = 0;
-  let mut sequence = 0;
   let mut truncated = false;
   loop {
     let requested = chunk.len();
@@ -427,32 +459,13 @@ async fn read_stream(
     };
     if let Some(progress) = progress {
       if visible > 0 {
-        publish_progress(progress, CommandProgress {
-          stream,
-          sequence,
-          bytes: chunk[..visible].to_vec(),
-        })
-        .await?;
-        sequence += 1;
+        progress.send(stream, &chunk[..visible]).await?;
       }
       if diagnostic && visible < received && !truncated && !notice.is_empty() {
-        publish_progress(progress, CommandProgress {
-          stream,
-          sequence,
-          bytes: notice.to_vec(),
-        })
-        .await?;
-        sequence += 1;
+        progress.send(stream, notice).await?;
       }
     }
     published += visible;
     truncated |= diagnostic && visible < received;
   }
-}
-
-async fn publish_progress(progress: &CommandProgressSink, update: CommandProgress) -> Result<()> {
-  let progress = Arc::clone(progress);
-  tokio::task::spawn_blocking(move || progress(update))
-    .await
-    .context("command progress callback panicked")?
 }

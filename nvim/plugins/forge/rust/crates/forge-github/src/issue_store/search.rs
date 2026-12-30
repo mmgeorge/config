@@ -14,27 +14,27 @@ const PAGE_SIZE: usize = 100;
 /// Search one repository. Conditions on a line intersect, lines form a union.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct IssueSearch {
-  pub query: String,
-  pub filters: Vec<Vec<IssueFilter>>,
-  pub offset: usize,
-  pub hostname: String,
-  pub pinned: HashSet<String>,
-  pub archived: HashSet<String>,
-  pub show_archived: bool,
+pub(crate) struct IssueSearch {
+  pub(crate) query: String,
+  pub(crate) filters: Vec<Vec<IssueFilter>>,
+  pub(crate) offset: usize,
+  pub(crate) hostname: String,
+  pub(crate) pinned: HashSet<String>,
+  pub(crate) archived: HashSet<String>,
+  pub(crate) show_archived: bool,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct IssueFilter {
-  pub field: String,
-  pub value: String,
+pub(crate) struct IssueFilter {
+  pub(crate) field: String,
+  pub(crate) value: String,
 }
 
 #[derive(Debug, Serialize)]
-pub struct SearchOutput {
-  pub issues: Vec<IssueSummary>,
-  pub more: bool,
+pub(crate) struct SearchOutput {
+  pub(crate) issues: Vec<IssueSummary>,
+  pub(crate) more: bool,
   pub(crate) revision: u64,
 }
 

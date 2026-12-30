@@ -21,14 +21,21 @@ pub mod session;
 pub use forge_tools::ToolDefinition;
 use {
   crate::{
+    history::live_session::Session,
     plan::{PlanDocument, PlanState},
-    session::provider::{PromptMode, TurnReport},
+    session::{
+      command_records::CommandRecords,
+      provider::{PromptMode, TurnReport},
+    },
   },
   error::ToolErrorContext,
   forge_provider_api::permissions::{
     PermissionRequest, PermissionResponse, PermissionSubject, PermissionTarget,
   },
-  std::{path::PathBuf, sync::Arc},
+  std::{
+    path::PathBuf,
+    sync::{Arc, Weak},
+  },
 };
 pub(crate) use {
   error::{ToolError, ToolResult},
@@ -63,15 +70,12 @@ pub(crate) struct ToolContext {
   /// Authenticated provider invocation bound by the MCP endpoint.
   pub(crate) invocation: Option<crate::session::provider::InvocationScope>,
   pub(crate) question_discussion: bool,
-  pub(crate) tasks: Option<Arc<crate::session::tasks::SessionTasks>>,
+  pub(crate) session: Option<Arc<Session>>,
+  /// Per-opening identity shared with callbacks that can mutate session state.
+  pub(crate) opening: Weak<CommandRecords>,
   pub(crate) task_permit: Option<crate::task::TaskPermit>,
   pub(crate) callback_state: Option<Arc<crate::session::tasks::TaskCallbackState>>,
   pub(crate) task_generation: Option<u64>,
-  /// Saved rules read when this turn's context was built, used only by
-  /// host-tool scopes that filter the data they return, such as repository
-  /// tools.
-  pub(crate) permission_policy:
-    Option<Arc<crate::session::approvals::matcher::CompiledPermissionDocument>>,
   /// Approval authority captured from the invoking session.
   pub(crate) session_permissions: Option<Arc<crate::session::provider::approval::Approvals>>,
   /// Observe root permission calls until the native item settles.
@@ -113,11 +117,11 @@ impl ToolContext {
       question_exchange_id: None,
       invocation: None,
       question_discussion: false,
-      tasks: None,
+      session: None,
+      opening: Weak::new(),
       task_permit: None,
       callback_state: None,
       task_generation: None,
-      permission_policy: None,
       session_permissions: None,
       tool_admission: None,
       file_permissions: None,
@@ -167,7 +171,8 @@ impl ToolContext {
   /// Capture the task and permit selected for this invocation.
   pub(crate) fn callback_permit(&self) -> Option<crate::session::tasks::TaskCallbackPermit> {
     Some(crate::session::tasks::TaskCallbackPermit::capture(
-      self.tasks.clone()?,
+      self.session.clone()?,
+      self.opening.clone(),
       self.task_permit.clone(),
       self.callback_state.clone(),
       self.task_generation,
@@ -227,11 +232,16 @@ impl ToolContext {
   }
 
   #[cfg(test)]
-  pub(crate) fn bind_test_tasks(&mut self, tasks: Arc<crate::session::tasks::SessionTasks>) {
-    let (generation, runtime) = tasks.callback_snapshot().expect("test task snapshot");
+  pub(crate) fn bind_test_session(
+    &mut self,
+    session: Arc<Session>,
+    opening: &Arc<CommandRecords>,
+  ) {
+    let (generation, runtime) = session.callback_snapshot().expect("test task snapshot");
     self.task_generation = Some(generation);
-    self.task_permit = runtime.active_task.as_ref().map(|task| task.permit());
-    self.tasks = Some(tasks);
+    self.task_permit = runtime.task.as_ref().map(|task| task.permit());
+    self.session = Some(session);
+    self.opening = Arc::downgrade(opening);
     self.bind_callback_state();
   }
 
@@ -371,7 +381,7 @@ impl ToolRuntime {
     }
     self.ensure_submission_active()?;
     invocation.validate_task_access(
-      self.context.tasks.as_deref(),
+      self.context.session.as_deref(),
       self.context.task_permit.as_ref(),
       self.context.mode,
     )?;

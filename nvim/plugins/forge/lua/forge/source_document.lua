@@ -15,7 +15,7 @@ local function host_current(state)
   return state.host_generation == client.host_get_generation() and client.host_is_accepting()
 end
 
-local function request(state, params, callback)
+local function request(state, params, callback, send)
   local function receive(result, failure)
     if result and not failure and not state.host_generation then
       state.host_generation = require("forge.client").host_get_generation()
@@ -29,15 +29,7 @@ local function request(state, params, callback)
     end)
   end
   if not host_current(state) then receive(nil) return end
-  local ok, failure = pcall(function()
-    if params.operation == "open_diff" then
-      rpc.active.document(state.session_id, params, receive)
-      return
-    end
-    local operation = (params.operation == "commit_message" or params.operation == "about_message") and rpc.repository_status_context
-      or rpc.repository_source_document
-    operation(params, receive)
-  end)
+  local ok, failure = pcall(send or rpc.repository_source_document, params, receive)
   if not ok then receive(nil, tostring(failure)) end
 end
 
@@ -303,7 +295,7 @@ function M.open(options)
   local state = { document = "source:" .. vim.uv.hrtime() .. ":" .. next_document,
     active = true, pending = false, scheduled = false, more = false, view = {}, return_view = {}, presentation = {},
     window = options.window or vim.api.nvim_get_current_win(), requested_row = options.line, requested_column = options.column,
-    used = next_document, session_id = options.session_id }
+    used = next_document }
   state.origin = vim.api.nvim_win_get_buf(state.window)
   state.notice = options.on_error or function(message) vim.notify(message, vim.log.levels.ERROR, { title = "Forge source" }) end
   state.replica = buffer.open(state.document, { preserve_view = true, notice = state.notice, recover = function()
@@ -335,7 +327,7 @@ function M.open(options)
     callback = function() vim.schedule(function() M.close(state) end) end })
   vim.keymap.set("n", control_keys.close, function() M.close(state) end, { buffer = state.replica.buffer, silent = true, desc = "Close file revision" })
   local function open_native(settings)
-  local params = options.harness_input and { operation = "open_diff", document = state.document, input = options.harness_input }
+  local params = options.harness_input and { document = state.document, input = options.harness_input }
     or options.before_after and { operation = "before_after", document = state.document, directory = options.workspace,
       hide_rename_references = settings.hide_rename_references == true }
     or options.oid and { operation = "commit_message", document = state.document, workspace = options.workspace, oid = options.oid }
@@ -343,6 +335,9 @@ function M.open(options)
     or { operation = "open", document = state.document, workspace = options.workspace,
       revision = options.revision, path = vim.base64.encode(options.path) }
   state.kind = params.operation
+  local send = options.harness_input and function(diff, receive)
+    rpc.active.diff_open(options.session_id, diff, receive)
+  end or nil
   request(state, params, function(opened, failure)
     if failure or not opened then
       state.notice(failure or "Missing source document")
@@ -427,7 +422,7 @@ function M.open(options)
     end
     if opened.state and (opened.state.state == "failed" or opened.state.state == "unavailable") then state.notice(opened.state.diagnostic) end
     M.demand(state)
-  end)
+  end, send)
   end
   local count, oldest = 0, nil
   for _, cached in pairs(cache) do

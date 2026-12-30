@@ -40,11 +40,11 @@ mod header;
 mod index;
 mod notification;
 pub(crate) mod project_change;
-pub mod projects;
+pub(crate) mod projects;
 mod pull_request;
 mod review;
 mod review_mutation;
-pub use {creation::CreationContext, review_mutation::ReviewReceipt, upload_image::UploadedImage};
+pub(crate) use {creation::CreationContext, review_mutation::ReviewReceipt, upload_image::UploadedImage};
 mod token;
 mod upload_image;
 mod users;
@@ -63,7 +63,7 @@ const DEFAULT_ACCEPT: &str = "application/vnd.github+json";
 /// never launched per request. Dropping a request future cancels it, so
 /// admission never outlives its caller. A request whose bytes may have reached
 /// GitHub fails as sent, and mutation callers treat that failure as uncertain.
-pub struct GithubClient {
+pub(crate) struct GithubClient {
   http: reqwest::Client,
   admission: Semaphore,
   closed: AtomicBool,
@@ -295,7 +295,7 @@ impl GithubClient {
   }
 
   /// Builds the HTTPS client without reading credentials or contacting GitHub.
-  pub fn new(gh_executable: PathBuf) -> Result<Self> {
+  pub(crate) fn new(gh_executable: PathBuf) -> Result<Self> {
     ensure!(!gh_executable.as_os_str().is_empty(), "gh executable must not be empty");
     let http = reqwest::Client::builder()
       .redirect(reqwest::redirect::Policy::custom(|attempt| {
@@ -320,7 +320,7 @@ impl GithubClient {
 
   /// Rejects new requests and waits for admitted requests to finish until the
   /// deadline.
-  pub async fn shutdown(&self, deadline: Duration) -> Result<()> {
+  pub(crate) async fn shutdown(&self, deadline: Duration) -> Result<()> {
     self.closed.store(true, Ordering::SeqCst);
     let drained =
       tokio::time::timeout(deadline, self.admission.acquire_many(MAX_CONCURRENT_REQUESTS)).await;
@@ -452,7 +452,7 @@ impl GithubClient {
 
   /// Upload a dropped file to github.com only if its SHA-256 still matches the
   /// drop.
-  pub async fn upload_image(
+  pub(crate) async fn upload_image(
     &self,
     repository: &GithubRepositoryId,
     path: PathBuf,
@@ -465,7 +465,7 @@ impl GithubClient {
   /// Load memberships, including closed projects, and the repository and owner
   /// catalogs. Credentials without project scope can still identify the issue
   /// or PR.
-  pub async fn projects(
+  pub(crate) async fn projects(
     &self,
     repository: &GithubRepositoryId,
     number: u64,
@@ -476,7 +476,7 @@ impl GithubClient {
   /// Read the latest top-level comment directly from GitHub, bypassing document
   /// caches. Missing or inconsistent identities fail the read even if the
   /// conversation looks empty.
-  pub async fn conversation_head(
+  pub(crate) async fn conversation_head(
     &self,
     repository: &GithubRepositoryId,
     number: u64,
@@ -489,7 +489,7 @@ impl GithubClient {
 
   /// Captures the repository, branch, and head commit that a new pull request
   /// starts from.
-  pub async fn creation_context(&self, directory: PathBuf) -> Result<CreationContext> {
+  pub(crate) async fn creation_context(&self, directory: PathBuf) -> Result<CreationContext> {
     let checkout = std::path::absolute(directory)?;
     creation::resolve_checkout(self, checkout).await
   }
@@ -499,7 +499,7 @@ impl GithubClient {
   /// Reviewer choices list logins followed by owner/team slugs. Team discovery
   /// needs additional permissions, so an unavailable team list leaves user
   /// choices intact.
-  pub async fn header_choices(
+  pub(crate) async fn header_choices(
     &self,
     repository: &GithubRepositoryId,
     field: ChoiceField,

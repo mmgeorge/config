@@ -56,15 +56,6 @@ pub(super) enum CountStamp {
 }
 
 impl LineStatsCache {
-  pub(crate) fn entry_count(&self) -> usize {
-    self
-      .state
-      .lock()
-      .expect("line stats cache poisoned")
-      .entry
-      .len()
-  }
-
   pub(super) fn epoch(&self) -> u64 {
     self.state.lock().expect("line statistics cache lock").epoch
   }

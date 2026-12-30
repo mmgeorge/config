@@ -4,7 +4,7 @@
 use {
   super::*,
   crate::{
-    history::{pending_messages::PendingInputs, session_cache::SessionCache},
+    history::pending::PendingInputs,
     session::{
       event::provider_error, input::SessionInputQueue, provider::SessionProvider,
       questions::SessionQuestions, tasks::command::SessionCommand,
@@ -62,8 +62,8 @@ async fn send_next_input(
 /// Start a plan whose approval was saved before its command could run.
 fn resume_approved_plan(runner: &mut SessionLoop, services: &SessionContext) -> Result<bool> {
   let view = &services.view;
-  let runtime = view.get::<SessionCache>().runtime()?;
-  let Some(task) = runtime.active_task.as_ref()
+  let runtime = view.session.runtime()?;
+  let Some(task) = runtime.task.as_ref()
   else {
     return Ok(false);
   };

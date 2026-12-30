@@ -52,9 +52,71 @@ pub(in crate::session) struct TurnTools {
   pub(in crate::session) permit: Option<crate::session::tasks::TaskCallbackPermit>,
   admission: Arc<crate::session::provider::tool_admission::ToolAdmission>,
   _checks: crate::session::checks::CheckToolLease,
+  _scopes: TurnToolLeases,
+}
+
+/// Retain the invocation's workspace, inspection and language scopes together.
+pub(super) struct TurnToolLeases {
   _repository: crate::session::tools::repository::RepositoryToolLease,
   _inspection: crate::session::tools::session::InspectionLease,
   _lsp: crate::session::tools::lsp::LspLease,
+}
+
+impl TurnToolLeases {
+  /// Bind tools to one exchange and retain their access until turn collection.
+  pub(super) fn bind(
+    live: &SessionRuntime,
+    session: SessionRecord,
+    exchange_id: &forge_provider_api::ExchangeId,
+    tools: &mut tools::ToolContext,
+    policy: Arc<approvals::matcher::CompiledPermissionDocument>,
+    policy_path: String,
+  ) -> Result<Self> {
+    let session_id = session.details.id.clone();
+    let exchange_id = exchange_id.to_string();
+    let workspace = std::path::PathBuf::from(&session.details.workspace);
+    let callback_permit = tools.callback_permit();
+    let cancellation = live.turn_cancellation.requested_flag();
+    let (repository, repository_lease) = tools::repository::RepositoryToolScope::open(
+      session_id.clone(),
+      exchange_id.clone(),
+      workspace.clone(),
+      policy.clone(),
+      cancellation.clone(),
+      Arc::clone(&live.runtime.repositories),
+      Arc::clone(&live.runtime.diff),
+      callback_permit.clone(),
+    )?;
+    let (inspection, inspection_lease) = tools::session::HarnessInspectionScope::open(
+      session,
+      live.view.data_root.clone(),
+      policy_path,
+      policy.clone(),
+      cancellation,
+      Some(live.view.get::<timeline::SharedTimeline>().clone()),
+      live.runtime.trace.clone(),
+      live.source_locations.clone(),
+      callback_permit.clone(),
+    )?;
+    let (lsp, lsp_lease) = live.runtime.lsp.scope(
+      live.view.get::<tools::lsp::LspSelection>().clone(),
+      session_id,
+      exchange_id,
+      live.view.data_root.clone(),
+      workspace,
+      policy,
+      live.turn_cancellation.subscribe(),
+      callback_permit,
+    );
+    tools.repository = Some(repository);
+    tools.harness = Some(inspection);
+    tools.lsp = Some(lsp);
+    Ok(Self {
+      _repository: repository_lease,
+      _inspection: inspection_lease,
+      _lsp: lsp_lease,
+    })
+  }
 }
 
 impl TurnTools {
@@ -63,9 +125,7 @@ impl TurnTools {
     permit: Option<crate::session::tasks::TaskCallbackPermit>,
     admission: Arc<crate::session::provider::tool_admission::ToolAdmission>,
     checks: crate::session::checks::CheckToolLease,
-    repository: crate::session::tools::repository::RepositoryToolLease,
-    inspection: crate::session::tools::session::InspectionLease,
-    lsp: crate::session::tools::lsp::LspLease,
+    scopes: TurnToolLeases,
   ) -> Self {
     Self {
       requests,
@@ -73,9 +133,7 @@ impl TurnTools {
       permit,
       admission,
       _checks: checks,
-      _repository: repository,
-      _inspection: inspection,
-      _lsp: lsp,
+      _scopes: scopes,
     }
   }
 
@@ -159,7 +217,7 @@ impl PendingCallback {
 }
 
 pub(super) fn apply_callback(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   active: &mut ActiveExchange,
   running: &mut RunningTurn,
   request: crate::session::provider::CallbackRequest,
@@ -236,9 +294,7 @@ pub(super) fn apply_callback(
   let prepared = (|| -> Result<_> {
     crate::error::ensure!(running.tools.callback.is_none(), ToolRejectedError::Busy);
     let task = session
-      .view
-      .get::<crate::session::tasks::SessionTasks>()
-      .current()?
+      .view.session.task()?
       .ok_or(ToolRejectedError::TaskMissing)?;
     running
       .plan
@@ -293,7 +349,7 @@ pub(super) fn apply_callback(
 
 /// Validate a goal request and refuse later task changes from this turn.
 fn validate_goal_request(
-  session: &Session,
+  session: &SessionRuntime,
   running: &RunningTurn,
   request: &crate::session::provider::CallbackRequest,
 ) -> Result<()> {
@@ -304,9 +360,7 @@ fn validate_goal_request(
     .as_ref()
     .context("the goal request is missing")?;
   let task = session
-    .view
-    .get::<crate::session::tasks::SessionTasks>()
-    .current()?
+    .view.session.task()?
     .context("live goal task disappeared")?;
   running
     .plan
@@ -337,7 +391,7 @@ fn validate_goal_request(
 }
 
 pub(super) fn complete_live_plan_submission(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   active: &mut ActiveExchange,
   running: &mut RunningTurn,
   result: Result<Box<exchange::plan_submission::PlanSubmissionWrite>>,
@@ -373,9 +427,7 @@ pub(super) fn complete_live_plan_submission(
   )?;
   live.applied = Some(CallbackReply::Applied);
   let task = session
-    .view
-    .get::<crate::session::tasks::SessionTasks>()
-    .current()?
+    .view.session.task()?
     .context("live plan task disappeared")?;
   permit.validate_turn(Some(&task))?;
   live.permit = None;

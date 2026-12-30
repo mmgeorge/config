@@ -292,7 +292,7 @@ async fn set_session_preference(
     };
     let store = crate::history::ReadStore::current(&root)?;
     let eligible = match store.load_session(&session_id)? {
-      Some(session) => match session.purpose {
+      Some(session) => match session.details.purpose {
         crate::session::SessionPurpose::Chat => true,
         crate::session::SessionPurpose::InlineDiscussion => {
           matches!(preference, PickerPreference::Archive)
@@ -349,7 +349,7 @@ async fn open_thread(
   let admission = registry.thread_open.lock().await;
   let existing = {
     let store = crate::history::ReadStore::current(&root)?;
-    let existing = store.load_session(&fork_session_id)?;
+    let existing = store.load_session(&fork_session_id)?.map(|record| record.details);
     if let Some(child) = &existing {
       ensure!(
         child.purpose == crate::session::SessionPurpose::InlineDiscussion
@@ -405,7 +405,7 @@ async fn open_thread(
         name: opening.source_label,
         reservation: &opening.reservation,
       };
-      Session::open(initialize, runtime, discussion)
+      SessionRuntime::open(initialize, runtime, discussion)
     })
     .await
     .context("standalone discussion initialization worker failed")??;
@@ -830,7 +830,7 @@ async fn profiles(
     }
   }
   let parent_model = if needs_models && let Some(handle) = &handle {
-    let session = handle.context.view.snapshot()?.session;
+    let session = handle.context.view.snapshot()?.session.details;
     Some(session.resolved_model.unwrap_or(session.model))
   }
   else {
@@ -976,7 +976,7 @@ async fn list_sessions(
   let sessions = session_history::list_user_session(&store, params.scope, workspace)?
     .into_iter()
     .map(|mut listed| {
-      let queued = live_queue_by_session.get(&listed.session.id);
+      let queued = live_queue_by_session.get(&listed.session.details.id);
       listed.has_content |= queued.copied().unwrap_or(false);
       SessionListEntry {
         active: queued.is_some(),
@@ -1111,7 +1111,7 @@ async fn create_session(
         attached: interactive,
       },
     };
-    Session::open(initialize, runtime, opening)
+    SessionRuntime::open(initialize, runtime, opening)
   })
   .await
   .context("new session initialization worker failed")??;

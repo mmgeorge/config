@@ -72,7 +72,7 @@ pub(super) enum StoppedCommand {
 /// health.
 pub(crate) fn storage_failure(error: &crate::error::HarnessError) -> bool {
   error.chain().any(|cause| {
-    forge_history::is_storage_error(cause)
+    crate::history::writer::is_storage_error(cause)
       || cause.is::<super::command_records::CommandRecordError>()
       || cause
         .downcast_ref::<super::input::submissions::InputSubmissionError>()

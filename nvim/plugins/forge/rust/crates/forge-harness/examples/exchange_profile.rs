@@ -22,7 +22,7 @@ use {
     history::HistoryStore,
     session::{
       Exchange,
-      timeline::{SessionTimeline, TimelineEntry},
+      timeline::{TimelineEntry, replacement_profile},
     },
   },
   forge_provider_api::{
@@ -76,7 +76,7 @@ fn main() -> Result<()> {
         .context("diagnostic exchange is missing")?,
     ))
   })?;
-  let mut timeline = SessionTimeline::new(exchange.session_id.clone());
+  let mut replace = replacement_profile(exchange.session_id.clone());
   let mut replacement = (0..SAMPLE_COUNT)
     .map(|index| {
       let mut incoming = source
@@ -87,10 +87,10 @@ fn main() -> Result<()> {
     })
     .collect::<Result<Vec<_>>>()?
     .into_iter();
-  timeline.reconcile(vec![entry(exchange)], None)?;
+  replace(vec![entry(exchange)])?;
   measure("replace_timeline", || {
     let next = replacement.next().map(entry).into_iter().collect();
-    Ok(black_box(timeline.reconcile(next, None)?))
+    black_box(replace(next))
   })?;
   Ok(())
 }

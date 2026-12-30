@@ -20,7 +20,7 @@ use {
   std::{
     collections::BTreeMap,
     path::PathBuf,
-    sync::{Arc, atomic::Ordering},
+    sync::Arc,
   },
 };
 
@@ -45,7 +45,6 @@ enum SavedChange {
 
 enum SavedOpening {
   Prepared {
-    original: SourceVersion,
     object: String,
     prepared: Box<(PreparedSaved, BufferDocument)>,
   },
@@ -73,10 +72,7 @@ pub(super) async fn open(
   title: String,
   input: SavedInput,
 ) -> Result<SourceOpen> {
-  id.validate()?;
-  ensure!(!title.contains(['\0', '\n', '\r']), "invalid source title");
-  ensure!(!service.closed.load(Ordering::Acquire), "source document service is closed");
-  let admission = service.admitted.admit(id.clone())?;
+  let admission = service.admit_literal(&id, &title)?;
   let diff = service.diff.clone();
   let syntax = service.syntax.clone();
   let document_id = id.clone();
@@ -114,7 +110,6 @@ pub(super) async fn open(
         });
       match prepared {
         Ok(prepared) => Ok::<_, crate::SourceViewError>(SavedOpening::Prepared {
-          original,
           object,
           prepared: Box::new((prepared, buffer)),
         }),
@@ -129,14 +124,10 @@ pub(super) async fn open(
     (admission, prepared)
   });
   let (admission, prepared) = opening.await.context("saved source opening task ended")?;
-  let (original, object, prepared, buffer) = match prepared? {
-    SavedOpening::Prepared {
-      original,
-      object,
-      prepared,
-    } => {
+  let (object, prepared, buffer) = match prepared? {
+    SavedOpening::Prepared { object, prepared } => {
       let (prepared, buffer) = *prepared;
-      (original, object, prepared, buffer)
+      (object, prepared, buffer)
     },
     SavedOpening::Raw {
       original,
@@ -163,7 +154,7 @@ pub(super) async fn open(
     saved_diagnostic: None,
     diff_view: Some(DiffViewState::new(options)),
     buffer,
-    source: Some(original),
+    source: None,
     syntax: None,
     offset: 0,
     row: 0,
@@ -198,18 +189,7 @@ pub(super) async fn saved_input(
         .is_none_or(|previous| input.sequence > *previous),
       "saved source input sequence is stale"
     );
-    let block = document
-      .buffer
-      .block(&input.block)
-      .context("saved source input block disappeared")?;
-    let row = block
-      .text
-      .row(input.position.row)
-      .context("saved source input row is outside its block")?;
-    ensure!(
-      input.position.column <= row.len() && row.is_char_boundary(input.position.column),
-      "saved source input column is invalid"
-    );
+    let block = document.input_block(&input)?;
     if let Some(target) = &input.target {
       ensure!(
         block.metadata.target.iter().any(|range| &range.id == target

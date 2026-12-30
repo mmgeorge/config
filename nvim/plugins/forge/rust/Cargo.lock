@@ -1185,36 +1185,18 @@ dependencies = [
 name = "forge-github"
 version = "0.1.0"
 dependencies = [
- "forge-git",
- "forge-protocol",
- "forge-rpc-macros",
- "forge-test-support",
- "reqwest",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
- "thiserror",
- "tokio",
- "uuid",
-]
-
-[[package]]
-name = "forge-github-view"
-version = "0.1.0"
-dependencies = [
  "forge-buffer",
  "forge-diff",
  "forge-diff-view",
  "forge-git",
- "forge-github",
  "forge-markdown",
  "forge-protocol",
  "forge-rpc-macros",
  "forge-syntax",
  "forge-test-support",
  "hex",
+ "reqwest",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -1291,7 +1273,6 @@ dependencies = [
  "forge-protocol",
  "forge-provider-api",
  "forge-test-support",
- "forge-thread-identity",
  "hex",
  "junction",
  "rusqlite",
@@ -1300,9 +1281,7 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "thiserror",
- "tokio",
  "toml_edit",
- "tracing",
  "uuid",
 ]
 
@@ -1316,7 +1295,6 @@ dependencies = [
  "forge-diff-view",
  "forge-git",
  "forge-github",
- "forge-github-view",
  "forge-harness",
  "forge-markdown",
  "forge-protocol",
@@ -1747,6 +1725,7 @@ dependencies = [
  "forge-diff",
  "forge-diff-view",
  "forge-git",
+ "forge-history",
  "forge-protocol",
  "forge-rpc-macros",
  "forge-syntax",

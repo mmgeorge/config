@@ -2,7 +2,7 @@
 use {
   super::{
     exchange::ExchangeKey,
-    identity::{read_id, row_id},
+    identity::{question_id, read_id, row_id},
     state_code::StateCode,
   },
   crate::{Context, Result, ensure},
@@ -31,6 +31,20 @@ pub fn snapshot(connection: &Connection, session_id: &str) -> Result<QuestionSna
     revision,
     questions: records(connection, session_id, None)?,
   })
+}
+
+/// Get the exchange that owns the recipient's local question, if it exists.
+pub fn exchange_id(
+  connection: &Connection,
+  recipient: &str,
+  local_id: &str,
+) -> Result<Option<String>> {
+  Ok(
+    connection
+      .prepare_cached("SELECT exchange_id FROM question WHERE id = ?1")?
+      .query_row([question_id(recipient, local_id)], |row| read_id(row, 0))
+      .optional()?,
+  )
 }
 
 /// Check whether Stop revoked the original exchange's continuation.

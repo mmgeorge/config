@@ -8,15 +8,17 @@ mod file_changes_test;
 pub(crate) mod fork_handoff;
 pub(crate) mod inspection;
 pub(crate) mod interrupted_turn;
+pub(crate) mod live_session;
+pub(crate) mod pending;
 pub(crate) mod plan;
 pub(crate) mod preferences;
 mod pruning;
 pub mod question;
 pub(crate) mod question_cache;
+mod read_store;
 pub(crate) mod rollback;
 pub(crate) mod saved_timeline;
 pub(crate) mod session;
-pub(crate) mod session_cache;
 pub(crate) mod session_lease;
 mod settlement;
 pub mod state;
@@ -34,14 +36,15 @@ use forge_history::state_code;
 pub use {
   checkpoint::IndexedCheckpointDiff,
   forge_history::{database, objects, prompt::PromptId},
-  pruning::{PruneReport, prune_history, prune_history_until},
+  pruning::{PruneHistory, PruneReport, prune_history, prune_history_until},
 };
 pub(crate) use {
   checkpoint::Role as ExchangeCheckpointRole,
   forge_history::{
     compaction::RetainedCompaction, exchange::lifecycle::ExchangeCloseIntent, layout,
-    model_jumplist, model_pin, pending_messages, prompt::insert as insert_prompt,
+    model_jumplist, model_pin, prompt::insert as insert_prompt,
   },
+  read_store::ReadStore,
   session::{ForkCheckpoints, SessionMetadata, set_settings_overrides, settings_overrides},
   settlement::{DeferredSteerRow, SettlementPayload},
   state::exclusive_file_lock,
@@ -61,7 +64,6 @@ use {
 /// Child row and source checkpoint selected before a native fork.
 pub(crate) type ForkRecord =
   forge_history::fork::SelectedFork<crate::task::Task, session::SessionSettings>;
-pub type ReadStore = forge_history::backend::ReadStore<writer::HarnessHistoryBackend>;
 
 use {
   self::session_lease::SessionLease,
@@ -73,8 +75,7 @@ use {
       PlanExecutionRecord, PlanLifecycleRecord, PlanRecord,
       implementation_report::{ImplementationReport, ReportStore},
     },
-    session_info::{HarnessPreference, SessionInfo},
-    task::{Task, TaskRevision},
+    session::record::{HarnessPreference, SessionDetails, SessionRecord},
   },
   forge_checkpoint::CheckpointRecord,
   forge_exchange::{
@@ -93,7 +94,7 @@ use {
   forge_provider_api::{ExchangeId, QuestionReply, SubmissionId},
   rusqlite::{Connection, TransactionBehavior},
   serde::Serialize,
-  session_cache::SessionCache,
+  live_session::Session,
   std::{collections::BTreeMap, fs, path::Path, sync::Arc},
 };
 
@@ -102,7 +103,7 @@ use {
 pub struct ListedSession {
   /// Saved conversation metadata.
   #[serde(flatten)]
-  pub session: SessionInfo,
+  pub session: SessionRecord,
   /// When the latest exchange closed, or when the session was created.
   pub last_activity_at_ms: i64,
   /// Number of plan artifacts available in the session's artifact list.
@@ -122,7 +123,7 @@ pub struct HistoryStore {
   exchange_origin: Option<(String, forge_history::exchange::start::ExchangeOrigin)>,
   connection: database::HistoryConnection,
   writer: std::cell::OnceCell<writer::HistoryWriter>,
-  session_caches: std::sync::Arc<session_cache::SessionCacheRegistry>,
+  root: Arc<writer::HistoryRoot>,
   session_leases: std::collections::HashMap<String, std::sync::Arc<SessionLease>>,
   data_root: std::path::PathBuf,
   plan_roots: plan::PlanRoots,
@@ -193,14 +194,15 @@ impl HistoryStore {
 
   fn from_history(data_root: &Path, connection: database::HistoryConnection) -> Result<Self> {
     let state_root = fs::canonicalize(state::directory(data_root))?;
+    let canonical_root = fs::canonicalize(data_root)?;
     let plan_roots = plan::PlanRoots {
-      settings: dunce::canonicalize(data_root)?,
+      settings: dunce::simplified(&canonical_root).to_owned(),
       state: dunce::simplified(&state_root).to_owned(),
     };
     Ok(Self {
       connection,
       writer: Default::default(),
-      session_caches: session_cache::registry(state_root)?,
+      root: writer::HistoryRoot::shared(canonical_root),
       session_leases: Default::default(),
       exchange_origin: None,
       data_root: data_root.to_owned(),
@@ -244,7 +246,7 @@ impl HistoryStore {
     &self,
     session_id: &str,
   ) -> Option<writer::HistoryWriteError> {
-    self.writer.get()?.failure(session_id)
+    self.root.started()?.failure(session_id)
   }
 
   /// Confirm the ordered history prefix before a committed exchange enters
@@ -254,7 +256,7 @@ impl HistoryStore {
       return Err(failure.into());
     }
     crate::error::ensure!(
-      exchange.agent_id == forge_thread_identity::primary_agent_id(&exchange.session_id),
+      exchange.agent_id == forge_provider_api::identity::primary_agent_id(&exchange.session_id),
       "native completion has no committed exchange owner"
     );
     Ok(())
@@ -279,7 +281,7 @@ impl HistoryStore {
       .transaction_with_behavior(TransactionBehavior::Immediate)?;
     plan::write_task_notice(&transaction, event)?;
     transaction.commit()?;
-    session_cache::cache_task_notice(self, event.clone())
+    live_session::cache_task_notice(self, event.clone())
   }
 
   pub(crate) fn load_session_event(
@@ -354,7 +356,7 @@ impl HistoryStore {
   }
 
   /// Load saved session metadata in one read snapshot.
-  pub fn load_session(&self, id: &str) -> Result<Option<SessionInfo>> {
+  pub fn load_session(&self, id: &str) -> Result<Option<SessionRecord>> {
     self.read_snapshot(|| {
       let client_id = self
         .session_leases
@@ -367,7 +369,7 @@ impl HistoryStore {
   /// List active root sessions with their provider resume points and local
   /// lease clients.
   #[cfg(any(test, feature = "test-fixtures"))]
-  pub fn list_session(&self, workspace: Option<&str>) -> Result<Vec<SessionInfo>> {
+  pub fn list_session(&self, workspace: Option<&str>) -> Result<Vec<SessionRecord>> {
     let workspace = workspace.map(session::repository::canonical_workspace);
     self.read_snapshot(|| {
       session::list(&self.connection, workspace.as_deref())?
@@ -388,32 +390,46 @@ impl HistoryStore {
   /// Fresh admission holds the runtime lock for the insert. Existing saves
   /// leave name, task, overrides, and application evidence to their independent
   /// writers.
-  pub fn save_session(&mut self, view: &SessionInfo) -> Result<()> {
-    let has_local_lease = self.session_leases.contains_key(&view.id);
+  pub fn save_session(&mut self, view: &SessionRecord) -> Result<()> {
+    self.save_session_record(&view.details, view.active_task.as_ref())
+  }
+
+  /// Admit a session without a task or save settings under its existing lease.
+  pub(crate) fn save_session_details(&mut self, details: &SessionDetails) -> Result<()> {
+    self.save_session_record(details, None)
+  }
+
+  fn save_session_record(
+    &mut self,
+    details: &SessionDetails,
+    task: Option<&crate::task::Task>,
+  ) -> Result<()> {
+    let id = &details.id;
+    let has_local_lease = self.session_leases.contains_key(id);
     let insert_lock = (!has_local_lease)
-      .then(|| session_lease::lock_session_file(self, &view.id))
+      .then(|| session_lease::lock_session_file(self, id))
       .transpose()?;
     let transaction = self
       .connection
       .transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let created = if has_local_lease && let Some(row) = session::get(&transaction, &view.id)? {
-      session::repository::save_session_settings(&transaction, &row, view)?;
+    let created = if has_local_lease && let Some(row) = session::get(&transaction, id)? {
+      session::repository::save_session_settings(&transaction, &row, details)?;
       false
     }
     else {
       ensure!(
-        view.purpose == crate::session_info::SessionPurpose::Chat,
+        details.purpose == crate::session::record::SessionPurpose::Chat,
         "discussion creation requires an opening reservation"
       );
-      session::repository::admit_session(&transaction, view)?;
+      session::repository::admit_session(&transaction, details, task)?;
       true
     };
     transaction.commit()?;
-    if created && let Some(lease) = self.session_leases.get(&view.id) {
-      lease.initialize_name(&view.name);
+    if created && let Some(lease) = self.session_leases.get(id) {
+      lease.initialize_name(&details.name);
     }
     drop(insert_lock);
-    self.refresh_session_cache(&view.id)
+    self.refresh_live_session(id)
   }
 
   /// Hide the session and its history from ordinary reads. Physical pruning is
@@ -457,27 +473,41 @@ impl HistoryStore {
       .context("session requires current runtime ownership")
   }
 
-  pub(crate) fn session_cache(&self, session_id: &str) -> Result<Arc<SessionCache>> {
-    self.session_caches.bind(Some(self), session_id)
+  /// Get the task and exchange state for an existing session, loading it once.
+  pub(crate) fn live_session(&self, session_id: &str) -> Result<Arc<Session>> {
+    self.root.bind_session(session_id, || Session::load(self, session_id))
   }
 
-  pub(crate) fn new_session_cache(&self, session_id: &str) -> Result<Arc<SessionCache>> {
-    self.session_caches.bind(None, session_id)
+  /// Bind the task acquired with the session lease without decoding it again.
+  pub(crate) fn open_session(
+    &self,
+    session_id: &str,
+    task: Option<crate::task::Task>,
+    task_payload: Option<String>,
+  ) -> Result<Arc<Session>> {
+    self.root.bind_session(session_id, || {
+      Session::from_record(self, session_id, task, task_payload)
+    })
   }
 
-  fn existing_session_cache(&self, session_id: &str) -> Result<Option<Arc<SessionCache>>> {
-    self.session_caches.find_session_cache(session_id)
+  fn existing_live_session(&self, session_id: &str) -> Result<Option<Arc<Session>>> {
+    self.root.session(session_id)
   }
 
-  /// Refresh the session cache from committed history.
-  /// Call after the transaction commits. An error blocks reads until the next
-  /// successful refresh.
-  fn refresh_session_cache(&self, session_id: &str) -> Result<()> {
-    self.session_caches.refresh(self, session_id, false)
+  /// Refresh live state after commit. Fence reads until a failed refresh recovers.
+  fn refresh_live_session(&self, session_id: &str) -> Result<()> {
+    if let Some(session) = self.existing_live_session(session_id)? {
+      session.refresh(self, false)?;
+    }
+    Ok(())
   }
 
+  #[cfg(test)]
   fn refresh_cached_exchanges(&self, session_id: &str) -> Result<()> {
-    self.session_caches.refresh(self, session_id, true)
+    if let Some(session) = self.existing_live_session(session_id)? {
+      session.refresh(self, true)?;
+    }
+    Ok(())
   }
 
   /// Write one immutable workspace checkpoint record and return its database
@@ -507,7 +537,7 @@ impl HistoryStore {
   #[cfg(test)]
   pub(crate) fn save_exchange_opening(&mut self, exchange: &Exchange) -> Result<()> {
     ensure!(
-      exchange.agent_id == forge_thread_identity::primary_agent_id(&exchange.session_id),
+      exchange.agent_id == forge_provider_api::identity::primary_agent_id(&exchange.session_id),
       "exchange must belong to its session's own runtime"
     );
     let transaction = self
@@ -515,7 +545,7 @@ impl HistoryStore {
       .transaction_with_behavior(TransactionBehavior::Immediate)?;
     exchange::writes::insert_exchange(&transaction, exchange)?;
     transaction.commit()?;
-    session_cache::update_exchange_cache(self, exchange)
+    live_session::update_exchange_cache(self, exchange)
   }
 
   /// Allocate and commit a staged exchange with the saved prompt and
@@ -527,11 +557,11 @@ impl HistoryStore {
     review_decision: Option<&str>,
   ) -> Result<()> {
     ensure!(
-      exchange.agent_id == forge_thread_identity::primary_agent_id(&exchange.session_id),
+      exchange.agent_id == forge_provider_api::identity::primary_agent_id(&exchange.session_id),
       "exchange must belong to its session's own runtime"
     );
     exchange::writes::allocate_opening(self, exchange, prompt_id, review_decision)?;
-    session_cache::update_exchange_cache(self, exchange)
+    live_session::update_exchange_cache(self, exchange)
   }
 
   /// Test whether this session has a settled summary for the exact exchange.
@@ -720,7 +750,7 @@ impl HistoryStore {
   ) -> Result<()> {
     self
       .writer()?
-      .commit_session(turn.session_id, |transaction| {
+      .commit(Some(turn.session_id), |transaction| {
         if let Some(prompt) = authored_prompt {
           steering::retain_row(
             transaction,
@@ -770,47 +800,6 @@ impl HistoryStore {
       .pinned_diff = Some((pinned.stream_id, pinned.revisions));
   }
 
-  /// Commit a task change while its selected revision remains current.
-  pub(crate) fn commit_task_change<Output>(
-    &mut self,
-    session_id: &str,
-    expected: Option<&TaskRevision>,
-    now_ms: i64,
-    change: impl FnOnce(&mut Option<Task>) -> Result<Output>,
-  ) -> Result<Output> {
-    self.commit_task(session_id, TaskFence::Revision(expected), now_ms, |task| {
-      Ok((change(task)?, TaskRecords::default()))
-    })
-  }
-
-  /// Commit the task and its related records under the captured task condition.
-  pub(crate) fn commit_task<'exchange, Output>(
-    &mut self,
-    session_id: &str,
-    fence: TaskFence<'_>,
-    now_ms: i64,
-    change: impl FnOnce(&mut Option<Task>) -> Result<(Output, TaskRecords<'exchange>)>,
-  ) -> Result<Output> {
-    self.commit_task_and_publish(session_id, fence, now_ms, change, std::convert::identity)
-  }
-
-  /// Apply a change, then publish its result after the task cache reflects the
-  /// commit.
-  pub(crate) fn commit_task_and_publish<'exchange, Staged, Output>(
-    &mut self,
-    session_id: &str,
-    fence: TaskFence<'_>,
-    now_ms: i64,
-    change: impl FnOnce(&mut Option<Task>) -> Result<(Staged, TaskRecords<'exchange>)>,
-    publish: impl FnOnce(Staged) -> Output,
-  ) -> Result<Output> {
-    let cache = self.session_cache(session_id)?;
-    cache.with_task_mutation(|| {
-      task::write_task(self, &cache, session_id, fence, now_ms, change, publish)
-        .map(|output| output.expect("only an exchange close can reuse its result"))
-    })
-  }
-
   /// Load a plan by stable Harness identifier.
   pub fn load_plan(&self, id: &str) -> Result<Option<PlanRecord>> {
     self.read_snapshot(|| plan::read_plan(&self.connection, &self.plan_roots, id))
@@ -841,7 +830,7 @@ impl HistoryStore {
       .transaction_with_behavior(TransactionBehavior::Immediate)?;
     plan::write_plan(&transaction, &self.plan_roots, record, &[])?;
     transaction.commit()?;
-    self.refresh_session_cache(&record.session_id)
+    self.refresh_live_session(&record.session_id)
   }
 
   #[cfg(any(test, feature = "test-fixtures"))]
@@ -854,7 +843,7 @@ impl HistoryStore {
     let previous = execution_record::get(&transaction, &execution.id)?;
     execution_record::commit(&transaction, execution, previous.as_ref())?;
     transaction.commit()?;
-    self.refresh_session_cache(&execution.session_id)
+    self.refresh_live_session(&execution.session_id)
   }
 }
 
@@ -1000,13 +989,13 @@ pub(crate) mod test {
     plan::write_task_notice(connection, event)
   }
 
-  pub(crate) fn session(id: &str, workspace: &str) -> SessionInfo {
-    SessionInfo {
+  pub(crate) fn session(id: &str, workspace: &str) -> SessionRecord {
+    SessionDetails {
       aside: None,
       git_checkpoints_disabled: false,
-      purpose: crate::session_info::SessionPurpose::Chat,
+      purpose: crate::session::record::SessionPurpose::Chat,
       id: id.into(),
-      primary_agent_id: forge_thread_identity::primary_agent_id(id),
+      primary_agent_id: forge_provider_api::identity::primary_agent_id(id),
       name: id.into(),
       workspace: workspace.into(),
       provider: "fixture-beta".into(),
@@ -1025,7 +1014,6 @@ pub(crate) mod test {
       access: Default::default(),
       shell: Default::default(),
       approval_mode: crate::session::ApprovalMode::Ask,
-      active_task: None,
       created_at_ms: 1,
       updated_at_ms: 1,
       lease_owner: None,
@@ -1033,6 +1021,7 @@ pub(crate) mod test {
       native_compact: false,
       context_usage: None,
     }
+    .with_task(None)
   }
 
   #[test]

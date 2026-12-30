@@ -19,7 +19,6 @@ use {
   forge_protocol::RpcRequest,
   forge_test::{
     SessionFixture,
-    client::dispatch_request,
     protocol::{
       session::{RenameSession, SessionPreviewRequest, all_sessions},
       settings::{ConfigureSession, OpenPermissions},
@@ -68,14 +67,14 @@ async fn access_configuration_is_atomic_persistent_and_independent_of_approvals(
   let host = service();
   let mut client = Client::new(&host);
   let (session, history) = client.open_with(options).await?;
-  let mut policy = client.state(&session).await?.session.access;
+  let mut policy = client.state(&session).await?.session.details.access;
   policy.sandbox = false;
   client
     .rpc(Some(&session), ConfigureSession::default().access(policy).session_policy())
     .await?;
   let saved = history
     .load_session(&session)?
-    .context("missing saved session")?;
+    .context("missing saved session")?.details;
   assert!(!saved.access.sandbox);
   assert_eq!(saved.access.writable_directory.len(), 1);
   assert_eq!(saved.approval_mode, ApprovalMode::Ask);
@@ -115,7 +114,7 @@ async fn access_configuration_is_atomic_persistent_and_independent_of_approvals(
       .error()
       .is_some_and(|error| error.message.contains("change extra directories"))
   );
-  let current = client.state(&session).await?.session;
+  let current = client.state(&session).await?.session.details;
   assert_eq!(current.approval_mode, ApprovalMode::Allow);
   assert_eq!(current.access, saved.access);
   host.shutdown(Duration::from_secs(5)).await
@@ -131,7 +130,7 @@ async fn create_target(fixture: &mut SessionFixture) -> Result<String> {
       })
       .await?
       .session
-      .id,
+      .details.id,
   )
 }
 
@@ -179,26 +178,25 @@ async fn rename_requires_the_owning_session() -> Result<()> {
   let retained = fixture
     .store
     .load_session(&target)?
-    .context("target missing")?;
+    .context("target missing")?.details;
   assert_eq!(retained.name, "orchard");
   let renamed = client
     .rpc(Some(source), RenameSession::new(source, "owned rename"))
     .await?;
-  assert_eq!(renamed.name, "owned rename");
+  assert_eq!(renamed.details.name, "owned rename");
   fixture.shutdown().await
 }
 
 #[tokio::test]
 async fn embedded_dispatch_reserves_order_before_polling() -> Result<()> {
-  use forge_harness::{protocol::configuration::ConfigurationReceipt, session::SessionInfo};
+  use forge_harness::{protocol::configuration::ConfigurationReceipt, session::SessionRecord};
 
   let mut fixture = SessionFixture::builder().open().await?;
   let other = create_target(&mut fixture).await?;
   let source = fixture.session.as_str();
   let client = &mut fixture.client;
   let rename = |session, id, name| {
-    dispatch_request(
-      &client.service,
+    client.reserve_request(
       Some(session),
       RenameSession::new(session, name).into_request(id)?,
       &client.sink,
@@ -210,7 +208,7 @@ async fn embedded_dispatch_reserves_order_before_polling() -> Result<()> {
     .approval_mode(ApprovalMode::Allow)
     .session_policy()
     .into_request(3)?;
-  let mut last = dispatch_request(&client.service, Some(source), configure, &client.sink)?;
+  let mut last = client.reserve_request(Some(source), configure, &client.sink)?;
   let independent = rename(&other, 4, "Juneberry")?;
   drop(cancelled);
 
@@ -220,18 +218,18 @@ async fn embedded_dispatch_reserves_order_before_polling() -> Result<()> {
     () = std::future::ready(()) => {},
   }
   independent.await?;
-  assert_eq!(client.state(&other).await?.session.name, "Juneberry");
-  assert_ne!(client.state(source).await?.session.approval_mode, ApprovalMode::Allow);
+  assert_eq!(client.state(&other).await?.session.details.name, "Juneberry");
+  assert_ne!(client.state(source).await?.session.details.approval_mode, ApprovalMode::Allow);
   first.await?;
   last.await?;
 
-  let renamed = client.response(1).await?.decode_result::<SessionInfo>()?
+  let renamed = client.response(1).await?.decode_result::<SessionRecord>()?
     .context("rename reply did not include session info")?;
   let configured = client.response(3).await?.decode_result::<ConfigurationReceipt>()?
     .context("configuration reply did not include a receipt")?;
-  assert_eq!(renamed.name, "Amber plum");
+  assert_eq!(renamed.details.name, "Amber plum");
   assert_eq!(configured.state, ConfigurationState::Completed);
-  let session = client.state(source).await?.session;
+  let session = client.state(source).await?.session.details;
   assert_eq!(session.name, "Amber plum");
   assert_eq!(session.approval_mode, ApprovalMode::Allow);
   fixture.shutdown().await
@@ -243,7 +241,7 @@ async fn null_command_on_saved_preview_is_rejected() -> Result<()> {
   let mut request = SessionPreviewRequest::new(&fixture.session, 20).into_request(9)?;
   request.params["_command"] = serde_json::Value::Null;
   let client = &fixture.client;
-  let error = dispatch_request(&client.service, None, request, &client.sink)?
+  let error = client.reserve_request(None, request, &client.sink)?
     .await
     .expect_err("explicit null command identity must fail validation");
   assert!(matches!(error.kind(), HarnessError::Json(_)), "{error:#}");
@@ -255,7 +253,7 @@ async fn embedded_dispatch_reports_failed_reply_delivery() -> Result<()> {
   let fixture = SessionFixture::builder().open().await?;
   let (sink, receiver) = forge_protocol::outbound::channel();
   drop(receiver);
-  let task = dispatch_request(&fixture.client.service, None, all_sessions().into_request(7)?, &sink)?;
+  let task = fixture.client.reserve_request(None, all_sessions().into_request(7)?, &sink)?;
   let error = task.await.expect_err("closed connection cannot deliver a reply");
   assert!(
     matches!(error.kind(), HarnessError::Delivery(forge_protocol::DeliveryError::Send(_))),
@@ -338,7 +336,7 @@ async fn yolo_restores_sandbox_only_where_supported() -> Result<()> {
       assert_eq!(receipt.state, ConfigurationState::Completed, "{}: {receipt:?}", registration.id);
       let stored = history
         .load_session(&session)?
-        .context("missing saved session")?;
+        .context("missing saved session")?.details;
       assert_eq!(stored.access.sandbox, sandbox, "{}", registration.id);
       assert_eq!(stored.approval_mode, approval);
     }

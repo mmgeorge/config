@@ -1,5 +1,5 @@
 use {
-  super::{Arc, HarnessHost, Path, PathBuf, CommandOutput, Result, RwLockReadGuard, SessionRegistry},
+  super::{Arc, Path, PathBuf, CommandOutput, Result, SessionRegistry},
   crate::{
     error::SessionNotFoundError,
     history::ReadStore,
@@ -10,72 +10,55 @@ use {
     session::timeline::{OpenedTranscript, SessionTimeline, SharedTimeline},
     settings::SettingsStore,
   },
+  forge_git::read_pool::BlockingReadPool,
 };
 
-/// Keep shutdown behind the saved-history read and its response send.
-pub(super) struct SessionHistory<'runtime> {
-  pub(super) runtime: &'runtime HarnessHost,
-  pub(super) _activity: RwLockReadGuard<'runtime, ()>,
-  pub(super) registry: Arc<SessionRegistry>,
+/// Read and encode the preview on the bounded repository read queue.
+pub(super) async fn preview(
+  reads: &BlockingReadPool,
+  root: PathBuf,
+  preview: SessionPreviewRequest,
+) -> Result<CommandOutput> {
+  reads
+    .submit_wait(move |cancellation| {
+      cancellation.check()?;
+      Ok(read_preview(&preview, &root).and_then(|snapshot| Ok(CommandOutput::encode(snapshot)?)))
+    })
+    .await?
+    .finish()
+    .await?
 }
 
-impl SessionHistory<'_> {
-  /// Read and encode the preview on the bounded repository read queue.
-  pub(super) async fn preview(&self, preview: SessionPreviewRequest) -> Result<CommandOutput> {
-    let root = PathBuf::from(&self.registry.initialize.data_root);
-    self
-      .runtime
-      .repositories
-      .reads
-      .submit_wait(move |cancellation| {
-        cancellation.check()?;
-        Ok(
-          read_preview(&preview, &root)
-            .and_then(|snapshot| Ok(CommandOutput::encode(snapshot)?)),
-        )
-      })
-      .await?
-      .finish()
-      .await?
+/// Open a read-only transcript, or read its history again if the editor
+/// already shows it.
+pub(super) async fn transcript(
+  registry: Arc<SessionRegistry>,
+  session_id: String,
+  request: TranscriptRequest,
+) -> Result<SavedTranscript> {
+  let view = request.attachment;
+  let retained = registry.sessions.read().await.saved_timeline(&view.document_id);
+  let timeline = retained
+    .clone()
+    .unwrap_or_else(|| Arc::new(SharedTimeline::new(SessionTimeline::new(session_id.clone()))));
+  let opened = {
+    let timeline = timeline.clone();
+    let registry = registry.clone();
+    tokio::task::spawn_blocking(move || {
+      SavedTranscript::open(&registry, &session_id, &timeline, view)
+    })
+    .await??
+  };
+  if retained.is_none() {
+    registry.sessions.write().await.saved_timelines.push(timeline);
   }
-
-  /// Open a read-only transcript, or read its history again if the editor
-  /// already shows it.
-  pub(super) async fn transcript(
-    &self,
-    session_id: String,
-    request: TranscriptRequest,
-  ) -> Result<SavedTranscript> {
-    let view = request.attachment;
-    let retained = self
-      .registry
-      .sessions
-      .read()
-      .await
-      .saved_timeline(&view.document_id);
-    let timeline = retained
-      .clone()
-      .unwrap_or_else(|| Arc::new(SharedTimeline::new(SessionTimeline::new(session_id.clone()))));
-    let registry = self.registry.clone();
-    let opened = {
-      let timeline = timeline.clone();
-      tokio::task::spawn_blocking(move || {
-        SavedTranscript::open(&registry, &session_id, &timeline, view)
-      })
-      .await??
-    };
-    if retained.is_none() {
-      let mut sessions = self.registry.sessions.write().await;
-      sessions.saved_timelines.push(timeline);
-    }
-    Ok(opened)
-  }
+  Ok(opened)
 }
 
 /// The first page of a saved transcript with its session and display settings.
 #[derive(serde::Serialize)]
 pub(crate) struct SavedTranscript {
-  session: crate::session::SessionInfo,
+  session: crate::session::SessionRecord,
   show_transcript_guides: bool,
   show_exchange_timestamps: bool,
   show_sticky_prompt: bool,
@@ -92,13 +75,14 @@ impl SavedTranscript {
     let root = Path::new(&registry.initialize.data_root);
     let store = ReadStore::current(root)?;
     let session = SessionNotFoundError::require(store.load_session(session_id)?, session_id)?;
+    let details = &session.details;
     let workspace = registry.runtime.workspace_kind().path();
     crate::error::ensure!(
-      crate::workspace::same(&session.workspace, &workspace.to_string_lossy()),
+      crate::workspace::same(&details.workspace, &workspace.to_string_lossy()),
       "session uses a different workspace"
     );
     let settings = SettingsStore::read_only(root)?
-      .get(&session.workspace, session_id, session.provider.as_str())?
+      .get(&details.workspace, session_id, details.provider.as_str())?
       .desired;
     let display = settings.heading_display();
     let refresh = timeline.read(|timeline| timeline.holds(&view.document_id))?;

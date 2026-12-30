@@ -4,19 +4,19 @@ use crate::session::input::SessionInputQueue;
 use crate::session::timeline::SharedTimeline;
 use {
   super::updates::{SessionUpdate, SessionUpdateSink},
-  crate::session::{OutputUpdate, Session},
+  crate::session::{OutputUpdate, SessionRuntime},
 };
 
 /// Collect changes under the session lock and send them after releasing it.
 pub(super) fn pending_updates(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   updates: Vec<SessionUpdate>,
 ) -> crate::error::Result<PendingUpdates> {
   pending_updates_with_events(session, updates, Vec::new())
 }
 
 pub(super) fn pending_updates_with_events(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   mut updates: Vec<SessionUpdate>,
   mut events: Vec<OutputUpdate>,
 ) -> crate::error::Result<PendingUpdates> {
@@ -35,7 +35,7 @@ pub(super) fn pending_updates_with_events(
 /// Encode events outside a request. Edit replay can finish after its update
 /// stream closes.
 pub(super) fn editor_events(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   mut updates: Vec<SessionUpdate>,
 ) -> crate::error::Result<Vec<OutputUpdate>> {
   accept_updates(session, &mut updates);
@@ -59,7 +59,7 @@ pub(super) fn editor_events(
   Ok(events)
 }
 
-pub(super) fn accept_updates(session: &Session, updates: &mut Vec<SessionUpdate>) {
+pub(super) fn accept_updates(session: &SessionRuntime, updates: &mut Vec<SessionUpdate>) {
   updates.retain(|update| {
     !matches!(update,
         SessionUpdate::DocumentChanged(change) if change.is_empty()
@@ -71,7 +71,7 @@ pub(super) fn accept_updates(session: &Session, updates: &mut Vec<SessionUpdate>
 }
 
 fn encode_updates(
-  session: &Session,
+  session: &SessionRuntime,
   updates: &[SessionUpdate],
   events: &mut Vec<OutputUpdate>,
 ) -> crate::error::Result<()> {
@@ -81,7 +81,7 @@ fn encode_updates(
   Ok(())
 }
 
-fn take_edit_patch(session: &mut Session) -> Option<super::edits::PendingEditPatch> {
+fn take_edit_patch(session: &mut SessionRuntime) -> Option<super::edits::PendingEditPatch> {
   session
     .edits
     .as_mut()?

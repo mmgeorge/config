@@ -1,6 +1,5 @@
 use {
   crate::session::checks::CheckSupervisor,
-  crate::session::tasks::SessionTasks,
   crate::session::timeline::SharedTimeline,
 };
 use {
@@ -89,7 +88,7 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
   plan.state = crate::plan::PlanState::AwaitingReview;
   let mut store = HistoryStore::open(&handle.context.view.data_root)?;
   store.save_plan(&plan)?;
-  handle.get::<SessionTasks>().start_test_task(
+  handle.context.view.session.start_test_task(
     &mut store,
     crate::task::Task::plan(plan.clone(), 1)?,
     1,
@@ -131,7 +130,7 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
     }),
   )
   .await??;
-  let current = handle.get::<SessionTasks>().current()?;
+  let current = handle.context.view.session.task()?;
   let selection =
     PlanExecutionSelection::capture(&plan, current.as_ref(), crate::task::ExecuteSelection {
       approval_mode: Some(crate::session::ApprovalMode::Allow),
@@ -172,7 +171,7 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
   })
   .await
   .context("approval did not reach its pending boundary")??;
-  assert_eq!(handle.get::<SessionTasks>().current()?.unwrap().kind(), crate::task::TaskKind::Plan);
+  assert_eq!(handle.context.view.session.task()?.unwrap().kind(), crate::task::TaskKind::Plan);
   tokio::time::timeout(Duration::from_secs(2), acceptance)
     .await
     .context("approval acknowledgement waited for exchange close")???;
@@ -184,7 +183,7 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
         .execute_command(Command::CancelExchange(Default::default())),
     )
     .await??;
-    assert_eq!(handle.get::<SessionTasks>().current()?.unwrap().kind(), crate::task::TaskKind::Plan);
+    assert_eq!(handle.context.view.session.task()?.unwrap().kind(), crate::task::TaskKind::Plan);
     assert!(matches!(
       terminal_history::terminal_disposition(&store, &session_id, terminal_id)?,
       Some(crate::history::TerminalDisposition::Rejected { .. })
@@ -247,7 +246,7 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
       }),
     )
     .await??;
-    let before = handle.get::<SessionTasks>().current()?.unwrap();
+    let before = handle.context.view.session.task()?.unwrap();
     let crate::task::WorkflowSnapshot::Implement { execution } = &before.workflow
     else {
       crate::error::bail!("expected implementation");
@@ -280,7 +279,7 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
       .sender
       .execute_identified(repeated_command, sink.clone())
       .await?;
-    assert_eq!(handle.get::<SessionTasks>().current()?.unwrap().revision, before.revision);
+    assert_eq!(handle.context.view.session.task()?.unwrap().revision, before.revision);
 
     let history = store.list_exchange(&session_id)?;
     assert_eq!(
@@ -315,7 +314,7 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
         script.apply_command(&session_id, MockResponseCommand::Wait { id: barrier.into() }),
       )
       .await??;
-      let task = handle.get::<SessionTasks>().current()?.unwrap();
+      let task = handle.context.view.session.task()?.unwrap();
       assert_eq!(task.phase(), crate::task::TaskPhase::Implement);
       let crate::task::WorkflowSnapshot::Implement { execution: running } = &task.workflow
       else {
@@ -332,7 +331,7 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
     }
     tokio::time::timeout(Duration::from_secs(3), async {
       loop {
-        if handle.get::<SessionTasks>().current()?.is_none()
+        if handle.context.view.session.task()?.is_none()
           && handle.context.provider_slot.available_permits() == 1
         {
           break Ok::<(), crate::error::HarnessError>(());
@@ -477,7 +476,7 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
         "reopened implementation report lost its revision provenance: {details}"
       );
     }
-    assert!(handle.get::<SessionTasks>().current()?.is_none());
+    assert!(handle.context.view.session.task()?.is_none());
     assert!(
       store
         .list_exchange(&session_id)?
@@ -501,9 +500,7 @@ async fn goal_budget_waits_for_its_exchange_to_close() -> Result<()> {
   let handle = &fixture.handle;
   let session = &fixture.session;
   let budget = || {
-    let task = handle
-      .get::<SessionTasks>()
-      .current()?
+    let task = handle.context.view.session.task()?
       .context("missing goal task")?;
     let WorkflowSnapshot::Goal { goal } = &task.workflow
     else {

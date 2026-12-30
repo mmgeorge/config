@@ -1,6 +1,6 @@
 use {
   crate::{
-    draft::{DraftFields, ReviewPartition},
+    draft::{DraftFields},
     error::{Context, GithubError, Result, ensure},
     queue::{RemoteOperation, RemoteResource},
     recovery::{
@@ -8,7 +8,7 @@ use {
       RecoveryResource, RecoveryResourceKind, RecoveryStore,
     },
     remote::{GithubRemote, RemoteError, ReviewReceipt},
-    service::GithubService,
+    service::StorageTaskStore,
   },
   serde::{Deserialize, Serialize},
   std::sync::Arc,
@@ -16,7 +16,7 @@ use {
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
-pub enum ReviewMutation {
+pub(crate) enum ReviewMutation {
   /// Apply one captured set of issue or pull request header changes.
   HeaderEdit {
     edit: crate::header::HeaderEdit,
@@ -67,23 +67,23 @@ pub enum ReviewMutation {
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-pub struct ReviewSubmissionComment {
-  pub body: String,
-  pub path: String,
-  pub line: u32,
-  pub side: DiffSide,
+pub(crate) struct ReviewSubmissionComment {
+  pub(crate) body: String,
+  pub(crate) path: String,
+  pub(crate) line: u32,
+  pub(crate) side: DiffSide,
   /// Omitted for a single-line comment; GitHub rejects an explicit null.
   #[serde(default, skip_serializing_if = "Option::is_none")]
-  pub start_line: Option<u32>,
+  pub(crate) start_line: Option<u32>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
-  pub start_side: Option<DiffSide>,
+  pub(crate) start_side: Option<DiffSide>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-pub struct ReviewerSelection {
-  pub reviewer: Vec<String>,
-  pub team: Vec<String>,
+pub(crate) struct ReviewerSelection {
+  pub(crate) reviewer: Vec<String>,
+  pub(crate) team: Vec<String>,
 }
 
 impl ReviewerSelection {
@@ -105,7 +105,7 @@ impl ReviewerSelection {
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub enum PullRequestAction {
+pub(crate) enum PullRequestAction {
   Close,
   Reopen,
   Draft,
@@ -114,14 +114,14 @@ pub enum PullRequestAction {
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "UPPERCASE")]
-pub enum DiffSide {
+pub(crate) enum DiffSide {
   Left,
   Right,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum ReviewEvent {
+pub(crate) enum ReviewEvent {
   Approve,
   RequestChanges,
   Comment,
@@ -129,17 +129,17 @@ pub enum ReviewEvent {
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-pub struct ReviewMutationRequest {
-  pub parent_node_id: Option<String>,
-  pub resource: RecoveryResource,
-  pub operation_id: String,
-  pub actor_node_id: String,
-  pub edit_sequence: Option<u64>,
-  pub draft_target: Option<String>,
-  pub mutation: ReviewMutation,
+pub(crate) struct ReviewMutationRequest {
+  pub(crate) parent_node_id: Option<String>,
+  pub(crate) resource: RecoveryResource,
+  pub(crate) operation_id: String,
+  pub(crate) actor_node_id: String,
+  pub(crate) edit_sequence: Option<u64>,
+  pub(crate) draft_target: Option<String>,
+  pub(crate) mutation: ReviewMutation,
 }
 
-pub enum ReviewMutationOutcome {
+pub(crate) enum ReviewMutationOutcome {
   Confirmed(ReviewReceipt),
   Rejected(RemoteError),
   OutcomeUnknown(RemoteError),
@@ -147,7 +147,7 @@ pub enum ReviewMutationOutcome {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "resolution", rename_all = "snake_case", deny_unknown_fields)]
-pub enum RecoveryResolution {
+pub(crate) enum RecoveryResolution {
   Link { remote_id: u64 },
   CloseUnknown,
   NotDispatched,
@@ -157,7 +157,7 @@ pub enum RecoveryResolution {
 /// it.
 #[derive(Debug, Serialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
-pub enum ReviewCreationResult {
+pub(crate) enum ReviewCreationResult {
   /// Receipt for the submitted form, including a possible unknown outcome.
   Submitted { record: RecoveryRecord },
   /// The previous operation needs a user decision before a new write.
@@ -174,17 +174,17 @@ pub enum ReviewCreationResult {
 /// capture identity.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ReviewCreationRequest {
+pub(crate) struct ReviewCreationRequest {
   /// Repository for creation or pull request for a comment.
-  pub resource: RecoveryResource,
+  pub(crate) resource: RecoveryResource,
   /// Parent identity approved in the conversation composer.
-  pub parent_node_id: Option<String>,
+  pub(crate) parent_node_id: Option<String>,
   /// Submitted form or comment body.
-  pub mutation: ReviewMutation,
+  pub(crate) mutation: ReviewMutation,
 }
 
 impl ReviewMutationRequest {
-  pub fn validate(&self) -> Result<()> {
+  pub(crate) fn validate(&self) -> Result<()> {
     self.resource.validate()?;
     ensure!(
       self
@@ -368,42 +368,44 @@ impl ReviewMutationRequest {
   }
 }
 
-pub(crate) async fn settle_creation<Review: ReviewPartition>(
-  service: &GithubService,
+pub(crate) async fn settle_creation(
+  storage: &Arc<StorageTaskStore>,
+  store: RecoveryStore,
   record: &RecoveryRecord,
 ) -> Result<()> {
   let resource = record.resource.clone();
   let operation_id = record.capture.operation_id.clone();
   if record.capture.operation == RecoveryOperation::PullRequestCreate {
     let request = record.capture.submitted.clone();
-    service
+    storage
       .recovery_settle_draft_update(
+        store,
         resource,
         operation_id,
-        move |fields: &mut DraftFields<Review>| fields.settle_creation(request),
+        move |fields: &mut DraftFields| fields.settle_creation(request),
       )
       .await
   }
   else {
-    service.recovery_acknowledge(resource, operation_id).await
+    storage.recovery_acknowledge(store, resource, operation_id).await
   }
 }
 
 pub(crate) async fn resume_review(
-  service: &GithubService,
+  storage: &Arc<StorageTaskStore>,
   store: RecoveryStore,
   resource: RecoveryResource,
   operation_id: String,
 ) -> Result<RecoveryLease> {
-  service
+  storage
     .submit(move || store.resume(&resource, &operation_id))?
     .await
     .context("recovery ownership was not collected")?
 }
 
 pub(crate) async fn resolve_review(
-  service: &GithubService,
-  remote: Arc<dyn GithubRemote>,
+  storage: &Arc<StorageTaskStore>,
+  remote: &dyn GithubRemote,
   mut lease: RecoveryLease,
   resolution: RecoveryResolution,
 ) -> Result<RecoveryRecord> {
@@ -415,7 +417,7 @@ pub(crate) async fn resolve_review(
   else {
     None
   };
-  let record = service
+  let record = storage
     .submit(move || {
       match resolution {
         RecoveryResolution::Link { .. } => {
@@ -440,15 +442,15 @@ pub(crate) async fn resolve_review(
 }
 
 pub(crate) async fn write_review(
-  service: &GithubService,
-  remote: Arc<dyn GithubRemote>,
+  storage: &Arc<StorageTaskStore>,
+  remote: &dyn GithubRemote,
   store: RecoveryStore,
   mut operation: RemoteOperation,
   request: ReviewMutationRequest,
 ) -> Result<RecoveryRecord> {
   let write_resource = request.resource.clone();
   let capture = request.capture();
-  let mut lease = service
+  let mut lease = storage
     .submit(move || store.prepare(write_resource, capture))?
     .await
     .context("GitHub recovery record write ended without a result")??;
@@ -470,7 +472,7 @@ pub(crate) async fn write_review(
     Ok(plan) => plan,
     Err(failure) => {
       let diagnostic = bounded_diagnostic(failure.to_string());
-      let record = service
+      let record = storage
         .submit(move || {
           lease.settle(RecoveryPhase::Rejected { diagnostic })?;
           Ok(lease.into_record())
@@ -481,7 +483,7 @@ pub(crate) async fn write_review(
       return Ok(record);
     },
   };
-  lease = service
+  lease = storage
     .submit(move || {
       lease.dispatch_possible()?;
       Ok(lease)
@@ -521,7 +523,7 @@ pub(crate) async fn write_review(
     match remote.mutate_review(step).await {
       ReviewMutationOutcome::Confirmed(result) => {
         if steps.peek().is_some() {
-          lease = service
+          lease = storage
             .submit(move || {
               lease.confirmed_step(result)?;
               Ok(lease)
@@ -545,7 +547,7 @@ pub(crate) async fn write_review(
     }
   };
   let uncertain = matches!(phase, RecoveryPhase::OutcomeUnknown { .. });
-  let record = service
+  let record = storage
     .submit(move || {
       lease.settle(phase)?;
       Ok(lease.into_record())
@@ -609,3 +611,7 @@ pub(crate) fn queue_resource(resource: &RecoveryResource) -> Result<RemoteResour
     _ => RemoteResource::new(repository, resource.number)?,
   })
 }
+
+
+#[cfg(test)]
+mod tests;

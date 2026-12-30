@@ -1,3 +1,7 @@
+mod check_clocks;
+mod retained_patches;
+mod status_display;
+
 use {super::*, forge_buffer::identity::InputSequence};
 
 #[test]
@@ -980,7 +984,7 @@ fn committed_notice_retirement_invalidates_each_saved_read_once() -> Result<()> 
   let mut store = HistoryStore::open(data.path())?;
   let session = crate::history::test::session("orchard", ".");
   store.save_session(&session)?;
-  let session_cache = store.session_cache(&session.id)?;
+  let live_session = store.live_session(&session.details.id)?;
   let width = WidthProfile::default();
   let capture = |timeline: &SessionTimeline| -> Result<_> {
     timeline
@@ -988,19 +992,19 @@ fn committed_notice_retirement_invalidates_each_saved_read_once() -> Result<()> 
       .context("initial saved page")?
       .read(&store)
   };
-  let mut first = SessionTimeline::new(session.id.clone());
-  let mut second = SessionTimeline::new(session.id.clone());
+  let mut first = SessionTimeline::new(session.details.id.clone());
+  let mut second = SessionTimeline::new(session.details.id.clone());
   let first_page = capture(&first)?;
   let second_page = capture(&second)?;
 
-  session_cache.retire_task_notices(vec![(4, "harvest-cancelled".into())])?;
+  live_session.retire_task_notices(vec![(4, "harvest-cancelled".into())])?;
   for (timeline, before_retirement) in [(&mut first, first_page), (&mut second, second_page)] {
-    timeline.refresh_task_notices(&session_cache, SessionPhase::Idle, None, false)?;
+    timeline.refresh_task_notices(&live_session, SessionPhase::Idle, None, false)?;
     let fresh = timeline
       .history_to_load(&width, None, Some(&before_retirement))
       .context("rollback must invalidate the captured page")?
       .read(&store)?;
-    timeline.refresh_task_notices(&session_cache, SessionPhase::Idle, None, false)?;
+    timeline.refresh_task_notices(&live_session, SessionPhase::Idle, None, false)?;
     assert!(
       timeline
         .history_to_load(&width, None, Some(&fresh))

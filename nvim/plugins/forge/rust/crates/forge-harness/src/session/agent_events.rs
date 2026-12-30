@@ -1,6 +1,6 @@
 //! Route provider child events to the delegating exchange and transcript.
 use {
-  super::{Session, SessionTimeline, SessionUpdate},
+  super::{SessionRuntime, SessionTimeline, SessionUpdate},
   crate::{
     error::{Context, Result, ensure},
     session::{
@@ -98,7 +98,7 @@ impl ChildRoutes {
 }
 
 /// List destinations for the active bindings directly from their child records.
-pub(super) fn child_destinations(session: &Session) -> Result<Vec<AgentDestination>> {
+pub(super) fn child_destinations(session: &SessionRuntime) -> Result<Vec<AgentDestination>> {
   let origins = &session.child_routes.origins;
   if origins.is_empty() {
     return Ok(Vec::new());
@@ -115,7 +115,7 @@ pub(super) fn child_destinations(session: &Session) -> Result<Vec<AgentDestinati
 
 /// Update parent totals from the same child records that settlement will save.
 pub(super) fn prepare_child_settlement<'a>(
-  session: &Session,
+  session: &SessionRuntime,
   parent: &mut Exchange,
   children: &'a [(Arc<Agent>, ChildSummary)],
 ) -> Result<Vec<AgentRecord<'a>>> {
@@ -126,7 +126,7 @@ pub(super) fn prepare_child_settlement<'a>(
 /// Snapshot the exchange's children before measuring their work outside the
 /// timeline lock.
 pub(super) fn child_summaries(
-  session: &Session,
+  session: &SessionRuntime,
   exchange: &str,
 ) -> Result<Vec<(Arc<Agent>, ChildSummary)>> {
   let children: Vec<_> = session.view.get::<SharedTimeline>().read(|timeline| {
@@ -168,7 +168,7 @@ fn apply_exchange_totals(
 }
 
 /// Freeze live child clocks when the active exchange ends.
-pub(super) fn retire_agents(session: &mut Session, exchange: &str) -> Result<Vec<OutputUpdate>> {
+pub(super) fn retire_agents(session: &mut SessionRuntime, exchange: &str) -> Result<Vec<OutputUpdate>> {
   let keys = session.view.get::<SharedTimeline>().read(|timeline| {
     timeline
       .agent_records()
@@ -192,7 +192,7 @@ pub(super) fn retire_agents(session: &mut Session, exchange: &str) -> Result<Vec
 
 /// Apply one child event without mutating the provider turn or task.
 pub(super) fn apply_child_event(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   event: &HarnessEvent,
 ) -> Result<Vec<SessionUpdate>> {
   ensure!(
@@ -273,7 +273,7 @@ pub(super) fn apply_child_event(
 
 /// Record a native child's host file edit in memory for display.
 pub(super) fn apply_child_file_change(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   binding: &BindingId,
   scope: &InvocationScope,
   change: &crate::session::tools::lsp::HostFileChange,
@@ -302,7 +302,7 @@ pub(super) fn apply_child_file_change(
 }
 
 fn apply_native_child(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   source: &crate::session::provider::NativeEventSource,
   scope: &crate::session::provider::EventScope,
   event: &ProviderEvent,
@@ -316,7 +316,7 @@ fn apply_native_child(
 }
 
 fn update_native_child(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   timeline: &mut SessionTimeline,
   source: &crate::session::provider::NativeEventSource,
   scope: &crate::session::provider::EventScope,
@@ -385,7 +385,7 @@ fn update_native_child(
 
 #[allow(clippy::too_many_arguments)]
 fn register_child(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   timeline: &mut SessionTimeline,
   key: AgentKey,
   history: ChildHistoryKey,
@@ -427,7 +427,7 @@ fn register_child(
   }
 }
 
-fn retire_child_binding(session: &mut Session, binding: &BindingId) -> Result<Vec<SessionUpdate>> {
+fn retire_child_binding(session: &mut SessionRuntime, binding: &BindingId) -> Result<Vec<SessionUpdate>> {
   let keys = session.view.get::<SharedTimeline>().read(|timeline| {
     timeline
       .agent_records()
@@ -453,7 +453,7 @@ fn retire_child_binding(session: &mut Session, binding: &BindingId) -> Result<Ve
   Ok(updates)
 }
 
-fn retire_child(session: &mut Session, key: &AgentKey) -> Result<Vec<SessionUpdate>> {
+fn retire_child(session: &mut SessionRuntime, key: &AgentKey) -> Result<Vec<SessionUpdate>> {
   let history = key.history_key();
   let timeline = Arc::clone(session.view.get::<SharedTimeline>());
   let update = timeline.update(|timeline| {
@@ -469,7 +469,7 @@ fn retire_child(session: &mut Session, key: &AgentKey) -> Result<Vec<SessionUpda
 }
 
 fn require_child_thread(
-  session: &Session,
+  session: &SessionRuntime,
   binding: &BindingId,
   thread: &ThreadId,
   history: &ChildHistoryKey,
@@ -486,7 +486,7 @@ fn require_child_thread(
 
 /// Apply a child event received while the session is idle.
 pub(super) fn apply_idle_child_event(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   event: &HarnessEvent,
 ) -> Result<Vec<OutputUpdate>> {
   let updates = apply_child_event(session, event)?;
@@ -496,7 +496,7 @@ pub(super) fn apply_idle_child_event(
 /// Update the child’s thread mapping and refresh its summary if the displayed
 /// details changed.
 fn update_child_routes(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   timeline: &mut SessionTimeline,
   history: &ChildHistoryKey,
   previous: Option<AgentDisplay>,
@@ -576,7 +576,7 @@ impl ChildUpdate {
     Self { updates: child_mismatch_diagnostic(scope), ..Self::default() }
   }
 
-  fn finish(mut self, session: &mut Session) -> Result<Vec<SessionUpdate>> {
+  fn finish(mut self, session: &mut SessionRuntime) -> Result<Vec<SessionUpdate>> {
     if let Some((agent, call, lifecycle)) = self.tool_change
       && let Some(exchange) = agent.exchange_for_turn(&call.turn)
     {

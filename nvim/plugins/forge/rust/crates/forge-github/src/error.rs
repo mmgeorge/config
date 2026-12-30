@@ -3,9 +3,9 @@ use crate::remote::RemoteFailureKind;
 /// Reports a GitHub operation failure while retaining its classified cause.
 #[derive(Debug, thiserror::Error)]
 pub enum GithubError {
-  /// Reports a failure from a document operation owned by a client crate.
+  /// Reports a failure while applying a document's stored fields.
   #[error("{0}")]
-  Document(#[source] Box<dyn std::error::Error + Send + Sync>),
+  Document(#[source] Box<crate::GithubViewError>),
   /// Reports a failure with its operation context.
   #[error("{context}: {source}")]
   Context {
@@ -99,10 +99,10 @@ impl From<&str> for GithubError {
 }
 
 /// Result type for GitHub operations.
-pub type Result<T, E = GithubError> = std::result::Result<T, E>;
+pub(crate) type Result<T, E = GithubError> = std::result::Result<T, E>;
 
 /// Add diagnostic context while retaining the concrete error.
-pub trait Context<T> {
+pub(crate) trait Context<T> {
   /// Describe a failed operation.
   fn context(self, context: impl Into<String>) -> Result<T>;
 
@@ -151,7 +151,7 @@ pub(crate) use {bail, ensure};
 
 impl GithubError {
   /// Attach operation context while preserving the classified source.
-  pub fn context(self, context: impl Into<String>) -> Self {
+  pub(crate) fn context(self, context: impl Into<String>) -> Self {
     Self::Context {
       context: context.into(),
       source: Box::new(self),
@@ -159,14 +159,14 @@ impl GithubError {
   }
 
   /// Mark a failure as occurring before the remote write boundary.
-  pub fn not_started(self) -> Self {
+  pub(crate) fn not_started(self) -> Self {
     Self::NotStarted {
       source: Box::new(self),
     }
   }
 
   /// Whether the mutation failed before the remote write began.
-  pub fn is_not_started(&self) -> bool {
+  pub(crate) fn is_not_started(&self) -> bool {
     match self {
       Self::NotStarted { .. } => true,
       Self::Context { source, .. } => source.is_not_started(),

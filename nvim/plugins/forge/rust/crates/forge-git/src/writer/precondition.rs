@@ -1,5 +1,5 @@
 use {
-  super::{GitWriteAction, PatchDirection, git_command},
+  super::{GitWriteAction, PatchDirection},
   crate::{
     RepositoryPath,
     command::{CommandLimits, read_command},
@@ -185,7 +185,7 @@ impl WritePrecondition {
         );
       }
       let output = read_command(
-        git_command(repository)?.args([
+        repository.git_command()?.args([
           "rev-parse",
           "--abbrev-ref",
           "--symbolic-full-name",
@@ -591,7 +591,7 @@ fn bulk_index(
     return Ok(HashMap::new());
   }
   let selected: HashSet<&[u8]> = path.iter().map(RepositoryPath::raw).collect();
-  let mut command = git_command(repository)?;
+  let mut command = repository.git_command()?;
   command.args(["ls-files", "--stage", "-z"]);
   select_read_paths(&mut command, path)?;
   let output = read_command(
@@ -643,7 +643,7 @@ fn bulk_head(
     return Ok(HashSet::new());
   }
   let selected: HashSet<&[u8]> = path.iter().map(RepositoryPath::raw).collect();
-  let mut command = git_command(repository)?;
+  let mut command = repository.git_command()?;
   command.args(["ls-tree", "-r", "-z", "HEAD"]);
   select_read_paths(&mut command, path)?;
   let output = read_command(
@@ -807,7 +807,7 @@ fn validate_patch_target(
       );
     }
     else {
-      let mut command = git_command(repository)?;
+      let mut command = repository.git_command()?;
       let mut source = std::ffi::OsString::from("HEAD:");
       source.push(resolve_argument(&target.path)?);
       command

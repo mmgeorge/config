@@ -6,28 +6,31 @@ use {
   serde::{Deserialize, Serialize},
 };
 
+#[cfg(test)]
+mod tests;
+
 /// Identity of one PR conversation comment.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-pub struct CommentTarget {
-  pub pull_request: PullRequestTarget,
-  pub node_id: String,
-  pub database_id: u64,
+pub(crate) struct CommentTarget {
+  pub(crate) pull_request: PullRequestTarget,
+  pub(crate) node_id: String,
+  pub(crate) database_id: u64,
 }
 
 #[derive(Clone, Debug, Deserialize)]
-pub struct CommentState {
-  pub id: String,
+pub(crate) struct CommentState {
+  pub(crate) id: String,
   #[serde(rename = "databaseId", deserialize_with = "database_identity")]
-  pub database_id: u64,
-  pub body: String,
-  pub url: String,
+  pub(crate) database_id: u64,
+  pub(crate) body: String,
+  pub(crate) url: String,
   #[serde(rename = "viewerDidAuthor")]
-  pub viewer_did_author: bool,
+  pub(crate) viewer_did_author: bool,
 }
 
 #[derive(Debug, Serialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
-pub enum CommentResult {
+pub(crate) enum CommentResult {
   Confirmed {
     #[serde(skip)]
     state: Option<CommentState>,
@@ -45,7 +48,7 @@ pub enum CommentResult {
 }
 
 impl CommentTarget {
-  pub fn validate(&self) -> Result<()> {
+  pub(crate) fn validate(&self) -> Result<()> {
     self.pull_request.validate()?;
     validate_identity(&self.node_id)?;
     ensure!(
@@ -57,7 +60,7 @@ impl CommentTarget {
 }
 
 impl CommentState {
-  pub fn validate(&self, target: &CommentTarget) -> Result<()> {
+  pub(crate) fn validate(&self, target: &CommentTarget) -> Result<()> {
     ensure!(
       self.id == target.node_id && self.database_id == target.database_id,
       "comment observation belongs to another target"

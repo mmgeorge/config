@@ -5,7 +5,7 @@ use {
   crate::{
     error::{Context, Result},
     session::{
-      InputRequest, Session, TurnTarget,
+      InputRequest, SessionRuntime, TurnTarget,
       command::InputId,
       provider::{ExchangeId, PromptMode, SessionId},
       updates::SessionUpdateSink,
@@ -15,7 +15,7 @@ use {
 
 /// Reuse the paused exchange unless a decision still needs the user's input.
 pub(in crate::session) fn resume_prompt(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   selected: &ExchangeId,
   text: String,
   steering: Option<&[InputId]>,
@@ -41,7 +41,7 @@ pub(in crate::session) fn resume_prompt(
 }
 
 fn resumed_prompt(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   opening: &mut Opening<'_>,
   selected: &ExchangeId,
   steering: Option<&[InputId]>,
@@ -62,7 +62,7 @@ fn resumed_prompt(
     "the selected Harness exchange is awaiting a user decision"
   );
   let mode = session.task_prompt_mode()?;
-  opening.input.planning = match session.view.get::<crate::session::tasks::SessionTasks>().current()? {
+  opening.input.planning = match session.view.session.task()? {
     Some(task) => super::task::planning_context(session, &task, mode)?,
     None if matches!(mode, PromptMode::Plan | PromptMode::PlanDiscussion) => {
       crate::error::bail!("planning requires an active task")

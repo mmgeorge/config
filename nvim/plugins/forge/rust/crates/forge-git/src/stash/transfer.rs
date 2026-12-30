@@ -13,7 +13,6 @@ use {
     repository::RepositoryState,
     resolve_argument,
     snapshot::{ObjectState, read_head, read_index_stamp},
-    writer::git_command,
   },
   forge_diff::{edit::EditSelection, source::DocumentPair},
   forge_syntax::source::{Representation, SourceIdentity},
@@ -747,7 +746,7 @@ fn git<'a>(
   input: Option<&[u8]>,
   check: &mut dyn FnMut() -> Result<()>,
 ) -> Result<Output> {
-  let mut command = git_command(repository)?;
+  let mut command = repository.git_command()?;
   command.args(["-c", "core.splitIndex=false", "-c", "stash.index=true"]);
   if let Some(index) = index {
     command.env("GIT_INDEX_FILE", index);

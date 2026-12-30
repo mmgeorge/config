@@ -65,24 +65,21 @@ Rust and Lua share [committed recordings](../tests/fixtures/protocol/), so eithe
 To update a recording, find the producer and readers by filename. For example, from the repository root run the following search.
 
 ```nu
-rg -n -F 'cache-usage.json' nvim/plugins/forge/rust nvim/plugins/forge/tests
+rg -n -F 'status-discussion-snapshot.json' nvim/plugins/forge/rust nvim/plugins/forge/tests
 ```
 
 Run the producing Rust test, review the differences and use the printed copy command only for intended changes. Rerun the producer and all Lua readers. Where no producer test exists, capture the host response or add a comparison to the owning Rust suite.
 
 ## Control reply timing
 
-The [cache fixture](../tests/integration/views/cache/cache.test.lua) holds the initial response until after a refresh. These calls illustrate how it delivers the newer reply first.
+The [Status fixture](../tests/integration/views/status/status.test.lua) defers discussion mapping while the editor restores saved threads. Once the fixture has installed the saved threads, it can control when the mapping arrives.
 
 ```lua
-local host = mock_client.new()
-host:defer(rpc.cache_usage)
-local id = require("forge.views.cache").open()
-local initial = host:take(rpc.cache_usage)
-keymap.invoke("r", { buffer = id })
-host:take(rpc.cache_usage):reply(mock_client.recording("cache-usage.json"))
-initial:fail("obsolete")
-MiniTest.expect.equality(buffer.find_row(id, "Root trees") ~= nil, true)
+host:defer(rpc.repository_status_discussion)
+questions.sync(vim.api.nvim_get_current_win())
+local request = host:take(rpc.repository_status_discussion)
+MiniTest.expect.equality(request.spec.params.operation, "map_discussion")
+request:reply({ side = "new", unchanged = true, ranges = { { 1, 1 } } })
 ```
 
 Register routes before opening the view. `take` returns the oldest unclaimed pending request for the operation. Each handle accepts progress updates followed by one reply or failure. Use `respond` for fixed responses and `handle` to inspect a request. Unregistered requests fail the case.

@@ -318,7 +318,5 @@ pub struct TestSubmittedInput {
 /// Adapter fixtures stand in for the host, which alone issues root thread
 /// identities.
 pub fn root_thread(namespace: impl AsRef<str>) -> ThreadId {
-  let namespace = namespace.as_ref();
-  ThreadId::host(namespace, &format!("{namespace}:agent:primary"))
-    .expect("test namespaces are nonempty")
+  ThreadId::root(namespace.as_ref()).expect("test namespaces are nonempty")
 }

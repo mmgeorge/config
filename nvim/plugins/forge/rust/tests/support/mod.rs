@@ -3,11 +3,11 @@ use {
   forge_harness::{
     protocol::session::InitializeSession,
     session::{
-      InitializeRequest, SessionInfo,
+      InitializeRequest, SessionRecord,
       provider::{ProviderId, ProviderLaunch},
     },
   },
-  forge_host::rpc::HandshakeRequest,
+  forge_host::handshake::HandshakeRequest,
   forge_protocol::{
     RpcRequest,
     credit::Consumption,
@@ -84,5 +84,5 @@ pub(crate) fn initialize(workspace: &Path, data_root: &Path, client_id: &str) ->
 /// initialization.
 #[derive(Deserialize)]
 pub(crate) struct SessionOpening {
-  pub session: Option<SessionInfo>,
+  pub session: Option<SessionRecord>,
 }

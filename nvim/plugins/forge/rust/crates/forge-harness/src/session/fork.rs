@@ -1,11 +1,11 @@
 use {
-  super::Session,
+  super::SessionRuntime,
   crate::{
     error::{Context, Result},
     history::session::repository as session_history,
     protocol::session::ForkSession,
     session::{
-      ForkCreation, SessionInfo, SessionPurpose,
+      ForkCreation, SessionDetails, SessionPurpose,
       provider::{PromptMode, ProviderForkRequest, ProviderInput, ProviderRequest},
     },
   },
@@ -33,7 +33,7 @@ pub enum ForkTarget {
 /// Hold the validated target metadata while its native history is copied.
 pub(crate) struct PendingFork {
   /// Session settings available to the child owner while copying.
-  pub(crate) child: SessionInfo,
+  pub(crate) child: SessionDetails,
   /// Pinned source and child row for the eventual history commit.
   pub(crate) record: crate::history::ForkRecord,
   /// Child kind and any discussion reservation to commit with it.
@@ -47,7 +47,7 @@ pub(crate) struct PendingFork {
 /// Build a native copy against the immediate source conversation.
 fn provider_fork_request(
   source_session_id: &str,
-  child: &SessionInfo,
+  child: &SessionDetails,
   point: &NativeBoundary,
 ) -> Result<ProviderForkRequest> {
   Ok(ProviderForkRequest {
@@ -97,7 +97,7 @@ pub(crate) fn select_fork(
   default_source: &str,
   params: &ForkSession,
   target: ForkTarget,
-  live: Option<(SessionInfo, Option<ForkCheckpoint>)>,
+  live: Option<(SessionDetails, Option<ForkCheckpoint>)>,
 ) -> Result<PendingFork> {
   let configured_provider = provider.kind.as_str();
   let capability = &provider.capability;
@@ -107,7 +107,7 @@ pub(crate) fn select_fork(
     _ => (
       store
         .load_session(source_id)?
-        .context("source session not found")?,
+        .context("source session not found")?.details,
       None,
     ),
   };
@@ -148,7 +148,7 @@ pub(crate) fn select_fork(
   };
   let mut child = source.clone();
   child.id = target_id.to_string();
-  child.primary_agent_id = forge_thread_identity::primary_agent_id(&child.id);
+  child.primary_agent_id = forge_provider_api::identity::primary_agent_id(&child.id);
   child.purpose = purpose;
   let workspace = settings_cache.workspace(&child.workspace, configured_provider)?;
   let defaults = &workspace.settings.desired;
@@ -177,7 +177,6 @@ pub(crate) fn select_fork(
       .validate_access(&child.access)
       .context("provider cannot enforce read-only discussion access")?;
   }
-  child.active_task = None;
   child.context_usage = None;
   child.provider_session_id = None;
   child.provider_checkpoint_id = None;
@@ -230,7 +229,7 @@ pub(crate) fn select_fork(
 
 /// Reuse the live owner's session choices while its current admission is
 /// coherent.
-pub(crate) fn live_fork_source(session: &Session) -> Option<(SessionInfo, Option<ForkCheckpoint>)> {
+pub(crate) fn live_fork_source(session: &SessionRuntime) -> Option<(SessionDetails, Option<ForkCheckpoint>)> {
   (!session.is_provisional() && session.info.provider_session_id.is_some()).then(|| {
     let checkpoint = session
       .fork_checkpoint

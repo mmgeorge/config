@@ -129,9 +129,9 @@ async fn submit(
       "Submitted revision {} for review. End this turn.{}",
       runtime
         .context
-        .tasks
+        .session
         .as_ref()
-        .and_then(|tasks| tasks.current().ok().flatten())
+        .and_then(|session| session.task().ok().flatten())
         .and_then(|task| match &task.workflow {
           crate::task::WorkflowSnapshot::Plan { plan } => Some(plan.artifact.model_revision + 1),
           _ => None,

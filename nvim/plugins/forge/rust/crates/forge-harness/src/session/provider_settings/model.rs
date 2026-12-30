@@ -1,7 +1,7 @@
 use crate::{
   error::{Context, Result},
   session::{
-    PlanExecutor, Session, SessionInfo,
+    PlanExecutor, SessionRuntime, SessionDetails,
     command::{ConfigurationError, SelectionChange, SettingsFields},
     provider::{ProviderModel, ServiceTier},
   },
@@ -9,7 +9,7 @@ use crate::{
 
 /// Check provider support before resolving model selections against the
 /// catalog.
-pub(super) fn check_model_capabilities(session: &Session, params: &SettingsFields) -> Result<()> {
+pub(super) fn check_model_capabilities(session: &SessionRuntime, params: &SettingsFields) -> Result<()> {
   if let Some(tier) = params.service_tier {
     tier
       .validate(&session.capability)
@@ -35,8 +35,8 @@ pub(super) fn check_model_capabilities(session: &Session, params: &SettingsField
 /// Apply catalog-validated model tuning and report whether the edit changes
 /// remembered tuning.
 pub(super) fn validate_primary_model(
-  session: &Session,
-  configured: &mut SessionInfo,
+  session: &SessionRuntime,
+  configured: &mut SessionDetails,
   params: &SettingsFields,
   models: &[ProviderModel],
 ) -> Result<bool> {
@@ -126,7 +126,7 @@ pub(super) fn validate_primary_model(
 /// Validate the plan executor selection independently of the primary model
 /// edit.
 pub(super) fn resolve_executor(
-  session: &Session,
+  session: &SessionRuntime,
   params: &SettingsFields,
   models: &[ProviderModel],
 ) -> Result<PlanExecutor> {
@@ -175,8 +175,8 @@ pub(super) fn resolve_executor(
 
 /// Validate an explicit utility model or clear its override.
 pub(super) fn resolve_question_model(
-  session: &Session,
-  configured: &SessionInfo,
+  session: &SessionRuntime,
+  configured: &SessionDetails,
   params: &SettingsFields,
   models: &[ProviderModel],
 ) -> Result<Option<crate::settings::AskModel>> {

@@ -70,7 +70,7 @@ pub(crate) struct ApprovalRequester<'scope> {
 
 impl<'scope> ApprovalRequester<'scope> {
   /// Ask on behalf of a host tool that publishes to `event_sink`.
-  pub(crate) fn managed(event_sink: Option<&'scope HarnessEventSink>) -> Self {
+  pub(in crate::session) fn managed(event_sink: Option<&'scope HarnessEventSink>) -> Self {
     Self {
       address: None,
       event_sink,
@@ -119,7 +119,7 @@ impl<'scope> ApprovalRequester<'scope> {
   }
 
   /// Publish a decision made without asking the user.
-  pub(crate) fn record(
+  pub(in crate::session) fn record(
     &self,
     request: &PermissionRequest,
     decision: PermissionDecision,
@@ -491,12 +491,12 @@ pub(crate) struct Approvals {
   /// Unanswered requests by their unique request ID.
   pending_map: Mutex<BTreeMap<String, PendingApproval>>,
   store: Arc<RwLock<PermissionStore>>,
-  timeout_by_session: Mutex<BTreeMap<String, InputTimeout>>,
+  timeout: Mutex<InputTimeout>,
   /// Keep pending feedback and its published presence in sync.
   timeout_feedback: Mutex<HashMap<ThreadIdentity, ApprovalTimeoutFeedback>>,
   /// Wake the session when an approval expires.
-  pub(crate) timeout_feedback_added: tokio::sync::Notify,
-  root_write_scope: Mutex<HashMap<String, Arc<RwLock<WriteScope>>>>,
+  pub(in crate::session) timeout_feedback_added: tokio::sync::Notify,
+  root_write_scope: Arc<RwLock<WriteScope>>,
   /// The approval mode each execution thread's callbacks currently apply.
   ///
   /// A turn records its thread's mode when its callbacks bind, and a mode
@@ -506,32 +506,61 @@ pub(crate) struct Approvals {
 }
 
 impl Approvals {
-  pub(crate) fn new(store: Arc<RwLock<PermissionStore>>) -> Self {
+  pub(in crate::session) fn new(store: Arc<RwLock<PermissionStore>>) -> Self {
     Self {
       pending_map: Mutex::new(BTreeMap::new()),
       store,
-      timeout_by_session: Mutex::new(BTreeMap::new()),
+      timeout: Mutex::new(InputTimeout::default()),
       timeout_feedback: Mutex::new(HashMap::new()),
       timeout_feedback_added: Default::default(),
-      root_write_scope: Mutex::new(HashMap::new()),
+      root_write_scope: Arc::new(RwLock::new(WriteScope::Full)),
       approval_mode_by_thread: Mutex::new(HashMap::new()),
     }
   }
 
-  pub(crate) fn inspection_settings(&self) -> Result<String> {
-    Ok(self.store.read().map_err(|_| store_poisoned())?.open().0)
+  /// Capture the current rules and their source path for turn tools.
+  pub(in crate::session) fn turn_policy(&self) -> Result<(Arc<CompiledPermissionDocument>, String)> {
+    let mut store = self.store.write().map_err(|_| store_poisoned())?;
+    Ok((store.refreshed()?, store.path().to_string_lossy().into_owned()))
   }
 
-  pub(crate) fn refreshed_policy(&self) -> Result<Arc<CompiledPermissionDocument>> {
-    self.store.write().map_err(|_| store_poisoned())?.refreshed()
+  /// Check whether a request targets the permission document itself.
+  pub(in crate::session) fn protects(&self, request: &PermissionRequest) -> Result<bool> {
+    let store = self.store.read().map_err(|_| store_poisoned())?;
+    Ok(protected_target(request, &store))
   }
 
-  pub(crate) fn store(&self) -> Arc<RwLock<PermissionStore>> {
+  /// Evaluate the saved rules for a request without applying directory grants.
+  pub(in crate::session) fn saved_rules(
+    &self,
+    request: &PermissionRequest,
+  ) -> Result<PermissionEvaluation> {
+    let compiled = self.store.write().map_err(|_| store_poisoned())?.refreshed()?;
+    Ok(compiled.evaluate(request)?)
+  }
+
+  /// Check the protected path and saved rules against one reviewed report request.
+  pub(in crate::session) fn permits_reviewed_report(
+    &self,
+    request: &PermissionRequest,
+  ) -> Result<bool> {
+    let mut store = self.store.write().map_err(|_| {
+      crate::HarnessError::Rejected("Harness permission store is unavailable".into())
+    })?;
+    store.refresh()?;
+    Ok(
+      !protected_target(request, &store)
+        && store.compiled().evaluate(request)?.decision != document::PermissionDecision::Deny,
+    )
+  }
+
+  #[cfg(test)]
+  pub(in crate::session) fn store(&self) -> Arc<RwLock<PermissionStore>> {
     Arc::clone(&self.store)
   }
 
   /// Capture one invocation's file access under its session's live write scope.
-  pub(crate) fn directory_policy(
+  pub(in crate::session) fn directory_policy(
     &self,
     root: Option<&Path>,
     request: &ProviderRequest,
@@ -540,7 +569,7 @@ impl Approvals {
     Arc::new(DirectoryPolicy {
       amendment: amendment.cloned(),
       access: request.access.clone(),
-      root_write_scope: Some(self.root_write_scope(&request.harness_session_id)),
+      root_write_scope: Some(Arc::clone(&self.root_write_scope)),
       workspace: request.workspace.clone().into(),
       session_id: request.harness_session_id.clone(),
       settings_root: root.map(Path::to_owned),
@@ -548,28 +577,15 @@ impl Approvals {
   }
 
   /// Limit subsequent requests from the root's retained invocations.
-  ///
-  /// A child's policy is keyed by its own session, so a root's scope never
-  /// reaches it.
-  pub(crate) fn apply_write_scope(&self, session: &str, scope: WriteScope) {
+  pub(in crate::session) fn apply_write_scope(&self, scope: WriteScope) {
     *self
-      .root_write_scope(session)
+      .root_write_scope
       .write()
       .unwrap_or_else(std::sync::PoisonError::into_inner) = scope;
   }
 
-  fn root_write_scope(&self, session: &str) -> Arc<RwLock<WriteScope>> {
-    self
-      .root_write_scope
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .entry(session.to_owned())
-      .or_insert_with(|| Arc::new(RwLock::new(WriteScope::Full)))
-      .clone()
-  }
-
   /// Record the approval mode a thread's newly bound callbacks apply.
-  pub(crate) fn record_approval_mode(
+  pub(in crate::session) fn record_approval_mode(
     &self,
     thread: &ThreadIdentity,
     mode: ApprovalMode,
@@ -579,7 +595,7 @@ impl Approvals {
   }
 
   /// Get the approval mode in use by callbacks for this thread.
-  pub(crate) fn approval_mode(&self, thread: &ThreadIdentity) -> Result<Option<ApprovalMode>> {
+  pub(in crate::session) fn approval_mode(&self, thread: &ThreadIdentity) -> Result<Option<ApprovalMode>> {
     Ok(self.approval_modes()?.get(thread).copied())
   }
 
@@ -593,7 +609,7 @@ impl Approvals {
   /// Allow settles pending tool requests whose saved policy still admits the
   /// decision. Deny rejects them, and Ask leaves them waiting for the user.
   /// Proposal reviews keep waiting.
-  pub(crate) fn apply_approval_mode(
+  pub(in crate::session) fn apply_approval_mode(
     &self,
     thread: &ThreadIdentity,
     mode: ApprovalMode,
@@ -649,32 +665,20 @@ impl Approvals {
   }
 
   /// Configure future requests without extending any pending deadline.
-  pub(crate) fn configure_timeout(&self, session_id: &str, timeout: InputTimeout) -> Result<()> {
-    self
-      .timeouts()?
-      .insert(session_id.to_owned(), timeout.validate()?);
+  pub(in crate::session) fn configure_timeout(&self, timeout: InputTimeout) -> Result<()> {
+    let timeout = timeout.validate()?;
+    *lock(&self.timeout, "approval timeout lock poisoned")? = timeout;
     Ok(())
   }
 
-  /// Read the current settings for one session independently of active provider
-  /// work.
-  pub(crate) fn approval_timeout(&self, session_id: &str) -> Result<InputTimeout> {
-    Ok(
-      self
-        .timeouts()?
-        .get(session_id)
-        .copied()
-        .unwrap_or_default(),
-    )
-  }
-
-  fn timeouts(&self) -> Result<MutexGuard<'_, BTreeMap<String, InputTimeout>>> {
-    lock(&self.timeout_by_session, "approval timeout lock poisoned")
+  /// Read the timeout independently of active provider work.
+  pub(in crate::session) fn approval_timeout(&self) -> Result<InputTimeout> {
+    Ok(*lock(&self.timeout, "approval timeout lock poisoned")?)
   }
 
   /// Consume one thread's automatic-rejection guidance when it sends the next
   /// prompt.
-  pub(crate) fn take_timeout_feedback(
+  pub(in crate::session) fn take_timeout_feedback(
     &self,
     thread: &ThreadIdentity,
   ) -> Result<Option<ApprovalTimeoutFeedback>> {
@@ -688,7 +692,7 @@ impl Approvals {
   /// turn and answered it, so a follow-up prompt would only repeat the answer.
   /// Feedback for a turn that failed or was interrupted, or for a request that
   /// expired after its turn settled, remains.
-  pub(crate) fn discard_settled_timeout_feedback(
+  pub(in crate::session) fn discard_settled_timeout_feedback(
     &self,
     thread: &ThreadIdentity,
     exchange: &Exchange,
@@ -712,13 +716,13 @@ impl Approvals {
   }
 
   /// Check whether one thread needs a follow-up prompt after denial.
-  pub(crate) fn has_timeout_feedback(&self, thread: &ThreadIdentity) -> Result<bool> {
+  pub(in crate::session) fn has_timeout_feedback(&self, thread: &ThreadIdentity) -> Result<bool> {
     Ok(self.timeout_feedback()?.contains_key(thread))
   }
 
   /// Evaluate file access and saved rules before resolving ordinary tool
   /// approval.
-  pub(crate) async fn authorize(
+  pub(in crate::session) async fn authorize(
     &self,
     approval_mode: ApprovalMode,
     request: PermissionRequest,
@@ -752,7 +756,7 @@ impl Approvals {
   }
 
   /// Review one exact proposal without creating reusable permission grants.
-  pub(crate) async fn review(
+  pub(in crate::session) async fn review(
     &self,
     title: String,
     detail: String,
@@ -790,7 +794,7 @@ impl Approvals {
     let thread = requester
       .thread()
       .context("approval has no original thread")?;
-    let timeout = self.approval_timeout(thread.session_id().as_str())?;
+    let timeout = self.approval_timeout()?;
     let subject = policy_recheck
       .as_ref()
       .map_or(&PermissionSubject::Unattached, |recheck| &recheck.request.subject);
@@ -961,7 +965,7 @@ impl Approvals {
 
   /// List pending requests with their original thread and exact offered
   /// choices.
-  pub(crate) fn pending_presentations(&self) -> Result<Vec<ApprovalRequestPresentation>> {
+  pub(in crate::session) fn pending_presentations(&self) -> Result<Vec<ApprovalRequestPresentation>> {
     Ok(
       self
         .pending()?
@@ -977,7 +981,7 @@ impl Approvals {
   }
 
   /// Check for a pending request by ID without copying its command.
-  pub(crate) fn has_pending_request(
+  pub(in crate::session) fn has_pending_request(
     &self,
     id: &str,
     scope: &crate::session::provider::EventScope,
@@ -1004,7 +1008,7 @@ impl Approvals {
   }
 
   /// Cancel only approvals owned by the interrupted execution.
-  pub(crate) fn cancel_thread(
+  pub(in crate::session) fn cancel_thread(
     &self,
     thread: &ThreadIdentity,
     event_sink: Option<&HarnessEventSink>,
@@ -1014,7 +1018,7 @@ impl Approvals {
   }
 
   /// Cancel pending requests for the disconnected provider callbacks.
-  pub(crate) fn cancel_provider_approvals(
+  pub(in crate::session) fn cancel_provider_approvals(
     &self,
     cancellation: &Arc<ApprovalCancellation>,
   ) -> Result<()> {
@@ -1211,7 +1215,7 @@ fn runs_tui_test(request: &PermissionRequest) -> bool {
   })
 }
 
-pub(crate) fn protected_target(request: &PermissionRequest, store: &PermissionStore) -> bool {
+fn protected_target(request: &PermissionRequest, store: &PermissionStore) -> bool {
   request.target_list.iter().any(|target| match target {
     PermissionTarget::Write { path } => store.protects(Path::new(path)),
     PermissionTarget::Command { command, shell } => {

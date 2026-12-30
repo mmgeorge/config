@@ -157,7 +157,7 @@ pub(super) fn refresh_report(turn: &Turn) -> Result<ExchangeAction> {
 
 /// Record a turn, publish its report, then continue the exchange or close it.
 pub(super) fn finish_turn(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   request: &mut InputRequest,
   step: FinishStep,
 ) -> Result<ExchangeAction> {
@@ -167,7 +167,7 @@ pub(super) fn finish_turn(
 }
 
 fn apply_finish_step(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   finishing: &mut Finishing<'_>,
   step: FinishStep,
 ) -> Result<ExchangeAction> {
@@ -226,13 +226,13 @@ fn apply_finish_step(
   }
 }
 
-fn record_report(session: &mut Session, finishing: &mut Finishing<'_>) -> Result<ExchangeAction> {
+fn record_report(session: &mut SessionRuntime, finishing: &mut Finishing<'_>) -> Result<ExchangeAction> {
   apply_report(session, finishing)?;
   record_goal_progress(session, finishing)
 }
 
 fn record_goal_progress(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   finishing: &mut Finishing<'_>,
 ) -> Result<ExchangeAction> {
   use goal::ReportStep;
@@ -250,7 +250,7 @@ fn record_goal_progress(
 }
 
 fn publish_progress(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   finishing: &mut Finishing<'_>,
   updates: Option<PendingUpdates>,
 ) -> Result<ExchangeAction> {
@@ -260,7 +260,7 @@ fn publish_progress(
   }
 }
 
-fn seal_turn(session: &mut Session, finishing: &mut Finishing<'_>) -> Result<ExchangeAction> {
+fn seal_turn(session: &mut SessionRuntime, finishing: &mut Finishing<'_>) -> Result<ExchangeAction> {
   goal::seal_report(session, finishing)?;
   Ok(
     FinishStep::ProgressPublished
@@ -268,7 +268,7 @@ fn seal_turn(session: &mut Session, finishing: &mut Finishing<'_>) -> Result<Exc
   )
 }
 
-fn continue_turn(session: &mut Session, finishing: &mut Finishing<'_>) -> Result<ExchangeAction> {
+fn continue_turn(session: &mut SessionRuntime, finishing: &mut Finishing<'_>) -> Result<ExchangeAction> {
   record_turn_progress(session, finishing)?;
   if finishing.running.turn.has_retry() {
     match resend_prompt(session, finishing)? {
@@ -280,7 +280,7 @@ fn continue_turn(session: &mut Session, finishing: &mut Finishing<'_>) -> Result
   finish_exchange(session, finishing)
 }
 
-fn finish_exchange(session: &mut Session, finishing: &mut Finishing<'_>) -> Result<ExchangeAction> {
+fn finish_exchange(session: &mut SessionRuntime, finishing: &mut Finishing<'_>) -> Result<ExchangeAction> {
   let Some(next) = next_step(session, finishing)?
   else {
     return Ok(finishing.wait_for(FinishStep::Terminals));
@@ -296,7 +296,7 @@ fn finish_exchange(session: &mut Session, finishing: &mut Finishing<'_>) -> Resu
 }
 
 fn publish_reply(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   finishing: &mut Finishing<'_>,
   next: NextStep,
 ) -> Result<ExchangeAction> {
@@ -323,7 +323,7 @@ fn publish_reply(
 /// Capture again when late activity changed the exchange during the previous
 /// capture.
 fn collect_turn(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   finishing: &mut Finishing<'_>,
   next: NextStep,
 ) -> Result<ExchangeAction> {
@@ -341,9 +341,9 @@ fn collect_turn(
 }
 
 fn with_finishing<T>(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   request: &mut InputRequest,
-  change: impl FnOnce(&mut Session, &mut Finishing<'_>) -> Result<T>,
+  change: impl FnOnce(&mut SessionRuntime, &mut Finishing<'_>) -> Result<T>,
 ) -> Result<T> {
   let mut active = session
     .exchange
@@ -373,7 +373,7 @@ fn with_finishing<T>(
   result
 }
 
-fn check_exchange_is_current(session: &Session, exchange: &Exchange) -> Result<()> {
+fn check_exchange_is_current(session: &SessionRuntime, exchange: &Exchange) -> Result<()> {
   let latest =
     super::open_exchange::current_exchange(session)?.context("settlement exchange disappeared")?;
   crate::error::ensure!(latest.id == exchange.id, "settlement exchange was superseded");
@@ -385,7 +385,7 @@ fn check_exchange_is_current(session: &Session, exchange: &Exchange) -> Result<(
 }
 
 /// Apply the provider report and stage the evidence it leaves for the task.
-fn apply_report(session: &mut Session, finishing: &mut Finishing<'_>) -> Result<()> {
+fn apply_report(session: &mut SessionRuntime, finishing: &mut Finishing<'_>) -> Result<()> {
   let Finishing {
     active,
     running,
@@ -428,7 +428,7 @@ fn apply_report(session: &mut Session, finishing: &mut Finishing<'_>) -> Result<
 }
 
 /// Settle child agents and save planning progress once the report is visible.
-fn record_turn_progress(session: &mut Session, finishing: &mut Finishing<'_>) -> Result<()> {
+fn record_turn_progress(session: &mut SessionRuntime, finishing: &mut Finishing<'_>) -> Result<()> {
   finishing.running.turn.settlement().validate_mutations()?;
   if finishing.outcome() == ExchangeOutcome::Complete {
     plan::record_planning_progress(session, finishing)?;
@@ -439,7 +439,7 @@ fn record_turn_progress(session: &mut Session, finishing: &mut Finishing<'_>) ->
 }
 
 /// Send the prompt again unless Stop or the preceding result ends the turn.
-fn resend_prompt(session: &mut Session, finishing: &mut Finishing<'_>) -> Result<Resend> {
+fn resend_prompt(session: &mut SessionRuntime, finishing: &mut Finishing<'_>) -> Result<Resend> {
   let Finishing {
     active,
     running,
@@ -467,7 +467,7 @@ fn resend_prompt(session: &mut Session, finishing: &mut Finishing<'_>) -> Result
 /// restart.
 ///
 /// Return `None` while a background terminal from this turn is still running.
-fn next_step(session: &mut Session, finishing: &mut Finishing<'_>) -> Result<Option<NextStep>> {
+fn next_step(session: &mut SessionRuntime, finishing: &mut Finishing<'_>) -> Result<Option<NextStep>> {
   let outcome = finishing.outcome();
   let Finishing {
     active,
@@ -533,7 +533,7 @@ fn next_step(session: &mut Session, finishing: &mut Finishing<'_>) -> Result<Opt
 }
 
 fn begin_close(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   active: &mut ActiveExchange,
   outcome: ExchangeOutcome,
 ) -> Result<()> {
@@ -554,7 +554,7 @@ fn begin_close(
 }
 
 /// Keep the original checkpoint and exchange open for the new configuration.
-fn pause_for_restarted_turn(session: &mut Session, finishing: &mut Finishing<'_>) -> Result<()> {
+fn pause_for_restarted_turn(session: &mut SessionRuntime, finishing: &mut Finishing<'_>) -> Result<()> {
   let now_ms = session.clock.now_ms();
   let exchange = finishing.active.record_mut();
   exchange.pause_for_restart(now_ms)?;
@@ -569,7 +569,7 @@ fn pause_for_restarted_turn(session: &mut Session, finishing: &mut Finishing<'_>
 }
 
 fn prepare_closing_checkpoint(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   finishing: &mut Finishing<'_>,
 ) -> Result<Option<checkpoint_settlement::FinalCheckpointJob>> {
   let exchange = finishing.active.record();
@@ -588,7 +588,7 @@ fn prepare_closing_checkpoint(
 }
 
 fn keep_closing_checkpoint(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   finishing: &mut Finishing<'_>,
   checkpoint: Result<checkpoint_settlement::FinalCheckpointResult>,
 ) -> Result<()> {
@@ -606,7 +606,7 @@ fn keep_closing_checkpoint(
 }
 
 /// Restore the answer wait changed by a question while the turn was waiting.
-fn restore_question_state(session: &Session, exchange: &mut Exchange) -> Result<()> {
+fn restore_question_state(session: &SessionRuntime, exchange: &mut Exchange) -> Result<()> {
   session.view.get::<SharedTimeline>().read(|timeline| {
     if let Some(current) = timeline.exchange(&exchange.id) {
       exchange.set_awaiting_input(current.awaiting_input());
@@ -615,7 +615,7 @@ fn restore_question_state(session: &Session, exchange: &mut Exchange) -> Result<
 }
 
 fn turn_report(
-  session: &Session,
+  session: &SessionRuntime,
   finished: &FinishedTurn,
   running: &RunningTurn,
 ) -> Result<TurnReport> {
@@ -647,7 +647,7 @@ fn turn_report(
 
 /// Save the turn's metadata and refuse any tool change the report did not list.
 fn save_metadata_and_seal(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   settlement: &SettlementCell,
   expected: &[TurnMutationId],
 ) -> Result<()> {

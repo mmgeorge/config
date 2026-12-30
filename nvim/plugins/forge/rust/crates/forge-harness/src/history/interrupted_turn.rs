@@ -15,7 +15,7 @@ pub(crate) async fn persist_unconsumed_turn(
 ) -> Result<()> {
   let root = root.to_owned();
   tokio::task::spawn_blocking(move || {
-    HistoryWriter::for_root(&root)?.commit(|transaction| {
+    HistoryWriter::for_root(&root)?.commit(None, |transaction| {
       let thread = scope.thread();
       let turn = TurnKey {
         session_id: thread.session_id().as_str(),
@@ -40,5 +40,4 @@ pub(crate) async fn persist_unconsumed_turn(
     })
   })
   .await?
-  .map_err(crate::HarnessError::from)
 }

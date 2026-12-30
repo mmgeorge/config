@@ -97,7 +97,7 @@ pub async fn compare_stash(
             (None, untracked)
           },
         };
-        let mut command = crate::writer::git_command(&worker)?;
+        let mut command = worker.git_command()?;
         command.args([
           "diff-tree",
           "--root",

@@ -127,7 +127,7 @@ impl FinalCheckpointResult {
 /// Capture final-checkpoint authority and inputs after initial checkpoint
 /// collection.
 pub(super) fn prepare_final_checkpoint(
-  session: &Session,
+  session: &SessionRuntime,
   interaction: &Exchange,
   outcome: crate::session::ExchangeOutcome,
 ) -> Result<FinalCheckpointJob> {
@@ -204,7 +204,7 @@ pub(super) fn prepare_final_checkpoint(
 /// acknowledgement because the session continues processing input while
 /// waiting.
 pub(super) fn current_checkpoint(
-  session: &Session,
+  session: &SessionRuntime,
   interaction: &Exchange,
   captured: FinalCheckpointResult,
 ) -> Result<Option<FinalCheckpointResult>> {
@@ -246,7 +246,7 @@ pub(super) fn current_checkpoint(
 /// Close without a checkpoint if the capture failed or the workspace changed
 /// after it.
 pub(super) fn save_close(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   exchange: &mut Exchange,
   outcome: ExchangeOutcome,
   capture: Option<Result<FinalCheckpointResult>>,
@@ -282,7 +282,7 @@ pub(super) fn save_close(
 /// A failed save leaves the exchange unchanged so `save_close` can retry
 /// without a checkpoint.
 fn commit_close(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   exchange: &mut Exchange,
   outcome: ExchangeOutcome,
   capture: Option<FinalCheckpointResult>,
@@ -321,14 +321,14 @@ fn commit_close(
 }
 
 /// Check whether Stop still owes the exchange its final workspace checkpoint.
-pub(super) fn stopped_close_pending(session: &Session) -> bool {
+pub(super) fn stopped_close_pending(session: &SessionRuntime) -> bool {
   session
     .exchange
     .as_ref()
     .is_some_and(ActiveExchange::stopped)
 }
 
-pub(super) fn prepare_stopped_checkpoint(session: &Session) -> Result<Option<FinalCheckpointJob>> {
+pub(super) fn prepare_stopped_checkpoint(session: &SessionRuntime) -> Result<Option<FinalCheckpointJob>> {
   session
     .exchange
     .as_ref()
@@ -340,7 +340,7 @@ pub(super) fn prepare_stopped_checkpoint(session: &Session) -> Result<Option<Fin
 /// Save a stopped exchange with its closing checkpoint, or keep it open if
 /// saving fails.
 pub(super) fn finish_stopped_close(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   capture: Result<FinalCheckpointResult>,
 ) -> Result<Vec<OutputUpdate>> {
   let Some(mut active) = session.exchange.take_if(|active| active.stopped())
@@ -364,13 +364,13 @@ pub(super) fn finish_stopped_close(
 }
 
 fn task_close_event(
-  session: &Session,
+  session: &SessionRuntime,
   decision: Option<crate::task::TaskKind>,
 ) -> Result<Vec<OutputUpdate>> {
   let mut events = Vec::new();
   match decision {
     Some(crate::task::TaskKind::Plan) => {
-      if let Some(task) = session.view.get::<crate::session::tasks::SessionTasks>().current()?
+      if let Some(task) = session.view.session.task()?
         && let crate::task::WorkflowSnapshot::Plan { plan } = &task.workflow
         && plan.artifact.state == PlanState::Failed
       {
@@ -379,9 +379,7 @@ fn task_close_event(
     },
     Some(crate::task::TaskKind::Goal | crate::task::TaskKind::Implement) => {
       if session
-        .view
-        .get::<crate::session::tasks::SessionTasks>()
-        .current()?
+        .view.session.task()?
         .is_some_and(|task| task.kind() != crate::task::TaskKind::Plan)
       {
         events.push(session.state_changed()?);
@@ -444,7 +442,7 @@ mod tests {
   }
 
   /// Open an exchange whose turn and child agent are both still running.
-  async fn running_exchange(live: &mut Session) -> Result<Exchange> {
+  async fn running_exchange(live: &mut SessionRuntime) -> Result<Exchange> {
     let mut exchange =
       super::exchange::open_exchange::test_open_exchange(live, "Survey the orchard", 100).await?;
     let address = crate::history::test::allocate_fixture_turn(&live.store, &exchange, 100)?;
@@ -488,7 +486,7 @@ mod tests {
     })
   }
 
-  fn captured_checkpoint(live: &Session, exchange: &Exchange) -> FinalCheckpointResult {
+  fn captured_checkpoint(live: &SessionRuntime, exchange: &Exchange) -> FinalCheckpointResult {
     let checkpoint = crate::session::checkpoints::CheckpointRecord {
       id: String::new(),
       session_id: exchange.session_id.clone(),

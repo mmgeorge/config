@@ -5,7 +5,7 @@
 use crate::session::provider::SessionProvider;
 use {
   super::{
-    OutputUpdate, PolicyBaseline, Session, ValidatedSettings,
+    OutputUpdate, PolicyBaseline, SessionRuntime, ValidatedSettings,
     command::{CommandError, ContextCompactionId, SessionConfigurationPatch},
     compaction::{self, Compaction},
     error::{OperationError, StopError},
@@ -121,7 +121,7 @@ impl TurnChange {
     &mut self,
     event: StopEvent,
     status: TurnStatus,
-    live: &mut Session,
+    live: &mut SessionRuntime,
     services: &SessionContext,
     events: &mut Vec<OutputUpdate>,
     closing: bool,
@@ -184,7 +184,7 @@ impl TurnChange {
     &mut self,
     change: Change,
     status: TurnStatus,
-    live: &mut Session,
+    live: &mut SessionRuntime,
     services: &SessionContext,
   ) -> Progress {
     let purpose = match change {
@@ -223,7 +223,7 @@ impl TurnChange {
     settings: Box<ValidatedSettings>,
     validation: Validation,
     status: TurnStatus,
-    live: &mut Session,
+    live: &mut SessionRuntime,
     services: &SessionContext,
   ) -> Progress {
     if let Validation::SelectStop(patch) = validation
@@ -244,7 +244,7 @@ impl TurnChange {
     &mut self,
     patch: Box<SessionConfigurationPatch>,
     status: TurnStatus,
-    live: &mut Session,
+    live: &mut SessionRuntime,
     services: &SessionContext,
   ) -> Progress {
     self
@@ -277,7 +277,7 @@ impl TurnChange {
     &mut self,
     patch: Box<SessionConfigurationPatch>,
     status: TurnStatus,
-    live: &mut Session,
+    live: &mut SessionRuntime,
   ) -> Progress {
     self
       .stop
@@ -307,7 +307,7 @@ impl TurnChange {
   fn paused(
     &mut self,
     change: Change,
-    live: &mut Session,
+    live: &mut SessionRuntime,
     services: &SessionContext,
     closing: bool,
   ) -> Progress {
@@ -333,7 +333,7 @@ impl TurnChange {
     Ok(None)
   }
 
-  fn after_pause(&mut self, change: Change, live: &mut Session) -> Progress {
+  fn after_pause(&mut self, change: Change, live: &mut SessionRuntime) -> Progress {
     match change {
       Change::Pause(_) => return Ok(Some(Changed::Paused)),
       Change::Compact => {
@@ -358,7 +358,7 @@ impl TurnChange {
     Ok(None)
   }
 
-  fn apply_settings(&mut self, live: &mut Session, settings: Box<ValidatedSettings>) -> Progress {
+  fn apply_settings(&mut self, live: &mut SessionRuntime, settings: Box<ValidatedSettings>) -> Progress {
     match settings::send_settings(live, settings, self.stop.deadline())
       .map_err(settings::settings_error)?
     {

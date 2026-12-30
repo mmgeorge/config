@@ -192,8 +192,8 @@ pub(crate) struct ThreadConfiguration {
   pub(crate) approval: crate::session::ApprovalMode,
 }
 
-impl From<&crate::session::SessionInfo> for ThreadConfiguration {
-  fn from(session: &crate::session::SessionInfo) -> Self {
+impl From<&crate::session::SessionDetails> for ThreadConfiguration {
+  fn from(session: &crate::session::SessionDetails) -> Self {
     Self {
       workspace: session.workspace.clone(),
       model: provider::request::model_selection(
@@ -219,7 +219,7 @@ impl StartupResources {
   /// binding open.
   pub(super) fn seed(
     &self,
-    session: &crate::session::SessionInfo,
+    session: &crate::session::SessionDetails,
     cache: crate::settings::SettingsCache,
     snapshot: Arc<crate::settings::WorkspaceSettings>,
     selection: crate::settings::PortableSettings,
@@ -274,7 +274,7 @@ impl StartupResources {
   /// Advance the captured version when the expected default is saved.
   pub(super) fn seed_preference(
     &self,
-    session: &crate::session::SessionInfo,
+    session: &crate::session::SessionDetails,
     choice: &crate::session::HarnessPreference,
     root: &Path,
   ) -> crate::error::Result<()> {

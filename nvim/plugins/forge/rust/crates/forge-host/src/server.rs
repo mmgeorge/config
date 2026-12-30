@@ -1,6 +1,6 @@
 use {
   connection::Connection,
-  crate::{error::Result, router::Router, services::Services},
+  crate::{error::Result, router::Router, host::Host},
   std::sync::Arc,
 };
 
@@ -8,7 +8,7 @@ mod connection;
 
 /// Serve one editor with the process's runtime services.
 pub struct Server {
-  services: Arc<Services>,
+  host: Arc<Host>,
   router: Router,
   connection: Connection,
 }
@@ -25,14 +25,14 @@ impl Server {
   )]
   pub async fn serve() -> Result<()> {
     let (connection, config) = Connection::open()?.handshake().await?;
-    let services = Services::new(config)?.connect(connection.sender());
-    let router = services.router();
-    Self { connection, services, router }.run().await
+    let host = Host::new(config)?.connect(connection.sender());
+    let router = host.router();
+    Self { connection, host, router }.run().await
   }
 
   async fn run(self) -> Result<()> {
     let result = self.connection.run(&self.router).await;
-    self.services.shutdown().await?;
+    self.host.shutdown().await?;
     result
   }
 }

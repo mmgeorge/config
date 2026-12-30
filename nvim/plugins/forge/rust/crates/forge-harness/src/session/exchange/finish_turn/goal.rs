@@ -27,7 +27,7 @@ pub(super) enum ReportStep {
 }
 
 /// Seal tool changes once the session has committed any captured evidence.
-pub(super) fn seal_report(session: &mut Session, finishing: &mut Finishing<'_>) -> Result<()> {
+pub(super) fn seal_report(session: &mut SessionRuntime, finishing: &mut Finishing<'_>) -> Result<()> {
   let staged = finishing
     .finished
     .staged
@@ -39,7 +39,7 @@ pub(super) fn seal_report(session: &mut Session, finishing: &mut Finishing<'_>) 
 /// Choose the evidence to capture, or wait for the answer a goal request
 /// depends on.
 pub(super) fn next_report_step(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   finishing: &mut Finishing<'_>,
 ) -> Result<Option<ReportStep>> {
   let Finishing {
@@ -82,7 +82,7 @@ pub(super) fn next_report_step(
   else {
     return Ok(Some(ReportStep::Seal));
   };
-  let task = session.view.get::<crate::session::tasks::SessionTasks>().current()?.filter(|task| {
+  let task = session.view.session.task()?.filter(|task| {
     task.kind() != TaskKind::Plan
             && permit.validate_turn(Some(task)).is_ok()
             // A newer provider result repeats these steps for the same turn.
@@ -104,7 +104,7 @@ pub(super) fn latest_turn(exchange: &Exchange) -> TaskTurnId {
 
 /// Check whether every question that holds the goal request has its answer.
 pub(super) fn goal_answer_arrived(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   finishing: &mut Finishing<'_>,
 ) -> Result<bool> {
   if let Some(discussion) = finishing.input.question_discussion.take() {
@@ -122,7 +122,7 @@ pub(super) fn goal_answer_arrived(
   Ok(true)
 }
 
-fn waits_for_user(session: &Session, exchange: &Exchange) -> bool {
+fn waits_for_user(session: &SessionRuntime, exchange: &Exchange) -> bool {
   exchange.requires_user_input()
     || exchange.awaiting_input()
     || session.view.get::<SessionQuestions>().snapshot().required_pending()
@@ -130,7 +130,7 @@ fn waits_for_user(session: &Session, exchange: &Exchange) -> bool {
 }
 
 fn capture_progress(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   finishing: &mut Finishing<'_>,
   task: &Task,
   permit: TaskPermit,
@@ -197,7 +197,7 @@ fn goal_request<'finished>(finishing: &'finished Finishing<'_>) -> Option<&'fini
 
 /// Record whether an implementation turn changed the planned files.
 pub(super) fn record_implementation_turn(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   finishing: &mut Finishing<'_>,
   permit: &TaskPermit,
   sources: HashMap<String, String>,
@@ -205,7 +205,7 @@ pub(super) fn record_implementation_turn(
   // A task the user replaced while this turn ran no longer owns its evidence,
   // and the turn settles normally without it.
   if permit
-    .validate_turn(session.view.get::<crate::session::tasks::SessionTasks>().current()?.as_ref())
+    .validate_turn(session.view.session.task()?.as_ref())
     .is_err()
   {
     return Ok(None);
@@ -222,7 +222,7 @@ pub(super) fn record_implementation_turn(
 /// Apply captured workspace and goal evidence only to the still-current task
 /// owner.
 pub(super) fn commit_workspace_progress(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   finishing: &mut Finishing<'_>,
   progress: GoalProgressResult,
 ) -> Result<Option<PendingUpdates>> {
@@ -234,7 +234,7 @@ pub(super) fn commit_workspace_progress(
   // The task changed while the workspace was captured; the turn settles without
   // evidence.
   if permit
-    .validate_turn(session.view.get::<crate::session::tasks::SessionTasks>().current()?.as_ref())
+    .validate_turn(session.view.session.task()?.as_ref())
     .is_err()
   {
     return Ok(None);
@@ -264,7 +264,7 @@ pub(super) fn commit_workspace_progress(
 /// Keep the turn's evidence for the exchange close, unless the task changed
 /// first.
 fn record_turn(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   finishing: &Finishing<'_>,
   permit: &TaskPermit,
   evidence: TaskTurnEvidence<'_>,
@@ -272,8 +272,7 @@ fn record_turn(
   let exchange = finishing.active.record();
   let recorded =
     session
-      .view
-      .get::<crate::session::tasks::SessionTasks>()
+      .view.session
       .record_task_turn(permit, &exchange.id, latest_turn(exchange), evidence);
   match recorded {
     Ok(()) => {},

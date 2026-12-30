@@ -58,18 +58,19 @@ and grant no repository or comment action.
 
 ## HostInitialize
 
-Decoder source: [nvim/plugins/forge/rust/crates/forge-host/src/router.rs](../../rust/crates/forge-host/src/router.rs).
+[Handshake request](../../rust/crates/forge-host/src/handshake.rs) and [host configuration](../../rust/crates/forge-host/src/host.rs)
 
 ```rust
-#[derive(Deserialize)]
+#[derive(Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct HostInitialize {
-    protocol_version: u32,
-    recovery_directory: Option<PathBuf>,
-    status_ignored_directory: Option<PathBuf>,
-    git_config_cache_path: Option<PathBuf>,
+pub struct HandshakeRequest {
+  pub protocol_version: u32,
+  #[serde(flatten)]
+  pub config: HostConfig,
 }
 ```
+
+The [host handshake reference](host.md#hostinitialize) lists the flattened configuration fields.
 
 ## RevisionRequest
 
@@ -452,18 +453,16 @@ struct StatusNavigationParams {
 }
 ```
 
-## SessionSourceRequest
+## OpenSavedDiff
 
-Decoder source: [nvim/plugins/forge/rust/crates/forge-host/src/router.rs](../../rust/crates/forge-host/src/router.rs).
+[OpenSavedDiff decoder](../../rust/crates/forge-host/src/host.rs)
 
 ```rust
 #[derive(Deserialize)]
-#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
-enum SessionSourceRequest {
-    OpenDiff {
-        document: DocumentId,
-        input: forge_buffer::input::DocumentInput,
-    },
+#[serde(deny_unknown_fields)]
+struct OpenSavedDiff {
+  document: forge_buffer::identity::DocumentId,
+  input: forge_buffer::input::DocumentInput,
 }
 ```
 
@@ -484,7 +483,7 @@ struct ReviewCommentParams {
 
 ## StatusRequest
 
-Decoder source: [nvim/plugins/forge/rust/crates/forge-host/src/router.rs](../../rust/crates/forge-host/src/router.rs).
+[StatusRequest decoder](../../rust/crates/forge-status/src/rpc.rs)
 
 ```rust
 #[derive(Deserialize)]
@@ -523,14 +522,6 @@ enum StatusRequest {
         input: forge_git_status::StatusInput,
         gap: forge_buffer::block::GapExpansion,
     },
-    CaptureDiscussion {
-        source: status_anchor::Source,
-    },
-    MapDiscussion {
-        source: status_anchor::Source,
-        blob: String,
-        ranges: Vec<[u64; 2]>,
-    },
     OpenTarget {
         input: forge_git_status::StatusInput,
     },
@@ -555,7 +546,7 @@ enum StatusRequest {
 
 ## SourceRequest
 
-Decoder source: [nvim/plugins/forge/rust/crates/forge-host/src/router.rs](../../rust/crates/forge-host/src/router.rs).
+[SourceRequest decoder](../../rust/crates/forge-source-view/src/source_document.rs)
 
 ```rust
 #[derive(Deserialize)]
@@ -566,6 +557,15 @@ enum SourceRequest {
         workspace: PathBuf,
         revision: String,
         path: String,
+    },
+    CommitMessage {
+        document: DocumentId,
+        workspace: PathBuf,
+        oid: String,
+    },
+    AboutMessage {
+        document: DocumentId,
+        text: String,
     },
     Demand {
         input: forge_buffer::input::DocumentInput,
@@ -585,7 +585,7 @@ enum SourceRequest {
 
 ## StatusContextRequest
 
-Decoder source: [nvim/plugins/forge/rust/crates/forge-host/src/router.rs](../../rust/crates/forge-host/src/router.rs).
+[StatusContextRequest decoder](../../rust/crates/forge-status/src/rpc.rs)
 
 ```rust
 #[derive(Deserialize)]
@@ -608,15 +608,6 @@ enum StatusContextRequest {
     },
     Issues {
         input: forge_git_status::StatusInput,
-        text: String,
-    },
-    CommitMessage {
-        document: DocumentId,
-        workspace: PathBuf,
-        oid: String,
-    },
-    AboutMessage {
-        document: DocumentId,
         text: String,
     },
 }

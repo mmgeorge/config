@@ -92,7 +92,13 @@ impl SharedTimeline {
     width: WidthProfile,
     open: impl FnOnce(&mut SessionTimeline, WidthProfile, Option<LoadedWindow>) -> Result<T>,
   ) -> Result<T> {
-    let (mut timeline, loaded) = self.lock_for_open(root, &width)?;
+    let (mut timeline, loaded) = self.load_open_window(
+      &width,
+      None,
+      true,
+      || Ok(()),
+      |window| window.read(&*crate::history::ReadStore::current(root)?),
+    )?;
     open(&mut timeline, width, loaded)
   }
 
@@ -103,20 +109,11 @@ impl SharedTimeline {
     width: WidthProfile,
     viewport_rows: Option<usize>,
     check: impl Fn() -> Result<()>,
-    mut read: impl FnMut(SavedWindow) -> Result<LoadedWindow>,
+    read: impl FnMut(SavedWindow) -> Result<LoadedWindow>,
     open: impl FnOnce(&mut SessionTimeline, WidthProfile, Option<LoadedWindow>) -> Result<T>,
   ) -> Result<T> {
-    let mut prepared = None;
-    loop {
-      check()?;
-      let mut timeline = self.lock()?;
-      if let Some(window) = timeline.history_to_load(&width, viewport_rows, prepared.as_ref()) {
-        drop(timeline);
-        prepared = Some(read(window)?);
-        continue;
-      }
-      return open(&mut timeline, width, prepared);
-    }
+    let (mut timeline, prepared) = self.load_open_window(&width, viewport_rows, false, check, read)?;
+    open(&mut timeline, width, prepared)
   }
 
   /// Load the next page and complete the operation under the final lock.
@@ -140,11 +137,8 @@ impl SharedTimeline {
 
   /// Apply an editor request, including on-demand history reads.
   pub(crate) fn apply_request(&self, request: ViewRequest) -> Result<ViewReply> {
-    let mut timeline = match &request {
-      ViewRequest::HistoryBefore { document, .. } => self.lock_for_older(document)?,
-      _ => self.lock()?,
-    };
-    if !matches!(&request, ViewRequest::Sync { .. } | ViewRequest::Close { .. }) {
+    let mut timeline = self.lock()?;
+    if !matches!(&request, ViewRequest::Close { .. }) {
       timeline.flush_document()?;
     }
     document::apply(self, timeline, request)
@@ -152,21 +146,25 @@ impl SharedTimeline {
 
   /// Load saved rows outside the lock. Retain it through input reconciliation
   /// and installation.
-  fn lock_for_open<'a>(
+  fn load_open_window<'a>(
     &'a self,
-    root: &std::path::Path,
     width: &WidthProfile,
+    viewport_rows: Option<usize>,
+    reset_empty: bool,
+    check: impl Fn() -> Result<()>,
+    mut read: impl FnMut(SavedWindow) -> Result<LoadedWindow>,
   ) -> Result<(MutexGuard<'a, SessionTimeline>, Option<LoadedWindow>)> {
+    check()?;
     let mut timeline = self.lock()?;
     // A separate open can follow committed work since the initial attachment.
-    timeline.empty_history = None;
+    if reset_empty {
+      timeline.empty_history = None;
+    }
     let mut loaded = None;
-    while let Some(window) = timeline.history_to_load(width, None, loaded.as_ref()) {
+    while let Some(window) = timeline.history_to_load(width, viewport_rows, loaded.as_ref()) {
       drop(timeline);
-      loaded = Some({
-        let reader = crate::history::ReadStore::current(root)?;
-        window.read(&reader)?
-      });
+      loaded = Some(read(window)?);
+      check()?;
       timeline = self.lock()?;
     }
     Ok((timeline, loaded))
@@ -247,7 +245,7 @@ impl SharedTimeline {
   }
 }
 
-pub struct SessionTimeline {
+pub(crate) struct SessionTimeline {
   records: Records,
   open: Option<Transcript>,
   /// Replaced on open so late history, syntax and diff work cannot edit a new
@@ -271,11 +269,11 @@ pub struct SessionTimeline {
 }
 
 impl SessionTimeline {
-  pub fn new(session_id: String) -> Self {
+  pub(crate) fn new(session_id: String) -> Self {
     Self::with_clock(session_id, Arc::new(crate::clock::SystemClock))
   }
 
-  pub fn initialize_with_status(
+  pub(crate) fn initialize_with_status(
     &mut self,
     entry: Vec<TimelineEntry>,
     status: Option<crate::session::timeline::StatusState>,
@@ -285,11 +283,12 @@ impl SessionTimeline {
   }
 
   /// Borrow a live or recently completed exchange by ID.
-  pub fn exchange(&self, exchange_id: &str) -> Option<&Exchange> {
+  pub(crate) fn exchange(&self, exchange_id: &str) -> Option<&Exchange> {
     self.records.exchange(exchange_id)
   }
 
-  pub fn reconcile(
+  #[cfg(any(test, feature = "test-fixtures"))]
+  pub(crate) fn reconcile(
     &mut self,
     entry: Vec<TimelineEntry>,
     status: Option<crate::session::timeline::StatusState>,
@@ -298,7 +297,8 @@ impl SessionTimeline {
     Ok(self.render(edits))
   }
 
-  pub fn open(
+  #[cfg(test)]
+  pub(crate) fn open(
     &mut self,
     document: DocumentId,
     view: ViewId,
@@ -309,7 +309,7 @@ impl SessionTimeline {
 
   /// Get the retained patch chain or a replacement transcript when its revision
   /// is missing.
-  pub fn sync(
+  pub(crate) fn sync(
     &mut self,
     document: &DocumentId,
     revision: DocumentRevision,
@@ -329,7 +329,7 @@ impl SessionTimeline {
     })
   }
 
-  pub fn snapshot(&self, document: &DocumentId) -> Result<BufferSnapshot> {
+  pub(crate) fn snapshot(&self, document: &DocumentId) -> Result<BufferSnapshot> {
     let open = self
       .open
       .as_ref()
@@ -456,32 +456,43 @@ impl SessionTimeline {
     Ok(())
   }
 
-  /// Keep terminal raw output available through saved check folds.
-  pub(crate) fn remember_check_output(&self, run: &Arc<crate::session::checks::CheckRun>) {
-    self.check_runs.remember(run);
+  /// Update check presentation and keep terminal output available for folds.
+  pub(super) fn update_check_progress(
+    &mut self,
+    run: &Arc<crate::session::checks::CheckRun>,
+    activity: Option<CheckStatus>,
+    data_root: &std::path::Path,
+  ) -> Result<TimelineChange> {
+    if let Some(id) = run.placement.exchange_id() {
+      if run.completed_at_ms.is_some() {
+        self.check_runs.remember(run);
+      }
+      if run.state != forge_checks::CheckState::Running && !self.owns_live_exchange(id) {
+        let store = crate::history::ReadStore::current(data_root)?;
+        return self.update_committed_checks(&store, run, activity, id);
+      }
+    }
+    self.update_live_checks(run, activity)
   }
 
-  pub(crate) fn update_checks(
+  fn update_live_checks(
     &mut self,
     run: &crate::session::checks::CheckRun,
-    activity: Option<crate::session::checks::CheckStatus>,
+    activity: Option<CheckStatus>,
   ) -> Result<TimelineChange> {
     let edits = self.records.update_check_activity(run, activity, false)?;
     Ok(self.render(edits))
   }
 
-  pub(crate) fn update_committed_checks(
+  fn update_committed_checks(
     &mut self,
     store: &HistoryStore,
     run: &crate::session::checks::CheckRun,
     activity: Option<crate::session::checks::CheckStatus>,
+    id: &str,
   ) -> Result<TimelineChange> {
-    let Some(id) = run.placement.exchange_id()
-    else {
-      return self.update_checks(run, activity);
-    };
     if !store.has_exchange_summary(&self.records.session_id, id)? {
-      return self.update_checks(run, activity);
+      return self.update_live_checks(run, activity);
     }
     let changed = self.reload_saved_rows(store, [id])?;
     let mut edits = self.records.update_check_activity(run, activity, true)?;
@@ -608,12 +619,12 @@ impl SessionTimeline {
   /// Refresh the current task notices and status in the transcript.
   pub(crate) fn refresh_task_notices(
     &mut self,
-    session_cache: &crate::history::session_cache::SessionCache,
+    live_session: &crate::history::live_session::Session,
     status: SessionPhase,
     checks: Option<crate::session::checks::CheckStatus>,
     status_thoughts: bool,
   ) -> Result<TimelineChange> {
-    let notices = session_cache.task_notices(
+    let notices = live_session.task_notices(
       self
         .records
         .root_exchanges()
@@ -1567,7 +1578,7 @@ struct SteeringAvailability {
 
 /// Live session status owned separately from ordered transcript entries.
 #[derive(Clone, Debug, PartialEq)]
-pub struct StatusState {
+pub(crate) struct StatusState {
   pub id: String,
   pub status: SessionPhase,
   /// Controls the status preview independently of retained thought messages.
@@ -1591,9 +1602,15 @@ impl StatusState {
   }
 }
 
+/// Measure replacement of retained timeline records with caller-prepared entries.
+#[cfg(feature = "test-fixtures")]
+pub fn replacement_profile(session_id: String) -> impl FnMut(Vec<TimelineEntry>) -> Result<()> {
+  let mut timeline = SessionTimeline::new(session_id);
+  move |entry| timeline.reconcile(entry, None).map(|_| ())
+}
+
 #[cfg(test)]
 mod tests;
-
 
 #[cfg(test)]
 pub(crate) mod test_support {

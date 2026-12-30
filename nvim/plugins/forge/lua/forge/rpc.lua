@@ -60,9 +60,6 @@ M.host_trace_configure = bind("host.trace.configure")
 ---@type fun(session_id:string?, params:{}, callback:fun(result:ForgeRpcTrace?, failure:string?, detail:ForgeRpcError?), progress?:function):integer?
 M.host_trace_status = bind("host.trace.status")
 
----@type fun(params:{}, callback:fun(result:{syntax:table<string, integer>, git:{repositories:integer, line_counts:integer}, diff:{analyses:integer}, plan:table<string, integer>}?, failure:string?, detail:ForgeRpcError?), progress?:function):integer?
-M.cache_usage = bind("cache.usage")
-
 ---@class ForgePruneReport
 ---@field removed_versions integer[]
 ---@field skipped_versions integer[]

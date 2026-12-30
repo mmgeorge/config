@@ -115,33 +115,6 @@ pub(crate) async fn collect_repository(
   Ok(result)
 }
 
-/// Read the message of an exact commit object in this workspace.
-pub(crate) async fn commit_message(store: &RepositoryStore, workspace: PathBuf, oid: String) -> Result<String> {
-  ensure!(
-    (oid.len() == 40 || oid.len() == 64) && oid.bytes().all(|byte| byte.is_ascii_hexdigit()),
-    "commit message requires an exact object identity"
-  );
-  let repository = store
-    .open(workspace)
-    .await?
-    .context("commit message requires a Git repository")?;
-  store
-    .read(repository, move |local, cancellation| {
-      cancellation.check()?;
-      let oid = gix::ObjectId::from_hex(oid.as_bytes())?;
-      let commit = local.find_object(oid)?.try_into_commit()?;
-      cancellation.check()?;
-      Ok(
-        String::from_utf8_lossy(commit.message_raw()?.as_ref())
-          .trim_end_matches(['\r', '\n'])
-          .to_owned(),
-      )
-    })
-    .await
-    .map(|result| result.value)
-    .map_err(Into::into)
-}
-
 impl StatusContext {
   pub(crate) fn issues_replacement(&self, text: &str) -> Result<Vec<u8>> {
     let mut numbers = Vec::new();

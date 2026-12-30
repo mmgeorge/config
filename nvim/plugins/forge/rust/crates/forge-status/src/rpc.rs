@@ -1,26 +1,32 @@
 //! Typed operations and wire results for Status documents and repository context.
 
 mod context;
+mod discussion;
 mod document;
 mod reply;
 
 use {
-  crate::{DiscussionSource, error::{Result, ensure}},
+  self::reply::{Closed, StatusPatch, StatusWrite, TimedAcceptance},
   forge_buffer::identity::DocumentId,
   forge_git::{rpc::write::WriteReceipt, worktree},
-  forge_syntax::source::SourceSide as Side,
   serde::{Deserialize, Serialize},
   serde_json::value::RawValue,
   std::path::PathBuf,
 };
 
-pub(crate) use {context::context, document::document};
-pub use reply::{Acceptance, Closed, Refresh, Resync, StatusPatch, StatusWrite, TimedAcceptance};
+pub use reply::Resync;
+pub(crate) use {
+  context::context,
+  discussion::{DiscussionReply, DiscussionRequest, discussion},
+  document::document,
+};
+#[cfg(test)]
+pub(crate) use discussion::DiscussionSnapshot;
 
 /// Operations on a Status document and its views.
 #[derive(Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
-pub enum StatusRequest {
+pub(crate) enum StatusRequest {
   RestoreBranchIndex {
     input: crate::StatusInput,
     selection: Option<crate::StatusSelection>,
@@ -28,14 +34,6 @@ pub enum StatusRequest {
   Review {
     input: crate::StatusInput,
     selection: Option<crate::StatusSelection>,
-  },
-  CaptureDiscussion {
-    source: DiscussionRequest,
-  },
-  MapDiscussion {
-    source: DiscussionRequest,
-    blob: String,
-    ranges: Vec<[u64; 2]>,
   },
   Commit {
     document: DocumentId,
@@ -139,7 +137,7 @@ pub enum StatusRequest {
 /// Operations on the repository context behind a Status view.
 #[derive(Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
-pub enum StatusContextRequest {
+pub(crate) enum StatusContextRequest {
   WorktreeList {
     workspace: PathBuf,
   },
@@ -163,60 +161,12 @@ pub enum StatusContextRequest {
     input: crate::StatusInput,
     text: String,
   },
-  CommitMessage {
-    document: DocumentId,
-    workspace: PathBuf,
-    oid: String,
-  },
-  AboutMessage {
-    document: DocumentId,
-    text: String,
-  },
-}
-
-/// Select the displayed source of a file for a discussion.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct DiscussionRequest {
-  data_root: PathBuf,
-  document: DocumentId,
-  base: String,
-  checkout: Option<String>,
-  file: u64,
-  generation: u64,
-  side: Side,
-}
-
-/// Provide the host with the Status result or a resolved source for history storage.
-pub enum StatusDocumentOutcome {
-  Reply(StatusDocumentReply),
-  Capture {
-    data_root: PathBuf,
-    workspace: PathBuf,
-    source: DiscussionSource,
-  },
-  Map {
-    data_root: PathBuf,
-    source: DiscussionSource,
-    blob: String,
-    ranges: Vec<[u64; 2]>,
-  },
-}
-
-/// Provide the host with a Status result or text to publish in its source registry.
-pub enum StatusContextOutcome {
-  Reply(StatusContextReply),
-  Text {
-    document: DocumentId,
-    title: String,
-    contents: Vec<u8>,
-  },
 }
 
 /// Result of a context operation, encoded in the shape selected by the request.
 #[derive(Serialize)]
 #[serde(untagged)]
-pub enum StatusContextReply {
+pub(crate) enum StatusContextReply {
   Worktrees(worktree::WorktreeList),
   Checkout(worktree::Checkout),
   Removal(worktree::Removal),
@@ -227,7 +177,7 @@ pub enum StatusContextReply {
 /// Result of a document operation, encoded in the shape selected by the request.
 #[derive(Serialize)]
 #[serde(untagged)]
-pub enum StatusDocumentReply {
+pub(crate) enum StatusDocumentReply {
   Snapshot(crate::StatusSnapshot),
   Delta(crate::StatusDelta),
   Refresh(Option<crate::StatusDelta>),
@@ -246,30 +196,4 @@ pub enum StatusDocumentReply {
   Patch(StatusPatch),
   Closed(Closed),
   ViewClosed(()),
-}
-
-/// Identify a captured discussion blob and the resolved side.
-#[derive(Serialize)]
-pub struct DiscussionSnapshot {
-  /// Object ID for the captured bytes.
-  pub blob: String,
-  /// Side from which Status resolved the displayed source.
-  pub side: Side,
-}
-
-impl DiscussionRequest {
-  async fn resolve(self, status: &crate::StatusService) -> Result<(PathBuf, PathBuf, DiscussionSource)> {
-    ensure!(self.data_root.is_absolute(), "Harness data root must be absolute");
-    let (workspace, source) = status
-      .discussion_source(
-        &self.document,
-        &self.base,
-        self.checkout.as_deref(),
-        self.file,
-        self.generation,
-        self.side,
-      )
-      .await?;
-    Ok((self.data_root, workspace, source))
-  }
 }

@@ -1,5 +1,8 @@
 use {
-  crate::session::tools::error::{ToolErrorContext, ToolResult as Result},
+  crate::{
+    history::live_session::Session,
+    session::tools::error::{ToolErrorContext, ToolResult as Result},
+  },
   forge_provider_api::host_tools::ToolCall,
   forge_tools::ToolRequest,
 };
@@ -63,10 +66,10 @@ impl TaskReplacedError {
   /// Refuse when the session's current task is no longer the one `captured`
   /// names.
   pub(crate) fn check(
-    tasks: &crate::session::tasks::SessionTasks,
+    session: &Session,
     captured: &crate::task::TaskPermit,
   ) -> crate::error::Result<()> {
-    Self::check_task(tasks.current()?.as_ref(), captured)
+    Self::check_task(session.task()?.as_ref(), captured)
   }
 
   fn check_task(
@@ -97,16 +100,16 @@ impl TaskReplacedError {
 impl ToolInvocation {
   fn validate_goal_access(
     &mut self,
-    tasks: Option<&crate::session::tasks::SessionTasks>,
+    session: Option<&Session>,
     turn_permit: Option<&crate::task::TaskPermit>,
   ) -> crate::error::Result<()> {
     if !matches!(self.request.name(), "goal_complete" | "goal_blocked" | "goal_status") {
       return Ok(());
     }
-    let tasks = crate::error::Context::context(tasks, "goal tool requires an active session task")?;
+    let session = crate::error::Context::context(session, "goal tool requires an active session task")?;
     let captured =
       crate::error::Context::context(turn_permit, "goal tool has no admitted turn permit")?;
-    let task = tasks.current()?;
+    let task = session.task()?;
     TaskReplacedError::check_task(task.as_ref(), captured)?;
     let task = crate::error::Context::context(task.as_ref(), "session has no active task")?;
     captured.validate_goal_callback(task, self.request.name() == "goal_complete")?;
@@ -116,12 +119,12 @@ impl ToolInvocation {
   /// Require that the task this call was admitted under still allows it.
   pub(crate) fn validate_task_access(
     &mut self,
-    tasks: Option<&crate::session::tasks::SessionTasks>,
+    session: Option<&Session>,
     turn_permit: Option<&crate::task::TaskPermit>,
     mode: crate::session::provider::PromptMode,
   ) -> crate::error::Result<()> {
-    self.validate_goal_access(tasks, turn_permit)?;
-    let Some(tasks) = tasks
+    self.validate_goal_access(session, turn_permit)?;
+    let Some(session) = session
     else {
       return Ok(());
     };
@@ -144,7 +147,7 @@ impl ToolInvocation {
     };
     let captured =
       crate::error::Context::context(turn_permit, "task tool has no admitted turn permit")?;
-    let task = tasks.current()?;
+    let task = session.task()?;
     TaskReplacedError::check_task(task.as_ref(), captured)?;
     if kind == crate::task::TaskKind::Implement
       && self.request.name() == "plan_complete"

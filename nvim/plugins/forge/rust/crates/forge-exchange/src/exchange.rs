@@ -270,7 +270,7 @@ impl Exchange {
     }
     Ok(Self {
       id,
-      agent_id: forge_thread_identity::primary_agent_id(&session_id),
+      agent_id: forge_provider_api::identity::primary_agent_id(&session_id),
       session_id,
       ordinal,
       prompt,
@@ -1522,7 +1522,7 @@ impl Exchange {
       // A managed child shares its root's workspace, and the delegating
       // exchange captures the checkpoints that cover the child's edits.
       (None, None, _)
-        if self.agent_id != forge_thread_identity::primary_agent_id(&self.session_id) =>
+        if self.agent_id != forge_provider_api::identity::primary_agent_id(&self.session_id) =>
       {
         ExchangeChangeResult::Delegated
       },

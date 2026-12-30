@@ -1,7 +1,7 @@
 use {
   super::{
     ToolInvocation, ToolOutput, ToolRuntime,
-    error::{ToolError, ToolErrorContext, ToolResult, ensure},
+    error::{ToolErrorContext, ToolResult, ensure},
   },
   crate::session::provider::{
     HarnessEventSink,
@@ -55,19 +55,8 @@ impl Scope {
         },
       ],
     };
-    let store = self.permissions.store();
-    let mut store = store
-      .write()
-      .map_err(|_| ToolError::Rejected("Harness permission store is unavailable".into()))?;
-    store.refresh()?;
     ensure!(
-      !crate::session::provider::approval::protected_target(&request, &store)
-        && store
-          .compiled()
-          .evaluate(&request)
-          .map_err(crate::HarnessError::from)?
-          .decision
-          != crate::session::approvals::document::PermissionDecision::Deny,
+      self.permissions.permits_reviewed_report(&request)?,
       "Harness permission policy rejects this report destination"
     );
     Ok(())

@@ -24,7 +24,8 @@ use {
     error::Result,
     history::writer::HistoryWriter,
     session::{
-      ExchangeAction, ExchangeEvent, ExchangeResult, InputRequest, Session, input::ScheduleError,
+      ExchangeAction, ExchangeEvent, ExchangeResult, InputRequest, SessionRuntime,
+      input::ScheduleError,
     },
   },
   futures_util::FutureExt,
@@ -113,19 +114,7 @@ struct SessionLoop {
 impl SessionLoop {
   /// Process commands and provider events until shutdown finishes.
   async fn process(mut self, env: &SessionContext) {
-    let session_id = env.session_id();
     let mut step = 0_u64;
-    match super::task_input::restore_pending_entry(env) {
-      Ok(Some(update)) => {
-        if let Err(error) = env.output.input_changed(&update) {
-          tracing::warn!(session_id, step, %error, "could not send input queue change");
-        }
-      },
-      Ok(None) => {},
-      Err(error) => {
-        self.fail_startup(env, "Restore task input", &error);
-      },
-    }
     loop {
       step = step.checked_add(1).expect("session update step exhausted");
       if self.update(env, step).await.is_break() {

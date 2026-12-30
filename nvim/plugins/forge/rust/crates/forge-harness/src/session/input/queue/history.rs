@@ -5,7 +5,7 @@ use {
   },
   crate::{
     error::{Context, Result, ensure},
-    history::pending_messages::PendingMessage,
+    history::pending::{PendingMessage, PendingRemoval},
     session::{Exchange, ExchangeNode, HistoryDisposition, provider::ProviderInput},
   },
   std::collections::HashMap,
@@ -30,7 +30,7 @@ pub(super) fn transfer_steering(
     check_write_failure(queue)?;
     ensure!(queue.pending.is_live(), "steering recipient is offline");
     for message in messages {
-      queue.pending.remove_view(&message.id);
+      queue.pending.remove(&message.id, PendingRemoval::Reservation);
       queue.pending.publish(message);
     }
     Ok(())
@@ -45,7 +45,7 @@ pub(super) fn retire_unsent_steering<'input>(
   queue.writer.exclusive(|_| {
     check_write_failure(queue)?;
     for id in input {
-      queue.pending.remove_with_view(id.as_str());
+      queue.pending.remove(id.as_str(), PendingRemoval::Both);
     }
     Ok(())
   })?
@@ -64,7 +64,7 @@ pub(super) fn save<'submitted, 'removed>(
     queue.writer.exclusive(|_| -> Result<()> {
       check_write_failure(queue)?;
       for id in removed {
-        queue.pending.remove_view(id.as_str());
+        queue.pending.remove(id.as_str(), PendingRemoval::Reservation);
       }
       Ok(())
     })??;
@@ -74,7 +74,7 @@ pub(super) fn save<'submitted, 'removed>(
   let mut prompts = Vec::new();
   let command_state = queue
     .writer
-    .commit_session(&queue.session_id, |transaction| {
+    .commit(Some(&queue.session_id), |transaction| {
       let action = receipt
         .and_then(|(operation, outcome)| outcome.error.is_none().then_some(&operation.action));
       let submission = match action {
@@ -126,7 +126,7 @@ pub(super) fn save<'submitted, 'removed>(
 
 fn save_prompts<'input>(
   queue: &SessionInputQueue,
-  transaction: &forge_history::writer::HistoryTransaction<'_>,
+  transaction: &crate::history::writer::HistoryTransaction<'_>,
   snapshot: &InputSnapshot,
   submission: Option<&InputMessage>,
   submitted: impl Iterator<Item = &'input InputId>,

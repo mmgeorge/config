@@ -4,7 +4,7 @@ use {
   super::super::{InputKind, InputMessage},
   crate::{
     attachment::resolve_selections,
-    history::pending_messages::PendingMessage,
+    history::pending::PendingMessage,
     session::{
       error::OperationError,
       provider::{ProviderInput, ProviderRequest},

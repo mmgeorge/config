@@ -4,7 +4,7 @@
 use {
   super::super::*,
   crate::{
-    history::session_cache::SessionCache,
+
     session::{provider::SessionProvider, provider_lifecycle::ProviderLifecycleError},
   },
 };
@@ -204,7 +204,7 @@ pub(in crate::session::run) fn restart_failed(
     return;
   }
   let session_id = env.session_id();
-  env.get::<SessionCache>().mark_configuration_uncertain();
+  env.view.session.mark_configuration_uncertain();
   // Prompts waiting on this recovery, and every later command and prompt, fail
   // with this cause rather than a generic one.
   let reason = format!(

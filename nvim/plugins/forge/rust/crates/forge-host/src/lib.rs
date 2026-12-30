@@ -1,16 +1,18 @@
 #![recursion_limit = "256"]
 
+pub mod diagram;
 mod error;
-mod plan_flow_image;
+pub mod handshake;
+mod host;
+pub mod markdown;
 mod protocol_version;
 mod router;
-pub mod rpc;
 mod server;
-mod services;
+mod status;
 
 pub use {
   error::{Context, HostError, Result},
   protocol_version::WIRE_VERSION,
   server::Server,
-  services::SHUTDOWN_DEADLINE,
+  host::SHUTDOWN_DEADLINE,
 };

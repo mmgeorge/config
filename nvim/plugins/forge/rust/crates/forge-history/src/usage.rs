@@ -206,7 +206,7 @@ fn replay_reports(
     "SELECT id, usage_reports_json FROM turn
          WHERE agent_id IS NULL AND exchange_id = ?1 AND usage_reports_json <> '{}'",
   )?;
-  let thread_id = ThreadId::host(session_id, &forge_thread_identity::primary_agent_id(session_id))?;
+  let thread_id = ThreadId::root(session_id)?;
   let mut reports = BTreeMap::new();
   let mut rows = statement.query([row_id(exchange_id)?])?;
   while let Some(row) = rows.next()? {

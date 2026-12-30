@@ -662,7 +662,9 @@ async fn assert_native_rejection(
   let store = super::super::submission::SubmissionStore::open(root.path())?;
   let mut request = provider_request(root.path());
   let identity = request.thread()?;
-  request.submission = Some(store.prepare(&request)?);
+  request.submission = Some(
+    store.prepare(&request, crate::session::provider::submission::SubmissionPolicy::UnkeyedPrompt)?,
+  );
   let scope =
     admit_turn_start(root.path(), &request, &bridge.descriptor().kind, "native-rejection")?;
   let error = bridge
@@ -775,8 +777,8 @@ async fn complete_goal_with_duplicate_calls(drop_first_caller: bool) -> crate::e
   let definitions = forge_tools::Catalog.definition_list();
   let endpoint = Arc::new(BindingTools::new(definitions.clone(), false));
   let mut context = crate::session::tools::ToolContext::inactive(super::super::PromptMode::Chat);
-  let (_task_root, _task_store, tasks) = crate::session::tasks::SessionTasks::test_goal();
-  context.bind_test_tasks(tasks);
+  let (_task_root, _task_store, tasks) = crate::history::live_session::Session::test_goal();
+  context.bind_test_session(tasks, &Arc::default());
   let (live, mut live_receiver) = crate::session::provider::CallbackRequest::channel();
   context.tool_callbacks = Some(live);
   let permissions = Arc::new(ProviderPermissionContext::new(

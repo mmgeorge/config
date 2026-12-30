@@ -1,5 +1,5 @@
 use {
-  crate::history::pending_messages::PendingInputs,
+  crate::history::pending::PendingInputs,
   super::{
     finish_turn::{FinishStep, FinishedTurn},
     *,
@@ -9,7 +9,7 @@ use {
 
 /// Apply a provider reply once earlier events and steering have settled.
 pub(super) fn apply_provider_reply(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   active: &mut ActiveExchange,
   input_request: &mut InputRequest,
 ) -> Result<ExchangeAction> {
@@ -41,7 +41,7 @@ pub(super) fn apply_provider_reply(
 }
 
 fn finish_provider_turn(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   active: &mut ActiveExchange,
   input_request: &mut InputRequest,
   reply: Result<TurnReport, ProviderError>,
@@ -116,7 +116,7 @@ fn finish_provider_turn(
 }
 
 fn continue_steering(
-  session: &Session,
+  session: &SessionRuntime,
   exchange: &Exchange,
   running: &mut RunningTurn,
   report: &TurnReport,

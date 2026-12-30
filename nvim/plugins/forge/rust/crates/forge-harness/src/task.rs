@@ -376,7 +376,7 @@ impl Task {
   }
 
   /// Pause restored work in memory while preserving the saved timestamp.
-  pub(crate) fn pause_detached(&mut self) -> Result<()> {
+  pub(crate) fn pause_on_reopen(&mut self) -> Result<()> {
     let mut draft = self.draft();
     match &mut draft.workflow {
       WorkflowSnapshot::Goal { goal } if goal.state == PlanExecutionState::Active => {
@@ -791,7 +791,7 @@ pub struct TaskEntry {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct ExecutionEntry {
   pub(crate) approval_mode: forge_provider_api::approval::ApprovalMode,
-  pub(crate) executor: crate::session_info::PlanExecutor,
+  pub(crate) executor: crate::session::record::PlanExecutor,
 }
 
 /// Retain the user's execution settings and review context during planning.

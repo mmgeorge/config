@@ -1219,7 +1219,7 @@ impl Provider {
   /// binding open.
   pub(crate) fn seed_startup_resources(
     &self,
-    session: &crate::session::SessionInfo,
+    session: &crate::session::SessionDetails,
     cache: crate::settings::SettingsCache,
     snapshot: Arc<crate::settings::WorkspaceSettings>,
     selection: crate::settings::PortableSettings,
@@ -1237,7 +1237,7 @@ impl Provider {
   /// Advance the captured version when the expected default is saved.
   pub(crate) fn seed_startup_preference(
     &self,
-    session: &crate::session::SessionInfo,
+    session: &crate::session::SessionDetails,
     choice: &crate::session::HarnessPreference,
   ) -> crate::error::Result<()> {
     self

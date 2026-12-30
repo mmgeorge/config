@@ -230,10 +230,7 @@ fn restore_turns(
       row.get::<_, String>(6)?,
     ))
   })?;
-  let thread_id = ThreadId::host(
-    &exchange.session_id,
-    &forge_thread_identity::primary_agent_id(&exchange.session_id),
-  )?;
+  let thread_id = ThreadId::root(&exchange.session_id)?;
   let mut turns = HashMap::new();
   for row in rows {
     let (row_id, started_at, access, model, diagnostics, model_active_ms, reports) = row?;

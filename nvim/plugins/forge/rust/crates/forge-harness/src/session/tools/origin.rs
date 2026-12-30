@@ -13,7 +13,7 @@ use {
   super::{ToolInvocation, ToolOutput, ToolResult, ToolRuntime},
   crate::{
     error::Context,
-    session::{AsideOrigin, SessionInfo},
+    session::{AsideOrigin, SessionDetails},
   },
   serde::Deserialize,
   std::sync::{Arc, OnceLock, Weak},
@@ -63,7 +63,7 @@ pub(crate) struct AsideToolScope {
 
 impl AsideToolScope {
   /// Build the scope for an aside session, or `None` for every other session.
-  pub(crate) fn open(session: &SessionInfo, sessions: &Arc<OriginSessions>) -> Option<Arc<Self>> {
+  pub(crate) fn open(session: &SessionDetails, sessions: &Arc<OriginSessions>) -> Option<Arc<Self>> {
     let origin = session.aside.clone()?;
     Some(Arc::new(Self {
       origin,

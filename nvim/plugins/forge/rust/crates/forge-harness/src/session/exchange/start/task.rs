@@ -10,7 +10,7 @@ use {
     error::{Context, Result},
     plan::{PlanPrompt, PlanState},
     session::{
-      ExchangeAdmission, ExchangeOpening, InheritedModelCatalog, Session, TurnTarget,
+      ExchangeAdmission, ExchangeOpening, InheritedModelCatalog, SessionRuntime, TurnTarget,
       command::ExecutionPolicyChange,
       input::InputKind,
       provider::{PromptMode, ProviderInput, ProviderModel},
@@ -38,7 +38,7 @@ pub(in crate::session) struct EntrySettings {
 
 /// Resolve the executor only for the task entry that owns this input.
 pub(super) fn configure_task_entry(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   opening: &mut Opening<'_>,
 ) -> Result<ExchangeAction> {
   let Some(entry) = entry_settings(session, opening)?
@@ -55,7 +55,7 @@ pub(super) fn configure_task_entry(
 }
 
 pub(super) fn configure_executor(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   opening: &mut Opening<'_>,
   entry: EntrySettings,
   models: Option<Vec<ProviderModel>>,
@@ -65,7 +65,7 @@ pub(super) fn configure_executor(
 }
 
 fn approve_entry(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   opening: &mut Opening<'_>,
   entry: EntrySettings,
 ) -> Result<ExchangeAction> {
@@ -78,12 +78,12 @@ fn approve_entry(
 /// Check the approved task revision again after any settings update reached the
 /// editor.
 pub(super) fn admit_task_entry(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   opening: &mut Opening<'_>,
   entry: EntrySettings,
 ) -> Result<ExchangeAction> {
   validate_entry(session, &entry)?;
-  session.view.get::<crate::session::tasks::SessionTasks>().apply(
+  session.view.session.apply(
     &mut session.store,
     &entry.permit,
     TaskEvent::EntryReady,
@@ -111,11 +111,11 @@ fn configures_checks(task: &Task) -> bool {
 }
 
 /// Read the execution settings when this input is the task's pending entry.
-fn entry_settings(session: &Session, opening: &Opening<'_>) -> Result<Option<EntrySettings>> {
+fn entry_settings(session: &SessionRuntime, opening: &Opening<'_>) -> Result<Option<EntrySettings>> {
   if opening.draft.prepared_prompt.is_some() {
     return Ok(None);
   }
-  let Some(task) = session.view.get::<crate::session::tasks::SessionTasks>().current()?
+  let Some(task) = session.view.session.task()?
   else {
     return Ok(None);
   };
@@ -144,8 +144,8 @@ fn entry_settings(session: &Session, opening: &Opening<'_>) -> Result<Option<Ent
 
 /// Reject settings whose task changed while a catalog or permission update was
 /// pending.
-fn validate_entry(session: &Session, entry: &EntrySettings) -> Result<()> {
-  let task = session.view.get::<crate::session::tasks::SessionTasks>().current()?;
+fn validate_entry(session: &SessionRuntime, entry: &EntrySettings) -> Result<()> {
+  let task = session.view.session.task()?;
   entry.permit.validate(task.as_ref())?;
   let current = task
     .as_ref()
@@ -155,7 +155,7 @@ fn validate_entry(session: &Session, entry: &EntrySettings) -> Result<()> {
   Ok(())
 }
 
-fn executor_catalog(session: &Session) -> Result<InheritedModelCatalog> {
+fn executor_catalog(session: &SessionRuntime) -> Result<InheritedModelCatalog> {
   crate::error::ensure!(
     session.capability.model_selection,
     "current provider does not support model selection"
@@ -166,7 +166,7 @@ fn executor_catalog(session: &Session) -> Result<InheritedModelCatalog> {
 /// Validate the configured executor against the catalog of the current
 /// provider.
 fn executor_model(
-  session: &Session,
+  session: &SessionRuntime,
   entry: &EntrySettings,
   models: Option<Vec<ProviderModel>>,
 ) -> Result<ValidatedModelSelection> {
@@ -181,7 +181,7 @@ fn executor_model(
 }
 
 fn apply_entry_approval(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   entry: &EntrySettings,
 ) -> Result<Option<PendingUpdates>> {
   validate_entry(session, entry)?;
@@ -199,7 +199,7 @@ fn apply_entry_approval(
 
 /// Open a task entry or continuation only while its queued revision is current.
 pub(super) fn stage_task_input(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   opening: &mut Opening<'_>,
 ) -> Result<Option<PreparedPrompt>> {
   let (revision, mut shown_as, is_entry) = match &opening.input.kind {
@@ -221,9 +221,7 @@ pub(super) fn stage_task_input(
     _ => return Ok(None),
   };
   let task = session
-    .view
-    .get::<crate::session::tasks::SessionTasks>()
-    .current()?
+    .view.session.task()?
     .context("task input was cleared before dispatch")?;
   crate::error::ensure!(&task.revision == revision, "task input was replaced before dispatch");
   let entry = task.entry.as_ref().filter(|_| is_entry);
@@ -282,7 +280,7 @@ pub(super) fn stage_task_input(
 /// completion must still advance the retained plan, so setup turns carry their
 /// starting configuration digest.
 pub(super) fn planning_context(
-  session: &Session,
+  session: &SessionRuntime,
   task: &Task,
   mode: PromptMode,
 ) -> Result<Option<PlanningContext>> {

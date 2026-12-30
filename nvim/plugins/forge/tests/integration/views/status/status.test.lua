@@ -868,13 +868,13 @@ local function restored_pair(host, questions, workspace, ask_snapshot, change_sn
   local second = saved_thread(workspace, nil, "request", "request")
   second.anchor.snapshot = change_snapshot or snapshot
   host:respond(rpc.review_thread_list, { first, second })
-  host:defer(rpc.repository_status_document)
+  host:defer(rpc.repository_status_discussion)
   questions.sync(vim.api.nvim_get_current_win())
   return first.thread_id
 end
 
 local function next_mapping(host)
-  local request = host:take(require("forge.rpc").repository_status_document)
+  local request = host:take(require("forge.rpc").repository_status_discussion)
   eq(request.spec.params.operation, "map_discussion")
   return request
 end
@@ -1462,7 +1462,7 @@ T["an expanded review thread follows its active exchange through live and saved 
   local replica, questions, workspace = discussion_status(host)
   local snapshot = mock_client.recording("status-discussion-snapshot.json")
   snapshot.line_range = { 1, 1 }
-  host:defer(rpc.repository_status_document)
+  host:defer(rpc.repository_status_discussion)
   local anchor = { kind = "status", path = "source.txt", fingerprint = "raw:new:0", snapshot = snapshot }
   local thread = saved_thread(workspace, anchor, "request", "request", "42")
   host:respond(rpc.review_thread_list, { thread })
@@ -1522,7 +1522,7 @@ T["diff_discussion_keeps_a_failed_draft_and_closes_after_success"] = function()
   local rpc = require("forge.rpc")
   local host = mock_client.new()
   host:defer(rpc.review_thread_update)
-  host:handle(rpc.repository_status_document, function(request)
+  host:handle(rpc.repository_status_discussion, function(request)
     local params = request.spec.params
     if params.operation == "capture_discussion" then
       eq(params.source.side, "new")

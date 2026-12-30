@@ -9,17 +9,9 @@ use {
     },
     CheckKey, INVOCATION, record,
   },
-  crate::{Context, Result, ensure, objects::ObjectStore, pending_messages::PendingMessage},
+  crate::{Context, Result, ensure, objects::ObjectStore},
   forge_checks::CheckState,
-  forge_exchange::{
-    checks::{
-      CheckRun,
-      heading::CheckRunHeading,
-      result::{result, result_message_id},
-    },
-    input::ProviderInput,
-  },
-  forge_provider_api::forge::TurnKind,
+  forge_exchange::checks::{CheckRun, heading::CheckRunHeading},
   rusqlite::{Connection, TransactionBehavior, params},
 };
 
@@ -70,7 +62,7 @@ pub fn start_check(connection: &mut Connection, run: &CheckRun) -> Result<()> {
   Ok(())
 }
 
-/// Commit an admitted check's result and get the message it owes its exchange.
+/// Commit an admitted check's result.
 ///
 /// Set `owes_result` only while the exchange can still receive the message.
 /// Otherwise the closed exchange's saved summary is refreshed instead.
@@ -79,19 +71,15 @@ pub fn finish_check(
   objects: &ObjectStore,
   run: &CheckRun,
   owes_result: bool,
-) -> Result<Option<PendingMessage>> {
+) -> Result<()> {
   let key = check_key(run)?;
   let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
   write_result(&transaction, objects, key, run)?;
-  let message = if owes_result {
-    Some(prepare_message(run, key.exchange.exchange_id)?)
-  }
-  else {
+  if !owes_result {
     crate::exchange_summary::refresh_closed(&transaction, key.exchange)?;
-    None
-  };
+  }
   transaction.commit()?;
-  Ok(message)
+  Ok(())
 }
 
 /// Save a finished record of a configuration change, which no tool result
@@ -192,16 +180,6 @@ fn write_result(
     exit_code,
     Some(&CheckRunHeading::capture(run)),
     artifact.id,
-  )
-}
-
-fn prepare_message(run: &CheckRun, exchange_id: &str) -> Result<PendingMessage> {
-  PendingMessage::prepare(
-    result_message_id(&run.id),
-    run.placement.session_id().to_owned(),
-    &ProviderInput::kind(TurnKind::CheckResult {
-      result: result(run, exchange_id),
-    }),
   )
 }
 

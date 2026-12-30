@@ -427,8 +427,7 @@ async fn steering_interrupt_during_collection(replacement_start: ReplacementStar
     forge_protocol::RpcRequest,
     forge_test::protocol::input::GetInput,
   };
-  let first = forge_test::client::dispatch_request(
-    &service,
+  let first = client.reserve_request(
     Some(session),
     ApplyInput::submit("before interrupt", "before interrupt")?.into_request(45)?,
     &sink,

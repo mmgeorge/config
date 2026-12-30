@@ -4,17 +4,16 @@ use {
   crate::session::checks::CheckSupervisor,
   crate::session::provider::approval::Approvals,
   crate::session::questions::SessionQuestions,
-  crate::session::timeline::SharedTimeline,
   super::{
     super::{InputRequest, InputStage, RunningTurn, Turn, TurnEvents, TurnQuestions},
     ExchangeDraft, PreparedPrompt,
   },
   crate::{
     error::{Context, Result},
-    history::pending_messages::{PendingInputs, PendingMessage, PendingSource},
+    history::pending::{PendingInputs, PendingMessage, PendingSource},
     plan::PlanExecutionState,
     session::{
-      Exchange, Session, TurnCancellationSignal, TurnCancelledError,
+      Exchange, SessionRuntime, TurnCancellationSignal, TurnCancelledError,
       checks::{CheckToolContext, CheckToolLease, CheckToolScope},
       plan_execution::{PlanToolSender, PromptTask, TurnPlan},
       provider::{
@@ -22,17 +21,13 @@ use {
         submission::SubmissionRecord, threads::ThreadHandle,
       },
       tasks::TaskCallbackPermit,
-      tool_callback::TurnTools,
-      tools::lsp::LspSelection,
+      tool_callback::{TurnToolLeases, TurnTools},
     },
     task::{Task, TaskPermit},
   },
   forge_history::exchange::start::TurnInput,
   forge_provider_api::InvocationScope,
-  std::{
-    path::PathBuf,
-    sync::{Arc, atomic::AtomicBool},
-  },
+  std::sync::{Arc, atomic::AtomicBool},
 };
 
 /// Open the session's provider thread, or give up when the turn is cancelled.
@@ -55,7 +50,7 @@ impl ThreadOpening {
 /// Open the thread after the previous exchange closes and the new one has a
 /// baseline.
 pub(super) fn prepare_thread_opening(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   draft: &ExchangeDraft,
 ) -> Result<ThreadOpening> {
   let prepared = draft
@@ -66,7 +61,7 @@ pub(super) fn prepare_thread_opening(
     crate::session::exchange::open_exchange::finalizing_exchange(session)?.is_none(),
     "previous exchange finalization is still pending"
   );
-  let current = session.view.get::<crate::session::tasks::SessionTasks>().current()?;
+  let current = session.view.session.task()?;
   let active = session
     .exchange
     .as_mut()
@@ -102,7 +97,7 @@ pub(super) fn prepare_thread_opening(
 /// Attach the opened thread if the exchange and its task are still the ones
 /// being opened.
 pub(super) fn start_turn(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   request: &mut InputRequest,
   thread: Arc<ThreadHandle>,
 ) -> Result<()> {
@@ -123,7 +118,7 @@ pub(super) fn start_turn(
     "exchange changed while opening the provider thread"
   );
   if let Some(permit) = &active.task_permit {
-    permit.validate(session.view.get::<crate::session::tasks::SessionTasks>().current()?.as_ref())?;
+    permit.validate(session.view.session.task()?.as_ref())?;
   }
   let running = start_provider_turn(session, &mut draft.prepared_prompt, thread)?;
   request.stage = InputStage::Turn {
@@ -135,7 +130,7 @@ pub(super) fn start_turn(
 
 /// Bind tools to the prompt's task and reserve the invocation before sending.
 pub(in crate::session::exchange) fn start_provider_turn(
-  live: &mut Session,
+  live: &mut SessionRuntime,
   prepared_prompt: &mut Option<PreparedPrompt>,
   thread: Arc<ThreadHandle>,
 ) -> Result<RunningTurn> {
@@ -145,54 +140,22 @@ pub(in crate::session::exchange) fn start_provider_turn(
   let exchange =
     crate::session::exchange::open_exchange::live_exchange(live, prepared.exchange_id.as_str())?
       .context("the opened exchange is missing")?;
+  let (policy, policy_path) = live.view.get::<Approvals>().turn_policy()?;
   let mut prompt = initial_prompt(live, prepared)?;
   let tools = &mut prompt.tools;
-  let policy = tools
-    .permission_policy
-    .clone()
-    .context("request permission policy is missing")?;
   tools.bind_callback_state();
-  let callback_permit = tools.callback_permit();
-  let (repository, repository_lease) =
-    crate::session::tools::repository::RepositoryToolScope::open(
-      live.info.id.clone(),
-      prepared.exchange_id.to_string(),
-      PathBuf::from(&live.info.workspace),
-      policy.clone(),
-      live.turn_cancellation.requested_flag(),
-      Arc::clone(&live.runtime.repositories),
-      Arc::clone(&live.runtime.diff),
-      callback_permit.clone(),
-    )?;
   let submission_record = prepared.submission.record()?;
   let input_id = submission_record.input_message_id.as_deref();
-  let mut session = live.info.clone();
-  session.active_task = live.view.get::<crate::session::tasks::SessionTasks>().current()?;
+  let session = live.view.session.to_record(live.info.clone())?;
   let task = prompt_task(session.active_task.as_ref(), prepared.mode, input_id);
-  let (harness, inspection_lease) = crate::session::tools::session::HarnessInspectionScope::open(
+  let tool_leases = TurnToolLeases::bind(
+    live,
     session,
-    live.view.data_root.clone(),
-    live.view.get::<Approvals>().inspection_settings()?,
-    policy.clone(),
-    live.turn_cancellation.requested_flag(),
-    Some(live.view.get::<SharedTimeline>().clone()),
-    live.runtime.trace.clone(),
-    live.source_locations.clone(),
-    callback_permit.clone(),
-  )?;
-  let (lsp, lsp_lease) = live.runtime.lsp.scope(
-    live.view.get::<LspSelection>().clone(),
-    live.info.id.clone(),
-    prepared.exchange_id.to_string(),
-    live.view.data_root.clone(),
-    PathBuf::from(&live.info.workspace),
+    &prepared.exchange_id,
+    tools,
     policy,
-    live.turn_cancellation.subscribe(),
-    callback_permit,
-  );
-  tools.lsp = Some(lsp);
-  tools.repository = Some(repository);
-  tools.harness = Some(harness);
+    policy_path,
+  )?;
   if let Some(selected_thread) = prepared.thread.as_ref() {
     crate::error::ensure!(
       Arc::ptr_eq(selected_thread, &thread),
@@ -220,7 +183,7 @@ pub(in crate::session::exchange) fn start_provider_turn(
   let session_events = live.view.get::<crate::session::provider::SessionProvider>().events.current();
   session_events.watch_tools(&scope, &tool_admission)?;
 
-  let current_task = live.view.get::<crate::session::tasks::SessionTasks>().current()?;
+  let current_task = live.view.session.task()?;
   let implementing = match &current_task {
     Some(task) => crate::session::plan_execution::execution_record(live, task)?,
     None => None,
@@ -228,7 +191,7 @@ pub(in crate::session::exchange) fn start_provider_turn(
   .is_some_and(|record| record.state == PlanExecutionState::Active);
   let plan_tool_requests = if request.mode == PromptMode::ExecutePlan && implementing {
     let (sender, receiver) = PlanToolSender::channel(
-      live.view.get::<crate::session::tasks::SessionTasks>().clone(),
+      live.view.session.clone(),
       tools
         .task_permit
         .clone()
@@ -275,7 +238,7 @@ pub(in crate::session::exchange) fn start_provider_turn(
     "provider prompt belongs to another exchange"
   );
   if let Some(permit) = &current.task_permit {
-    permit.validate(live.view.get::<crate::session::tasks::SessionTasks>().current()?.as_ref())?;
+    permit.validate(live.view.session.task()?.as_ref())?;
   }
   prepared_prompt.take();
   current.begin_prompt(exchange, &scope, &prompt.request.input);
@@ -299,9 +262,7 @@ pub(in crate::session::exchange) fn start_provider_turn(
       callback_permit,
       tool_admission,
       check_lease,
-      repository_lease,
-      inspection_lease,
-      lsp_lease,
+      tool_leases,
     ),
     plan: TurnPlan::new(task, plan_tool_requests),
     questions: TurnQuestions::new(
@@ -315,7 +276,7 @@ pub(in crate::session::exchange) fn start_provider_turn(
 }
 
 /// Build the provider request and apply prompt-specific settings and notices.
-fn initial_prompt(session: &mut Session, prepared: &PreparedPrompt) -> Result<ProviderPrompt> {
+fn initial_prompt(session: &mut SessionRuntime, prepared: &PreparedPrompt) -> Result<ProviderPrompt> {
   // A user message during plan review is a plan discussion; its rules are the
   // kind's fixed instructions, so the user's words reach the model unmodified.
   // The plan task section names the plan, so no active-plan line is needed.
@@ -356,7 +317,7 @@ fn initial_prompt(session: &mut Session, prepared: &PreparedPrompt) -> Result<Pr
 
 /// Allocate the invocation identity before enabling provider callbacks.
 fn record_invocation(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   request: &ProviderRequest,
   prepared: &PreparedPrompt,
   submission: &SubmissionRecord,
@@ -390,7 +351,7 @@ fn record_invocation(
 
 /// Open the check tools for the selected invocation and task.
 fn open_check_tools(
-  session: &Session,
+  session: &SessionRuntime,
   mode: PromptMode,
   scope: &InvocationScope,
   events: &HarnessEventSink,
@@ -429,7 +390,7 @@ fn open_check_tools(
 /// Select prior inputs for a new exchange or result reports for an existing
 /// exchange.
 fn attach_pending_inputs(
-  session: &Session,
+  session: &SessionRuntime,
   request: &mut ProviderRequest,
   prepared: &PreparedPrompt,
   exchange: &Exchange,
@@ -450,7 +411,7 @@ fn attach_pending_inputs(
   }
   let opening = exchange.turn.is_empty();
   let mut inputs = Vec::new();
-  for pending in queue.snapshot() {
+  for pending in queue.snapshot(|_| true) {
     if (opening && opening_id == Some(pending.id.as_str()))
       || message_ids.contains(&pending.id)
       || queue.awaits_tool_confirmation(&pending.id)
@@ -477,7 +438,7 @@ fn attach_pending_inputs(
 }
 
 fn include_opening_input(
-  session: &Session,
+  session: &SessionRuntime,
   pending: &PendingMessage,
   permit: Option<&TaskPermit>,
 ) -> Result<bool> {
@@ -487,7 +448,7 @@ fn include_opening_input(
     PendingSource::Question(question) => {
       use crate::session::questions::{ReplyAction, ReplyContext};
 
-      let task = session.view.get::<crate::session::tasks::SessionTasks>().current()?;
+      let task = session.view.session.task()?;
       let replies = pending
         .input
         .replies()

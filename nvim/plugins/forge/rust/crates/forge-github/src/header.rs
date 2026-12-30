@@ -68,21 +68,21 @@ impl Field {
 /// Observe header fields as display text for an existing document.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct HeaderValues {
+pub(crate) struct HeaderValues {
   /// Single-line authored title.
-  pub title: String,
+  pub(crate) title: String,
   /// Exact Markdown source.
-  pub body: String,
+  pub(crate) body: String,
   /// Lifecycle displayed in the current document.
-  pub status: String,
+  pub(crate) status: String,
   /// Comma-separated label names with quoted delimiters.
-  pub labels: String,
+  pub(crate) labels: String,
   /// Comma-separated GitHub logins.
-  pub assignees: String,
+  pub(crate) assignees: String,
   /// Selected milestone title, empty when unassigned.
-  pub milestone: String,
+  pub(crate) milestone: String,
   /// Target branch, empty for issues.
-  pub base: String,
+  pub(crate) base: String,
 }
 
 impl HeaderValues {
@@ -102,14 +102,14 @@ impl HeaderValues {
 /// Capture changes to editable fields for one numbered resource.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct HeaderEdit {
+pub(crate) struct HeaderEdit {
   pub(crate) node_id: Option<String>,
   pub(crate) changes: Vec<Change>,
 }
 
 impl HeaderEdit {
   /// Create a capture for an issue.
-  pub fn issue() -> Self {
+  pub(crate) fn issue() -> Self {
     Self {
       node_id: None,
       changes: Vec::new(),
@@ -117,7 +117,7 @@ impl HeaderEdit {
   }
 
   /// Create a capture pinned to a PR node.
-  pub fn pull_request(node_id: impl Into<String>) -> Self {
+  pub(crate) fn pull_request(node_id: impl Into<String>) -> Self {
     Self {
       node_id: Some(node_id.into()),
       changes: Vec::new(),
@@ -126,7 +126,7 @@ impl HeaderEdit {
 
   /// Set one changed field. Accept title, body, status, base, assignees, labels
   /// or milestone.
-  pub fn set(&mut self, region: &str, baseline: &str, text: &str) -> Result<()> {
+  pub(crate) fn set(&mut self, region: &str, baseline: &str, text: &str) -> Result<()> {
     let field = Field::parse(region)?;
     field.validate(text, self.node_id.is_some())?;
     ensure!(!self.changes.iter().any(|item| item.field == field), "duplicate header field");
@@ -139,14 +139,14 @@ impl HeaderEdit {
   }
 
   /// Determine whether the capture has no changes.
-  pub fn is_empty(&self) -> bool {
+  pub(crate) fn is_empty(&self) -> bool {
     self.changes.is_empty()
   }
 
   /// Merge captured membership deltas into a fresh observation and reject
   /// divergent scalar edits. An empty result confirms every captured change,
   /// including a lost response.
-  pub fn pending(&self, remote_fields: &HeaderValues) -> Result<Self> {
+  pub(crate) fn pending(&self, remote_fields: &HeaderValues) -> Result<Self> {
     let mut result = Self {
       node_id: self.node_id.clone(),
       changes: Vec::new(),
@@ -214,7 +214,7 @@ impl HeaderEdit {
   }
 
   /// Validate untrusted wire captures before any remote request.
-  pub fn validate(&self) -> Result<()> {
+  pub(crate) fn validate(&self) -> Result<()> {
     ensure!(
       self
         .node_id
@@ -238,14 +238,14 @@ impl HeaderEdit {
 /// Retain the baseline alongside each proposed value for conflict detection.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Change {
+pub(crate) struct Change {
   pub(crate) field: Field,
   baseline: String,
   pub(crate) text: String,
 }
 
 /// Encode label names as comma-separated text.
-pub fn labels_text(names: &[String]) -> String {
+pub(crate) fn labels_text(names: &[String]) -> String {
   names
     .iter()
     .map(|name| {
@@ -339,7 +339,7 @@ pub(crate) fn parse_assignees(text: &str) -> Result<Vec<String>> {
 }
 
 /// Compare header fields using GitHub membership and status semantics.
-pub fn equivalent(name: &str, left: &str, right: &str) -> Result<bool> {
+pub(crate) fn equivalent(name: &str, left: &str, right: &str) -> Result<bool> {
   if left == right {
     return Ok(true);
   }

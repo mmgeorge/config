@@ -104,7 +104,7 @@ pub(crate) async fn write(
       }
     },
   };
-  let intent = service
+  let mut intent = service
     .store
     .reserve(repository, GitWriteAction::Stash(Box::new(action)))?;
   if let Some((head, snapshot)) = expected {

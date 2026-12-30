@@ -1,11 +1,10 @@
 //! Carry pending feedback into plan prompts and across submitted revisions.
 
-use crate::history::session_cache::SessionCache;
 use super::*;
 
 /// Get the plan the current task drafts or implements.
-fn current_plan_record(session: &Session) -> Result<Option<PlanRecord>> {
-  Ok(session.view.get::<SessionCache>().runtime()?.active_plan().cloned())
+fn current_plan_record(session: &SessionRuntime) -> Result<Option<PlanRecord>> {
+  Ok(session.view.session.runtime()?.active_plan().cloned())
 }
 
 /// Point the plan at the submission or amendment that replaces its reviewed
@@ -16,7 +15,7 @@ fn current_plan_record(session: &Session) -> Result<Option<PlanRecord>> {
 /// approval an automatic task can record, or none while any feedback has yet to
 /// reach the planner.
 pub(super) fn replace_reviewed_revision(
-  session: &Session,
+  session: &SessionRuntime,
   plan: &mut PlanRecord,
   submitted: &mut crate::plan::PlanRevisionWrite,
   revision: u32,
@@ -61,7 +60,7 @@ pub(super) fn replace_reviewed_revision(
 /// itself. Either way the prompt delivered them, which this records, so a later
 /// model revision retires them instead of replaying them at acceptance.
 pub(super) fn plan_turn_input(
-  session: &Session,
+  session: &SessionRuntime,
   input: ProviderInput,
   mode: PromptMode,
 ) -> Result<ProviderInput> {
@@ -80,7 +79,7 @@ pub(super) fn plan_turn_input(
 /// Collect the review comments and edits pending on the plan under review, and
 /// record that the prompt about to carry them delivered them.
 fn pending_plan_review(
-  session: &Session,
+  session: &SessionRuntime,
 ) -> Result<Option<forge_provider_api::forge::PendingPlanReview>> {
   let Some(plan) = current_plan_record(session)?
   else {

@@ -10,7 +10,6 @@ use {
     harness::sessions::HarnessHost,
     history::HistoryStore,
     protocol::{
-      RuntimeMethod,
       input::{ApplyInput, CancelReceipt, CancelTurn, InputSnapshot},
       session::{InitializeSession, SessionSnapshot},
     },
@@ -21,19 +20,22 @@ use {
     },
   },
   forge_protocol::{
-    CommandTask, HostRequest, RequestContext, RpcRequest,
+    CommandTask, Commands, Handler, HostRequest, RequestContext, RpcRequest,
     message::{Request, Response},
     outbound,
   },
   forge_transcript::nodes::{NodeAction, NodeRequest},
-  std::sync::Arc,
+  std::{collections::HashMap, sync::Arc},
 };
+
+type Handlers = HashMap<&'static str, Handler<HarnessError>>;
 
 /// Send requests over one client connection through the production service
 /// router.
 pub struct Client {
   pub service: Arc<HarnessHost>,
   pub sink: outbound::Sender,
+  handlers: Handlers,
   output: outbound::Receiver,
   pending: std::collections::VecDeque<outbound::Message>,
   next_id: u64,
@@ -55,18 +57,12 @@ pub async fn initialize_services(
   initialize_once(host, initialize, true).await
 }
 
-/// Reserve an embedded request so the caller can run it alongside other work.
-pub fn dispatch_request(
-  host: &Arc<HarnessHost>,
-  session: Option<&str>,
-  request: Request,
-  sink: &outbound::Sender,
-) -> Result<CommandTask<HarnessError>> {
-  let method = RuntimeMethod::decode(&request.method)?;
-  let policy = forge_protocol::contract::method_policy(&request.method)
-    .context("unknown Forge method")?;
-  let context = RequestContext::new(request.id, session.map(str::to_owned), sink.clone());
-  host.clone().dispatch(context, method, policy, request)
+fn handlers(host: &Arc<HarnessHost>) -> Handlers {
+  let mut handlers = Handlers::new();
+  host.clone().register(|method, handler| {
+    assert!(handlers.insert(method, handler).is_none(), "duplicate Forge command: {method}");
+  });
+  handlers
 }
 
 async fn initialize_once(
@@ -90,6 +86,7 @@ impl Client {
     Self {
       service: service.clone(),
       sink,
+      handlers: handlers(service),
       output,
       pending: Default::default(),
       next_id: 100,
@@ -140,10 +137,22 @@ impl Client {
     self.send_request(session, request).await
   }
 
+  /// Reserve work in request order for concurrent tests and alternate reply sinks.
+  pub fn reserve_request(
+    &self,
+    session: Option<&str>,
+    request: Request,
+    sink: &outbound::Sender,
+  ) -> Result<CommandTask<HarnessError>> {
+    let handler = self.handlers.get(request.method.as_str()).context("unknown Forge method")?;
+    let context = RequestContext::new(request.id, session.map(str::to_owned), sink.clone());
+    handler(context, request)
+  }
+
   async fn send_request(&mut self, session: Option<&str>, request: Request) -> Result<u64> {
     let id = request.id;
     self.next_id += 1;
-    dispatch_request(&self.service, session, request, &self.sink)?
+    self.reserve_request(session, request, &self.sink)?
       .await
       .with_context(|| format!("send request {id}"))?;
     Ok(id)
@@ -253,13 +262,7 @@ impl Client {
   /// Initialize the host over this connection and keep its reply for
   /// assertions.
   pub async fn initialize(&mut self, request: InitializeSession) -> Result<Response> {
-    let id = self.next_id;
-    self.next_id += 1;
-    self
-      .service
-      .initialize_session(id, request, &self.sink)
-      .await?;
-    self.response(id).await
+    self.rpc_response(None, request).await
   }
 
   /// Open a live mock session with a separate reader for persisted outcomes.
@@ -279,7 +282,7 @@ impl Client {
       })
       .await?;
     let snapshot: SessionSnapshot = opened.decode_result()?.context("session did not open")?;
-    let session = snapshot.session.id;
+    let session = snapshot.session.details.id;
     #[expect(
       clippy::disallowed_methods,
       reason = "observe saved history from an independent reader"

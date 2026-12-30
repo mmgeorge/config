@@ -146,7 +146,7 @@ pub fn indexed_rollback_scope(
       return Err(
         UnsettledChildError {
           parent_exchange_id: (roots[root] != id).then(|| roots[root].clone()),
-          agent_id: forge_thread_identity::primary_agent_id(
+          agent_id: forge_provider_api::identity::primary_agent_id(
             child_session.as_deref().unwrap_or(session_id),
           ),
           exchange_id: id,

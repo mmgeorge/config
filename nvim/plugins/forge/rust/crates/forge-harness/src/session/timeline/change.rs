@@ -25,7 +25,7 @@ impl From<&StatusState> for StatusChange {
 
 /// The revision and status after applying transcript edits.
 #[derive(Clone, Debug)]
-pub struct TimelineChange {
+pub(crate) struct TimelineChange {
   pub(crate) session_id: String,
   pub(super) changed: bool,
   pub(crate) revision: u64,
@@ -51,7 +51,7 @@ impl TimelineChange {
   }
 
   /// Skip unchanged transcript patches while keeping status changes.
-  pub fn is_empty(&self) -> bool {
+  pub(crate) fn is_empty(&self) -> bool {
     !self.changed
   }
 

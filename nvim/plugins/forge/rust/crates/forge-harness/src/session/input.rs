@@ -19,7 +19,9 @@ pub(crate) use queue::has_admitted_input;
 pub use readiness::PendingInput;
 pub(super) use readiness::can_send;
 pub(crate) use {
-  queue::{ProvisionalInput, ProvisionalInputUpdate, SessionInputQueue},
+  queue::{
+    InputClaimMode, InputTransition, ProvisionalInput, ProvisionalInputUpdate, SessionInputQueue,
+  },
   readiness::{
     InputQueuePolicy, InputReadiness, ScheduleError, select_pending_input, successor_turn_pending,
     task_successor_pending,

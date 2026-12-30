@@ -63,9 +63,8 @@ async fn check_edit_writes_to_a_linked_forge_directory() -> Result<()> {
   std::fs::remove_file(&link)?;
   std::os::unix::fs::symlink(other.path(), &link)?;
   let editing = std::sync::atomic::AtomicBool::new(true);
-  let placement = || crate::session::timeline::TimelinePlacement::exchange(&exchange);
   let result = runner
-    .replace_definitions(placement(), request.clone(), directory.clone(), &editing, None)
+    .replace_definitions(&exchange.id, request.clone(), directory.clone(), &editing, None)
     .await;
   assert!(
     result
@@ -79,7 +78,7 @@ async fn check_edit_writes_to_a_linked_forge_directory() -> Result<()> {
   std::fs::remove_file(&link)?;
   std::os::unix::fs::symlink(shared.path(), &link)?;
   runner
-    .replace_definitions(placement(), request, directory, &editing, None)
+    .replace_definitions(&exchange.id, request, directory, &editing, None)
     .await?;
   assert!(
     super::explicit::definitions(&super::config::read_document(workspace.path())?)?.is_empty()

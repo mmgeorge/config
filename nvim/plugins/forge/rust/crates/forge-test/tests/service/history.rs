@@ -34,7 +34,7 @@ async fn startup_and_resume_keep_the_session_already_opened_by_services() -> Res
   let initial = opened
     .decode_result::<SessionSnapshot>()?
     .context("first open failed")?;
-  let session = initial.session.id.as_str();
+  let session = initial.session.details.id.as_str();
   earlier.shutdown(Duration::from_secs(5)).await?;
 
   let host = service();
@@ -50,7 +50,7 @@ async fn startup_and_resume_keep_the_session_already_opened_by_services() -> Res
   let snapshot = opened
     .decode_result::<SessionSnapshot>()?
     .context("could not adopt session")?;
-  assert_eq!(snapshot.session.id, session);
+  assert_eq!(snapshot.session.details.id, session);
   assert_eq!(snapshot.runtime_epoch, epoch);
   let resumed = client.rpc(Some(session), resume).await?;
   assert_eq!(resumed.runtime_epoch, epoch);
@@ -82,7 +82,7 @@ async fn regular_and_aside_forks_can_run_during_the_first_turn() -> Result<()> {
       aside,
       ..ForkSession::default()
     };
-    let child = test.client.rpc(Some(source), request).await?.session;
+    let child = test.client.rpc(Some(source), request).await?.session.details;
     assert!(child.provider_session_id.is_some());
     assert_eq!(child.aside.map(|origin| origin.session_id).as_deref(), aside.then_some(source));
     test
@@ -115,7 +115,7 @@ async fn an_aside_opening_can_replace_its_inherited_name() -> Result<()> {
     aside: true,
     ..ForkSession::default()
   };
-  let aside = test.client.rpc(Some(source), fork).await?.session;
+  let aside = test.client.rpc(Some(source), fork).await?.session.details;
   assert_eq!(aside.name, "SeedStock");
 
   test
@@ -132,7 +132,7 @@ async fn an_aside_opening_can_replace_its_inherited_name() -> Result<()> {
   generated.expected_name = Some(aside.name);
   generated.opening_exchange_id = Some(exchanges[0].id.clone());
   let renamed = test.client.rpc(Some(&aside.id), generated).await?;
-  assert_eq!(renamed.name, "SeedStorage");
+  assert_eq!(renamed.details.name, "SeedStorage");
   test.shutdown().await
 }
 
@@ -147,6 +147,7 @@ async fn undo_releases_automatic_names_and_preserves_chosen_names() -> Result<()
       store
         .load_session(session)?
         .context("session missing")?
+        .details
         .name,
     )
   };
@@ -203,6 +204,7 @@ async fn a_generated_title_cannot_replace_a_committed_manual_name() -> Result<()
       .store
       .load_session(&test.session)?
       .context("missing session")?
+      .details
       .name,
     "Manual"
   );
@@ -231,7 +233,7 @@ async fn a_late_title_cannot_name_a_replacement_opening() -> Result<()> {
       .state(&test.session)
       .await?
       .session
-      .name
+      .details.name
       .is_empty()
   );
   test.shutdown().await
@@ -266,7 +268,7 @@ async fn stop_requires_an_explicit_resume_and_keeps_queued_text_in_recall_only()
   let listed = client.rpc(None, all_sessions()).await?;
   let saved = listed
     .iter()
-    .find(|item| item.listed.session.id == session)
+    .find(|item| item.listed.session.details.id == session)
     .context("stopped session missing")?;
   assert!(!saved.active);
   assert_eq!(
@@ -491,7 +493,7 @@ async fn unsupported_native_rewind_preserves_saved_history() -> Result<()> {
       .iter()
       .all(|row| row.state() == ExchangeState::Complete)
   );
-  let before = store.load_session(session)?.context("missing session")?;
+  let before = store.load_session(session)?.context("missing session")?.details;
   let latest = &exchanges[1].id;
   let refused = undo(&mut client, session, latest, latest).await;
   assert!(refused.is_err());
@@ -503,6 +505,7 @@ async fn unsupported_native_rewind_preserves_saved_history() -> Result<()> {
     store
       .load_session(session)?
       .context("session lost")?
+      .details
       .provider_session_id,
     before.provider_session_id
   );

@@ -22,7 +22,7 @@ use {
 
 #[derive(Deserialize)]
 struct SavedTranscript {
-  session: forge_harness::session::SessionInfo,
+  session: forge_harness::session::SessionRecord,
   show_sticky_prompt: bool,
   document: SavedDocument,
 }
@@ -39,7 +39,7 @@ async fn saved_history_loads_without_an_open_session() -> Result<()> {
   let host = service();
   let opened = forge_test::open_session(&host, initialize(&fixture)?).await?;
   let snapshot: SessionSnapshot = opened.decode_result()?.context("session did not open")?;
-  let id = snapshot.session.id;
+  let id = snapshot.session.details.id;
   Client::new(&host)
     .rpc(Some(id.as_str()), ConfigureSession::default().show_sticky_prompt(false))
     .await?;
@@ -64,7 +64,7 @@ async fn saved_history_loads_without_an_open_session() -> Result<()> {
   let transcript = client
     .rpc_as::<SavedTranscript>(session, TranscriptRequest { attachment })
     .await?;
-  assert_eq!(transcript.session.id, id);
+  assert_eq!(transcript.session.details.id, id);
   assert!(!transcript.show_sticky_prompt);
   let sync = || {
     let request = ViewRequest::Sync {
@@ -97,7 +97,7 @@ async fn a_rejected_provider_selection_keeps_the_saved_one() -> Result<()> {
   let fixture = tempfile::tempdir()?;
   let host = service();
   let mut client = Client::new(&host);
-  let provider = host.providers.default_id();
+  let provider = forge_test::provider::catalog().default_id();
   let initialized = forge_test::initialize_services(&host, initialize(&fixture)?).await?;
   assert!(initialized.error().is_none(), "{:?}", initialized.error());
   use forge_harness::protocol::settings::SetProvider;
@@ -115,7 +115,8 @@ async fn a_rejected_provider_selection_keeps_the_saved_one() -> Result<()> {
       .await
       .is_err()
   );
-  assert_eq!(host.provider_preference(&fixture.path().join("data"), None)?, selected.provider,);
+  let saved = forge_history::history_file::History::load(&fixture.path().join("data"))?;
+  assert_eq!(saved.provider, selected.provider);
   host.shutdown(Duration::from_secs(2)).await
 }
 
@@ -139,7 +140,7 @@ async fn prompt_recall_and_renaming_stay_available_during_execution() -> Result<
     .rpc(session, forge_test::protocol::session::RenameSession::new(id, "active rename"))
     .await?;
   let state = client.state(id).await?;
-  assert_eq!(state.session.name, "active rename");
+  assert_eq!(state.session.details.name, "active rename");
   assert!(state.prompt_history.is_none());
   let agents = client
     .rpc(session, forge_test::protocol::input::AgentHistory {})
@@ -170,7 +171,7 @@ async fn session_queries_complete_during_a_running_turn() -> Result<()> {
     .rpc(session, SessionPreviewRequest::new(id, 24))
     .await?;
   let other = client.rpc(session, NewSessionRequest::default()).await?;
-  assert_ne!(&other.session.id, id);
+  assert_ne!(&other.session.details.id, id);
   client.release(id, &hold).await?;
   test.shutdown().await
 }

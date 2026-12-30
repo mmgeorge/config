@@ -40,8 +40,6 @@ Empty parameters encode as `{}`, including an explicitly supplied empty Lua tabl
 
 ### Session-independent requests
 
-`:ForgeCache` requests `cache.usage` with empty parameters after the host handshake. The response groups resident counts under `syntax`, `diff`, `git`, and `plan`. Git counts span cached repositories and plan counts span live sessions. The request opens neither repositories nor sessions. Each owner samples its own cache, so concurrent work can change counts between samples. A single parsed source can contribute to several categories. Captures count individual matches and outlines count completed outlines, including empty ones.
-
 Repository operations omit `session_id`. Keep the workspace captured from the initiating action rather than rereading it in a delayed callback.
 
 ```lua
@@ -78,6 +76,8 @@ end)
 ```
 
 When the target has a registered Harness presentation, the callback runs in that presentation's context and then restores the previous active presentation. Unregistered targets still retain the explicit wire ID. The transport never substitutes the active presentation's ID.
+
+Open a saved transcript diff with `rpc.active.diff_open(session_id, { document = source_document_id, input = captured_input }, callback)`. The captured input addresses the transcript, and the document ID names the new source view. [Saved diff request](session.md#sessiondiffopen)
 
 The composer uses `session.active.input.apply` to submit ordinary prompts and
 queued operations. A queued model change carries `action.message.config`
@@ -129,6 +129,12 @@ also releases the retained comparison.
 Request again with the same ID when the text or width changes. Call
 `forge.markdown_preview.invalidate(id)` to discard pending callbacks when the
 surface closes or changes context. A preview needs only the host connection.
+
+`markdown.source_style` accepts the preview ID, generation, and Markdown
+source. It returns a styled buffer block and the same generation so the
+editor can discard results from earlier content.
+
+[Preview handler](../../rust/crates/forge-host/src/markdown/preview.rs) · [Source styling](../../rust/crates/forge-host/src/markdown/source_style.rs)
 
 ### Progress and cancellation
 

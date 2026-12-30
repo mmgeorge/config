@@ -12,7 +12,7 @@ same formatting even if the workspace configuration changes.
 
 `forge-plan` imports the authored files into a draft. It combines the proposals with the design overview, flows, planned tests, check selections and walkthrough. A change to the draft fingerprint advances the document version. Harness coordinates drafting, review and execution. If required project checks have yet to be configured, the request waits for that setup before planning starts. [Plan document](../../rust/crates/forge-plan/src/document.rs)
 
-Within Harness, the live plan store manages draft and review files. History reads plan metadata from SQLite and resolves working paths under the state directory held by its history connection. Metadata is available before any draft or review file is opened. Session coordinates review and execution, and History checks the selected revision when saving a task transition. [Plan history](../../rust/crates/forge-harness/src/history/plan.rs) · [Plan paths](../../rust/crates/forge-harness/src/plan/paths.rs)
+Within Harness, the plan file store manages the draft and submitted revision files. Harness reads plan metadata from SQLite and resolves working paths under the history root. Metadata is available before it opens a draft or review file. The session selects the plan for review or execution and validates the selected revision again when it commits a task transition. [Plan history](../../rust/crates/forge-harness/src/history/plan.rs) · [Plan paths](../../rust/crates/forge-harness/src/plan/paths.rs)
 
 ## Saving a revision
 
@@ -50,7 +50,7 @@ A plan submission is applied before its tool replies. If the session stops befor
 
 ## Turn progress
 
-A running exchange writes no turn progress to SQLite. Each finished turn adds its evidence to the session's cached task: whether it made progress, any request to finish the goal, and why Harness refused one. A later request replaces an earlier refusal, so a goal can finish on the next turn. With Git, exchange close decides whether the workspace changed by comparing its checkpoints. Without Git, each implementation turn compares digests of the planned files with the ones the session kept in memory from the previous turn. [Turn progress](../../rust/crates/forge-harness/src/task.rs)
+A running exchange keeps turn progress in memory. Each finished turn adds evidence to the task in the live session snapshot. The task records whether the turn made progress, any request to finish the goal, and the reason for a refusal. A later request replaces an earlier refusal, so a goal can finish on the next turn. With Git, exchange close decides whether the workspace changed by comparing its checkpoints. Without Git, each implementation turn compares digests of the planned files with the ones the session kept in memory from the previous turn. [Live session state](../../rust/crates/forge-harness/src/history/live_session.rs) · [Turn progress](../../rust/crates/forge-harness/src/task.rs)
 
 Exchange close uses that evidence once to continue, block or finish the task. The last recorded turn is saved by whichever task write comes first, including the pause that Stop makes before its exchange closes. Resume relies on it to avoid sending the first instruction again. Without Git, the goal's workspace checkpoint is saved in the same transaction as the task that refers to it.
 

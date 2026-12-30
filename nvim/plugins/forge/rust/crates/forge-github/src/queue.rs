@@ -13,19 +13,22 @@ use {
   tokio::sync::oneshot,
 };
 
+#[cfg(test)]
+mod tests;
+
 pub(crate) const MAX_REMOTE_OPERATIONS: usize = 64;
 const MAX_RESOURCE: usize = 64;
 
 /// Remote issue or PR identity. Both use GitHub's shared repository number
 /// namespace.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub struct RemoteResource {
+pub(crate) struct RemoteResource {
   repository: GithubRepositoryId,
   number: u64,
 }
 
 impl RemoteResource {
-  pub fn repository(repository: GithubRepositoryId) -> Self {
+  pub(crate) fn repository(repository: GithubRepositoryId) -> Self {
     Self {
       repository,
       number: 0,
@@ -33,7 +36,7 @@ impl RemoteResource {
   }
 
   /// Rejects numbers outside GitHub's positive GraphQL integer range.
-  pub fn new(repository: GithubRepositoryId, number: u64) -> Result<Self> {
+  pub(crate) fn new(repository: GithubRepositoryId, number: u64) -> Result<Self> {
     ensure!(number > 0 && number <= i32::MAX as u64, "invalid GitHub resource number");
     Ok(Self { repository, number })
   }
@@ -41,7 +44,7 @@ impl RemoteResource {
 
 /// Evidence scope within one FIFO resource.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum RemoteScope {
+pub(crate) enum RemoteScope {
   PullRequest,
   /// Read the current project state under the resource lease.
   ProjectRefresh,
@@ -58,7 +61,7 @@ pub enum RemoteScope {
 /// Admission intent. Reconciliation reads remote truth and never resubmits a
 /// write.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RemoteIntent {
+pub(crate) enum RemoteIntent {
   Mutation,
   Reconcile,
 }
@@ -77,7 +80,7 @@ enum UncertaintyUpdate {
 /// slot until a successful reconciliation. This queue does not exclude other
 /// processes or external writers.
 #[derive(Clone, Default)]
-pub struct RemoteQueue {
+pub(crate) struct RemoteQueue {
   state: Arc<Mutex<QueueState>>,
 }
 
@@ -106,21 +109,14 @@ struct PendingOperation {
 /// drops.
 ///
 /// Mutation and release methods require the active owner returned by `ready`.
-///
-/// ```compile_fail
-/// use forge_github::queue::QueuedRemoteOperation;
-/// fn release_queued(operation: QueuedRemoteOperation) {
-///     operation.finish_known();
-/// }
-/// ```
-pub struct QueuedRemoteOperation {
+pub(crate) struct QueuedRemoteOperation {
   lease: RemoteLease,
   receiver: oneshot::Receiver<Result<()>>,
 }
 
 /// Owns an admitted remote resource until its lease is released.
 /// Dropping after `begin_mutation` preserves uncertainty until reconciliation.
-pub struct RemoteOperation {
+pub(crate) struct RemoteOperation {
   lease: RemoteLease,
 }
 
@@ -144,7 +140,7 @@ impl RemoteQueue {
   ///
   /// One resource serializes all of its scopes, and only an observation of the
   /// uncertain scope clears its uncertainty.
-  pub fn enqueue_scoped(
+  pub(crate) fn enqueue_scoped(
     &self,
     resource: RemoteResource,
     scope: RemoteScope,
@@ -265,7 +261,7 @@ impl QueuedRemoteOperation {
   }
 
   /// Transfers the resource lease only after FIFO ownership has been granted.
-  pub async fn ready(self) -> Result<RemoteOperation> {
+  pub(crate) async fn ready(self) -> Result<RemoteOperation> {
     let Self { lease, receiver } = self;
     receiver.await.map_err(|_| {
       GithubError::Invalid("GitHub mutation queue ended without admission".to_owned())
@@ -303,7 +299,7 @@ impl RemoteOperation {
   }
 
   /// Record that a remote mutation may run before sending its request.
-  pub fn begin_mutation(&mut self) -> Result<()> {
+  pub(crate) fn begin_mutation(&mut self) -> Result<()> {
     ensure!(
       self.lease.intent == RemoteIntent::Mutation,
       "GitHub mutation has no active write admission"
@@ -315,7 +311,7 @@ impl RemoteOperation {
 
   /// Release the resource after confirming the write result or ruling out
   /// dispatch.
-  pub fn finish_known(mut self) {
+  pub(crate) fn finish_known(mut self) {
     self.lease.uncertainty = UncertaintyUpdate::Keep;
   }
 
@@ -331,7 +327,7 @@ impl RemoteOperation {
 
   /// Clear an uncertain outcome after reading the same remote resource and
   /// scope.
-  pub fn reconcile(mut self) -> Result<()> {
+  pub(crate) fn reconcile(mut self) -> Result<()> {
     ensure!(
       self.lease.intent == RemoteIntent::Reconcile,
       "GitHub mutation cannot clear an uncertain resource"

@@ -1,6 +1,5 @@
 //! Apply task commands and send any input they reserve.
 
-use crate::history::session_cache::SessionCache;
 use crate::session::input::SessionInputQueue;
 use crate::session::timeline::SharedTimeline;
 use {
@@ -13,7 +12,7 @@ use {
     context::SessionContext,
     error::{OperationError, StopError},
     output::SessionOutput,
-    tasks::SessionTasks,
+    tasks::{ExecutionUpdate, TaskWrite},
     turn_stop::{
       CheckCollectionPolicy, StopEvent, StopOutcome, StopProgress, StopPurpose, StoppedWork,
       TurnStatus, TurnStop,
@@ -22,7 +21,7 @@ use {
   },
   crate::{
     session::{
-      ExchangeEvent, OutputUpdate, PlanExecutionDecision, Session, ValidatedPlanExecution,
+      ExchangeEvent, OutputUpdate, PlanExecutionDecision, SessionRuntime, ValidatedPlanExecution,
     },
     task::{Task, TaskPermit},
   },
@@ -35,9 +34,6 @@ use {
 
 mod input;
 mod plan_approval;
-mod task_write;
-
-use task_write::{ExecutionUpdate, TaskWrite};
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -123,7 +119,7 @@ impl TaskCommandRun {
     &mut self,
     event: TaskCommandEvent,
     status: TurnStatus,
-    session: &mut Session,
+    session: &mut SessionRuntime,
     context: &SessionContext,
     can_commit: bool,
     can_send: bool,
@@ -151,7 +147,7 @@ impl TaskCommandRun {
             &self.command.request.command,
             failure,
             &context.view.data_root,
-            context.get::<SessionTasks>(),
+            &context.view.session,
           )?;
         }
         Err(error)
@@ -266,7 +262,7 @@ impl TaskCommandRun {
       Some(TaskCommandCheckpoint::InputPending { task, .. }) => task,
       Some(TaskCommandCheckpoint::Finished { .. }) | None => return Ok(false),
     };
-    let Some(current) = context.get::<SessionTasks>().current()?
+    let Some(current) = context.view.session.task()?
     else {
       return Ok(false);
     };
@@ -278,8 +274,7 @@ impl TaskCommandRun {
     let mut store = crate::history::writer::HistoryWriter::lease_for(&context.view.data_root)?;
     let now_ms = now_ms()
       .map_err(|error| crate::error::HarnessError::Rejected((error.diagnostic()).to_string()))?;
-    match context
-      .get::<SessionTasks>()
+    match context.view.session
       .pause(&mut store, &committed.revision, now_ms)
     {
       Ok(_) => Ok(true),
@@ -454,7 +449,7 @@ impl TaskCommandRun {
     &mut self,
     event: StopEvent,
     status: TurnStatus,
-    session: &mut Session,
+    session: &mut SessionRuntime,
     context: &SessionContext,
   ) -> Result<TaskCommandProgress, OperationError> {
     let progress = self
@@ -487,20 +482,20 @@ impl TaskCommandRun {
   fn continue_after_stop(
     &mut self,
     change: PendingTaskCommand,
-    session: &mut Session,
+    session: &mut SessionRuntime,
     context: &SessionContext,
     status: TurnStatus,
   ) -> Result<TaskCommandProgress, OperationError> {
     match change {
       PendingTaskCommand::Start(prior) => self.build_task(prior, session)?,
       PendingTaskCommand::Review(prior) => {
-        self.build_review_change(prior, context.get::<SessionTasks>(), &context.view)?;
+        self.build_review_change(prior, &context.view)?;
       },
       PendingTaskCommand::Clear(permit) => {
         return self.save(TaskWrite::LocalChange(permit), session, context, status);
       },
       PendingTaskCommand::Resume(permit) => {
-        current_task(context.get::<SessionTasks>(), Some(&permit))?;
+        current_task(&context.view.session, Some(&permit))?;
         return self.save(TaskWrite::Resume(permit), session, context, status);
       },
     }
@@ -510,14 +505,14 @@ impl TaskCommandRun {
   fn save(
     &mut self,
     change: TaskWrite,
-    session: &mut Session,
+    session: &mut SessionRuntime,
     context: &SessionContext,
     status: TurnStatus,
   ) -> Result<TaskCommandProgress, OperationError> {
     self.stage = TaskStage::Consumed;
     let previous = match &change {
       TaskWrite::Start { prior, .. } => {
-        current_task(context.get::<SessionTasks>(), prior.as_ref())?.map(|task| task.kind())
+        current_task(&context.view.session, prior.as_ref())?.map(|task| task.kind())
       },
       _ => None,
     };
@@ -528,7 +523,6 @@ impl TaskCommandRun {
       change,
       session,
       &context.view,
-      context.get::<SessionTasks>(),
       &context.output,
     )?;
     if let TaskCommandCheckpoint::Finished { outcome } = committed {
@@ -542,9 +536,7 @@ impl TaskCommandRun {
     if let Some(TaskCommandCheckpoint::InputPending { task, input }) = &self.checkpoint
       && queue_for_next_turn
     {
-      let goal_change = context
-        .get::<SessionTasks>()
-        .current()
+      let goal_change = context.view.session.task()
         .map_err(OperationError::Domain)?
         .filter(|current| crate::task_selection::validate(task, Some(current)).is_ok())
         .and_then(|current| input::goal_change(&current, previous));
@@ -571,22 +563,22 @@ impl TaskCommandRun {
   fn save_task_change(
     &mut self,
     change: TaskWrite,
-    session: &mut Session,
+    session: &mut SessionRuntime,
     view: &SessionView,
-    tasks: &SessionTasks,
     output: &SessionOutput,
   ) -> Result<TaskCommandCheckpoint, OperationError> {
     let mut store = crate::history::writer::HistoryWriter::lease_for(&view.data_root)
-      .map_err(|error| OperationError::Domain(error.into()))?;
-    let now_ms = now_ms()?;
-    let acceptance_placement = change
-      .approval_notice(&store, view.session_id())
       .map_err(OperationError::Domain)?;
-    let committed = change
-      .save(
+    let now_ms = now_ms()?;
+    let acceptance_placement = plan_approval::approval_notice(&change, &store, view.session_id())
+      .map_err(OperationError::Domain)?;
+    let committed = view.session
+      .commit(
+        view.get::<crate::session::command_records::CommandRecords>(),
         &mut store,
-        tasks,
-        &self.command.request,
+        &self.command.request.id,
+        self.intent(),
+        change,
         self.notice_placement.as_ref(),
         now_ms,
       )
@@ -645,7 +637,7 @@ impl TaskCommandRun {
   fn finish_without_input(
     &mut self,
     outcome: TaskCommandOutcome,
-    session: &mut Session,
+    session: &mut SessionRuntime,
     context: &SessionContext,
   ) -> Result<TaskCommandProgress, OperationError> {
     let mut events =
@@ -704,11 +696,11 @@ impl TaskCommandRun {
   /// Validate the selected task and choose what the command needs to do.
   fn start_command(
     &mut self,
-    session: &mut Session,
+    session: &mut SessionRuntime,
     context: &SessionContext,
     status: TurnStatus,
   ) -> Result<TaskCommandProgress, OperationError> {
-    let current = context.get::<SessionTasks>().current().map_err(OperationError::Domain)?;
+    let current = context.view.session.task().map_err(OperationError::Domain)?;
     if let Command::Task(TaskCommand::ExecutePlan(selection)) = &self.command.request.command
       && let Some(outcome) = plan_approval::committed(
         &self.command.request.id,
@@ -748,7 +740,6 @@ impl TaskCommandRun {
       TaskCommand::EditPlan(_) => {
         self.build_review_change(
           current.as_ref().map(|task| task.permit()),
-          context.get::<SessionTasks>(),
           &context.view,
         )?;
         return Ok(TaskCommandProgress::waiting());
@@ -798,14 +789,14 @@ impl TaskCommandRun {
     if current.as_ref().and_then(Task::plan_id) == Some(review.source().id().as_str()) {
       return self.stop_before_command(PendingTaskCommand::Review(prior), session, context);
     }
-    self.build_review_change(prior, context.get::<SessionTasks>(), &context.view)?;
+    self.build_review_change(prior, &context.view)?;
     Ok(TaskCommandProgress::waiting())
   }
 
   fn start_or_collect(
     &mut self,
     current: Option<&Task>,
-    session: &mut Session,
+    session: &mut SessionRuntime,
     context: &SessionContext,
     status: TurnStatus,
   ) -> Result<TaskCommandProgress, OperationError> {
@@ -833,7 +824,7 @@ impl TaskCommandRun {
     &mut self,
     selection: super::command::PlanExecutionSelection,
     current: Option<&Task>,
-    session: &mut Session,
+    session: &mut SessionRuntime,
     context: &SessionContext,
     status: TurnStatus,
   ) -> Result<TaskCommandProgress, OperationError> {
@@ -845,7 +836,7 @@ impl TaskCommandRun {
     let decision = match view.plans().resolve_plan_execution(
       &selection,
       now_ms()?,
-      view.get::<SessionCache>(),
+      &view.session,
       approval_modes,
     ) {
       Ok(decision) => decision,
@@ -854,7 +845,7 @@ impl TaskCommandRun {
           &self.command.request.command,
           &failure,
           &view.data_root,
-          context.get::<SessionTasks>(),
+          &context.view.session,
         )?;
         return Err(rejected(failure));
       },
@@ -931,10 +922,9 @@ impl TaskCommandRun {
   fn build_review_change(
     &mut self,
     prior: Option<TaskPermit>,
-    tasks: &SessionTasks,
     view: &Arc<SessionView>,
   ) -> Result<(), OperationError> {
-    let current = current_task(tasks, prior.as_ref())?;
+    let current = current_task(&view.session, prior.as_ref())?;
     let intent = self.intent().clone();
     let view = view.clone();
     let now_ms = now_ms()?;
@@ -947,7 +937,7 @@ impl TaskCommandRun {
         intent => {
           if let Some(source) = intent.plan_source() {
             let store = crate::history::ReadStore::current(&view.data_root)
-              .map_err(|error| OperationError::Domain(error.into()))?;
+              .map_err(OperationError::Domain)?;
             crate::history::plan::validate_plan_source(&store, view.session_id(), source)
               .map_err(rejected)?;
           }
@@ -972,9 +962,9 @@ impl TaskCommandRun {
     selection: super::command::PlanExecutionSelection,
     validated: ValidatedPlanExecution,
     prior: Option<TaskPermit>,
-    session: &Session,
+    session: &SessionRuntime,
   ) -> Result<(), OperationError> {
-    let current = current_task(session.view.get::<SessionTasks>(), prior.as_ref())?;
+    let current = current_task(&session.view.session, prior.as_ref())?;
     let view = session.view();
     let budget = session.goal_max_turns;
     let now_ms = now_ms()?;
@@ -1009,9 +999,9 @@ impl TaskCommandRun {
   fn build_task(
     &mut self,
     prior: Option<TaskPermit>,
-    session: &Session,
+    session: &SessionRuntime,
   ) -> Result<(), OperationError> {
-    current_task(session.view.get::<SessionTasks>(), prior.as_ref())?;
+    current_task(&session.view.session, prior.as_ref())?;
     let now_ms = now_ms()?;
     let budget = session.goal_max_turns;
     let view = session.view();
@@ -1034,7 +1024,7 @@ impl TaskCommandRun {
   fn stop_before_command(
     &mut self,
     mutation: PendingTaskCommand,
-    session: &mut Session,
+    session: &mut SessionRuntime,
     context: &SessionContext,
   ) -> Result<TaskCommandProgress, OperationError> {
     self.notice_placement = task_notice_placement(session).map_err(OperationError::Domain)?;
@@ -1233,7 +1223,7 @@ pub(super) fn refresh_task_notices(
 
 /// Capture the unfinished exchange before collecting work for a task mutation.
 fn task_notice_placement(
-  session: &Session,
+  session: &SessionRuntime,
 ) -> crate::error::Result<Option<crate::session::timeline::TimelinePlacement>> {
   Ok(
     super::exchange::open_exchange::current_exchange(session)?
@@ -1243,10 +1233,10 @@ fn task_notice_placement(
 }
 
 fn current_task(
-  tasks: &SessionTasks,
+  session: &crate::history::live_session::Session,
   prior: Option<&TaskPermit>,
 ) -> Result<Option<Task>, OperationError> {
-  let current = tasks.current().map_err(OperationError::Domain)?;
+  let current = session.task().map_err(OperationError::Domain)?;
   match prior {
     Some(prior) => prior
       .validate_turn(current.as_ref())

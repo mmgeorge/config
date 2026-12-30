@@ -6,6 +6,7 @@ use {
   },
   capture_store::CaptureStore,
   forge_plan::SemanticProgress,
+  forge_provider_api::forge::PlanEdit,
   implementation_report::ReportStore,
   review_comments::{ReviewCommentHistory, ReviewCommentSnapshot},
   review_source::{PlanReviewSource, ReviewAccess, SavedReview, read_rendered, read_source},
@@ -18,7 +19,6 @@ use {
 };
 
 pub mod analysis;
-pub use analysis::PlanCacheCounts;
 mod authoring;
 pub(crate) use authoring::PlanAuthoringScope;
 pub(crate) mod capture_store;
@@ -38,10 +38,24 @@ pub(crate) mod review_source;
 mod workspace_design;
 pub(crate) use workspace_design::{WorkspaceDesign, workspace_source};
 
-/// Replace a plan's checks and remove planned tests in one edit.
-pub(crate) struct PlanCheckSelection<'selection> {
-  pub(crate) invocations: Option<&'selection [forge_protocol::checks::Invocation]>,
-  pub(crate) removed_tests: &'selection [PlanTestSelection],
+/// Change one coherent section of a reviewed plan document.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum PlanEditChange {
+  /// Rename plan declarations and their internal references.
+  RenameSymbol {
+    /// Identity supplied by the plan review.
+    symbol: String,
+    name: String,
+  },
+  /// Remove selected planned tests without deleting source files.
+  DeleteTests {
+    tests: Vec<PlanTestSelection>,
+  },
+  /// Replace the plan's check invocations and remove selected planned tests.
+  UpdateChecks {
+    invocations: Option<Vec<forge_protocol::checks::Invocation>>,
+    tests: Vec<PlanTestSelection>,
+  },
 }
 
 use {crate::error::WorkingDocumentChangedError, file_write::FileReplacement};
@@ -51,7 +65,7 @@ use {crate::error::WorkingDocumentChangedError, file_write::FileReplacement};
 const PLAN_FILE_EXTENSIONS: [&str; 3] = ["json", "md", "index.json"];
 
 /// Owns physical plan files and immutable revision history.
-pub struct PlanFileStore {
+pub(crate) struct PlanFileStore {
   pub(crate) analysis: std::sync::Arc<analysis::PlanAnalysisCache>,
   review_cache: review_cache::ReviewCache,
   implementation_report_cache: std::sync::Mutex<
@@ -96,7 +110,7 @@ impl PlanFileStore {
   }
 
   /// Create a plan store that retains the current disposable-state version.
-  pub fn new(root: impl Into<PathBuf>, workspace: impl Into<PathBuf>) -> Result<Self> {
+  pub(crate) fn new(root: impl Into<PathBuf>, workspace: impl Into<PathBuf>) -> Result<Self> {
     let root = root.into();
     let lease = forge_history::state::StateLease::open(&root)?;
     let state_root = dunce::canonicalize(lease.directory())?;
@@ -124,7 +138,7 @@ impl PlanFileStore {
 
   /// Share immutable report contents without copying them into durable
   /// exchanges.
-  pub fn implementation_report(
+  pub(crate) fn implementation_report(
     &self,
     reference: &implementation_report::ImplementationReportRef,
   ) -> Result<std::sync::Arc<implementation_report::ImplementationReport>> {
@@ -145,7 +159,7 @@ impl PlanFileStore {
 
   /// Preserve incomplete construction until submission validates the whole
   /// plan.
-  #[cfg(test)]
+  #[cfg(any(test, feature = "test-fixtures"))]
   pub(crate) fn write_working_document(
     &self,
     session_id: &str,
@@ -162,7 +176,7 @@ impl PlanFileStore {
   }
 
   /// Create a new working document without replacing an existing plan.
-  pub fn create_working_document(
+  pub(crate) fn create_working_document(
     &self,
     session_id: &str,
     plan_id: &str,
@@ -198,7 +212,7 @@ impl PlanFileStore {
   }
 
   /// Read and validate the canonical working document.
-  pub fn read_working_document(&self, session_id: &str, plan_id: &str) -> Result<PlanDocument> {
+  pub(crate) fn read_working_document(&self, session_id: &str, plan_id: &str) -> Result<PlanDocument> {
     let path = self.plan_dir(session_id, plan_id).join("working.json");
     let content = fs::read_to_string(&path)
       .with_context(|| format!("read working plan document {}", path.display()))?;
@@ -208,21 +222,40 @@ impl PlanFileStore {
     Ok(document)
   }
 
-  /// Rename a symbol in `document` and get its previous name with the edited
-  /// files.
-  pub(crate) fn rename_symbol(
+  /// Prepare the edited plan files and the manual history describing the same change.
+  pub(crate) fn edit_review(
     &self,
     session_id: &str,
     document: &PlanDocument,
-    identity: &str,
-    name: &str,
-  ) -> Result<(String, PlanRevisionWrite)> {
-    let index =
-      references::PlanReferenceIndex::from_design(&document.design, &self.workspace, false)?;
-    let (_, definition) = index.rename_definition(document, identity)?;
-    let renamed = index.renamed(document, identity, name)?;
-    let edit = self.prepare_review_edit(session_id, document, renamed)?;
-    Ok((definition.name, edit))
+    change: &PlanEditChange,
+  ) -> Result<(PlanRevisionWrite, Vec<PlanEdit>)> {
+    let (invocations, tests) = match change {
+      PlanEditChange::RenameSymbol { symbol, name } => {
+        let index =
+          references::PlanReferenceIndex::from_design(&document.design, &self.workspace, false)?;
+        let (_, definition) = index.rename_definition(document, symbol)?;
+        let renamed = index.renamed(document, symbol, name)?;
+        let edited = self.prepare_review_edit(session_id, document, renamed)?;
+        return Ok((edited, vec![PlanEdit::Rename {
+          from: definition.name,
+          to: name.clone(),
+        }]));
+      },
+      PlanEditChange::DeleteTests { tests } => (None, tests),
+      PlanEditChange::UpdateChecks { invocations, tests } => (invocations.as_deref(), tests),
+    };
+    let edited = self.update_checks(session_id, document, invocations, tests)?;
+    let mut edits = Vec::new();
+    if let Some(invocations) = invocations {
+      edits.push(PlanEdit::SetCheckInvocations {
+        invocations: invocations.to_vec(),
+      });
+    }
+    edits.extend(tests.iter().map(|test| PlanEdit::RemoveTest {
+      file: test.file.clone(),
+      name: test.name.clone(),
+    }));
+    Ok((edited, edits))
   }
 
   /// Render a validated draft for review, outside the mutation gates.
@@ -455,16 +488,13 @@ impl PlanFileStore {
 
   /// Get the files that change the check selection and remove tests, keeping
   /// review comments.
-  pub(crate) fn update_checks(
+  fn update_checks(
     &self,
     session_id: &str,
     original: &PlanDocument,
-    selection: PlanCheckSelection<'_>,
+    invocations: Option<&[forge_protocol::checks::Invocation]>,
+    tests: &[PlanTestSelection],
   ) -> Result<PlanRevisionWrite> {
-    let PlanCheckSelection {
-      invocations,
-      removed_tests: tests,
-    } = selection;
     let mut document = original.clone();
     let design = &mut document.design;
     if let Some(requests) = invocations {
@@ -505,7 +535,7 @@ impl PlanFileStore {
 
   /// Read one submitted canonical revision for acceptance or timeline
   /// expansion.
-  pub fn read_submitted_document(
+  pub(crate) fn read_submitted_document(
     &self,
     session_id: &str,
     plan_id: &str,
@@ -525,7 +555,7 @@ impl PlanFileStore {
   }
 
   /// Resolve the physical editable path for plan review.
-  pub fn working_path(&self, session_id: &str, plan_id: &str) -> PathBuf {
+  pub(crate) fn working_path(&self, session_id: &str, plan_id: &str) -> PathBuf {
     paths::working(&self.state_root, session_id, plan_id)
   }
 
@@ -962,7 +992,7 @@ impl PlanFileStore {
   /// Freeze the working document as a submitted revision, supplying the check
   /// configuration and declaration evidence that `plan_submit` seals into a
   /// real submission.
-  pub fn submit_document_revision(
+  pub(crate) fn submit_document_revision(
     &self,
     session_id: &str,
     plan_id: &str,

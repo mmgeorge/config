@@ -13,7 +13,7 @@ use {
 /// Write the closing checkpoint and exchange through the caller's transaction.
 pub(super) fn write_checkpoint_and_exchange(
   connection: &Connection,
-  session_caches: &super::session_cache::SessionCacheRegistry,
+  root: &super::writer::HistoryRoot,
   objects: &super::objects::ObjectStore,
   exchange: &Exchange,
   checkpoint: Option<&ClosingCheckpoint<'_>>,
@@ -34,7 +34,7 @@ pub(super) fn write_checkpoint_and_exchange(
   {
     return Ok(());
   }
-  super::exchange::writes::write_exchange(connection, session_caches, objects, exchange, payload)
+  super::exchange::writes::write_exchange(connection, root, objects, exchange, payload)
 }
 
 /// Recognize only the manifest write error returned directly by its transaction

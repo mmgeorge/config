@@ -1,7 +1,6 @@
 //! Find the input reserved by a task command and announce concurrent goal
 //! replacement.
 
-use crate::session::tasks::SessionTasks;
 use crate::{
   session::{
     SessionContext,
@@ -17,9 +16,7 @@ pub(super) fn claim(
   checkpoint: &TaskCommandCheckpoint,
   context: &SessionContext,
 ) -> Result<InputMessage, TaskSynchronizationError> {
-  let current = context
-    .get::<SessionTasks>()
-    .current()
+  let current = context.view.session.task()
     .map_err(|_| TaskSynchronizationError::StateUnavailable)?;
   let TaskCommandCheckpoint::InputPending { task, input } = checkpoint
   else {

@@ -49,7 +49,7 @@ The repository store handles editor Git commands and admits writes from Status a
 
 An editor write reserves its queue position, then captures source preconditions after earlier overlapping writes settle. Status can also reserve immediately and attach checks tied to the edit the user saw. At execution, the worker verifies the applicable checks before changing the repository. Once submitted, the worker retains its reservation through process collection and settlement, even if the editor stops waiting. [Write execution](../../rust/crates/forge-git/src/writer.rs)
 
-Native reads and writes run on blocking workers. The command runner drains both output streams and collects the process on completion, cancellation or timeout. Write progress carries the originating request ID and the operation ID used for cancellation. Each progress send has a two-second deadline. The final receipt describes the outcomes after collection and distinguishes a write that never started from one with an uncertain outcome.
+Native reads and writes run on blocking workers. The command runner drains both output streams and collects the process on completion, cancellation or timeout. One progress sink belongs to the write intent, so each output stream keeps its own sequence across all native commands in the operation. The sink awaits each send with a two-second deadline. Progress carries the originating request ID and the operation ID used for cancellation. The final receipt describes the outcomes after collection and distinguishes a write that never started from one with an uncertain outcome. [Command runner](../../rust/crates/forge-git/src/command.rs) · [Progress delivery](../../rust/crates/forge-git/src/rpc/write.rs)
 
 ## Harness operation ownership
 

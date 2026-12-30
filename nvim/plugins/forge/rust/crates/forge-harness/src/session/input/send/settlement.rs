@@ -2,7 +2,7 @@
 
 use {
   crate::session::{
-    OutputUpdate, Session, event::ProviderDiagnostic, provider::ProviderError,
+    OutputUpdate, SessionRuntime, event::ProviderDiagnostic, provider::ProviderError,
     context::SessionContext,
   },
   forge_protocol::{contract::SessionEventName, message::SessionEvent},
@@ -24,7 +24,7 @@ pub(super) fn steering_failed(services: &SessionContext, error: &ProviderError) 
 }
 
 /// Publish the task state after the provider accepts its input.
-pub(super) fn task_accepted(session: &Session, services: &SessionContext) -> Option<OutputUpdate> {
+pub(super) fn task_accepted(session: &SessionRuntime, services: &SessionContext) -> Option<OutputUpdate> {
   let snapshot = match session.live_snapshot() {
     Ok(snapshot) => snapshot,
     Err(error) => {

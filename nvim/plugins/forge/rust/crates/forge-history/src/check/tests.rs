@@ -33,7 +33,7 @@ fn committed_run_keeps_its_exchange_and_structured_result_without_raw_output() -
   run.commands[0].completed_at_ms = Some(2);
   run.commands[0].exit_code = Some(1);
   assert_eq!(runtime::history(&connection, &objects, "root")?[0].state, CheckState::Running);
-  assert!(runtime::finish_check(&mut connection, &objects, &run, false)?.is_none());
+  runtime::finish_check(&mut connection, &objects, &run, false)?;
   assert!(outstanding(&connection, EXCHANGE)?.is_empty());
   assert!(runtime::history(&connection, &objects, "other")?.is_empty());
   let retained = runtime::history(&connection, &objects, "root")?;

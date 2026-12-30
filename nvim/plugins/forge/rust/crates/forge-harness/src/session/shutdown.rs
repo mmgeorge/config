@@ -87,7 +87,7 @@ impl SessionShutdown {
     &mut self,
     event: ShutdownEvent,
     status: TurnStatus,
-    live: &mut crate::session::Session,
+    live: &mut crate::session::SessionRuntime,
     services: &SessionContext,
   ) -> ShutdownProgress {
     match event {
@@ -109,7 +109,7 @@ impl SessionShutdown {
     &mut self,
     event: StopEvent,
     status: TurnStatus,
-    live: &mut crate::session::Session,
+    live: &mut crate::session::SessionRuntime,
     services: &SessionContext,
   ) -> ShutdownProgress {
     let ShutdownState::Collecting(stop) = &mut self.state

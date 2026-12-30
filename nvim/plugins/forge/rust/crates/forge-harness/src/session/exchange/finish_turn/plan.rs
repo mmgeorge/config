@@ -9,7 +9,7 @@ use super::*;
 /// Record a planning turn's progress once, even if a newer provider result
 /// repeats the steps.
 pub(super) fn record_planning_progress(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   finishing: &mut Finishing<'_>,
 ) -> Result<()> {
   let Some(planning) = finishing.input.planning.as_ref()
@@ -21,12 +21,12 @@ pub(super) fn record_planning_progress(
 
 /// Retain progress from the recorded planning response for exchange close.
 fn record_plan_progress(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   context: &start::PlanningContext,
   exchange: &Exchange,
 ) -> Result<()> {
   let turn = goal::latest_turn(exchange);
-  let Some(current) = session.view.get::<crate::session::tasks::SessionTasks>().current()?
+  let Some(current) = session.view.session.task()?
   else {
     return Ok(());
   };
@@ -55,7 +55,7 @@ fn record_plan_progress(
   let configured = context.configures_checks
     && (crate::session::project_checks::advance_configured_plan_now(session, Some(turn.clone()))?
       || !crate::session::project_checks::plan_is_configuring_checks(session)?);
-  let Some(current) = session.view.get::<crate::session::tasks::SessionTasks>().current()?
+  let Some(current) = session.view.session.task()?
   else {
     return Ok(());
   };
@@ -64,7 +64,7 @@ fn record_plan_progress(
   let progressed =
     configured || (!context.configures_checks && document.version != context.before_version);
   let (draft_changed, _) = plan_file.authoring_progress(&session.info.id, &document)?;
-  match session.view.get::<crate::session::tasks::SessionTasks>().record_task_turn(
+  match session.view.session.record_task_turn(
     &current.permit(),
     &exchange.id,
     turn,

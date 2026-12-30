@@ -79,9 +79,6 @@ pub enum StorageError {
     #[source]
     source: Box<StorageError>,
   },
-  /// A previously unconfirmed write blocks later writes to this session.
-  #[error(transparent)]
-  HistoryWriteError(#[from] crate::writer::HistoryWriteError),
 }
 
 /// Expose a shared failure's original type as its standard error source.

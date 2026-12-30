@@ -23,7 +23,8 @@ use {
     protocol::input::ApplyInput,
     session::{provider::mock_response::MockResponseCommand, timeline::ViewRequest},
   },
-  forge_host::rpc::{HandshakeResponse, RevisionRequest},
+  forge_git::rpc::RevisionRequest,
+  forge_host::handshake::HandshakeResponse,
   forge_protocol::{contract::RequestEventName, message::Response, outbound},
   forge_provider_api::{
     InspectableArguments, ItemId, ReasoningKind, ToolDescriptor, ToolOutcome,
@@ -176,7 +177,7 @@ impl SavedSession {
     params.initialize.provider.command.clear();
     params.initialize.session_id = (!self.session_id.is_empty()).then(|| self.session_id.clone());
     let opening: SessionOpening = result(&self.host.request(2, None, params).await);
-    let id = opening.session.unwrap().id;
+    let id = opening.session.unwrap().details.id;
     if self.session_id.is_empty() {
       self.session_id = id;
     }

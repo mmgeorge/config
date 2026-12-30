@@ -16,7 +16,7 @@ fn decision(id: &QuestionId, revision: u64, text: &str) -> QuestionDecision {
 }
 
 fn question_fixture(exchange_ids: &[&str]) -> Result<tempfile::TempDir> {
-  let (root, mut store, _tasks) = crate::session::tasks::SessionTasks::test_goal();
+  let (root, mut store, _tasks) = crate::history::live_session::Session::test_goal();
   {
     for (ordinal, id) in (1..).zip(exchange_ids) {
       let mut exchange = crate::history::test::running_exchange(id);

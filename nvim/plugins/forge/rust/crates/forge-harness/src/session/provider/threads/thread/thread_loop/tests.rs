@@ -292,7 +292,7 @@ async fn native_terminal_waits_for_callback_collection_and_acknowledgment()
 
     let mut request = request(&thread_loop.thread, directory.path());
     let store = crate::session::provider::submission::SubmissionStore::open(directory.path())?;
-    let receipt = store.prepare(&request)?;
+    let receipt = store.prepare(&request, crate::session::provider::submission::SubmissionPolicy::UnkeyedPrompt)?;
     request.submission = Some(receipt.clone());
     let (sink, _events) = crate::session::provider::events::channel(scope.clone());
     let (reply, mut stale) = oneshot::channel();
@@ -461,7 +461,7 @@ fn start_turn(
   let (sink, events) = crate::session::provider::events::channel(scope.clone());
   let mut request = request(&scope.thread(), directory);
   let store = crate::session::provider::submission::SubmissionStore::open(directory)?;
-  let submission = store.prepare(&request)?;
+  let submission = store.prepare(&request, crate::session::provider::submission::SubmissionPolicy::UnkeyedPrompt)?;
   request.submission = Some(submission.clone());
   let (reply, response) = oneshot::channel();
   thread_loop.command(Command::StartTurn {

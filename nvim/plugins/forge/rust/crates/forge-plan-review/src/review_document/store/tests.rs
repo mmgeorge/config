@@ -1,11 +1,32 @@
 use {
   super::*,
   forge_buffer::{block::TextPosition, identity::InputSequence},
-  std::collections::BTreeSet,
 };
 
-#[test]
-fn plan_gap_reveals_captured_fields_without_renumbering_the_next_declaration() -> Result<()> {
+#[tokio::test]
+async fn opening_an_admitted_document_leaves_the_new_source_unread() -> Result<()> {
+  let store = PlanReviewStore::default();
+  let syntax = test_syntax();
+  let expanded_files = BTreeSet::new();
+  let request = || ReviewOpen {
+    id: DocumentId("review".into()),
+    view: ViewId("view".into()),
+    width: WidthProfile::default(),
+    expanded_files: &expanded_files,
+    saved_source_digest: None,
+  };
+  let plan = forge_plan::test_fixture("plan", "Approve the route.");
+  store.open(request(), &syntax, async { crate::fixture::source(plan) }).await?;
+
+  let duplicate: Result<_> = store.open(request(), &syntax, async {
+    panic!("a duplicate document cannot capture its source")
+  }).await;
+  assert!(matches!(duplicate, Err(PlanReviewError::Contract(_))));
+  Ok(())
+}
+
+#[tokio::test]
+async fn plan_gap_reveals_captured_fields_without_renumbering_the_next_declaration() -> Result<()> {
   let mut plan = forge_plan::test_fixture("plan", "Expand a declaration");
   let fields = (0..42)
     .map(|i| format!("    pub field_{i}: usize,\n"))
@@ -30,15 +51,19 @@ fn plan_gap_reveals_captured_fields_without_renumbering_the_next_declaration() -
   let mut source = crate::fixture::source(plan)?;
   source.filter = forge_syntax::syntax::DeclarationFilter::ALL;
   let file = format!("plan:design:file:{}", forge_plan::digest(path.as_bytes()));
-  source.files = Some(crate::review_files::ReviewFiles::new(
-    &source.document.design,
-    &source.rendered,
-    &BTreeSet::from([file]),
-  )?);
   let id = DocumentId("gap-plan".into());
   let view = ViewId("view".into());
-  let review = ReadOnlyPlanReview::new(id.clone(), view.clone(), source, WidthProfile::default())?;
-  let initial = review.snapshot();
+  let store = PlanReviewStore::default();
+  let syntax = test_syntax();
+  let opened = store.open(
+    ReviewOpen {
+      id: id.clone(), view: view.clone(), width: WidthProfile::default(),
+      expanded_files: &BTreeSet::from([file]), saved_source_digest: None,
+    },
+    &syntax,
+    async { Ok::<_, PlanReviewError>(source) },
+  ).await?;
+  let initial = opened.snapshot;
   let bar = initial
     .block
     .iter()
@@ -63,11 +88,9 @@ fn plan_gap_reveals_captured_fields_without_renumbering_the_next_declaration() -
       .unwrap()
       .line
   };
-  let original_line = line(&review);
-  let store = PlanReviewStore::default();
-  store.insert(review, store.admit(id.clone())?)?;
-  store.action(input.clone(), None)?;
-  assert!(store.action(input, None).is_err());
+  let original_line = line(&store.document.lock().unwrap()[&id].0);
+  store.action(input.clone(), None, &syntax).await?;
+  assert!(store.action(input, None, &syntax).await.is_err());
   let documents = store.document.lock().unwrap();
   let updated = &documents[&id].0;
   assert_eq!(line(updated), original_line);
@@ -80,23 +103,19 @@ fn plan_gap_reveals_captured_fields_without_renumbering_the_next_declaration() -
 async fn an_opened_review_reports_a_code_block_its_parser_could_not_analyze() -> Result<()> {
   let plan =
     forge_plan::test_fixture("plan", "Greet the visitor.\n\n```rust\nfn greet() {}\n```\n");
-  let mut source = crate::fixture::source(plan)?;
-  let syntax = forge_syntax::syntax::SourceAnalysis::new(std::sync::Arc::new(
-    forge_syntax::workers::AnalysisPool::new(forge_syntax::workers::PoolLimits {
-      workers: 1,
-      jobs: 1,
-    }),
-  ));
+  let source = crate::fixture::source(plan)?;
+  let syntax = test_syntax();
   syntax.close();
-  source.analyze(&syntax, || Ok(())).await?;
   let id = DocumentId("review".into());
-  let review =
-    ReadOnlyPlanReview::new(id.clone(), ViewId("view".into()), source, WidthProfile::default())?;
   let store = PlanReviewStore::default();
-  let ReviewResponse::OpenedReview(opened) = store.insert(review, store.admit(id)?)?
-  else {
-    crate::error::bail!("expected opened review")
-  };
+  let opened = store.open(
+    ReviewOpen {
+      id, view: ViewId("view".into()), width: WidthProfile::default(),
+      expanded_files: &BTreeSet::new(), saved_source_digest: None,
+    },
+    &syntax,
+    async { Ok::<_, PlanReviewError>(source) },
+  ).await?;
   assert_eq!(
     opened.state.syntax_diagnostic.as_deref(),
     Some("Syntax highlighting unavailable: Closed")
@@ -171,39 +190,27 @@ async fn walkthrough_loads_private_declarations_and_steps_in_authored_order() ->
   plan.design = design;
   let mut source = crate::fixture::source(plan)?;
   source.filter.public_only = true;
-  source.files = Some(crate::review_files::ReviewFiles::new(
-    &source.document.design,
-    &source.rendered,
-    &BTreeSet::new(),
-  )?);
   let id = DocumentId("review".into());
   let view = ViewId("view".into());
-  let review = ReadOnlyPlanReview::new(id.clone(), view.clone(), source, WidthProfile::default())?;
-  let steps: Vec<_> = review
-    .walkthrough
-    .iter()
-    .map(|step| step.block.clone())
-    .collect();
-  let worker_id = review.walkthrough[0].file.clone();
-  let file_block = BlockId(review.walkthrough[1].file.clone());
-  let overview = review.snapshot().block[0].id.clone();
-  assert!(review.document.block(&steps[0]).is_none());
-  assert!(review.document.block(&BlockId(worker_id.clone())).is_some());
   let review_store = PlanReviewStore::default();
-  let opened = review_store.insert(review, review_store.admit(id.clone())?)?;
-  let ReviewResponse::OpenedReview(opened) = opened
-  else {
-    crate::error::bail!("expected opened review")
-  };
+  let syntax = test_syntax();
+  let opened = review_store.open(
+    ReviewOpen {
+      id: id.clone(), view: view.clone(), width: WidthProfile::default(),
+      expanded_files: &BTreeSet::new(), saved_source_digest: None,
+    },
+    &syntax,
+    async { Ok::<_, PlanReviewError>(source) },
+  ).await?;
   let progress = opened.state.walkthrough;
   assert_eq!((progress.step, progress.total), (0, 6));
+  let steps: Vec<_> = (1..=6).map(|index| BlockId(format!("plan:walkthrough:{index}"))).collect();
+  let worker_id = format!("plan:design:file:{}", forge_plan::digest(b"worker.rs"));
+  let file_block = BlockId(format!("plan:design:file:{}", forge_plan::digest(b"entry.rs")));
+  let overview = opened.snapshot.block[0].id.clone();
+  assert!(!opened.snapshot.block.iter().any(|block| block.id == steps[0]));
+  assert!(opened.snapshot.block.iter().any(|block| block.id.0 == worker_id));
 
-  let syntax = forge_syntax::syntax::SourceAnalysis::new(std::sync::Arc::new(
-    forge_syntax::workers::AnalysisPool::new(forge_syntax::workers::PoolLimits {
-      workers: 1,
-      jobs: 1,
-    }),
-  ));
   let action = |sequence, action: &str, block: &BlockId, row| -> Result<_> {
     let reviews = review_store.document.lock().unwrap();
     let document = &reviews[&id].0.document;
@@ -238,10 +245,13 @@ async fn walkthrough_loads_private_declarations_and_steps_in_authored_order() ->
     (6, next, &steps[4], 0, 5, false),
     (7, next, &steps[5], 0, 5, false),
   ] {
-    let result = review_store
-      .walkthrough(&action(sequence, name, cursor, cursor_row)?, &syntax)
+    let ReviewResponse::Walkthrough(result) = review_store
+      .action(action(sequence, name, cursor, cursor_row)?, None, &syntax)
       .await
-      .with_context(|| format!("walkthrough action {sequence} targets step {}", destination + 1))?;
+      .with_context(|| format!("walkthrough action {sequence} targets step {}", destination + 1))?
+    else {
+      crate::error::bail!("expected walkthrough response")
+    };
     let wire = serde_json::to_value(&result)?;
     assert_eq!(wire.get("patch").is_some(), loads);
     assert!(wire.get("jump").is_some());
@@ -278,7 +288,7 @@ async fn walkthrough_loads_private_declarations_and_steps_in_authored_order() ->
     .0
     .walkthrough_declaration(&steps[2])?
     .block;
-  let collapsed = review_store.action(action(8, "toggle_declaration", &signature, 0)?, None)?;
+  let collapsed = review_store.action(action(8, "toggle_declaration", &signature, 0)?, None, &syntax).await?;
   let ReviewResponse::ReviewPatch(collapsed) = collapsed
   else {
     crate::error::bail!("expected collapse patch")
@@ -294,10 +304,10 @@ async fn walkthrough_loads_private_declarations_and_steps_in_authored_order() ->
         .any(|block| block.text.rows().any(|row| row.contains("acquire_lease()")))
     );
   }
-  review_store.action(action(9, "toggle_declaration", &signature, 0)?, None)?;
-  let viewed = review_store.action(action(10, "viewed", &steps[2], 0)?, None)?;
+  review_store.action(action(9, "toggle_declaration", &signature, 0)?, None, &syntax).await?;
+  let viewed = review_store.action(action(10, "viewed", &steps[2], 0)?, None, &syntax).await?;
   assert!(matches!(viewed, ReviewResponse::ReviewPatch(change) if change.patch.is_some()));
-  let unviewed = review_store.action(action(11, "unviewed", &steps[2], 0)?, None)?;
+  let unviewed = review_store.action(action(11, "unviewed", &steps[2], 0)?, None, &syntax).await?;
   assert!(matches!(unviewed, ReviewResponse::ReviewPatch(change) if change.patch.is_some()));
   // Reflow keeps each step inside the same file subtree and leaves source
   // anchors intact.
@@ -355,4 +365,13 @@ async fn walkthrough_loads_private_declarations_and_steps_in_authored_order() ->
   assert!(anchor.metadata.editable_region.is_empty());
   assert!(anchor.metadata.fold.is_empty());
   Ok(())
+}
+
+fn test_syntax() -> Arc<forge_syntax::syntax::SourceAnalysis> {
+  forge_syntax::syntax::SourceAnalysis::new(Arc::new(
+    forge_syntax::workers::AnalysisPool::new(forge_syntax::workers::PoolLimits {
+      workers: 1,
+      jobs: 1,
+    }),
+  ))
 }

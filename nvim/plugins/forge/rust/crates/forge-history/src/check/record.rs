@@ -327,7 +327,7 @@ mod tests {
   }
 
   #[test]
-  fn result_and_owed_message_commit_together() -> Result<()> {
+  fn failed_result_commit_leaves_the_check_retryable() -> Result<()> {
     let mut connection = database()?;
     let directory = tempfile::tempdir()?;
     let objects = crate::objects::open(directory.path())?;
@@ -338,15 +338,14 @@ mod tests {
     run.state = CheckState::Passed;
     run.completed_at_ms = Some(20);
     connection.execute_batch(
-      "CREATE TRIGGER reject_pending BEFORE UPDATE ON \"check\"
-             BEGIN SELECT RAISE(ABORT, 'fixture rejects pending message'); END;",
+      "CREATE TRIGGER reject_result BEFORE UPDATE ON \"check\"
+             BEGIN SELECT RAISE(ABORT, 'fixture rejects result'); END;",
     )?;
     assert!(super::super::runtime::finish_check(&mut connection, &objects, &run, true).is_err());
     assert!(current(&connection, key)?.unwrap().result.is_none());
-    connection.execute_batch("DROP TRIGGER reject_pending")?;
+    connection.execute_batch("DROP TRIGGER reject_result")?;
 
-    let message = super::super::runtime::finish_check(&mut connection, &objects, &run, true)?;
-    assert!(message.is_some());
+    super::super::runtime::finish_check(&mut connection, &objects, &run, true)?;
     assert!(current(&connection, key)?.unwrap().result.is_some());
     Ok(())
   }

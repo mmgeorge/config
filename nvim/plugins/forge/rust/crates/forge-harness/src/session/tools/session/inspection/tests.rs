@@ -7,11 +7,11 @@ use {
   serde::Deserialize,
 };
 
-fn session(id: &str, workspace: &Path) -> SessionInfo {
+fn session(id: &str, workspace: &Path) -> SessionRecord {
   crate::history::test::session(id, workspace.to_str().unwrap())
 }
 
-fn exchange(session: &SessionInfo, id: &str, text: &str) -> Exchange {
+fn exchange(session: &SessionDetails, id: &str, text: &str) -> Exchange {
   let mut exchange = crate::history::test::running_exchange(id);
   exchange.session_id = session.id.clone();
   exchange.agent_id = session.primary_agent_id.clone();
@@ -125,7 +125,8 @@ impl Fixture {
     let session = session("current", workspace.path());
     let mut store = HistoryStore::open(root.path())?;
     store.save_session(&session)?;
-    save_completed(&mut store, &mut exchange(&session, "exchange", "Recover deletion labels"), 1)?;
+    let mut opening = exchange(&session.details, "exchange", "Recover deletion labels");
+    save_completed(&mut store, &mut opening, 1)?;
     let settings = SettingsStore::open(root.path())?;
     settings.configure_catalog(workspace.path())?;
     let policy = Arc::new(CompiledPermissionDocument::compile(
@@ -201,7 +202,7 @@ async fn inspection_lists_and_searches_multiple_turns_under_one_exchange() -> Re
 
   let fixture = Fixture::new()?;
   let mut store = HistoryStore::open(fixture.root.path())?;
-  let mut source = exchange(&fixture.scope.session, "split", "Initial request");
+  let mut source = exchange(&fixture.scope.session.details, "split", "Initial request");
 
   source.ordinal = 2;
   source.opening = ExchangeOpening::TaskStarted {
@@ -306,10 +307,11 @@ async fn inspection_lists_and_searches_multiple_turns_under_one_exchange() -> Re
 
   let owner = session_history::acquire_session_settings(
     &mut store,
-    &fixture.scope.session.id,
+    &fixture.scope.session.details.id,
     "inspection-fixture",
   )?
-  .session;
+  .session
+  .details;
   crate::history::rollback::record(&mut store, &owner, std::slice::from_ref(&source.id))?;
   assert_eq!(list()?.len(), 1);
   let direct =
@@ -417,13 +419,13 @@ async fn admit_indexed_inspection_steer(
     check_shell: Default::default(),
   };
   let receipt =
-    submissions.prepare_input_request(&request, SubmissionPolicy::Editable(message.id))?;
+    submissions.prepare(&request, SubmissionPolicy::Editable(message.id))?;
   let record = receipt.record()?;
   request.submission = Some(receipt.clone());
   let scope = crate::session::fixture::allocate_turn(
     store,
     &request,
-    fixture.scope.session.provider.as_str(),
+    fixture.scope.session.details.provider.as_str(),
     source.id.as_str().into(),
     9,
   )?;

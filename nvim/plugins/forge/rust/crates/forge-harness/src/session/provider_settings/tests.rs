@@ -2,7 +2,6 @@ use {
   super::ResourceSelection,
   crate::{
     error::{Context, Result},
-    history::session_cache::SessionCache,
     session::{
       HarnessEvent,
       command::{SessionConfigurationPatch, SettingsFields},
@@ -231,6 +230,7 @@ async fn settings_change_preserves_ordered_history() -> Result<()> {
       .store
       .load_session(&live.info.id)?
       .unwrap()
+      .details
       .provider_session_id
       .as_deref(),
     Some("configured-history-1")
@@ -276,13 +276,14 @@ async fn settings_change_preserves_ordered_history() -> Result<()> {
         .store
         .load_session(&live.info.id)?
         .unwrap()
+        .details
         .provider_session_id
         .as_deref(),
       Some("configured-history-1")
     );
   }
   assert_eq!(live.info.provider_session_id.as_deref(), Some("configured-history-1"));
-  assert!(!live.view.get::<SessionCache>().configuration_is_uncertain());
+  assert!(!live.view.session.configuration_is_uncertain());
   runtime.collect_retained_work().await?;
   thread.close().await?;
   fixture.provider_handle().shutdown().await?;
@@ -321,11 +322,11 @@ async fn defaults_write_failure_leaves_the_session_unchanged() -> Result<()> {
     assert!(super::save_settings(&mut live, validated).is_err());
 
     assert_eq!(live.info.approval_mode, approval);
-    let saved = live.store.load_session(&live.info.id)?.unwrap();
+    let saved = live.store.load_session(&live.info.id)?.unwrap().details;
     assert_eq!(saved.approval_mode, approval);
     assert_eq!(saved.effort, live.info.effort);
     assert_eq!(
-      live.view.get::<SessionCache>().configuration_is_uncertain(),
+      live.view.session.configuration_is_uncertain(),
       provider_written
     );
     live.provider_threads().collect_retained_work().await?;

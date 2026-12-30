@@ -347,6 +347,9 @@ M.compact = bind("session.active.compact")
 ---@type fun(session_id: string, params: ForgeActiveConfiguration, callback: fun(result: ForgeActiveConfigured?, failure: string?, detail: ForgeRpcError?), progress?: function)
 M.configure = bind("session.active.configure")
 
+---@type fun(session_id: string, params: {document:string, input:ForgeDocumentInput}, callback: fun(result: ForgeRepoSourceOpen?, failure: string?, detail: ForgeRpcError?)):integer?
+M.diff_open = bind("session.diff.open")
+
 ---@type fun(session_id: string, params: ForgeActiveDocument, callback: fun(result: ForgeActiveDocumentResult?, failure: string?, detail: ForgeRpcError?), progress?: function)
 M.document = bind("session.active.document")
 

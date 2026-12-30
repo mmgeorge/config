@@ -2,7 +2,7 @@
 //! them.
 
 use crate::session::{
-  PlanExecutor, SessionInfo,
+  PlanExecutor, SessionDetails,
   provider::{ProviderCapability, ProviderModel, ServiceTier},
 };
 
@@ -84,7 +84,7 @@ impl ValidatedModelSelection {
 
   /// Commit a validated selection and remove observations tied to the previous
   /// model controls.
-  pub(crate) fn apply(&self, session: &mut SessionInfo) {
+  pub(crate) fn apply(&self, session: &mut SessionDetails) {
     if session.model != self.model
       || session.effort != self.effort
       || session.service_tier != self.service_tier

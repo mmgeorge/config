@@ -504,8 +504,7 @@ async fn losing_the_fork_reply_still_finishes_the_native_copy() -> Result<()> {
   }
   .into_request(2)?;
   assert!(
-    forge_test::client::dispatch_request(
-      &test.client.service,
+    test.client.reserve_request(
       Some(&test.session),
       request,
       &sink,
@@ -517,9 +516,9 @@ async fn losing_the_fork_reply_still_finishes_the_native_copy() -> Result<()> {
     .store
     .list_session(None)?
     .into_iter()
-    .find(|s| s.id != test.session)
+    .find(|s| s.details.id != test.session)
     .context("child not persisted")?;
-  assert!(child.provider_session_id.is_some());
+  assert!(child.details.provider_session_id.is_some());
   test.shutdown().await
 }
 
@@ -553,8 +552,8 @@ async fn opening_another_provider_leaves_the_source_turn_live() -> Result<()> {
     ..NewSessionRequest::default()
   };
   let other = test.client.rpc(Some(&test.session), request).await?;
-  assert_eq!(other.session.model, "alternate-model");
-  assert_eq!(other.session.effort, "high");
+  assert_eq!(other.session.details.model, "alternate-model");
+  assert_eq!(other.session.details.effort, "high");
   assert!(matches!(
     test.client.state(&test.session).await?.status,
     SessionStatus::Working { .. }

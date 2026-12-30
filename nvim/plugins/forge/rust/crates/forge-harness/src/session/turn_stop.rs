@@ -12,7 +12,7 @@ use crate::session::input::SessionInputQueue;
 use crate::session::provider::SessionProvider;
 use {
   super::{
-    Exchange, ExchangeActivity, ExchangeEvent, Session, StopReason,
+    Exchange, ExchangeActivity, ExchangeEvent, SessionRuntime, StopReason,
     command::{CommandError, CommandId, InputRevision},
     error::{OperationError, StopError},
     exchange::{StopUpdate, pending_close::PendingClose},
@@ -38,6 +38,7 @@ use {
 pub(super) struct StopResources {
   pub(super) session_id: String,
   pub(super) provider: Arc<SessionProvider>,
+  pub(super) output: Arc<super::SessionOutput>,
   pub(super) permissions: Arc<super::provider::approval::Approvals>,
   pub(super) checks: Arc<CheckSupervisor>,
 }
@@ -47,6 +48,7 @@ impl StopResources {
     Self {
       session_id: context.session_id().to_owned(),
       provider: Arc::clone(context.get()),
+      output: Arc::clone(&context.output),
       permissions: Arc::clone(context.get()),
       checks: Arc::clone(context.get()),
     }
@@ -396,7 +398,7 @@ impl TurnStop {
   fn scope<'a>(
     &'a mut self,
     status: TurnStatus,
-    live: &'a mut Session,
+    live: &'a mut SessionRuntime,
     services: &'a SessionContext,
     events: &'a mut Vec<OutputUpdate>,
   ) -> StopScope<'a> {
@@ -417,7 +419,7 @@ impl TurnStop {
     &mut self,
     event: StopEvent,
     status: TurnStatus,
-    live: &mut Session,
+    live: &mut SessionRuntime,
     services: &SessionContext,
   ) -> Result<StopProgress, OperationError> {
     let mut events = Vec::new();
@@ -445,7 +447,7 @@ impl TurnStop {
     Ok(StopProgress::Waiting { events })
   }
 
-  pub(super) fn timeout(&mut self, live: &mut Session) -> OperationError {
+  pub(super) fn timeout(&mut self, live: &mut SessionRuntime) -> OperationError {
     if let Some(StopTiming {
       limit: Limit::Work(error),
       ..
@@ -461,7 +463,7 @@ impl TurnStop {
   }
 
   /// Show that the turn did not stop in time.
-  fn record_timeout(&mut self, live: &mut Session) -> Result<(), StopError> {
+  fn record_timeout(&mut self, live: &mut SessionRuntime) -> Result<(), StopError> {
     if let Some(interrupt) = &self.selected.interrupt {
       super::exchange::events::record_collection_timeout(live, interrupt.exchange_id())
         .map_err(stop_error)?;
@@ -530,7 +532,7 @@ async fn wait_until(
 
 /// The session state one step of the stop can read and change.
 struct StopScope<'a> {
-  live: &'a mut Session,
+  live: &'a mut SessionRuntime,
   services: &'a SessionContext,
   status: TurnStatus,
   source: &'a StopSource,
@@ -704,7 +706,7 @@ impl StopScope<'_> {
     super::task_command::refresh_task_notices(&self.services.view, &self.services.output, notices);
     let update = self
       .services.get::<SessionInputQueue>()
-      .suspend(true, command)
+      .suspend(command)
       .map_err(stop_error)?;
     let event = update.event(self.services.session_id());
     self.events.push(
@@ -776,7 +778,7 @@ impl StopScope<'_> {
   fn close(
     &mut self,
     advance: impl FnOnce(
-      &mut Session,
+      &mut SessionRuntime,
       &mut Arc<Exchange>,
       &mut Vec<OutputUpdate>,
     ) -> crate::error::Result<PendingClose>,
@@ -822,7 +824,7 @@ impl SelectedTurn {
 
   fn record_close_error(
     &mut self,
-    live: &mut Session,
+    live: &mut SessionRuntime,
     error: &crate::HarnessError,
   ) -> crate::error::Result<()> {
     match self.closing.take() {

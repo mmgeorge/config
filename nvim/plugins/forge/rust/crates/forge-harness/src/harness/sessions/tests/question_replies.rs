@@ -101,7 +101,7 @@ async fn question_reply_reaches_provider_once(stop_before_reply: bool) -> Result
   while !handle.parent_input.accepts_input() {
     tokio::task::yield_now().await;
   }
-  let paused = handle.get::<SessionInputQueue>().suspend(true, None)?;
+  let paused = handle.get::<SessionInputQueue>().suspend(None)?;
   let mut input = ApplyInput::queue("held-followup", "Later")?;
   input.operation.pause_revision = paused.pause_revision;
   handle.input_request(input, &sink, None).await?.send(2, &sink).await?;

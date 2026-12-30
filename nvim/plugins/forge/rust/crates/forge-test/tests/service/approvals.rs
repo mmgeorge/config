@@ -712,7 +712,7 @@ async fn approval_answers_require_the_requesting_session() -> Result<()> {
   let sibling = client
     .rpc(Some(first), NewSessionRequest::default())
     .await?;
-  let second = sibling.session.id.as_str();
+  let second = sibling.session.details.id.as_str();
   client.submit(first, "maps", "Review maps").await?;
   let maps = turns.recv().await.context("missing maps turn")?;
   client.submit(second, "routes", "Review routes").await?;

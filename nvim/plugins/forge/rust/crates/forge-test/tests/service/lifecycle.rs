@@ -74,7 +74,7 @@ async fn selecting_a_model_only_changes_the_new_session() -> Result<()> {
     .effort("low");
   test.client.rpc(Some(source), configured).await?;
   let store = &test.store;
-  let before = store.load_session(source)?.context("source missing")?;
+  let before = store.load_session(source)?.context("source missing")?.details;
   let preferences = store.load_preference(&before.workspace, "mock")?;
   for (params, model, effort) in [
     (
@@ -112,17 +112,17 @@ async fn selecting_a_model_only_changes_the_new_session() -> Result<()> {
       before.effort.as_str(),
     ),
   ] {
-    let session = test.client.rpc(Some(source), params).await?.session;
+    let session = test.client.rpc(Some(source), params).await?.session.details;
     assert_eq!(session.model, model);
     assert_eq!(session.effort, effort);
     let saved = store
       .load_session(&session.id)?
-      .context("new session missing")?;
+      .context("new session missing")?.details;
     assert_eq!(saved.model, model);
     assert_eq!(saved.effort, effort);
   }
   assert_eq!(store.load_preference(&before.workspace, "mock")?, preferences);
-  let after = store.load_session(source)?.context("source missing")?;
+  let after = store.load_session(source)?.context("source missing")?.details;
   assert_eq!(after.model, before.model);
   assert_eq!(after.effort, before.effort);
   test.shutdown().await
@@ -135,7 +135,7 @@ async fn new_sessions_are_active_in_workspace_and_global_lists() -> Result<()> {
     .client
     .rpc(Some(&test.session), NewSessionRequest::default())
     .await?;
-  let child = created.session.id.as_str();
+  let child = created.session.details.id.as_str();
   for scope in [SessionScope::Worktree, SessionScope::All] {
     let entries = test
       .client
@@ -148,7 +148,7 @@ async fn new_sessions_are_active_in_workspace_and_global_lists() -> Result<()> {
       assert!(
         entries
           .iter()
-          .any(|entry| entry.listed.session.id == id && entry.active),
+          .any(|entry| entry.listed.session.details.id == id && entry.active),
         "missing active session {id} in {scope:?}"
       );
     }
@@ -168,6 +168,7 @@ async fn session_list_reports_which_sessions_are_active() -> Result<()> {
     .decode_result::<SessionSnapshot>()?
     .context("session did not open")?
     .session
+    .details
     .id;
   let mut client = Client::new(&host);
   let saved = crate::startup::saved_session(&mut client, &source).await?;
@@ -227,6 +228,6 @@ async fn session_list_reports_which_sessions_are_active() -> Result<()> {
 fn entry<'a>(entries: &'a [SessionListEntry], id: &str) -> Result<&'a SessionListEntry> {
   entries
     .iter()
-    .find(|entry| entry.listed.session.id == id)
+    .find(|entry| entry.listed.session.details.id == id)
     .context("session missing from picker")
 }

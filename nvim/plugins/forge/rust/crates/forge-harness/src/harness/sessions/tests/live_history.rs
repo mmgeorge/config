@@ -3,7 +3,7 @@
 use {
   crate::session::checks::CheckSupervisor,
   crate::session::input::SessionInputQueue,
-  crate::session::tasks::SessionTasks,
+
 };
 use {
   super::{
@@ -275,13 +275,13 @@ async fn stream_and_close_exchange() -> Result<()> {
             |row| row.get(0),
         )?;
         assert_eq!(persisted_tools, 0, "live tool committed before settlement");
-        let before_append = fixture.writer.connection()?.total_changes();
+        let before_append = crate::history::test::fixture_connection(&*fixture.writer.lease()?).total_changes();
         audit.phase("streaming and expanding live tool output");
         fixture.release(&before_output).await?;
         fixture.wait(&after_output).await?;
         fixture.expand_tools().await?;
         fixture.wait_for_text("live only λ output").await?;
-        assert_eq!(fixture.writer.connection()?.total_changes(), before_append, "tool output committed a history write");
+        assert_eq!(crate::history::test::fixture_connection(&*fixture.writer.lease()?).total_changes(), before_append, "tool output committed a history write");
         fixture.release(&after_output).await?;
         fixture.wait(&hold).await?;
         audit.phase("applying provider events");
@@ -302,7 +302,7 @@ async fn stream_and_close_exchange() -> Result<()> {
         let active_checkpoint_count: i64 = database.query_row("SELECT count(*) FROM checkpoint", [], |row| row.get(0))?;
         assert_eq!(active_checkpoint_count, initial_checkpoint_count + 1);
         drop(fixture.handle.context.live.lock().await);
-        let before_snapshot = fixture.writer.connection()?.total_changes();
+        let before_snapshot = crate::history::test::fixture_connection(&*fixture.writer.lease()?).total_changes();
         let snapshot = fixture.snapshot().await?;
         assert!(contains(&snapshot, "Applying the orchard patch"));
         let synchronized = Box::pin(fixture.service.document(
@@ -314,7 +314,7 @@ async fn stream_and_close_exchange() -> Result<()> {
             &fixture.sink,
         )).await?;
         assert!(synchronized.into_sync()?.snapshot.is_none());
-        assert_eq!(fixture.writer.connection()?.total_changes(), before_snapshot, "redraw committed a history write");
+        assert_eq!(crate::history::test::fixture_connection(&*fixture.writer.lease()?).total_changes(), before_snapshot, "redraw committed a history write");
         let finish_check = crate::session::checks::hold_tool_check(
             fixture.handle.get::<CheckSupervisor>().clone(), &live_exchange,
             "orchard-continuation-check",
@@ -417,7 +417,7 @@ async fn stop_live_exchange(output_free: bool) -> Result<()> {
   fixture.script(steps).await?;
   let resumed_exchange_id = if output_free {
     let mut store = crate::history::HistoryStore::open(&fixture.handle.context.view.data_root)?;
-    let tasks = fixture.handle.get::<SessionTasks>();
+    let tasks = &fixture.handle.context.view.session;
     let task = tasks.start_test_task(
       &mut store,
       crate::task::Task::goal("Finish recording the apples".into(), Default::default(), 1),
@@ -791,9 +791,10 @@ impl LiveHistoryFixture {
         audit,
       )?;
     }
-    let connection = self.writer.connection()?;
-    SelectAudit::install(&connection, "history writer", audit)?;
-    drop(connection);
+    let lease = self.writer.lease()?;
+    let connection = crate::history::test::fixture_connection(&lease);
+    SelectAudit::install(connection, "history writer", audit)?;
+    drop(lease);
     let reader = crate::history::ReadStore::current(&self.handle.context.view.data_root)?;
     SelectAudit::install(
       crate::history::test::fixture_connection(&reader),
@@ -809,9 +810,7 @@ impl LiveHistoryFixture {
       crate::session::test::fixture_connection(&live)
         .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
     }
-    self
-      .writer
-      .connection()?
+    crate::history::test::fixture_connection(&*self.writer.lease()?)
       .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
     let reader = crate::history::ReadStore::current(&self.handle.context.view.data_root)?;
     crate::history::test::fixture_connection(&reader)

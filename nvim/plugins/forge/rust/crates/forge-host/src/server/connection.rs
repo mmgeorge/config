@@ -2,7 +2,7 @@ use {
   crate::{
     error::{Context, Result},
     router::Router,
-    rpc::{HandshakeRequest, HandshakeResponse, ServiceConfig, validate_context},
+    handshake::{HandshakeRequest, HandshakeResponse, HostConfig, validate_context},
   },
   forge_protocol::{
     MAX_PENDING_FRAMES, RpcRequest, credit::Consumption, message::{Request, Response},
@@ -39,7 +39,7 @@ impl Connection {
     Ok(Self::new(Reader::stdin()?, tokio::io::stdout()))
   }
 
-  pub(super) async fn handshake(mut self) -> Result<(Self, ServiceConfig)> {
+  pub(super) async fn handshake(mut self) -> Result<(Self, HostConfig)> {
     let incoming = self.reader.next().await?.context("Forge client closed stdin before the handshake")?;
     let id = incoming.id;
     let span = logging::request_span(&incoming);

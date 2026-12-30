@@ -1,5 +1,5 @@
 use {
-  crate::{error, session_info::SessionInfo},
+  crate::{error, session::record::SessionDetails},
   serde::{Deserialize, Serialize},
 };
 
@@ -23,7 +23,7 @@ pub(crate) struct ProviderSessionSettings {
 
 impl ProviderSessionSettings {
   /// Capture the published provider defaults from session metadata.
-  pub(crate) fn from_session(session: &SessionInfo) -> error::Result<Self> {
+  pub(crate) fn from_session(session: &SessionDetails) -> error::Result<Self> {
     Ok(Self {
       harness_session_id: session.id.clone(),
       workspace: session.workspace.clone(),

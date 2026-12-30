@@ -1,7 +1,7 @@
 use crate::session::timeline::SharedTimeline;
 use {
   crate::session::questions::SessionQuestions,
-  crate::session::tasks::SessionTasks,
+
 };
 use super::*;
 
@@ -26,7 +26,7 @@ pub(super) async fn fixture() -> Result<(tempfile::TempDir, Arc<SessionHandle>, 
     check_scope_id: None,
     input_message_id: None,
     provider_retry: None,
-    agent_id: forge_thread_identity::primary_agent_id(session),
+    agent_id: forge_provider_api::identity::primary_agent_id(session),
     id: "1".into(),
     session_id: session.into(),
     ordinal: 1,
@@ -79,7 +79,10 @@ pub(super) fn context(
 ) -> crate::session::tools::ToolContext {
   let mut context =
     crate::session::tools::ToolContext::inactive(crate::session::provider::PromptMode::Chat);
-  context.bind_test_tasks(handle.get::<SessionTasks>().clone());
+  context.bind_test_session(
+    handle.context.view.session.clone(),
+    handle.get::<crate::session::command_records::CommandRecords>(),
+  );
   context.questions = Some(handle.get::<SessionQuestions>().clone());
   context.question_events = Some(handle.sender.question_events());
   context.question_exchange_id = Some(exchange.into());
@@ -106,4 +109,22 @@ pub(super) fn creation(
     crate::session::QuestionCreationOrigin::Workflow,
     context.callback_permit().unwrap(),
   )?)
+}
+
+#[tokio::test]
+async fn question_intake_rejects_a_callback_from_another_opening() -> Result<()> {
+  use crate::session::QuestionEventError;
+
+  let (_root, handle, exchange) = fixture().await?;
+  let earlier_opening = Arc::default();
+  let mut context = context(&handle, &exchange);
+  context.bind_test_session(handle.context.view.session.clone(), &earlier_opening);
+  let result = handle
+    .sender
+    .question_events()
+    .begin_wait(creation(&context, &exchange, "earlier-wait")?)
+    .await;
+  assert!(matches!(result, Err(QuestionEventError::ForeignScope)));
+  handle.finish_session_task().await?;
+  Ok(())
 }

@@ -581,7 +581,10 @@ fn generation_probe(providers: &crate::MockProvider) -> Result<GenerationProbe> 
 #[tokio::test]
 async fn isolated_generation_submits_only_on_demand_and_returns_before_collection() -> Result<()> {
   let providers = crate::MockProvider::default();
-  use forge_harness::{harness::sessions::CancellationToken, session::provider::TextGeneration};
+  use forge_harness::{
+    harness::sessions::{CancellationToken, fixtures::generate_text},
+    session::provider::TextGeneration,
+  };
 
   let root = tempfile::tempdir()?;
   let host = crate::service_with(&providers);
@@ -596,9 +599,9 @@ async fn isolated_generation_submits_only_on_demand_and_returns_before_collectio
   let purpose = TextGeneration::CommitMessage;
   assert!(opens.try_recv().is_err());
   assert!(prompts.try_recv().is_err());
-  let text = host
-    .generate_text(config, &workspace, purpose, "Staged diff", CancellationToken::new())
-    .await?;
+  let text = generate_text(
+    &host, config, &workspace, purpose, "Staged diff", CancellationToken::new(),
+  ).await?;
   assert_eq!(text, "fix: retain edits");
   opens.recv().await.context("generation did not open")?;
   let (model, empty_tools, no_endpoint) =
@@ -623,7 +626,10 @@ async fn isolated_generation_submits_only_on_demand_and_returns_before_collectio
 #[tokio::test]
 async fn isolated_generation_rejects_missing_models_and_cancels_in_flight() -> Result<()> {
   let providers = crate::MockProvider::default();
-  use forge_harness::{harness::sessions::CancellationToken, session::provider::TextGeneration};
+  use forge_harness::{
+    harness::sessions::{CancellationToken, fixtures::generate_text},
+    session::provider::TextGeneration,
+  };
   let root = tempfile::tempdir()?;
   let host = crate::service_with(&providers);
   let (submitted, mut prompts) = mpsc::unbounded_channel();
@@ -648,15 +654,14 @@ async fn isolated_generation_rejects_missing_models_and_cancels_in_flight() -> R
   unsupported.service_tier = forge_provider_api::ServiceTier::Ultrafast;
   let purpose = TextGeneration::CommitMessage;
   for invalid in [missing, unsupported] {
-    let rejected = host
-      .generate_text(invalid, &workspace, purpose, "diff", CancellationToken::new())
+    let rejected = generate_text(&host, invalid, &workspace, purpose, "diff", CancellationToken::new())
       .await
       .expect_err("generation accepted unavailable settings");
     assert!(format!("{rejected:#}").contains("generation failed"), "{rejected:#}");
     assert!(prompts.try_recv().is_err());
   }
   let cancel = CancellationToken::new();
-  let task = host.generate_text(config, &workspace, purpose, "diff", cancel.clone());
+  let task = generate_text(&host, config, &workspace, purpose, "diff", cancel.clone());
   let (outcome, ()) = tokio::join!(task, async {
     prompts.recv().await.expect("generation submitted");
     cancel.cancel();
@@ -778,7 +783,7 @@ async fn report_create_waits_for_exact_review_and_preserves_existing_reports() -
   let mut access = store
     .load_session(&session)?
     .context("missing session")?
-    .access;
+    .details.access;
   access.write_access = forge_provider_api::access::WriteScope::Off;
   client
     .rpc(Some(&session), ConfigureSession::default().access(access))
@@ -945,7 +950,7 @@ async fn restricted_turn(root: &tempfile::TempDir) -> Result<(Client, Turn)> {
   let mut access = store
     .load_session(session)?
     .context("missing session")?
-    .access;
+    .details.access;
   access.write_access = forge_provider_api::access::WriteScope::Off;
   client
     .rpc(Some(session), ConfigureSession::default().access(access))
@@ -986,7 +991,7 @@ async fn session_inspection_finds_the_same_exchange_by_search_list_and_id() -> R
     .store
     .load_session(&test.session)?
     .context("missing session")?
-    .access;
+    .details.access;
   access.read_access = forge_provider_api::access::DirectoryScope::Workspace;
   test
     .client

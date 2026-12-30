@@ -4,7 +4,6 @@ mod exchanges;
 mod fork;
 mod messages;
 mod notices;
-mod pending;
 mod preferences;
 mod prompts;
 mod provenance;
@@ -19,8 +18,7 @@ mod usage;
 
 use {
   forge_history::{Result, turn::TurnKey},
-  forge_provider_api::{InvocationScope, TurnAddress, TurnId},
-  forge_thread_identity::ThreadIdentity,
+  forge_provider_api::{InvocationScope, ThreadId, TurnAddress, TurnId},
   rusqlite::{
     Connection,
     hooks::{AuthAction, AuthContext, Authorization},
@@ -75,7 +73,7 @@ fn deny_event_reads(connection: &Connection) -> Result<()> {
 
 /// Build the native address for an admitted fixture turn.
 fn fixture_address(turn: TurnKey<'_>) -> Result<TurnAddress> {
-  let thread_id = ThreadIdentity::root(turn.session_id).thread_id();
+  let thread_id = ThreadId::root(turn.session_id)?;
   let turn_id = TurnId::new(turn.turn_id)?;
   Ok(TurnAddress {
     scope: InvocationScope {

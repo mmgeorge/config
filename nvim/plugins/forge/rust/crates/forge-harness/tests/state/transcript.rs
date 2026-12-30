@@ -1,8 +1,6 @@
 mod checks;
-mod document;
 mod entries;
 mod review;
-mod status;
 mod steering;
 
 use {

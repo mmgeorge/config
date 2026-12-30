@@ -2,7 +2,7 @@ use {
   crate::{
     error::Result,
     session::{
-      ActiveExchange, Session, SessionUpdate,
+      ActiveExchange, SessionRuntime, SessionUpdate,
       provider::{EventScope, NativeBindingStatus, ThreadScope},
       timeline::SharedTimeline,
     },
@@ -13,7 +13,7 @@ use {
 
 /// Apply a thread reading once, independently of whether a turn can claim it.
 pub(in crate::session) fn apply_context_report(
-  live: &mut Session,
+  live: &mut SessionRuntime,
   binding: &BindingId,
   scope: &EventScope,
   active_exchange: Option<(&mut ActiveExchange, &crate::session::provider::InvocationScope)>,

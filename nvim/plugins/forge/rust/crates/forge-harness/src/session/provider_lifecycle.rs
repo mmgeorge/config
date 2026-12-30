@@ -22,7 +22,7 @@ impl ProviderInitialization {
   /// Save the session only if it still uses this provider.
   pub(crate) fn apply(
     self,
-    live: &mut crate::session::Session,
+    live: &mut crate::session::SessionRuntime,
   ) -> Result<(), ProviderLifecycleError> {
     if !Arc::ptr_eq(&self.provider, &live.provider_handle()) {
       return Err(ProviderLifecycleError::ProviderChanged);

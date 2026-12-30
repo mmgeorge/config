@@ -24,7 +24,7 @@ struct Repository {
 
 /// A GitHub attachment link suitable for insertion into a Markdown image.
 #[derive(Deserialize, Serialize)]
-pub struct UploadedImage {
+pub(crate) struct UploadedImage {
   url: String,
 }
 

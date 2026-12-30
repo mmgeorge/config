@@ -13,6 +13,7 @@ forge-buffer = { workspace = true }
 forge-diff = { workspace = true }
 forge-diff-view = { workspace = true }
 forge-git = { workspace = true }
+forge-history = { workspace = true }
 forge-syntax = { workspace = true }
 gix = { workspace = true, features = ["sha1", "sha256", "attributes"] }
 notify = { workspace = true }

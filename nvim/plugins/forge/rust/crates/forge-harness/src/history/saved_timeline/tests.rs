@@ -218,7 +218,7 @@ fn timeline_window_preserves_tied_standalone_rows_and_attached_headers() -> Resu
 /// prompts.
 #[test]
 fn attachment_refills_older_history_without_replacing_visible_entries() -> Result<()> {
-  use crate::session::timeline::{SessionTimeline, SharedTimeline, ViewReply, ViewRequest};
+  use crate::session::timeline::{SessionTimeline, SharedTimeline};
 
   let (_history, store) = saved_history()?;
   store.connection.execute_batch(
@@ -287,14 +287,8 @@ fn attachment_refills_older_history_without_replacing_visible_entries() -> Resul
     None,
     "Previous must ask the editor to load more history at the oldest loaded prompt"
   );
-  let request = ViewRequest::HistoryBefore {
-    document: document.clone(),
-    revision: refreshed.revision,
-  };
-  let ViewReply::Sync(reply) = timeline.apply_request(request)?
-  else {
-    panic!("expected a history patch")
-  };
+  let reply =
+    timeline.with_older(&document, |timeline| timeline.sync(&document, refreshed.revision))?;
   assert!(!reply.state.history_pending);
   assert!(reply.snapshot.is_none());
   let full = timeline.read(|timeline| timeline.snapshot(&document))??;
@@ -1036,7 +1030,7 @@ fn saved_check_run_expands_under_its_category() -> Result<()> {
   run.commands[0].completed_at_ms = Some(11);
   run.state = CheckState::Failed;
   run.completed_at_ms = Some(11);
-  crate::history::check::finish(&mut store, &run, false)?;
+  assert!(crate::history::check::finish(&mut store, &run, false)?.is_none());
   store.connection.execute(
     "UPDATE exchange_summary SET check_has_detail=1, check_run_count=1,
             check_definition_count=1 WHERE exchange_id=1",

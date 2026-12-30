@@ -4,11 +4,11 @@ Plan review ties feedback and decisions to a specific version of a design. The w
 
 ## Document
 
-Harness supplies a working plan, a frozen revision or a completed report. `forge-plan-review` renders its Markdown, file comparisons and navigation targets. Neovim owns the visible buffer, cursor and unsent feedback.
+Harness selects a working plan, frozen revision or completed report. `forge-plan-review` admits the document before requesting the selected source from Harness, then analyzes and renders its Markdown, file comparisons and navigation targets. Neovim owns the visible buffer, cursor and unsent feedback. [Harness selection](../../rust/crates/forge-harness/src/harness/sessions/view.rs) · [Review store](../../rust/crates/forge-plan-review/src/review_document/store.rs)
 
-Analysis can finish after another revision opens. Before publishing a result the host checks that the document and revision still match the request. Neovim applies document patches only when their base matches the local revision. A fenced block whose parser fails keeps plain styling, and the reply carries the reason for the editor to show as a notice.
+The review store runs refresh analysis outside its document lock. Harness checks that the selected plan is still current during analysis and before publication. The store checks the document's admission and displayed version under its lock before publishing the result. Neovim applies document patches only when their base matches the local revision. A fenced block whose parser fails keeps plain styling, and the reply carries the reason for the editor to show as a notice.
 
-Neovim sends Mermaid blocks to the host for rendering. It supplies terminal grid dimensions for inline images and requests natural dimensions for browser previews. The host reserves each render in request order so a cancellation can reach it before the blocking worker starts. The worker returns PNG data through the editor connection. Closing the view cancels its outstanding render and discards late results. [Editor diagrams](../../lua/forge/views/plan_review/diagrams.lua) · [Host renderer](../../rust/crates/forge-host/src/plan_flow_image.rs)
+Neovim sends Mermaid blocks to the host for rendering. It supplies terminal grid dimensions for inline images and requests natural dimensions for browser previews. The host reserves each render in request order so a cancellation can reach it before the blocking worker starts. The worker returns PNG data through the editor connection. Closing the view cancels its outstanding render and discards late results. [Editor diagrams](../../lua/forge/views/plan_review/diagrams.lua) · [Host renderer](../../rust/crates/forge-host/src/diagram.rs)
 
 ## File comparisons
 
@@ -38,7 +38,7 @@ Neovim positions comment cards using the current review layout. Harness stores e
 
 ## Decisions
 
-Only one decision can be pending at a time. Neovim captures the working review when the reviewer submits the comment. A redraw or edit while the popup is open does not cancel the decision. Harness checks the review identity and source freshness again during acceptance. Workspace changes block approval and trigger a refresh prompt. A change request includes the affected paths in the planner's feedback. Outstanding revision comments send the design back for changes. Question-only discussions do not trigger that transition.
+Only one decision can be pending at a time. When Neovim submits a decision from an open review, it identifies the displayed document. The review store saves any supplied annotation edits against the saved source digest before capturing the plan and comments on display. Harness binds the decision to that capture and checks the review identity and source freshness again during acceptance. Workspace changes block approval and trigger a refresh prompt. A change request includes the affected paths in the planner's feedback. Outstanding revision comments send the design back for changes. Harness can keep a plan in review while it records clarification answers.
 
 When acceptance requires additional choices, the session retains the decision until the answers are saved. Closing a picker cannot implicitly answer a question or authorize execution.
 

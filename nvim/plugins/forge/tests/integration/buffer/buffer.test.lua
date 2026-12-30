@@ -78,6 +78,25 @@ T["replaying_a_row_append_preserves_cursor_and_extmark"] = function()
   eq(vim.api.nvim_buf_get_extmark_by_id(bufnr, namespace, mark, {}), { 0, 0 })
 end
 
+T["about text opens as a source document"] = function()
+  local rpc = require("forge.rpc")
+  local source = require("forge.source_document")
+  local host = mock_client.new()
+  host:handle(rpc.repository_source_document, function(request)
+    if request.spec.params.operation ~= "about_message" then request:reply({}) end
+  end)
+  local state = source.open_about({ workspace = vim.fn.getcwd(), status_document = "garden", message = "Plant thyme" })
+  MiniTest.finally(function() pcall(source.close, state) end)
+  local opening = host:take(rpc.repository_source_document)
+  eq(opening.spec.params, { operation = "about_message", document = state.document, text = "Plant thyme" })
+  opening:reply({ title = "About", object = "garden-about", more = false, state = { state = "ready" },
+    snapshot = { document = state.document, revision = 1, block = {
+      { id = "about", text = { "Plant thyme" }, metadata = { target = {}, decoration = {}, editable_region = {} } },
+    } } })
+  wait_until(function() return vim.api.nvim_get_current_buf() == state.replica.buffer end, "about source did not open")
+  eq(buffer.lines(state.replica.buffer), { "Plant thyme" })
+end
+
 T["saved edit opens the closest position in an unsaved buffer"] = function()
   local rpc = require("forge.rpc")
   local source = require("forge.source_document")
@@ -88,7 +107,7 @@ T["saved edit opens the closest position in an unsaved buffer"] = function()
   block.metadata = { target = {}, decoration = {}, editable_region = {},
     source_lines = mock_client.recording("saved-diff-lines.json") }
   initial.snapshot.block, initial.more = { block }, false
-  host:handle(rpc.active.document, function(request)
+  host:handle(rpc.active.diff_open, function(request)
     initial.snapshot.document = request.spec.params.document
     request:reply(initial)
   end)
@@ -164,7 +183,7 @@ T["saved diff opens a captured gap through the revisioned source document"] = fu
   block.metadata.gaps = { gap }
   block.metadata.gutter = { { position = { row = 0, column = 0 }, placement = "inline", priority = 100,
     chunk = { { text = "↑ ", capture = "ForgeDiffGapArrow" }, { text = "22", capture = "ForgeDiffGapCount" } } } }
-  host:handle(rpc.active.document, function(request)
+  host:handle(rpc.active.diff_open, function(request)
     initial.snapshot.document = request.spec.params.document
     request:reply(initial)
   end)
@@ -191,11 +210,9 @@ T["saved_diff_updates_preserve_each_split_cursor"] = function()
   local host = mock_client.new()
   local fixtures = mock_client.recording("saved-diff-controls.json")
   local controls, notices = 0, notify.capture()
-  host:handle(rpc.active.document, function(request)
-    eq(request.spec.params.operation, "open_diff")
-    fixtures.initial.snapshot.document = request.spec.params.document
-    request:reply(fixtures.initial)
-  end)
+  local selection = { document = "transcript", revision = 1, view = "transcript-view", sequence = 1,
+    action = "activate", block = "saved-edit", position = { row = 0, column = 0 } }
+  host:defer(rpc.active.diff_open)
   host:handle(rpc.repository_source_document, function(request)
     local operation = request.spec.params.operation
     if operation == "demand" then
@@ -205,7 +222,12 @@ T["saved_diff_updates_preserve_each_split_cursor"] = function()
       request:reply({})
     end
   end)
-  state = source.open_harness_diff({ session_id = "saved-fixture", input = {} })
+  state = source.open_harness_diff({ session_id = "saved-fixture", input = selection })
+  local opening = host:take(rpc.active.diff_open)
+  eq({ opening.spec.method, opening.spec.session_id }, { "session.diff.open", "saved-fixture" })
+  eq(opening.spec.params, { document = state.document, input = selection })
+  fixtures.initial.snapshot.document = state.document
+  opening:reply(fixtures.initial)
   local bufnr = state.replica.buffer
   wait_until(function() return vim.api.nvim_get_current_buf() == bufnr end, "saved diff did not open")
   local first = vim.api.nvim_get_current_win()

@@ -1,5 +1,5 @@
 use {
-  super::{StatusDocumentOutcome, StatusDocumentReply, StatusRequest, reply},
+  super::{StatusDocumentReply, StatusRequest, reply},
   crate::{StatusService, error::{Result, ensure}},
   base64::{Engine, engine::general_purpose::STANDARD},
   forge_buffer::identity::DocumentId,
@@ -19,8 +19,8 @@ pub(crate) async fn document(
   status: &StatusService,
   request: StatusRequest,
   context: &RequestContext,
-) -> Result<StatusDocumentOutcome> {
-  let reply = match request {
+) -> Result<StatusDocumentReply> {
+  Ok(match request {
     StatusRequest::Commit { document, message } => {
       commit(status, document, message).await?
     },
@@ -81,18 +81,6 @@ pub(crate) async fn document(
     },
     StatusRequest::Review { input, selection } => {
       StatusDocumentReply::Delta(status.review(input, selection).await?)
-    },
-    StatusRequest::CaptureDiscussion { source } => {
-      let (data_root, workspace, source) = source.resolve(status).await?;
-      return Ok(StatusDocumentOutcome::Capture { data_root, workspace, source });
-    },
-    StatusRequest::MapDiscussion {
-      source,
-      blob,
-      ranges,
-    } => {
-      let (data_root, _, source) = source.resolve(status).await?;
-      return Ok(StatusDocumentOutcome::Map { data_root, source, blob, ranges });
     },
     StatusRequest::LineCounts { document, files } => {
       StatusDocumentReply::Counts(status.line_counts(&document, files).await?)
@@ -171,8 +159,7 @@ pub(crate) async fn document(
     StatusRequest::Close { document } => StatusDocumentReply::Closed(reply::Closed {
       closed: status.close_collected(&document).await,
     }),
-  };
-  Ok(StatusDocumentOutcome::Reply(reply))
+  })
 }
 
 async fn commit(

@@ -2,7 +2,7 @@
 
 Status displays changes across three versions of a checkout. Staged changes compare HEAD with the index. Unstaged changes compare the index with the worktree. A single file can appear in both sections, so its path alone cannot identify the edit a user selected.
 
-`forge-status` owns documents, selections and pending mutations. It resolves document and context requests, and the host forwards document updates to Neovim. Status uses the shared Git repository store for reads and writes. Neovim owns the reader's position and local input. [Status requests](../../rust/crates/forge-status/src/rpc.rs) · [Git repositories](git-repositories.md)
+`forge-status` owns documents, selections and pending mutations. It handles document, context and navigation RPCs directly. Status stores and reads discussion snapshots through History. The host forwards document updates to Neovim. Status uses the shared Git repository store for reads and writes. Neovim owns the reader's position and local input. [Status requests](../../rust/crates/forge-status/src/rpc.rs) · [Git repositories](git-repositories.md)
 
 ## Status documents
 
@@ -77,8 +77,8 @@ In panes configured for the native mux, Neovim sends a random request identifier
 
 ## Source documents
 
-Status resolves commit-message and About requests to text. The host opens that text in the shared source document registry, where later editor actions address it by document ID. The same registry serves repository source and saved session diffs. It prepares the document and its view settings, then checks admission, closure and duplicate identity under the registry lock before publishing. A saved diff whose structured comparison falls back to raw text carries its diagnostic from the first publication. [Host composition](../../rust/crates/forge-host/src/services/status_requests.rs) · [Source documents](../../rust/crates/forge-source-view/src/source_document.rs)
+Source opens commit messages and About text in the shared source document registry. Git reads the exact commit selected in Status, even if the branch has moved. The same registry serves repository source and saved session diffs. It prepares the document and its view settings, then checks admission, closure and duplicate identity under the registry lock before publishing. A saved diff whose structured comparison falls back to raw text carries its diagnostic from the first publication. [Host composition](../../rust/crates/forge-host/src/host.rs) · [Source documents](../../rust/crates/forge-source-view/src/source_document.rs)
 
 ## Diff questions
 
-A discussion captures the selected source when its composer opens. Status resolves the displayed file generation and side, then the host saves those exact bytes through the history object store. When the display changes, the host reads the saved object and Status maps its original ranges to the current source. Each submission records the receiving Harness session and input, then links the admitted exchange. Replies occupy their submission slots even when they arrive out of order. [Discussion objects](../../rust/crates/forge-host/src/services/status_requests/status_anchor.rs)
+A discussion captures the selected source when its composer opens. Status checks the displayed file generation and side, then saves those exact bytes through the leased history object store. When the display changes, Status reads the saved object and maps its original ranges to the current source. Each submission records the receiving Harness session and input, then links the admitted exchange. Replies occupy their submission slots even when they arrive out of order. [Discussion objects](../../rust/crates/forge-status/src/service.rs)

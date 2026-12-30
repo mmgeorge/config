@@ -114,7 +114,7 @@ async fn stop_while_finishing_closes_the_exchange_as_cancelled() -> Result<()> {
       stopped = true;
       check.state = CheckState::Interrupted;
       check.completed_at_ms = Some(3);
-      crate::history::check::finish(&mut live.store, &check, false)?;
+      assert!(crate::history::check::finish(&mut live.store, &check, false)?.is_none());
       for event in [
         ExchangeEvent::Stop(StopUpdate::Started(stop)),
         ExchangeEvent::Stop(StopUpdate::Confirmed(stop)),
@@ -147,7 +147,7 @@ async fn stop_while_finishing_closes_the_exchange_as_cancelled() -> Result<()> {
 
 /// Build a finalizing mock-provider request without starting any native work.
 async fn finalizing_fixture()
--> Result<(Session, InputRequest, tempfile::TempDir, tempfile::TempDir)> {
+-> Result<(SessionRuntime, InputRequest, tempfile::TempDir, tempfile::TempDir)> {
   let workspace = crate::session::test::repository();
   let data = tempfile::tempdir()?;
   let mut live = crate::session::test::fixture_state(workspace.path(), data.path());

@@ -3,7 +3,7 @@ use {
   forge_exchange::question::QuestionSnapshot,
   forge_harness::{
     protocol::input::{EventCursor, InputSnapshot, PromptDraft, SessionStatus},
-    session::SessionInfo,
+    session::SessionRecord,
     task::{Task, TaskStatus},
   },
   forge_protocol::RpcRequest,
@@ -33,7 +33,7 @@ impl RpcRequest for GetState {
 /// Session and input queue at one editor event cursor.
 #[derive(Debug, Deserialize)]
 pub struct ActiveState {
-  pub session: SessionInfo,
+  pub session: SessionRecord,
   pub status: SessionStatus,
   pub input: InputSnapshot,
   #[serde(rename = "live_publication")]

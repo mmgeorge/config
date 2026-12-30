@@ -45,7 +45,7 @@ async fn direct_document_changes_share_the_idle_session_batch() -> Result<()> {
   let opened = opened
     .decode_result::<crate::protocol::session::SessionSnapshot>()?
     .context("session response missing")?;
-  let session = opened.session.id.as_str();
+  let session = opened.session.details.id.as_str();
   let handle = service.registry().await?.resolve(session).await?;
   let (sink, mut output) = forge_protocol::outbound::channel();
   handle.attach_editor(&sink)?;

@@ -583,9 +583,9 @@ pub(crate) fn persist_test_session(root: &std::path::Path, id: &str) -> crate::e
   if store.load_session(id)?.is_some() {
     return Ok(());
   }
-  let session = crate::session::SessionInfo {
+  let session = crate::session::SessionDetails {
     id: id.into(),
-    primary_agent_id: forge_thread_identity::primary_agent_id(id),
+    primary_agent_id: forge_provider_api::identity::primary_agent_id(id),
     name: "Core evidence fixture".into(),
     workspace: "workspace".into(),
     provider: "mock".into(),
@@ -609,11 +609,10 @@ pub(crate) fn persist_test_session(root: &std::path::Path, id: &str) -> crate::e
     service_tier: Default::default(),
     access: Default::default(),
     shell: Default::default(),
-    active_task: None,
     lease_owner: None,
     native_fork: false,
     native_compact: false,
     context_usage: None,
   };
-  store.save_session(&session)
+  store.save_session_details(&session)
 }

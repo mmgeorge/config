@@ -4,9 +4,8 @@ use {
   super::{ProviderState, SessionLoop, scheduling},
   crate::{
     error::Result,
-    history::session_cache::SessionCache,
     session::{
-      OutputUpdate, Session, command::CommandId, command_queue::CommandQueue,
+      OutputUpdate, SessionRuntime, command::CommandId, command_queue::CommandQueue,
       context::SessionContext, input::SessionInputQueue, provider::SessionProvider,
       timeline::SharedTimeline,
     },
@@ -35,7 +34,7 @@ async fn send_session_snapshot(services: &SessionContext) -> Result<()> {
       .get::<SharedTimeline>()
       .update(|timeline| {
         timeline.refresh_task_notices(
-          view.get::<SessionCache>(),
+          &view.session,
           snapshot.status.clone(),
           snapshot.check_status.take(),
           snapshot.status_thoughts,
@@ -66,7 +65,7 @@ async fn send_session_snapshot(services: &SessionContext) -> Result<()> {
 /// such as an input command or a turn that failed before it started, leaves the
 /// prediction standing unless the status is rendered again.
 pub(super) fn refresh_idle_status(
-  live: &mut Session,
+  live: &mut SessionRuntime,
   services: &SessionContext,
   session: &str,
   step: u64,

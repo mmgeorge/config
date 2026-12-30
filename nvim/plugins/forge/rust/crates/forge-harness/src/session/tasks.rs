@@ -8,14 +8,13 @@ mod callback_permit;
 pub(crate) use callback_permit::{TaskCallbackPermit, TaskCallbackState};
 mod close;
 pub(crate) mod command;
-mod session_tasks;
+mod task_changes;
 pub(crate) use {
   close::{ApprovedPlanClose, PreparedPhaseClose, task_outcome_apply},
   forge_plan::ExecutionRevisionApproval,
-  session_tasks::{
-    SessionTasks, TaskCommitContext, latest_turn_completed_normally, turn_completed_normally,
-  },
+  task_changes::{latest_turn_completed_normally, turn_completed_normally},
 };
+pub(in crate::session) use task_changes::{ExecutionUpdate, TaskWrite};
 
 /// Describe what a review decided about the selected task.
 pub(crate) enum ReviewTask {

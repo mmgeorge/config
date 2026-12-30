@@ -14,7 +14,7 @@ use {
         TaskCommandOutcome,
       },
       command_records::{CommandRecords, CommandState},
-      tasks::SessionTasks,
+      tasks::TaskWrite,
       timeline::{SessionEventKind, SessionEventRecord, TimelinePlacement},
       view::SessionView,
     },
@@ -22,6 +22,23 @@ use {
   },
   std::path::Path,
 };
+
+/// Find the approval notice affected by committing an execution.
+pub(super) fn approval_notice(
+  change: &TaskWrite,
+  store: &crate::history::HistoryStore,
+  session_id: &str,
+) -> crate::error::Result<Option<TimelinePlacement>> {
+  let TaskWrite::Execution(prepared) = change
+  else {
+    return Ok(None);
+  };
+  let Some(receipt) = &prepared.change.records.plan_acceptance
+  else {
+    return Ok(None);
+  };
+  pending_notice(store, session_id, receipt)
+}
 
 /// Check that the answered review questions are still current before requesting
 /// plan approval.
@@ -33,8 +50,7 @@ pub(super) fn validate_answers(
   else {
     return Ok(());
   };
-  let store = ReadStore::current(data_root)
-    .map_err(|error| OperationError::Domain(error.into()))?;
+  let store = ReadStore::current(data_root).map_err(OperationError::Domain)?;
   let plan = store
     .load_plan(selection.source().id().as_str())
     .map_err(OperationError::Domain)?
@@ -61,8 +77,7 @@ pub(super) fn committed(
   current: Option<&Task>,
   view: &SessionView,
 ) -> Result<Option<TaskCommandOutcome>, OperationError> {
-  let store = ReadStore::current(&view.data_root)
-    .map_err(|error| OperationError::Domain(error.into()))?;
+  let store = ReadStore::current(&view.data_root).map_err(OperationError::Domain)?;
   let session_id = view.session_id();
   let Some(original) = terminal_history::committed_plan_acceptance(&store, session_id, selection)
     .map_err(OperationError::Domain)?
@@ -173,7 +188,7 @@ pub(super) fn reject(
 }
 
 /// Find the notice that will change when a pending terminal receipt settles.
-pub(super) fn pending_notice(
+fn pending_notice(
   store: &crate::history::HistoryStore,
   session_id: &str,
   receipt: &str,
@@ -192,7 +207,7 @@ pub(super) fn withdraw_refused(
   command: &Command,
   failure: &TaskCommandError,
   data_root: &Path,
-  tasks: &SessionTasks,
+  tasks: &crate::history::live_session::Session,
 ) -> Result<(), OperationError> {
   if !matches!(
     failure,
@@ -204,8 +219,7 @@ pub(super) fn withdraw_refused(
   else {
     return Ok(());
   };
-  let mut store = HistoryWriter::lease_for(data_root)
-    .map_err(|error| OperationError::Domain(error.into()))?;
+  let mut store = HistoryWriter::lease_for(data_root).map_err(OperationError::Domain)?;
   tasks
     .withdraw_refused_acceptance(&mut store, selection.source().id().as_str(), now_ms()?)
     .map_err(OperationError::Domain)?;

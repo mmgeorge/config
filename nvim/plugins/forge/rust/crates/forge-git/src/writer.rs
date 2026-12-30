@@ -1,9 +1,7 @@
 use {
   crate::{
     RepositoryPath,
-    command::{
-      CommandLimits, CommandProgressSink, CommandStream, diagnostic_command, progress_command,
-    },
+    command::{CommandLimits, CommandProgressSink, diagnostic_command, progress_command},
     error::{Context, Result, ensure},
     mutation::{MutationScope, OperationId},
     repository::RepositoryState,
@@ -16,11 +14,7 @@ use {
   std::{
     collections::HashSet,
     io::Write,
-    process::Command,
-    sync::{
-      Arc, Mutex,
-      atomic::{AtomicU64, Ordering},
-    },
+    sync::Arc,
     time::{Duration, Instant},
   },
   tokio::sync::oneshot,
@@ -218,38 +212,16 @@ pub enum GitWriteAction {
 
 pub(crate) type SettlementHandler = Arc<dyn Fn(&WriteOutcome) -> Result<()> + Send + Sync>;
 
-/// An admitted immutable intent. Dropping an unsubmitted intent releases its
-/// queue position.
+/// An admitted write with its source checks. Dropping an unsubmitted intent
+/// releases its queue position.
 pub struct GitWriteIntent {
   repository: Arc<RepositoryState>,
   action: GitWriteAction,
   precondition: Option<WritePrecondition>,
-  expected: Mutex<Option<(crate::snapshot::HeadState, Vec<crate::snapshot::PathSnapshot>)>>,
+  displayed_sources: Option<(crate::snapshot::HeadState, Vec<crate::snapshot::PathSnapshot>)>,
   reservation: IntentReservation,
-  progress: Option<CommandProgressSink>,
+  progress: Option<Arc<CommandProgressSink>>,
   settlement: Option<SettlementHandler>,
-}
-
-struct WriteExecution<'intent> {
-  intent: &'intent GitWriteIntent,
-  precondition: Option<WritePrecondition>,
-}
-
-impl std::ops::Deref for WriteExecution<'_> {
-  type Target = GitWriteIntent;
-
-  fn deref(&self) -> &Self::Target {
-    self.intent
-  }
-}
-
-impl WriteExecution<'_> {
-  fn precondition(&self) -> &WritePrecondition {
-    self
-      .precondition
-      .as_ref()
-      .expect("only a message-only commit runs without captured sources")
-  }
 }
 
 struct IntentReservation {
@@ -331,6 +303,45 @@ impl Drop for IntentReservation {
   }
 }
 
+impl RepositoryStore {
+  /// Reserve queue order without disk access and allow the caller to attach
+  /// source checks.
+  pub fn reserve(
+    self: &Arc<Self>,
+    repository: Arc<RepositoryState>,
+    action: GitWriteAction,
+  ) -> Result<GitWriteIntent> {
+    action.validate()?;
+    let operation = self.writes.admit(action.scopes(&repository)?)?;
+    tracing::info!(target: "forge::record", event_name = "git.write.admitted",
+            operation_id = operation.value(), count = action.path_slice().len());
+    let reservation = IntentReservation {
+      store: Arc::clone(self),
+      operation,
+      submitted: false,
+    };
+    Ok(GitWriteIntent {
+      repository,
+      action,
+      precondition: None,
+      displayed_sources: None,
+      reservation,
+      progress: None,
+      settlement: None,
+    })
+  }
+
+  /// Reserve a queue position and capture sources once preceding writes settle.
+  /// Submission revalidates these original sources.
+  pub async fn reserve_with_preconditions(
+    self: &Arc<Self>,
+    repository: Arc<RepositoryState>,
+    action: GitWriteAction,
+  ) -> Result<GitWriteIntent> {
+    self.reserve(repository, action)?.capture_preconditions().await
+  }
+}
+
 impl GitWriteIntent {
   /// Start a worker that holds the reservation through Git execution and
   /// settlement. Dropping its ticket requests cancellation.
@@ -347,71 +358,11 @@ impl GitWriteIntent {
     Ok(GitWriteTicket { operation, store, outcome, collected: false })
   }
 
-  /// Validate and admit the action before preparing the intent.
-  pub(crate) fn reserve(
-    store: &Arc<RepositoryStore>,
-    repository: Arc<RepositoryState>,
-    action: GitWriteAction,
-  ) -> Result<Self> {
-    action.validate()?;
-    let operation = store.writes.admit(action.scopes(&repository)?)?;
-    tracing::info!(target: "forge::record", event_name = "git.write.admitted",
-            operation_id = operation.value(), count = action.path_slice().len());
-    let reservation = IntentReservation {
-      store: Arc::clone(store),
-      operation,
-      submitted: false,
-    };
-    Ok(Self {
-      repository,
-      action,
-      precondition: None,
-      expected: Mutex::new(None),
-      reservation,
-      progress: None,
-      settlement: None,
-    })
-  }
-
-  /// Capture sources once preceding writes settle.
-  pub(crate) async fn capture_preconditions(self) -> Result<Self> {
-    let operation = self.reservation.operation;
-    let worker = Arc::clone(&self.repository);
-    let waiting = Instant::now();
-    self.store().writes.wait_ready(operation).await?;
-    record_stage(operation, "capture_wait", waiting);
-    let action = self.action;
-    let (action, precondition) = self
-      .reservation
-      .store
-      .read(Arc::clone(&self.repository), move |mut local, cancellation| {
-        let started = Instant::now();
-        let mut check = || {
-          cancellation.check()?;
-          ensure!(
-            started.elapsed() < Duration::from_secs(30),
-            "capturing sources for the Git write exceeded 30 seconds"
-          );
-          Ok(())
-        };
-        let precondition = WritePrecondition::capture(&mut local, &worker, &action, &mut check)?;
-        record_stage(operation, "capture", started);
-        Ok((action, precondition))
-      })
-      .await?
-      .value;
-    Ok(Self { action, precondition: Some(precondition), ..self })
-  }
-
-  fn store(&self) -> &Arc<RepositoryStore> {
-    &self.reservation.store
-  }
-
-  /// Reject displayed source snapshots that differ from this prepared write.
-  /// Check selected index entries and worktree stamps without reading unrelated
-  /// paths. Failure leaves the intent unsubmitted and performs no Git mutation.
+  /// Attach displayed sources to validate against the selected index entries
+  /// and worktree stamps. Validate immediately if sources were already captured,
+  /// or defer validation until execution can capture them.
   pub fn validate_source_snapshots(
-    &self,
+    &mut self,
     head: &crate::snapshot::HeadState,
     source_snapshots: Vec<crate::snapshot::PathSnapshot>,
   ) -> Result<()> {
@@ -432,8 +383,7 @@ impl GitWriteIntent {
       precondition.validate_snapshots(head, &source_snapshots)
     }
     else {
-      *self.expected.lock().expect("write expected-source lock") =
-        Some((head.clone(), source_snapshots));
+      self.displayed_sources = Some((head.clone(), source_snapshots));
       Ok(())
     }
   }
@@ -475,24 +425,71 @@ impl GitWriteIntent {
     Ok(())
   }
 
-  /// Attaches one bounded progress consumer before native execution starts.
-  pub fn set_progress(&mut self, progress: CommandProgressSink) {
-    let stdout = AtomicU64::new(0);
-    let stderr = AtomicU64::new(0);
-    self.progress = Some(Arc::new(move |mut chunk| {
-      let counter = match chunk.stream {
-        CommandStream::Stdout => &stdout,
-        CommandStream::Stderr => &stderr,
-      };
-      chunk.sequence = counter
-        .try_update(Ordering::AcqRel, Ordering::Acquire, |sequence| sequence.checked_add(1))
-        .map_err(|_| crate::error::rejected!("operation progress sequence exhausted"))?;
-      progress(chunk)
-    }));
-  }
-
   pub fn operation(&self) -> OperationId {
     self.reservation.operation
+  }
+
+  /// Attach one bounded progress consumer before native execution starts.
+  pub(crate) fn set_progress(&mut self, progress: CommandProgressSink) {
+    self.progress = Some(Arc::new(progress));
+  }
+
+  /// Capture sources once preceding writes settle.
+  async fn capture_preconditions(self) -> Result<Self> {
+    let operation = self.reservation.operation;
+    let worker = Arc::clone(&self.repository);
+    let waiting = Instant::now();
+    self.store().writes.wait_ready(operation).await?;
+    record_stage(operation, "capture_wait", waiting);
+    let action = self.action;
+    let (action, precondition) = self
+      .reservation
+      .store
+      .read(Arc::clone(&self.repository), move |mut local, cancellation| {
+        let started = Instant::now();
+        let mut check = || {
+          cancellation.check()?;
+          ensure!(
+            started.elapsed() < Duration::from_secs(30),
+            "capturing sources for the Git write exceeded 30 seconds"
+          );
+          Ok(())
+        };
+        let precondition = WritePrecondition::capture(&mut local, &worker, &action, &mut check)?;
+        record_stage(operation, "capture", started);
+        Ok((action, precondition))
+      })
+      .await?
+      .value;
+    Ok(Self { action, precondition: Some(precondition), ..self })
+  }
+
+  fn store(&self) -> &Arc<RepositoryStore> {
+    &self.reservation.store
+  }
+
+  fn prepare_execution(&mut self, check: &mut impl FnMut() -> Result<()>) -> Result<()> {
+    if matches!(self.action, GitWriteAction::Commit { .. }) && self.precondition.is_none() {
+      return Ok(());
+    }
+    let mut local = self.repository.local_repository()?;
+    if let Some(captured) = &self.precondition {
+      return captured.validate(&mut local, &self.repository, &self.action, check);
+    }
+    let captured = WritePrecondition::capture(&mut local, &self.repository, &self.action, check)?;
+    if let Some((head, sources)) = &self.displayed_sources {
+      captured.validate_snapshots(head, sources)?;
+    }
+    self.precondition = Some(captured);
+    self.displayed_sources = None;
+    Ok(())
+  }
+
+  fn precondition(&self) -> &WritePrecondition {
+    self
+      .precondition
+      .as_ref()
+      .expect("only a message-only commit runs without captured sources")
   }
 
   fn failure(&self, state: WriteTargetState, diagnostic: String) -> WriteOutcome {
@@ -808,56 +805,13 @@ fn execute(mut intent: GitWriteIntent, guard: AdmissionGuard) -> WriteOutcome {
     );
     Ok(())
   };
-  let prepared = (|| -> Result<Option<WritePrecondition>> {
-    if matches!(intent.action, GitWriteAction::Commit { .. }) && intent.precondition.is_none() {
-      return Ok(None);
-    }
-    let mut local = intent.repository.local_repository()?;
-    let precondition = match intent.precondition.take() {
-      Some(precondition) => {
-        precondition.validate(&mut local, &intent.repository, &intent.action, &mut check)?;
-        precondition
-      },
-      None => {
-        WritePrecondition::capture(&mut local, &intent.repository, &intent.action, &mut check)?
-      },
-    };
-    if let Some((head, source_snapshots)) = intent
-      .expected
-      .lock()
-      .expect("write expected-source lock")
-      .as_ref()
-    {
-      precondition.validate_snapshots(head, source_snapshots)?;
-    }
-    Ok(Some(precondition))
-  })();
+  let prepared = intent.prepare_execution(&mut check);
   record_stage(operation, "validate", started);
-  let precondition = match prepared {
-    Ok(precondition) => precondition,
-    Err(error) => {
-      let mut outcome = intent
-        .failure(WriteTargetState::Rejected, format!("write precondition rejected: {error:#}"));
-      outcome.failures.push(Arc::new(error));
-      if !outcome.affected.is_empty() {
-        match settle_paths(&intent.repository, SettlementScope::Paths(&outcome.affected)) {
-          Ok(path) => outcome.settled = Some(path),
-          Err(error) => {
-            retain_settlement_failure(&mut outcome, "rejected write reconciliation failed", error);
-          },
-        }
-        if let Err(error) = intent.repository.invalidate() {
-          retain_settlement_failure(&mut outcome, "rejected write invalidation failed", error);
-        }
-      }
-      leave_queue(guard, &outcome);
-      return outcome;
-    },
-  };
-  let intent = WriteExecution {
-    intent: &intent,
-    precondition,
-  };
+  if let Err(error) = prepared {
+    let outcome = settle_rejected_write(&intent, error);
+    leave_queue(guard, &outcome);
+    return outcome;
+  }
 
   let mut outcome = WriteOutcome {
     operation,
@@ -1022,6 +976,25 @@ fn execute(mut intent: GitWriteIntent, guard: AdmissionGuard) -> WriteOutcome {
   outcome
 }
 
+fn settle_rejected_write(intent: &GitWriteIntent, error: crate::GitError) -> WriteOutcome {
+  let mut outcome =
+    intent.failure(WriteTargetState::Rejected, format!("write precondition rejected: {error:#}"));
+  outcome.failures.push(Arc::new(error));
+  if outcome.affected.is_empty() {
+    return outcome;
+  }
+  match settle_paths(&intent.repository, SettlementScope::Paths(&outcome.affected)) {
+    Ok(path) => outcome.settled = Some(path),
+    Err(error) => {
+      retain_settlement_failure(&mut outcome, "rejected write reconciliation failed", error);
+    },
+  }
+  if let Err(error) = intent.repository.invalidate() {
+    retain_settlement_failure(&mut outcome, "rejected write invalidation failed", error);
+  }
+  outcome
+}
+
 /// Block later writes until reconciliation when the affected paths could not be
 /// read back.
 fn leave_queue(guard: AdmissionGuard, outcome: &WriteOutcome) {
@@ -1045,26 +1018,6 @@ fn record_stage(operation: OperationId, stage: &'static str, started: Instant) {
 fn record_command(operation: OperationId) {
   tracing::info!(target: "forge::record", event_name = "git.write.command",
         operation_id = operation.value());
-}
-
-pub(crate) fn git_command(repository: &RepositoryState) -> Result<Command> {
-  let mut command = Command::new("git");
-  command
-    .args([
-      "--no-pager",
-      "--no-optional-locks",
-      "--literal-pathspecs",
-      "-C",
-    ])
-    .arg(
-      repository
-        .identity
-        .worktree_root
-        .as_ref()
-        .context("write requires worktree root")?,
-    )
-    .args(["-c", "core.fsmonitor=false"]);
-  Ok(command)
 }
 
 fn bounded_diagnostic(text: &str) -> String {
@@ -1109,7 +1062,7 @@ fn completed_without_command() -> std::process::Output {
 }
 
 fn run_path_group(
-  intent: &WriteExecution<'_>,
+  intent: &GitWriteIntent,
   action: BulkAction,
   path: Vec<RepositoryPath>,
   check: &mut dyn FnMut() -> Result<()>,
@@ -1174,7 +1127,7 @@ fn run_path_group(
   if selected.is_empty() {
     return Ok(completed_without_command());
   }
-  let mut command = git_command(&intent.repository)?;
+  let mut command = intent.repository.git_command()?;
   match action {
     PathCommand::Stage => {
       command.arg("add");
@@ -1224,7 +1177,7 @@ fn run_path_group(
 }
 
 fn run_patch_group(
-  intent: &WriteExecution<'_>,
+  intent: &GitWriteIntent,
   direction: PatchDirection,
   target: &[PatchCapture<'_>],
   check: &mut dyn FnMut() -> Result<()>,
@@ -1235,7 +1188,7 @@ fn run_patch_group(
     let patch = encode_patch(capture.target, capture.before_exists, capture.after_exists)?;
     input.extend_from_slice(&patch);
   }
-  let mut command = git_command(&intent.repository)?;
+  let mut command = intent.repository.git_command()?;
   command.args(["apply", "--unidiff-zero", "--whitespace=nowarn"]);
   match direction {
     PatchDirection::Index { .. } => {
@@ -1264,12 +1217,12 @@ fn run_patch_group(
 }
 
 fn run_single_write(
-  intent: &WriteExecution<'_>,
+  intent: &GitWriteIntent,
   action: &GitWriteAction,
   check: &mut (impl Fn() -> Result<()> + Sync),
 ) -> Result<std::process::Output> {
   check()?;
-  let mut command = git_command(&intent.repository)?;
+  let mut command = intent.repository.git_command()?;
   let mut input = None;
   match action {
     GitWriteAction::RestoreBranchIndex(action) => {
@@ -1406,7 +1359,7 @@ fn run_single_write(
 }
 
 fn discard_staged_patch(
-  intent: &WriteExecution<'_>,
+  intent: &GitWriteIntent,
   target: &PatchTarget,
   check: &mut dyn FnMut() -> Result<()>,
 ) -> Result<std::process::Output> {
@@ -1434,14 +1387,14 @@ fn discard_staged_patch(
 }
 
 fn run_reverse_patch(
-  intent: &WriteExecution<'_>,
+  intent: &GitWriteIntent,
   patch: &[u8],
   step: ReversePatchStep,
   stderr_bytes: usize,
   check: &mut dyn FnMut() -> Result<()>,
 ) -> Result<std::process::Output> {
   check()?;
-  let mut command = git_command(&intent.repository)?;
+  let mut command = intent.repository.git_command()?;
   command.args([
     "apply",
     "--reverse",

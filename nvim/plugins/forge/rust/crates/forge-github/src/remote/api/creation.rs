@@ -17,7 +17,7 @@ const REPOSITORY_QUERY: &str =
   "query($owner:String!,$name:String!){repository(owner:$owner,name:$name){id nameWithOwner url}}";
 
 #[derive(Debug, Serialize)]
-pub struct CreationContext {
+pub(crate) struct CreationContext {
   pub(crate) repository: GithubRepositoryId,
   pub(crate) repository_node_id: String,
   pub(crate) branch: String,

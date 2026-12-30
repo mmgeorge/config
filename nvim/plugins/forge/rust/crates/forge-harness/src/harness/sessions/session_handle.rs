@@ -2,7 +2,7 @@
 use {
   super::*,
   crate::{
-    history::session_cache::SessionCache,
+    history::pending::PendingInputs,
     plan::review_document::PlanReviewStore,
     session::{
       SessionContext,
@@ -39,62 +39,8 @@ pub(super) struct SessionHandle {
 }
 
 impl SessionHandle {
-  /// Execute an admitted operation and collect its reply for the host to send.
-  pub(super) async fn execute(
-    self: &Arc<Self>,
-    operation: command::ActiveOperation,
-    syntax: &Arc<SourceAnalysis>,
-    lsp: &crate::session::tools::lsp::LspService,
-    sink: &outbound::Sender,
-    mut turn: crate::session::RequestTurn,
-  ) -> Result<CommandOutput> {
-    use command::ActiveOperation::*;
-    use crate::protocol::lsp::{Accepted, Analyze, Authorize, Respond};
-    if !matches!(&operation, Command { .. } | Question(_) | PlanAnswer(_) | UnsupportedAnswer) {
-      drop(turn.take());
-    }
-    ensure!(!self.input_stopping.load(Ordering::Acquire), SessionUnavailableError::Closing);
-    let session = self.context.view.session_id();
-    match operation {
-      Command { message, review, recover_configuration } => {
-        self.execute_runtime_command(message, review, recover_configuration, syntax, sink, turn).await
-      },
-      Question(question) => {
-        self.attach_input(sink)?;
-        respond_question(self, question, turn).await
-      },
-      PlanAnswer(request) => {
-        self.attach_input(sink)?;
-        respond_plan_answer(self, request, turn).await
-      },
-      UnsupportedAnswer => {
-        self.attach_input(sink)?;
-        crate::error::bail!("unsupported session operation session.active.question.answer")
-      },
-      Live(read) => {
-        self.attach_input(sink)?;
-        read.execute(self).await
-      },
-      Usage => self.provider_usage().await,
-      Billing(request) => usage_breakdown::respond_billing(self, session.to_owned(), request).await,
-      ProviderContext(request) => context::respond(self, request).await,
-      PlanFreshness(request) => task_state::respond_plan_freshness(self, request.decode_params()?).await,
-      LspAuthorize(mut request) => {
-        let Authorize { id, paths } = request.take_params()?;
-        Ok(CommandOutput::encode(lsp.authorize(session, &id, paths).await?)?)
-      },
-      LspAnalyze(mut request) => {
-        let Analyze { id, path, source } = request.take_params()?;
-        Ok(CommandOutput::encode(lsp.analyze(session, &id, &path, source, syntax).await?)?)
-      },
-      LspRespond(mut request) => {
-        lsp.respond(session, request.take_params::<Respond<Value>>()?)?;
-        Ok(CommandOutput::encode(Accepted { accepted: true })?)
-      },
-    }
-  }
-
-  async fn execute_runtime_command(
+  /// Run a session-loop command after any required configuration recovery.
+  pub(super) async fn execute_runtime_command(
     self: &Arc<Self>,
     message: command::CommandMessage,
     review: Option<task_state::CapturedReview>,
@@ -106,7 +52,7 @@ impl SessionHandle {
     if self.get::<SessionInputQueue>().is_provisional() && message.is_cancel() {
       return message.apply(self, review, syntax, sink, turn).await;
     }
-    if recover_configuration && self.get::<SessionCache>().configuration_is_uncertain() {
+    if recover_configuration && self.context.view.session.configuration_is_uncertain() {
       self.recover_session_events().await?;
       ensure!(!self.input_stopping.load(Ordering::Acquire), SessionUnavailableError::Closing);
     }
@@ -114,7 +60,8 @@ impl SessionHandle {
     message.apply(self, review, syntax, sink, turn).await
   }
 
-  async fn provider_usage(&self) -> Result<CommandOutput> {
+  /// Read usage for the current provider generation.
+  pub(super) async fn provider_usage(&self) -> Result<CommandOutput> {
     let provider = self.provider_handle();
     let catalog = self.get::<SessionProvider>().catalog.read().await.clone();
     let result = provider.usage_read(&catalog).await;
@@ -222,7 +169,7 @@ impl SessionHandle {
   }
 
   /// Start the session loop and retain its join handle.
-  pub(super) fn start(mut live: Session) -> Arc<Self> {
+  pub(super) fn start(mut live: SessionRuntime) -> Arc<Self> {
     let view = live.view();
     let records = view.get::<CommandRecords>().clone();
     let (sender, queue) = SessionQueue::open(records, live.output.clone());
@@ -279,6 +226,37 @@ impl SessionHandle {
     if let Some(task) = discovery {
       task.abort();
     }
+  }
+
+  /// Retire pending input and close the queue before collecting the session.
+  pub(super) async fn close_for_shutdown(&self) -> Result<()> {
+    self.get::<PendingInputs>().retire();
+    self.get::<PlanReviewStore>().close_all()?;
+    self.sender.close().await;
+    Ok(())
+  }
+
+  /// Collect the session loop and provider startup before retiring its drafts.
+  pub(super) async fn finish_shutdown(&self) -> Result<()> {
+    self.finish_session_task().await?;
+    // A fixture cancelled before Stop is recorded would report an interruption
+    // without a matching provider invocation.
+    if let Some(control) = self.provider_handle().mock_response_control() {
+      control.cancel_session(self.context.view.session_id());
+    }
+    let mut startup = self.provider_startup.lock().await;
+    if let Some(pending) = startup.as_mut() {
+      (&mut pending.task).await.context("provider startup failed during shutdown")?;
+      startup.take();
+    }
+    self.get::<SessionInputQueue>().retire();
+    Ok(())
+  }
+
+  /// Close transcript documents and release the stopped session's lease.
+  pub(super) async fn release_session(&self) -> Result<()> {
+    self.get::<SharedTimeline>().update(SessionTimeline::close_all)?;
+    self.context.live.lock().await.release_lease()
   }
 
   /// Stop the failed session loop and release its lease for reopening.
@@ -395,7 +373,7 @@ impl SessionHandle {
   pub(super) async fn recover_session_events(self: &Arc<Self>) -> Result<()> {
     let session_view = &self.context.view;
     let selected = self.get::<SessionProvider>().events.current();
-    if !selected.is_closed() && !session_view.get::<SessionCache>().configuration_is_uncertain() {
+    if !selected.is_closed() && !session_view.session.configuration_is_uncertain() {
       return Ok(());
     }
     self.sender.recover_listener(selected).await?;
@@ -413,7 +391,7 @@ impl SessionHandle {
   ) -> Result<()> {
     let session_view = &self.context.view;
     let selected = self.get::<SessionProvider>().events.current();
-    if !selected.is_closed() && !session_view.get::<SessionCache>().configuration_is_uncertain() {
+    if !selected.is_closed() && !session_view.session.configuration_is_uncertain() {
       return Ok(());
     }
     let recovery = self.sender.recover_provider_events(selected).await?;
@@ -471,8 +449,7 @@ impl SessionHandle {
       Ok(Some(InputRoute::Steering))
     }
     else if activity.phase != crate::session::ActivityPhase::Idle
-      || self
-        .get::<SessionCache>()
+      || self.context.view.session
         .awaiting_answer()
         .is_ok_and(|waiting| waiting)
     {
@@ -500,7 +477,7 @@ impl SessionHandle {
     // submission.
     if !queue.is_provisional()
       && (self.get::<SessionProvider>().events.current().is_closed()
-        || self.get::<SessionCache>().configuration_is_uncertain())
+        || self.context.view.session.configuration_is_uncertain())
       && matches!(
         &operation.action,
         InputAction::Submit { .. }

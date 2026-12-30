@@ -260,7 +260,8 @@ pub(super) async fn respond_billing(
       if let Entry::Vacant(entry) = usage.sessions.entry(session_id) {
         let session = history
           .load_session(entry.key())?
-          .context("usage session is missing")?;
+          .context("usage session is missing")?
+          .details;
         let forked = session_history::has_inherited_history(&history, entry.key())?;
         entry.insert(SessionUsage {
           copilot: session.provider == "copilot",

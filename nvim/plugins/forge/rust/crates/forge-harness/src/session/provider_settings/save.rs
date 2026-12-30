@@ -1,10 +1,10 @@
 use {
   super::{ProviderSettingsWrite, ResourceSelection, ValidatedSettings},
   crate::{
-    error::{Context, Result},
+    error::Result,
     history::{database::retry_while_busy, session::repository as session_history},
     session::{
-      ApprovalMode, Session, SessionInfo, preference_for_session,
+      ApprovalMode, SessionRuntime, SessionRecord, preference_for_session,
       provider::{ProviderError, ThreadIdentity, ThreadSettings, approval::Approvals},
       tools::lsp::LspSelection,
     },
@@ -19,18 +19,18 @@ use {
 /// session unchanged. Dropping an unconfirmed provider write then fences the
 /// provider, because it already runs with settings the session never saved.
 pub(crate) fn save_settings(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   mut validated: Box<ValidatedSettings>,
-) -> Result<SessionInfo> {
+) -> Result<SessionRecord> {
   crate::error::ensure!(
     !validated.resources_changed() || validated.provider_write.is_some(),
     "configuration provider reconciliation has not completed"
   );
   let previous_approval = session.info.approval_mode;
   let write = validated.provider_write.take();
-  let tasks = Arc::clone(session.view.get::<crate::session::tasks::SessionTasks>());
+  let live_session = Arc::clone(&session.view.session);
   let committed =
-    tasks.with_task_snapshot(|_| commit_settings(session, &mut validated, write.as_ref()));
+    live_session.with_task_snapshot(|_| commit_settings(session, &mut validated, write.as_ref()));
   match write {
     Some(write) => {
       committed.map_err(|error| error.context(ProviderError::MutationUnconfirmed))?;
@@ -46,7 +46,7 @@ pub(crate) fn save_settings(
 
 /// Write the global defaults, the remembered model and finally the session row.
 fn commit_settings(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   validated: &mut ValidatedSettings,
   write: Option<&ProviderSettingsWrite>,
 ) -> Result<()> {
@@ -89,7 +89,7 @@ fn commit_settings(
       .save_preference(&configured.workspace, &configured.provider, &preference)?;
   }
 
-  retry_while_busy(validated.commit_deadline, || {
+  configured.name = retry_while_busy(validated.commit_deadline, || {
     session_history::save_configured_session(
       &mut session.store,
       &configured,
@@ -103,7 +103,7 @@ fn commit_settings(
 
 /// Bring the live controls in line with the settings the session now records.
 fn apply_saved_settings(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   validated: &ValidatedSettings,
   previous_approval: ApprovalMode,
 ) -> Result<()> {
@@ -111,8 +111,8 @@ fn apply_saved_settings(
     session.applied_settings_revision = Some(revision);
   }
   let approvals = session.view.get::<Approvals>();
-  approvals.configure_timeout(&session.info.id, session.info.approval_timeout)?;
-  approvals.apply_write_scope(&session.info.id, session.info.access.write_access);
+  approvals.configure_timeout(session.info.approval_timeout)?;
+  approvals.apply_write_scope(session.info.access.write_access);
   if session.info.approval_mode != previous_approval {
     approvals
       .apply_approval_mode(&ThreadIdentity::root(&session.info.id), session.info.approval_mode)?;
@@ -139,10 +139,5 @@ fn apply_saved_settings(
   session
     .view
     .record_context_usage(&session.info.id, session.info.context_usage.as_ref())?;
-  session.info.name = session
-    .store
-    .load_session(&session.info.id)?
-    .context("owned session is missing")?
-    .name;
   Ok(())
 }

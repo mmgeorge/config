@@ -6,10 +6,9 @@ use {
     plan::{PlanFileStore, PlanRecord, PlanState, implementation_report::report_exchange},
     protocol::{RuntimeMethod, history::PlanChoice, thread::ListThreadExchanges},
     session::{
-      ExchangeState,
+      ExchangeState, SessionDetails,
       rollback::{ForkTurnReview, RewindProvider, UndoChoice, undo_choices},
     },
-    session_info::SessionInfo,
   },
   forge_protocol::message::Request,
   forge_provider_api::model::ProviderCapability,
@@ -129,7 +128,8 @@ pub(crate) fn read(
     let id = session_id.context("saved read requires a session")?;
     let session = store
       .load_session(id)?
-      .context("session context does not exist")?;
+      .context("session context does not exist")?
+      .details;
     if let Some(workspace) = workspace {
       crate::error::ensure!(
         crate::workspace::same(&session.workspace, &workspace.to_string_lossy()),
@@ -202,7 +202,7 @@ struct SavedReads<'store> {
   providers: forge_provider_api::registry::ProviderCatalog,
   data_root: &'store Path,
   store: &'store HistoryStore,
-  info: SessionInfo,
+  info: SessionDetails,
 }
 
 impl SavedReads<'_> {

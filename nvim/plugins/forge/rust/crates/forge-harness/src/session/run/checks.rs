@@ -4,7 +4,7 @@ use {
   super::SESSION_QUEUE_CAPACITY,
   crate::{
     error::Result,
-    history::pending_messages::PendingInputs,
+    history::pending::PendingInputs,
     session::{
       checks::{
         CheckSupervisor,

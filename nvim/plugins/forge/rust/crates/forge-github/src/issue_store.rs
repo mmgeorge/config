@@ -8,14 +8,17 @@ use {
   std::{fs, path::PathBuf, time::Duration},
 };
 
+#[cfg(test)]
+mod tests;
+
 mod search;
 pub(crate) use search::SearchOutput;
-pub use search::{IssueFilter, IssueSearch};
+pub(crate) use search::IssueSearch;
 
 /// Keep one SQLite cache per repository. Open connections only on blocking
 /// workers.
 #[derive(Clone, Debug)]
-pub struct IssueStore {
+pub(crate) struct IssueStore {
   database_path: PathBuf,
   repo: String,
   lock_timeout: Duration,
@@ -23,10 +26,10 @@ pub struct IssueStore {
 
 impl IssueStore {
   /// Lock deadline for interactive issue operations.
-  pub const DEFAULT_LOCK_TIMEOUT: Duration = Duration::from_secs(1);
+  pub(crate) const DEFAULT_LOCK_TIMEOUT: Duration = Duration::from_secs(1);
 
   /// Validate the repository without creating the cache.
-  pub fn new(database_path: PathBuf, repo: &str, lock_timeout: Duration) -> Result<Self> {
+  pub(crate) fn new(database_path: PathBuf, repo: &str, lock_timeout: Duration) -> Result<Self> {
     let repo = repo
       .trim()
       .trim_start_matches("https://github.com/")
@@ -74,7 +77,7 @@ impl IssueStore {
   }
 
   /// Commit issue rows, relationships, search entries and progress together.
-  pub fn upsert_page(&self, scope: SyncScope, page: PageInput) -> Result<()> {
+  pub(crate) fn upsert_page(&self, scope: SyncScope, page: PageInput) -> Result<()> {
     self.write(Some(scope), page)
   }
 
@@ -102,12 +105,12 @@ impl IssueStore {
 
   /// Search open issues in a consistent read transaction, returning one ranked
   /// page.
-  pub fn search(&self, request: IssueSearch) -> Result<SearchOutput> {
+  pub(crate) fn search(&self, request: IssueSearch) -> Result<SearchOutput> {
     self.read(|db| search::run(db, &self.repo, request))
   }
 
   /// Read committed progress for both independent imports.
-  pub fn read_state(&self) -> Result<RepoSyncState> {
+  pub(crate) fn read_state(&self) -> Result<RepoSyncState> {
     self.read(read_state)
   }
 
@@ -117,7 +120,7 @@ impl IssueStore {
   }
 
   /// Update the index without storing comments or advancing a sync cursor.
-  pub fn upsert_detail(&self, number: u64, item: &IssueDetail) -> Result<()> {
+  pub(crate) fn upsert_detail(&self, number: u64, item: &IssueDetail) -> Result<()> {
     ensure!(
       item.repo.eq_ignore_ascii_case(&self.repo) && item.number == number,
       "issue identity mismatch"
@@ -157,7 +160,7 @@ impl IssueStore {
   }
 
   /// Read every open issue, most recently updated first.
-  pub fn open_issues(&self) -> Result<Vec<OpenIssue>> {
+  pub(crate) fn open_issues(&self) -> Result<Vec<OpenIssue>> {
     self.read(|db| {
       let mut statement = db.prepare(
         "SELECT i.number,i.title,
@@ -179,7 +182,7 @@ impl IssueStore {
   }
 
   /// Delete only a repository cache under exclusive ownership.
-  pub fn delete_repository_cache(&self) -> Result<bool> {
+  pub(crate) fn delete_repository_cache(&self) -> Result<bool> {
     ensure!(
       self.database_path.ends_with("issues/issues.sqlite"),
       "repository deletion requires the current issues/issues.sqlite layout"

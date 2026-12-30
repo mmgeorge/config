@@ -79,7 +79,7 @@ mod tests {
     super::*,
     crate::{
       history::{
-        HistoryStore,
+        HistoryStore, TaskFence, TaskRecords,
         test::{running_exchange, session},
       },
       session::ExchangeOutcome,
@@ -91,7 +91,6 @@ mod tests {
     use {
       super::super::turn::{TurnFinish, TurnKey},
       crate::{
-        session::tasks::SessionTasks,
         task::{Task, TaskKind, WorkflowSnapshot},
       },
     };
@@ -100,21 +99,21 @@ mod tests {
     let mut store = HistoryStore::open(directory.path())?;
     let session = session("session", "/workspace");
     store.save_session(&session)?;
-    store.lock_session(&session.id, "owner")?;
-    let tasks = SessionTasks::new(store.session_cache(&session.id)?, Default::default())?;
+    store.lock_session(&session.details.id, "owner")?;
+    let tasks = store.live_session(&session.details.id)?;
     let task = Task::goal("Review the evidence".into(), Default::default(), 1);
-    store.commit_task_change(&session.id, None, 1, |active| {
+    tasks.commit_task(&mut store, TaskFence::Revision(None), 1, |active| {
       *active = Some(task);
-      Ok(())
+      Ok(((), TaskRecords::default()))
     })?;
     let mut exchange = running_exchange("1");
     store.save_allocated_exchange_opening(&mut exchange, None, None)?;
     let exchange_key = ExchangeKey {
-      session_id: &session.id,
+      session_id: &session.details.id,
       exchange_id: &exchange.id,
     };
     let charged = |store: &HistoryStore| {
-      let task = forge_history::session::task::<crate::task::Task>(&store.connection, &session.id)?
+      let task = forge_history::session::task::<crate::task::Task>(&store.connection, &session.details.id)?
         .context("goal task")?;
       let WorkflowSnapshot::Goal { goal } = &task.workflow
       else {
@@ -125,7 +124,7 @@ mod tests {
     };
     let finish_turn = |store: &mut HistoryStore, turn_id, now_ms| -> Result<_> {
       let turn = TurnKey {
-        session_id: &session.id,
+        session_id: &session.details.id,
         exchange_id: &exchange.id,
         turn_id,
       };
@@ -146,7 +145,7 @@ mod tests {
       let mut exchange = store
         .load_exchange(&exchange.id)?
         .context("goal exchange")?;
-      let permit = tasks.current()?.context("active goal")?.permit();
+      let permit = tasks.task()?.context("active goal")?.permit();
       tasks.record_task_turn(
         &permit,
         &exchange.id,
@@ -193,7 +192,7 @@ mod tests {
 
     drop(store);
     let mut store = HistoryStore::open(directory.path())?;
-    store.lock_session(&session.id, "replacement-owner")?;
+    store.lock_session(&session.details.id, "replacement-owner")?;
     assert!(close(&mut store)?.is_none());
     let (count, retained) = charged(&store)?;
     assert_eq!(count, 1);

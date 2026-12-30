@@ -4,7 +4,7 @@ use {
     issue_store::IssueStore,
     model::{GithubRepositoryId, PageInput, RepoSyncState, SyncScope},
     remote::{GithubRemote, IssuePage, IssuePageRequest, RemoteFailureKind},
-    service::GithubService,
+    service::StorageTaskStore,
   },
   serde::{Deserialize, Serialize},
   std::{
@@ -14,6 +14,9 @@ use {
   },
 };
 
+#[cfg(test)]
+mod tests;
+
 const MAX_RATE_RETRIES: usize = 3;
 const REMOTE_DEADLINE: Duration = Duration::from_secs(120);
 const RATE_DELAY: Duration = Duration::from_secs(60);
@@ -21,27 +24,27 @@ const RATE_DELAY: Duration = Duration::from_secs(60);
 /// One repository refresh for a scope of issues.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct SyncRequest {
-  pub repository: GithubRepositoryId,
-  pub scope: SyncScope,
+pub(crate) struct SyncRequest {
+  pub(crate) repository: GithubRepositoryId,
+  pub(crate) scope: SyncScope,
   #[serde(default)]
-  pub manual: bool,
+  pub(crate) manual: bool,
 }
 
 /// Completed refresh or a ten-minute freshness skip.
 #[derive(Clone, Debug, Serialize)]
-pub struct SyncOutcome {
-  pub refreshed: bool,
-  pub fetched: usize,
-  pub pages: usize,
+pub(crate) struct SyncOutcome {
+  pub(crate) refreshed: bool,
+  pub(crate) fetched: usize,
+  pub(crate) pages: usize,
 }
 
 /// Current sync activity. Slow observers retain only the newest progress value.
 #[derive(Clone, Debug, Default, Serialize)]
-pub struct SyncProgress {
+pub(crate) struct SyncProgress {
   pub(crate) unknown_offset: bool,
   pub(crate) phase: SyncPhase,
-  pub fetched: usize,
+  pub(crate) fetched: usize,
   pub(crate) total: Option<u64>,
   pub(crate) pages: usize,
   pub(crate) retry_after_ms: Option<u64>,
@@ -75,8 +78,8 @@ impl SyncReporter {
 }
 
 pub(crate) async fn run(
-  service: GithubService,
-  remote: Arc<dyn GithubRemote>,
+  storage: Arc<StorageTaskStore>,
+  remote: &dyn GithubRemote,
   store: IssueStore,
   request: SyncRequest,
   state: RepoSyncState,
@@ -156,7 +159,7 @@ pub(crate) async fn run(
       };
       let result = tokio::select! {
           biased;
-          _ = service.closed() => bail!("GitHub sync admission is closed"),
+          _ = storage.closed() => bail!("GitHub sync admission is closed"),
           result = tokio::time::timeout(REMOTE_DEADLINE, async { remote.read_issues(page_request).await }) => result.context("GitHub issue page deadline exceeded")?,
       };
       match result {
@@ -166,7 +169,7 @@ pub(crate) async fn run(
         {
           rate_retries += 1;
           progress.publish(SyncPhase::RateLimited, Some(60_000));
-          pause(&service, RATE_DELAY).await?;
+          pause(&storage, RATE_DELAY).await?;
         },
         Err(failure) => return Err(failure.into()),
       }
@@ -216,7 +219,7 @@ pub(crate) async fn run(
     };
     progress.publish(SyncPhase::Indexing, None);
     let scope = request.scope;
-    service
+    storage
       .with_store(store.clone(), false, move |store| store.upsert_page(scope, payload))
       .await?;
     outcome.fetched += count;
@@ -232,15 +235,15 @@ pub(crate) async fn run(
     closed_cursor = next_closed;
     if page.rate_remaining == Some(0) {
       progress.publish(SyncPhase::RateLimited, Some(60_000));
-      pause(&service, RATE_DELAY).await?;
+      pause(&storage, RATE_DELAY).await?;
     }
   }
 }
 
-async fn pause(service: &GithubService, duration: Duration) -> Result<()> {
+async fn pause(storage: &StorageTaskStore, duration: Duration) -> Result<()> {
   tokio::select! {
       biased;
-      _ = service.closed() => bail!("GitHub sync admission is closed"),
+      _ = storage.closed() => bail!("GitHub sync admission is closed"),
       _ = tokio::time::sleep(duration) => Ok(()),
   }
 }

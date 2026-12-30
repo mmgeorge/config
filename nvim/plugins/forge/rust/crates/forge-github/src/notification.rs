@@ -10,13 +10,16 @@ use {
   std::{collections::HashSet, future::Future, num::NonZeroU64, path::PathBuf, pin::Pin},
 };
 
+#[cfg(test)]
+mod tests;
+
 /// GitHub's page size before filtering unsupported subjects.
-pub const NOTIFICATION_PAGE_SIZE: usize = 100;
+pub(crate) const NOTIFICATION_PAGE_SIZE: usize = 100;
 
 /// An action requested by the user or a visible row's comment count read.
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum NotificationAction {
+pub(crate) enum NotificationAction {
   /// Read the issue conversation count without changing thread state.
   Count,
   /// Mark the notification read.
@@ -29,7 +32,7 @@ pub enum NotificationAction {
 
 /// A repeatable change to one notification thread.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum NotificationChange {
+pub(crate) enum NotificationChange {
   /// Mark the notification read.
   Read,
   /// Move the notification to Done.
@@ -48,7 +51,7 @@ pub(crate) enum NotificationKind {
 }
 
 /// Read and change repository notifications on GitHub.
-pub trait GithubNotificationRemote: Send + Sync {
+pub(crate) trait GithubNotificationRemote: Send + Sync {
   /// Read the comment count of one numbered issue or pull request.
   fn notification_count(
     &self,
@@ -74,42 +77,42 @@ pub trait GithubNotificationRemote: Send + Sync {
 /// A notification thread ID is distinct from the issue or pull request number.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct NotificationActionParams {
+pub(crate) struct NotificationActionParams {
   /// Workspace for shared request admission.
-  pub directory: PathBuf,
+  pub(crate) directory: PathBuf,
   /// Target repository checked before every write.
-  pub repository: GithubRepositoryId,
+  pub(crate) repository: GithubRepositoryId,
   /// Canonical decimal thread ID, kept as text across the Lua boundary.
-  pub id: String,
+  pub(crate) id: String,
   /// Requested operation.
-  pub action: NotificationAction,
+  pub(crate) action: NotificationAction,
   /// Subject number supplied only for the count read.
-  pub number: Option<NonZeroU64>,
+  pub(crate) number: Option<NonZeroU64>,
 }
 
 /// Successful writes have no additional result fields.
 #[derive(Debug, Serialize)]
-pub struct NotificationActionResult {
+pub(crate) struct NotificationActionResult {
   /// Conversation comment count for a count request.
   #[serde(skip_serializing_if = "Option::is_none")]
-  pub comments: Option<u64>,
+  pub(crate) comments: Option<u64>,
 }
 
 /// One page of notifications in the repository inbox or archive.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct NotificationReadRequest {
+pub(crate) struct NotificationReadRequest {
   /// Selected repository.
-  pub repository: GithubRepositoryId,
+  pub(crate) repository: GithubRepositoryId,
   /// Select Done threads instead of the inbox.
-  pub archived: bool,
+  pub(crate) archived: bool,
   /// One-based REST page, starting at one when omitted.
-  pub cursor: Option<std::num::NonZeroU32>,
+  pub(crate) cursor: Option<std::num::NonZeroU32>,
 }
 
 impl NotificationReadRequest {
   /// Include read threads while keeping inbox and archive disjoint.
-  pub fn endpoint(&self) -> String {
+  pub(crate) fn endpoint(&self) -> String {
     format!(
       "repos/{}/notifications?all=true&is_done={}&participating=true&per_page={NOTIFICATION_PAGE_SIZE}&page={}",
       self.repository.repository_name(),
@@ -121,9 +124,9 @@ impl NotificationReadRequest {
 
 /// A numbered issue or PR notification from the selected repository.
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
-pub struct NotificationRecord {
+pub(crate) struct NotificationRecord {
   /// Canonical decimal thread identity.
-  pub id: String,
+  pub(crate) id: String,
   /// Subject repository.
   pub(crate) repository: GithubRepositoryId,
   /// Subject title.
@@ -139,18 +142,18 @@ pub struct NotificationRecord {
   /// Issue or PR number.
   pub(crate) number: u64,
   /// Validated URL for the selected subject.
-  pub browser_url: String,
+  pub(crate) browser_url: String,
 }
 
 /// A filtered page may be empty while further pages exist.
 #[derive(Clone, Debug, Serialize)]
-pub struct NotificationPage {
+pub(crate) struct NotificationPage {
   /// Supported notifications in remote order.
-  pub record: Vec<NotificationRecord>,
+  pub(crate) record: Vec<NotificationRecord>,
   /// Next page to request.
-  pub next_cursor: Option<u32>,
+  pub(crate) next_cursor: Option<u32>,
   /// Whether GitHub supplied a final page.
-  pub complete: bool,
+  pub(crate) complete: bool,
 }
 
 #[derive(Deserialize)]
@@ -178,7 +181,7 @@ struct Subject {
 
 /// Use the raw page length for pagination even when every subject is filtered
 /// out.
-pub fn decode_page(bytes: &[u8], request: &NotificationReadRequest) -> Result<NotificationPage> {
+pub(crate) fn decode_page(bytes: &[u8], request: &NotificationReadRequest) -> Result<NotificationPage> {
   let raw: Vec<Notification> = serde_json::from_slice(bytes)?;
   let next_cursor = if raw.len() >= NOTIFICATION_PAGE_SIZE {
     Some(

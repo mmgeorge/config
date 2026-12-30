@@ -2,10 +2,10 @@ mod callbacks;
 mod turn_plan;
 pub(crate) use callbacks::{PlanToolOperation, PlanToolReply, PlanToolRequest, PlanToolSender};
 pub(in crate::session) use turn_plan::{PromptTask, TurnPlan};
-use crate::history::session_cache::SessionCache;
+
 use crate::plan::PlanFileStore;
 use {
-  super::Session,
+  super::SessionRuntime,
   crate::{
     error::{Context, Result},
     plan::{
@@ -324,7 +324,7 @@ impl ExecutionConformanceJob {
 }
 
 /// Capture the resources and timestamp needed by an unlocked workspace scan.
-pub(super) fn prepare_workspace_capture(session: &Session) -> WorkspaceCaptureJob {
+pub(super) fn prepare_workspace_capture(session: &SessionRuntime) -> WorkspaceCaptureJob {
   WorkspaceCaptureJob {
     workspace: PathBuf::from(&session.info.workspace),
     data_root: session.view.data_root.clone(),
@@ -337,7 +337,7 @@ pub(super) fn prepare_workspace_capture(session: &Session) -> WorkspaceCaptureJo
 
 /// Borrow the execution record from this session's task.
 pub(super) fn execution_record<'task>(
-  session: &Session,
+  session: &SessionRuntime,
   task: &'task crate::task::Task,
 ) -> Result<Option<&'task PlanExecutionRecord>> {
   let crate::task::WorkflowSnapshot::Implement { execution } = &task.workflow
@@ -354,7 +354,7 @@ pub(super) fn execution_record<'task>(
 /// Capture conformance inputs for a scan that runs outside session state
 /// ownership.
 fn prepare_execution_conformance(
-  session: &Session,
+  session: &SessionRuntime,
   execution: &PlanExecutionRecord,
   design: crate::plan::DeclarationDesign,
 ) -> Result<ExecutionConformanceJob> {
@@ -371,13 +371,13 @@ fn prepare_execution_conformance(
 
 /// Capture the inputs for a plan tool before releasing the session lock.
 pub(super) fn plan_tool_job(
-  session: &Session,
+  session: &SessionRuntime,
   task_permit: &crate::task::TaskPermit,
   operation: PlanToolOperation,
   interaction: &Exchange,
   scope: &crate::session::provider::InvocationScope,
 ) -> Result<PlanToolJob> {
-  let runtime = session.view.get::<SessionCache>().runtime()?;
+  let runtime = session.view.session.runtime()?;
   let (execution, plan) = validate_execution_plan(session, &runtime, task_permit)?;
   crate::error::ensure!(!session.turn_cancellation.is_requested(), "execution interrupted");
   let evidence = if matches!(&operation, PlanToolOperation::Complete { .. }) {
@@ -408,7 +408,7 @@ pub(super) fn plan_tool_job(
 }
 
 pub(super) fn apply_plan_tool(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   evidence: PlanToolEvidence,
   current_interaction: &mut Exchange,
 ) -> Result<PlanToolStage> {
@@ -429,7 +429,7 @@ pub(super) fn apply_plan_tool(
     exchange.still_current(current_interaction),
     "exchange changed while the plan tool was running"
   );
-  let runtime = session.view.get::<SessionCache>().runtime()?;
+  let runtime = session.view.session.runtime()?;
   let (current, current_plan) = validate_execution_plan(session, &runtime, &permit)?;
   crate::error::ensure!(
     forge_plan::digest_serialized(current)? == execution_digest
@@ -524,7 +524,7 @@ pub(super) fn apply_plan_tool(
       proposal.files = evidence.files;
       let comparison = evidence.comparison;
       if let Err(error) = execution.stage_completion(comparison.progress, now_ms) {
-        session.view.get::<crate::session::tasks::SessionTasks>().apply(
+        session.view.session.apply(
           &mut session.store,
           &proposal.permit,
           crate::task::TaskEvent::ExecutionUpdated(Box::new(proposal.execution)),
@@ -552,7 +552,7 @@ pub(super) fn apply_plan_tool(
 /// Check the requested result and prepare its report without changing task
 /// state.
 pub(super) fn validate_phase_report(
-  session: &Session,
+  session: &SessionRuntime,
   pending: &PendingExecutionPhase,
   interaction: &Exchange,
 ) -> Result<(
@@ -571,7 +571,7 @@ pub(super) fn validate_phase_report(
   if proposal.files != current {
     return Err(PlanVerificationError(proposal.files.changed_since(&current)).into());
   }
-  let runtime = session.view.get::<SessionCache>().runtime()?;
+  let runtime = session.view.session.runtime()?;
   let (current, plan) = validate_execution_plan(session, &runtime, &proposal.permit)?;
   let invalid =
     || PlanVerificationError("The implementation changed before exchange close.".into());
@@ -613,7 +613,7 @@ pub(super) fn validate_phase_report(
 
 /// Commit the amendment and its review row under the captured execution permit.
 fn commit_execution_amendment(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   proposal: PlanToolProposal,
   current_interaction: &mut Exchange,
   artifact: crate::session::ArtifactChange,
@@ -636,7 +636,7 @@ fn commit_execution_amendment(
   let revision = plan.model_revision;
   let (execution, approved_for_close) =
     current_interaction.commit_amendment(artifact, |record, change| {
-      session.view.get::<crate::session::tasks::SessionTasks>().submit_execution_amendment(
+      session.view.session.submit_execution_amendment(
         &mut session.store,
         &permit,
         crate::session::tasks::ExecutionAmendment {
@@ -667,13 +667,12 @@ fn commit_execution_amendment(
 /// Validate execution and accepted plan ownership against one published task
 /// revision.
 fn validate_execution_plan<'snapshot>(
-  session: &Session,
-  runtime: &'snapshot crate::history::session_cache::RuntimeSnapshot,
+  session: &SessionRuntime,
+  runtime: &'snapshot crate::history::live_session::RuntimeSnapshot,
   permit: &crate::task::TaskPermit,
 ) -> Result<(&'snapshot PlanExecutionRecord, &'snapshot crate::plan::PlanRecord)> {
-  permit.validate(runtime.active_task.as_ref())?;
-  let task = runtime
-    .active_task
+  permit.validate(runtime.task.as_ref())?;
+  let task = runtime.task
     .as_ref()
     .context("execution has no active task")?;
   let execution =
@@ -687,7 +686,7 @@ fn validate_execution_plan<'snapshot>(
 
 /// Validate and store captured content before staging its exchange reference.
 fn prepare_implementation_report_node(
-  session: &Session,
+  session: &SessionRuntime,
   execution: &mut PlanExecutionRecord,
   exchange_id: &str,
   mut report: ImplementationReport,
@@ -722,7 +721,7 @@ fn prepare_implementation_report_node(
 
 /// Restrict plan edits to the amendment directory for the accepted revision.
 pub(super) fn amendment_scope(
-  session: &Session,
+  session: &SessionRuntime,
   execution: &PlanExecutionRecord,
 ) -> Result<crate::plan::PlanAuthoringScope> {
   let baseline = execution_baseline(session, execution)?
@@ -739,7 +738,7 @@ pub(super) fn amendment_scope(
 }
 
 pub(super) fn execution_baseline<'session>(
-  session: &'session Session,
+  session: &'session SessionRuntime,
   execution: &PlanExecutionRecord,
 ) -> Result<Option<&'session Arc<crate::session::checkpoints::CheckpointRecord>>> {
   execution
@@ -757,11 +756,11 @@ pub(super) fn execution_baseline<'session>(
 
 /// Build the standing task from the accepted revision.
 pub(super) fn execution_task(
-  session: &Session,
-  runtime: &crate::history::session_cache::RuntimeSnapshot,
+  session: &SessionRuntime,
+  runtime: &crate::history::live_session::RuntimeSnapshot,
 ) -> Result<Option<forge_provider_api::forge::ExecuteTask>> {
   let Some(crate::task::WorkflowSnapshot::Implement { execution }) =
-    runtime.active_task.as_ref().map(|task| &task.workflow)
+    runtime.task.as_ref().map(|task| &task.workflow)
   else {
     return Ok(None);
   };

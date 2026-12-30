@@ -13,13 +13,13 @@ use {
   crate::session::provider::SessionProvider,
   crate::session::provider::submission::SubmissionStore,
   super::{
-    InputKind, InputKindExt as _, InputMatch, InputMessage, InputStatus, InputUpdate,
+    InputKind, InputKindExt as _, InputMatch, InputMessage, InputStatus, InputTransition, InputUpdate,
     submissions::{
       InputAbandonment, InputOutcome, InputSendResult, InputSubmissionError, InputSubmissions,
     },
   },
   crate::session::{
-    OutputUpdate, ExchangeResult, InputRequest, Session,
+    OutputUpdate, ExchangeResult, InputRequest, SessionRuntime,
     command::{InputRevision, SessionConfigurationPatch, normalize_model},
     error::OperationError,
     exchange::{PromptFailure, QueuedTurn},
@@ -236,7 +236,7 @@ impl InputSend {
     &mut self,
     event: InputSendEvent,
     status: TurnStatus,
-    session: &mut Session,
+    session: &mut SessionRuntime,
     services: &SessionContext,
     submissions: &mut InputSubmissions,
     admission: InputPermissions,
@@ -317,7 +317,7 @@ impl InputSend {
     &mut self,
     claim: InputClaim,
     status: TurnStatus,
-    session: &mut Session,
+    session: &mut SessionRuntime,
     services: &SessionContext,
     submissions: &mut InputSubmissions,
   ) -> Result<InputSendProgress, OperationError> {
@@ -344,7 +344,7 @@ impl InputSend {
     &mut self,
     event: StopEvent,
     status: TurnStatus,
-    session: &mut Session,
+    session: &mut SessionRuntime,
     services: &SessionContext,
     submissions: &mut InputSubmissions,
     admission: InputPermissions,
@@ -401,7 +401,7 @@ impl InputSend {
   fn prepare_submission(
     &mut self,
     provider: &ProviderReadGuard,
-    session: &mut Session,
+    session: &mut SessionRuntime,
     services: &SessionContext,
     submissions: &mut InputSubmissions,
   ) -> Result<InputSendProgress, OperationError> {
@@ -430,7 +430,9 @@ impl InputSend {
       .message
       .kind
       .submission_policy(queued.input.id.clone());
-    let submission = services.get::<SubmissionStore>().prepare_input_request(&request, policy);
+    let submission = services.get::<SubmissionStore>()
+      .prepare(&request, policy)
+      .map_err(crate::session::provider::submission::submission_error);
     self.send_input(submission, provider, session, services, submissions)
   }
 
@@ -438,7 +440,7 @@ impl InputSend {
     &mut self,
     submission: Result<Arc<Submission>, crate::session::provider::ProviderError>,
     provider: &ProviderReadGuard,
-    session: &mut Session,
+    session: &mut SessionRuntime,
     services: &SessionContext,
     submissions: &mut InputSubmissions,
   ) -> Result<InputSendProgress, OperationError> {
@@ -498,7 +500,7 @@ impl InputSend {
   fn finish_turn(
     &mut self,
     result: crate::error::Result<Box<ExchangeResult>>,
-    session: &Session,
+    session: &SessionRuntime,
     services: &SessionContext,
     submissions: &mut InputSubmissions,
     storage_available: bool,
@@ -549,7 +551,7 @@ impl InputSend {
   fn finish_steering(
     &mut self,
     result: SteeringResult,
-    session: &Session,
+    session: &SessionRuntime,
     services: &SessionContext,
     submissions: &mut InputSubmissions,
     admission: InputPermissions,
@@ -635,7 +637,7 @@ impl InputSend {
     result: InputSendResult,
     mut events: Vec<OutputUpdate>,
     steering_failure: Option<crate::session::provider::ProviderError>,
-    session: &Session,
+    session: &SessionRuntime,
     services: &SessionContext,
     submissions: &mut InputSubmissions,
   ) -> Result<InputSendProgress, OperationError> {
@@ -673,12 +675,10 @@ impl InputSend {
     services: &SessionContext,
   ) -> Result<InputSendProgress, OperationError> {
     let input = services.get::<SessionInputQueue>()
-      .set_status_if_current(
+      .transition(
         self.queued.input.id.as_str(),
         InputMatch::Claimed(self.queued.input.revision),
-        None,
-        None,
-        None,
+        InputTransition::Remove,
       )
       .map_err(OperationError::Domain)?;
     self.stage = SendStage::Consumed;
@@ -737,17 +737,19 @@ impl InputSend {
           store.restore_unsent(self.queued.input.id.as_str(), guard, None)
         },
         InputAbandonment::FollowUp => {
-          store.follow_up_if_current(self.queued.input.id.as_str(), guard)
+          store.transition(self.queued.input.id.as_str(), guard, InputTransition::FollowUp)
         },
-        InputAbandonment::ReturnToQueue => store.set_status_if_current(
+        InputAbandonment::ReturnToQueue => store.transition(
           self.queued.input.id.as_str(),
           guard,
-          Some(InputStatus::Queued),
-          None,
-          None,
+          InputTransition::Status {
+            status: InputStatus::Queued,
+            submission_id: None,
+            error: None,
+          },
         ),
         InputAbandonment::Superseded => {
-          store.set_status_if_current(self.queued.input.id.as_str(), guard, None, None, None)
+          store.transition(self.queued.input.id.as_str(), guard, InputTransition::Remove)
         },
       }
       .map_err(OperationError::Domain)?

@@ -11,7 +11,7 @@ use {
     error::{Context, Result},
     history::HistoryStore,
     session::{
-      SessionInfo,
+      SessionRecord,
       checks::{CheckRun, CheckState, CommandCheck},
       timeline::TimelinePlacement,
     },
@@ -110,7 +110,7 @@ fn lint_results() -> Result<AdapterResult> {
 
 /// Save check results through the history writer, without executing a check
 /// command.
-fn save_results(data: &Path, source: SessionInfo, elsewhere: &Path) -> Result<()> {
+fn save_results(data: &Path, source: SessionRecord, elsewhere: &Path) -> Result<()> {
   #[expect(
     clippy::disallowed_methods,
     reason = "seed independent session owners for saved check history"
@@ -124,10 +124,10 @@ fn save_results(data: &Path, source: SessionInfo, elsewhere: &Path) -> Result<()
     ("other-target", 4),
   ] {
     let mut owner = source.clone();
-    owner.id = id.into();
-    owner.primary_agent_id = forge_thread_identity::primary_agent_id(id);
+    owner.details.id = id.into();
+    owner.details.primary_agent_id = forge_provider_api::identity::primary_agent_id(id);
     if id == "foreign" {
-      owner.workspace = elsewhere.display().to_string();
+      owner.details.workspace = elsewhere.display().to_string();
     }
     store.save_session(&owner)?;
     let mut admitted = running_checks(id, ordinal, ConfigSnapshot::load(elsewhere)?);
@@ -135,7 +135,7 @@ fn save_results(data: &Path, source: SessionInfo, elsewhere: &Path) -> Result<()
       elsewhere.display().to_string()
     }
     else {
-      owner.workspace
+      owner.details.workspace
     };
     let mut run = admitted.clone();
     run.commands[1].result = Some(lint_results()?);

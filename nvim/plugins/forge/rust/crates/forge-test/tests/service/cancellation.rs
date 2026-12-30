@@ -25,7 +25,7 @@ async fn undo_rewinds_native_history_and_keeps_provider_session() -> Result<()> 
   let provider = store
     .load_session(session)?
     .context("session missing")?
-    .provider_session_id;
+    .details.provider_session_id;
   assert!(provider.is_some());
 
   undo(client, session, &removed.id, &removed.id).await?;
@@ -33,7 +33,7 @@ async fn undo_rewinds_native_history_and_keeps_provider_session() -> Result<()> 
   assert_eq!(after, checkpoints[..1]);
   let saved = store
     .load_session(session)?
-    .context("session missing after undo")?;
+    .context("session missing after undo")?.details;
   assert_eq!(saved.provider_session_id, provider);
   assert_eq!(saved.provider_checkpoint_id.as_deref(), Some(checkpoints[0].as_str()));
   assert_eq!(store.list_exchange(session)?[1].disposition(), HistoryDisposition::RolledBack);

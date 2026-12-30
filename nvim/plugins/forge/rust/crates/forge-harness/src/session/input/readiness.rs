@@ -1,7 +1,7 @@
 //! Select editable drafts and validate direct input without acquiring transport resources.
 
 use crate::{
-  history::{pending_messages::PendingInputs, session_cache::SessionCache},
+  history::pending::PendingInputs,
   session::{
     input::{InputKind, InputMessage, InputSnapshot, InputStatus},
     questions::SessionQuestions,
@@ -91,8 +91,8 @@ pub(in crate::session) fn can_send(
       {
         return Ok(false);
       }
-      let runtime = view.get::<SessionCache>().runtime()?;
-      let task = runtime.active_task.as_ref();
+      let runtime = view.session.runtime()?;
+      let task = runtime.task.as_ref();
       let (context, required) = if pending {
         (ReplyContext::Claimed { task }, ReplyAction::IncludeWithTurn)
       }
@@ -121,10 +121,8 @@ pub(in crate::session) fn can_send(
       crate::session::input_target::is_current(&view.data_root, view.session_id(), target)
     },
     InputKind::GoalChanged { revision } | InputKind::TaskEntry { revision, .. } => Ok(
-      view
-        .get::<SessionCache>()
-        .runtime()?
-        .active_task
+      view.session
+        .runtime()?.task
         .as_ref()
         .is_some_and(|task| {
           &task.revision == revision
@@ -137,10 +135,8 @@ pub(in crate::session) fn can_send(
       completed_turn_id,
       ..
     } => Ok(
-      view
-        .get::<SessionCache>()
-        .runtime()?
-        .active_task
+      view.session
+        .runtime()?.task
         .as_ref()
         .is_some_and(|task| {
           &task.revision == revision

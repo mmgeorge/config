@@ -2,7 +2,7 @@ use {
   super::{TimelineChange, TimelineEntry, change::StatusChange},
   crate::{
     error::{Context, Result, ensure},
-    history::session_cache::TaskNoticeGroup,
+    history::live_session::TaskNoticeGroup,
     session::{
       Exchange,
       agents::{Agent, ChildHistoryKey},

@@ -2,7 +2,7 @@ pub(in crate::history) use forge_history::session::resume;
 use {
   crate::{
     error::Result,
-    session_info::{PlanExecutor, SessionInfo, SessionPurpose},
+    session::record::{PlanExecutor, SessionDetails, SessionPurpose, SessionRecord},
     settings::PortableSettings,
     task::Task,
   },
@@ -96,8 +96,8 @@ pub(crate) struct AppliedSessionSettings {
   native_compact: bool,
 }
 
-impl From<&SessionInfo> for SessionSettings {
-  fn from(session: &SessionInfo) -> Self {
+impl From<&SessionDetails> for SessionSettings {
+  fn from(session: &SessionDetails) -> Self {
     Self {
       applied: AppliedSessionSettings::from(session),
       overrides: None,
@@ -105,8 +105,8 @@ impl From<&SessionInfo> for SessionSettings {
   }
 }
 
-impl From<&SessionInfo> for AppliedSessionSettings {
-  fn from(session: &SessionInfo) -> Self {
+impl From<&SessionDetails> for AppliedSessionSettings {
+  fn from(session: &SessionDetails) -> Self {
     Self {
       git_checkpoints_disabled: session.git_checkpoints_disabled,
       model: session.model.clone(),
@@ -130,7 +130,13 @@ impl From<&SessionInfo> for AppliedSessionSettings {
 
 /// Capture durable metadata, with lineage selected independently from the
 /// session view.
-pub(super) fn to_row(session: &SessionInfo) -> SessionRow {
+#[cfg(test)]
+fn to_row(session: &SessionRecord) -> SessionRow {
+  details_to_row(&session.details, session.active_task.as_ref())
+}
+
+/// Capture session details and any task explicitly supplied for admission.
+pub(super) fn details_to_row(session: &SessionDetails, task: Option<&Task>) -> SessionRow {
   let parent = if session.purpose == SessionPurpose::InlineDiscussion {
     SessionParent::InlineDiscussion(None)
   }
@@ -145,7 +151,7 @@ pub(super) fn to_row(session: &SessionInfo) -> SessionRow {
     parent,
     source_turn_id: None,
     provider_resume_json: None,
-    task: session.active_task.clone(),
+    task: task.cloned(),
     provider: session.provider.clone(),
     provider_thread_id: session.provider_session_id.clone(),
     settings: SessionSettings::from(session),
@@ -161,8 +167,8 @@ pub(super) fn from_row(
   row: SessionRow,
   lease_owner: Option<String>,
   provider_checkpoint_id: Option<String>,
-  aside: Option<crate::session_info::AsideOrigin>,
-) -> SessionInfo {
+  aside: Option<crate::session::record::AsideOrigin>,
+) -> SessionRecord {
   let purpose = match row.parent {
     SessionParent::InlineDiscussion(_) => SessionPurpose::InlineDiscussion,
     _ => SessionPurpose::Chat,
@@ -185,11 +191,11 @@ pub(super) fn from_row(
     native_fork,
     native_compact,
   } = row.settings.applied;
-  SessionInfo {
+  SessionDetails {
     aside,
     purpose,
     git_checkpoints_disabled,
-    primary_agent_id: forge_thread_identity::primary_agent_id(&row.id),
+    primary_agent_id: forge_provider_api::identity::primary_agent_id(&row.id),
     id: row.id,
     name: row.name,
     workspace: row.workspace_path,
@@ -211,10 +217,10 @@ pub(super) fn from_row(
     approval_mode,
     native_fork,
     native_compact,
-    active_task: row.task,
     created_at_ms: row.created_at_ms,
     updated_at_ms: row.updated_at_ms,
     lease_owner,
     context_usage: None,
   }
+  .with_task(row.task)
 }

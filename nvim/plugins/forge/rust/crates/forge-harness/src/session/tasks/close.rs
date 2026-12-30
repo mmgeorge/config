@@ -115,7 +115,7 @@ pub(crate) fn task_outcome_apply<'exchange>(
     execution.record = record;
     draft.record_update(current, now_ms);
     let placement = TimelinePlacement::exchange(exchange);
-    let mut records = super::session_tasks::task_outcome_records(
+    let mut records = super::task_changes::task_outcome_records(
       placement,
       &draft,
       crate::task::TaskOutcome {
@@ -164,7 +164,7 @@ pub(crate) fn task_outcome_apply<'exchange>(
           .turn_ordinal
           .checked_sub(1)
           .and_then(|index| exchange.turn.get(index))
-          .is_some_and(super::session_tasks::turn_completed_normally)
+          .is_some_and(super::task_changes::turn_completed_normally)
     })
     .map(|(_, request)| request);
   let status = task.status();
@@ -271,7 +271,7 @@ fn resolve_goal_request(
   task.record_update(current, now_ms);
   task.turn = None;
   if request.termination == GoalTermination::Complete {
-    let records = super::session_tasks::task_outcome_records(
+    let records = super::task_changes::task_outcome_records(
       TimelinePlacement::exchange(exchange),
       &task,
       crate::task::TaskOutcome {
@@ -301,7 +301,7 @@ fn blocked_event(
   reported: Option<&str>,
   now_ms: i64,
 ) -> Option<SessionEventRecord> {
-  let message = super::session_tasks::blocked_notice(task, reported)?;
+  let message = super::task_changes::blocked_notice(task, reported)?;
   Some(SessionEventRecord {
     id: uuid::Uuid::new_v4().to_string(),
     session_id: exchange.session_id.clone(),

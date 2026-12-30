@@ -6,12 +6,12 @@ use {
     explicit::BoundInvocation,
     model::{CheckCommand, CheckEventKind, CheckRunContext},
     tool_runs::CheckRequests,
-    tools::{self, Catalog, ConfigurationEdit},
+    configuration::{self, Catalog},
   },
   crate::{
     error::{Context, Result, ensure},
     history::{
-      check as check_history, pending_messages::PendingInputs, preferences::WorkspaceExclusion, saved_timeline,
+      check as check_history, pending::PendingInputs, preferences::WorkspaceExclusion, saved_timeline,
       writer::HistoryWriter,
     },
     session::{output::SessionOutput, timeline::{SessionTimeline, SharedTimeline}},
@@ -47,7 +47,7 @@ struct CheckExecutionContext<'target> {
 
 /// Owns project check admission, durable run history, and process cancellation
 /// for one session.
-pub struct CheckSupervisor {
+pub(crate) struct CheckSupervisor {
   executor: Arc<dyn super::CheckCommandExecutor>,
   pub(crate) session_id: String,
   pub(crate) data_root: PathBuf,
@@ -63,7 +63,7 @@ pub struct CheckSupervisor {
 impl CheckSupervisor {
   /// Open check history after the session owner has settled detached exchange
   /// work.
-  pub(crate) fn open(
+  pub(in crate::session) fn open(
     scope: CheckSupervisorContext,
     timeline: Arc<SharedTimeline>,
     pending_inputs: Arc<PendingInputs>,
@@ -97,19 +97,9 @@ impl CheckSupervisor {
     }))
   }
 
-  /// Lists persisted runs chronologically, including settled results from
-  /// earlier hosts.
-  pub fn history(&self) -> Result<Vec<CheckRun>> {
-    let state = self
-      .state
-      .lock()
-      .map_err(|_| crate::error::HarnessError::Poisoned("check state lock poisoned"))?;
-    Ok(state.history())
-  }
-
   /// Capture check status at its matching timeline revision and collect history
   /// on request.
-  pub fn snapshot(&self, include_history: bool) -> Result<CheckSnapshot> {
+  pub(in crate::session) fn snapshot(&self, include_history: bool) -> Result<CheckSnapshot> {
     let state = self
       .state
       .lock()
@@ -130,13 +120,21 @@ impl CheckSupervisor {
   }
 
   /// Read the current workspace configuration and check history.
-  pub fn catalog(&self, task_id: Option<&str>) -> Result<Catalog> {
+  pub(crate) fn catalog(&self, task_id: Option<&str>) -> Result<Catalog> {
     let document = super::config::read_document(&self.workspace)?;
-    tools::catalog(self, document, task_id)
+    let ignored = self.ignored_checks()?;
+    let (history, active) = {
+      let state = self
+        .state
+        .lock()
+        .map_err(|_| crate::error::HarnessError::Poisoned("check state lock poisoned"))?;
+      (state.history(), state.active.first().map(|check| check.run_id.clone()))
+    };
+    Ok(configuration::catalog(&self.workspace, &ignored, history, active, document, task_id))
   }
 
   /// Capture the authorized timeline placement for an exchange check.
-  pub(super) fn exchange_placement(
+  fn exchange_placement(
     &self,
     exchange_id: &str,
   ) -> Result<crate::session::timeline::TimelinePlacement> {
@@ -145,7 +143,7 @@ impl CheckSupervisor {
   }
 
   /// Check that the destination is an exchange of this session, live or saved.
-  pub(super) fn validate_placement(
+  fn validate_placement(
     &self,
     placement: &crate::session::timeline::TimelinePlacement,
   ) -> Result<()> {
@@ -162,7 +160,7 @@ impl CheckSupervisor {
 
   /// Check whether setup recorded a configuration since the given source
   /// boundary.
-  pub(crate) fn has_configuration_evidence(
+  pub(in crate::session) fn has_configuration_evidence(
     &self,
     after_ms: i64,
     digest: Option<&str>,
@@ -195,7 +193,7 @@ impl CheckSupervisor {
 
   /// Read one owned run, waiting up to `wait_ms` (at most a minute) for it to
   /// finish.
-  pub(crate) async fn status(&self, id: &str, wait_ms: u64) -> Result<Arc<CheckRun>> {
+  pub(in crate::session) async fn status(&self, id: &str, wait_ms: u64) -> Result<Arc<CheckRun>> {
     let deadline =
       tokio::time::Instant::now() + std::time::Duration::from_millis(wait_ms.min(60_000));
     loop {
@@ -218,7 +216,7 @@ impl CheckSupervisor {
   /// The fallback is read-only and returns only settled, saved state, so an
   /// agent can read the run a handoff or an earlier session cited but can never
   /// wait on, cancel, or watch it.
-  pub(crate) fn detail_run(&self, id: &str) -> Result<CheckRun> {
+  pub(in crate::session) fn detail_run(&self, id: &str) -> Result<CheckRun> {
     if let Ok(owned) = self.owned_run(id) {
       return Ok(owned.as_ref().clone());
     }
@@ -245,14 +243,14 @@ impl CheckSupervisor {
 
   /// Requests cancellation without releasing process ownership before
   /// collection finishes.
-  pub(crate) fn cancel(&self, id: &str) -> Result<()> {
+  pub(in crate::session) fn cancel(&self, id: &str) -> Result<()> {
     ensure!(self.cancel_if_active(id)?, "check run is not active");
     Ok(())
   }
 
   /// Cancel only the named run if it has been admitted and has not already
   /// finished.
-  pub(crate) fn cancel_if_active(&self, id: &str) -> Result<bool> {
+  fn cancel_if_active(&self, id: &str) -> Result<bool> {
     let state = self
       .state
       .lock()
@@ -267,7 +265,7 @@ impl CheckSupervisor {
 
   /// Commit Stop before retiring the addressed check work or allowing another
   /// check write.
-  pub(crate) fn commit_exchange_stop(
+  pub(in crate::session) fn commit_exchange_stop(
     &self,
     exchange_id: &str,
     commit: impl FnOnce() -> Result<()>,
@@ -316,7 +314,7 @@ impl CheckSupervisor {
 
   /// Keep the exchange open while a check is running or any of its results
   /// await a turn.
-  pub(crate) fn has_pending_checks(&self, exchange_id: &str) -> Result<bool> {
+  pub(in crate::session) fn has_pending_checks(&self, exchange_id: &str) -> Result<bool> {
     let state = self
       .state
       .lock()
@@ -327,7 +325,7 @@ impl CheckSupervisor {
 
   /// Get the original check obligations for an exchange from its running work
   /// and inbox.
-  pub(crate) fn pending_exchange_check_ids(&self, exchange_id: &str) -> Result<Vec<String>> {
+  fn pending_exchange_check_ids(&self, exchange_id: &str) -> Result<Vec<String>> {
     let state = self
       .state
       .lock()
@@ -352,7 +350,7 @@ impl CheckSupervisor {
   /// wait on results the closing exchange can never receive, whether a run
   /// ended cancelled or finished before its cancellation landed. A run still
   /// executing without a cancellation request keeps its claim.
-  pub(crate) fn exchange_owes_only_retired_checks(&self, exchange_id: &str) -> Result<bool> {
+  pub(in crate::session) fn exchange_owes_only_retired_checks(&self, exchange_id: &str) -> Result<bool> {
     let state = self
       .state
       .lock()
@@ -362,7 +360,7 @@ impl CheckSupervisor {
 
   /// Cancel all currently owned workers and capture the IDs to wait for during
   /// Stop.
-  pub(crate) fn cancel_active_for_collection(&self) -> Result<Vec<String>> {
+  pub(in crate::session) fn cancel_active_for_collection(&self) -> Result<Vec<String>> {
     let state = self
       .state
       .lock()
@@ -382,7 +380,7 @@ impl CheckSupervisor {
   /// Request collection of the selected run, accepting natural completion under
   /// the same lock. A different active run never inherits cancellation intended
   /// for this identity.
-  pub(crate) fn cancel_for_collection(&self, id: &str) -> Result<()> {
+  pub(in crate::session) fn cancel_for_collection(&self, id: &str) -> Result<()> {
     let state = self
       .state
       .lock()
@@ -414,10 +412,11 @@ impl CheckSupervisor {
   pub(super) fn prepare_invocation(
     &self,
     workspace: &Path,
-    placement: crate::session::timeline::TimelinePlacement,
+    exchange_id: &str,
     invocation: super::explicit::Invocation,
     task_id: Option<String>,
   ) -> Result<PreparedCheck> {
+    let placement = self.exchange_placement(exchange_id)?;
     let snapshot = super::load_effective(workspace, &self.data_root)?;
     let mut run = self.new_run(workspace, placement, snapshot, task_id)?;
     let definition = run
@@ -432,7 +431,7 @@ impl CheckSupervisor {
   }
 
   /// Create the record for a new invocation or configuration change.
-  pub(super) fn new_run(
+  fn new_run(
     &self,
     workspace: &Path,
     placement: crate::session::timeline::TimelinePlacement,
@@ -454,7 +453,7 @@ impl CheckSupervisor {
     })
   }
 
-  pub(super) fn bind_command(
+  fn bind_command(
     workspace: &Path,
     definition: &super::Definition,
     invocation: super::explicit::Invocation,
@@ -621,11 +620,21 @@ impl CheckSupervisor {
 
   /// Save the configuration record before updating the view, within the task
   /// commit if present.
-  pub(super) async fn save_configuration_run(
+  async fn save_configuration_run(
     self: &Arc<Self>,
-    run: CheckRun,
+    placement: crate::session::timeline::TimelinePlacement,
+    definition_count: usize,
     task: Option<&crate::session::tasks::TaskCallbackPermit>,
   ) -> Result<()> {
+    let snapshot = super::load_effective(&self.workspace, &self.data_root)?;
+    let mut run = self.new_run(&self.workspace, placement, snapshot, None)?;
+    run.state = CheckState::Skipped;
+    run.completed_at_ms = Some(now_ms());
+    run.record(
+      CheckEventKind::ConfigurationSaved,
+      None,
+      format!("Check configuration saved · {definition_count} definitions"),
+    );
     self.validate_placement(&run.placement)?;
     let run = Arc::new(run);
     if let Some(task) = task {
@@ -643,7 +652,7 @@ impl CheckSupervisor {
   }
 
   /// Connect check requests to the session loop and start publishing progress.
-  pub(crate) fn install_routes(&self, requests: CheckRequests) -> Result<()> {
+  pub(in crate::session) fn install_routes(&self, requests: CheckRequests) -> Result<()> {
     self
       .routes
       .set(CheckRoutes {
@@ -700,7 +709,7 @@ impl CheckSupervisor {
 
   /// Get admitted checks whose complete results have not reached their
   /// exchange.
-  pub(crate) fn pending_exchange_checks(
+  pub(in crate::session) fn pending_exchange_checks(
     &self,
     exchange: &crate::session::Exchange,
   ) -> crate::error::Result<Vec<String>> {
@@ -722,12 +731,13 @@ impl CheckSupervisor {
   /// configuration.
   pub(super) async fn replace_definitions(
     self: &Arc<Self>,
-    placement: crate::session::timeline::TimelinePlacement,
+    exchange_id: &str,
     request: ConfigureChecks,
     directory: PathBuf,
     editing: &AtomicBool,
     task: Option<&crate::session::tasks::TaskCallbackPermit>,
   ) -> Result<Catalog> {
+    let placement = self.exchange_placement(exchange_id)?;
     if let Some(task) = task {
       task.validate_scope()?;
       task.admit_mutation()?;
@@ -735,18 +745,19 @@ impl CheckSupervisor {
     self.validate_placement(&placement)?;
     let expected_revision = request.expected_revision.clone();
     let ignored = self.ignored_checks()?;
-    let count = tools::write_definitions(
-      self,
+    ensure!(self.active()?.is_none(), "check setup cannot change an active run");
+    let count = configuration::write_definitions(
+      &self.workspace,
       &directory,
       &expected_revision,
       Some(editing),
       task,
       |saved| {
-        let checks = request.replacement(saved, &ignored)?;
+        let checks = configuration::replacement(&request, saved, &ignored)?;
         Ok((checks, request.helpers))
       },
     )?;
-    tools::record_configuration(self, placement, count, task).await?;
+    self.save_configuration_run(placement, count, task).await?;
     self.catalog(None)
   }
 
@@ -762,7 +773,8 @@ impl CheckSupervisor {
       crate::workspace_lock::RepositoryAccess::Write,
     )?;
     let directory = self.workspace.join(".forge");
-    tools::write_definitions(self, &directory, expected_revision, None, None, |saved| {
+    ensure!(self.active()?.is_none(), "check setup cannot change an active run");
+    configuration::write_definitions(&self.workspace, &directory, expected_revision, None, None, |saved| {
       let mut checks = saved.entries()?.to_vec();
       super::explicit::validate_definitions(&checks)?;
       let index = checks
@@ -1022,8 +1034,7 @@ impl CheckSupervisor {
     writer.exclusive(|store| {
       // Stop holds the same state lock through commit and retirement.
       let owes_result = live_exchange && !cancellation.is_retired();
-      let message = check_history::finish(store, run, owes_result)?;
-      if let Some(message) = message {
+      if let Some(message) = check_history::finish(store, run, owes_result)? {
         self.pending_inputs.publish(message);
       }
       Ok(())
@@ -1296,21 +1307,7 @@ impl CheckSupervisor {
     run: &Arc<CheckRun>,
     activity: Option<super::CheckStatus>,
   ) -> Result<crate::session::timeline::TimelineChange> {
-    self.timeline.update(|timeline| {
-      if run.completed_at_ms.is_some() && run.placement.exchange_id().is_some() {
-        timeline.remember_check_output(run);
-      }
-      let needs_saved_exchange = run.state != CheckState::Running
-        && run
-          .placement
-          .exchange_id()
-          .is_some_and(|id| !timeline.owns_live_exchange(id));
-      if needs_saved_exchange {
-        let store = crate::history::ReadStore::current(&self.data_root)?;
-        return timeline.update_committed_checks(&store, run, activity);
-      }
-      timeline.update_checks(run, activity)
-    })
+    self.timeline.update(|timeline| timeline.update_check_progress(run, activity, &self.data_root))
   }
 
   fn refresh_progress(&self, patch: crate::session::timeline::TimelineChange) {
@@ -1334,7 +1331,7 @@ struct CheckRoutes {
 }
 
 /// Check state and its matching timeline revision captured under one lock.
-pub struct CheckSnapshot {
+pub(in crate::session) struct CheckSnapshot {
   /// Requested run history in start order, empty when omitted.
   pub(crate) history: Vec<CheckRun>,
   /// Running and queued checks captured together for the timeline.

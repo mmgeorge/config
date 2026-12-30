@@ -17,6 +17,9 @@ use {
   std::collections::HashSet,
 };
 
+#[cfg(test)]
+mod scenarios;
+
 const TARGET: &str = "query($id: ID!) {
   node(id: $id) {
     ... on Issue { id number repository { nameWithOwner } }
@@ -171,7 +174,7 @@ impl Operation {
 /// One validated membership or field edit captured from a Projects v2 picker.
 #[derive(Debug, Deserialize)]
 #[serde(try_from = "ChangeRequest")]
-pub struct ProjectChange {
+pub(crate) struct ProjectChange {
   content_id: String,
   project_id: String,
   operation: Operation,
@@ -219,7 +222,7 @@ impl TryFrom<ChangeRequest> for ProjectChange {
 
 /// Result established by the remote receipt or by observing the target.
 #[derive(Debug, PartialEq)]
-pub enum ProjectEditOutcome {
+pub(crate) enum ProjectEditOutcome {
   /// The intended change already holds.
   Applied {
     /// Current item ID, or former ID when removing it.
@@ -234,9 +237,9 @@ pub enum ProjectEditOutcome {
 /// The item GitHub confirmed for this change, including the former item on
 /// removal.
 #[derive(Debug, Serialize)]
-pub struct ProjectChangeResult {
+pub(crate) struct ProjectChangeResult {
   /// GitHub node ID of the project item.
-  pub item_id: String,
+  pub(crate) item_id: String,
 }
 
 #[derive(Deserialize)]

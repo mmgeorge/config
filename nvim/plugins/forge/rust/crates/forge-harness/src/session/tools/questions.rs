@@ -195,10 +195,10 @@ fn current_task(context: &ToolContext) -> ToolResult<Option<Task>> {
     return Ok(None);
   };
   let task = context
-    .tasks
+    .session
     .as_ref()
     .context("questions require the originating task")?
-    .current()?;
+    .task()?;
   permit.validate(task.as_ref())?;
   Ok(task)
 }

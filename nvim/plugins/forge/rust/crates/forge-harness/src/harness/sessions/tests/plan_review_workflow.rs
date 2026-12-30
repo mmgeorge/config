@@ -7,7 +7,7 @@
 use {
   crate::plan::review_document::PlanReviewStore,
   crate::session::input::SessionInputQueue,
-  crate::session::tasks::SessionTasks,
+
 };
 use {
   super::{
@@ -203,7 +203,7 @@ impl ReviewFixture {
     {
       crate::error::bail!("implementation completion was refused: {error:?}");
     }
-    Ok(self.handle.get::<SessionTasks>().current()?.is_none())
+    Ok(self.handle.context.view.session.task()?.is_none())
   }
 
   /// Open a mock session, optionally without project checks so planning starts
@@ -288,9 +288,7 @@ impl ReviewFixture {
   fn plan(&self) -> Result<Option<crate::plan::PlanRecord>> {
     Ok(
       self
-        .handle
-        .get::<SessionTasks>()
-        .current()?
+        .handle.context.view.session.task()?
         .and_then(|task| match &task.workflow {
           crate::task::WorkflowSnapshot::Plan { plan } => Some(plan.artifact.clone()),
           _ => None,
@@ -319,7 +317,7 @@ impl ReviewFixture {
       .store()
       .ok()
       .and_then(|store| store.latest_exchange(&self.session_id).ok().flatten());
-    let task = self.handle.get::<SessionTasks>().current().ok().flatten();
+    let task = self.handle.context.view.session.task().ok().flatten();
     let queue = self
       .handle
       .get::<SessionInputQueue>()
@@ -360,9 +358,7 @@ impl ReviewFixture {
 
   fn task(&self) -> Result<crate::task::Task> {
     self
-      .handle
-      .get::<SessionTasks>()
-      .current()?
+      .handle.context.view.session.task()?
       .context("the task disappeared")
   }
 
@@ -702,7 +698,7 @@ async fn finish_implementation_case(change_source: bool) -> Result<()> {
 #[tokio::test]
 async fn unfolded_rust_tests_follow_declaration_visibility() -> Result<()> {
   use {
-    crate::{plan::review_document::ReadOnlyPlanReview, session::timeline::ViewRequest},
+    crate::{plan::review_document::ReviewOpen, session::timeline::ViewRequest},
     forge_buffer::identity::{DocumentId, ViewId},
   };
 
@@ -733,23 +729,31 @@ async fn unfolded_rust_tests_follow_declaration_visibility() -> Result<()> {
     let mut source =
       files.capture_review_source(&fixture.session_id, "review", Some(1), &digest)?;
     source.filter = filter;
-    source.open_files(&Default::default())?;
-    let saved_source_digest = source.saved_digest.clone();
     let document = DocumentId(format!("review-{}", filter.index()));
-    let review =
-      ReadOnlyPlanReview::new(document.clone(), ViewId("plan".into()), source, Default::default())?;
+    let opened = fixture.handle.get::<PlanReviewStore>()
+      .open(
+        ReviewOpen {
+          id: document.clone(),
+          view: ViewId("plan".into()),
+          width: Default::default(),
+          expanded_files: &Default::default(),
+          saved_source_digest: None,
+        },
+        &fixture.service.syntax,
+        async { Ok::<_, crate::HarnessError>(source) },
+      )
+      .await?;
+    let saved_source_digest = opened.saved_source_digest().to_owned();
+    let snapshot = opened.snapshot;
     let import_heading = format!("plan:design:file:{}", crate::plan::digest(b"imports.rs"));
     assert_eq!(
-      review
-        .snapshot()
-        .block
+      snapshot.block
         .iter()
         .any(|block| block.id.0 == import_heading),
       filter.show_imports,
       "import-only files follow import visibility"
     );
     let test_heading = format!("plan:design:file:{}", crate::plan::digest(path.as_bytes()));
-    let snapshot = review.snapshot();
     assert_eq!(
       snapshot
         .block
@@ -764,8 +768,6 @@ async fn unfolded_rust_tests_follow_declaration_visibility() -> Result<()> {
         .any(|block| block.id.0 == "plan:section:tests"),
       filter.show_tests
     );
-    let store = fixture.handle.get::<PlanReviewStore>();
-    store.insert(review, store.admit(document.clone())?)?;
     let mixed = fixture
       .service
       .document(

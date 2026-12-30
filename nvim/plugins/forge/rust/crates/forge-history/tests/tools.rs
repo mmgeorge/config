@@ -8,7 +8,6 @@ use {
     FinishedItem, InspectableArguments, ItemEvent, ItemId, ItemStart, ProviderChangeSet,
     ToolDescriptor, ToolOutcome, ToolSnapshot,
   },
-  forge_thread_identity::ThreadIdentity,
   rusqlite::Connection,
 };
 
@@ -168,10 +167,7 @@ impl PatchTool {
     };
     let mut exchange = forge_exchange::test_support::running_exchange(turn.exchange_id);
     exchange.session_id = turn.session_id.into();
-    exchange.agent_id = ThreadIdentity::root(turn.session_id)
-      .agent_id()
-      .as_str()
-      .into();
+    exchange.agent_id = forge_provider_api::identity::primary_agent_id(turn.session_id);
     exchange.start_turn(address.turn.clone(), 31)?;
     let started = item_event(
       &address.turn,

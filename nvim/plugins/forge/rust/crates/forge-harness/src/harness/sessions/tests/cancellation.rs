@@ -4,7 +4,7 @@
 use {
   crate::session::input::SessionInputQueue,
   crate::session::provider::SessionProvider,
-  crate::session::tasks::SessionTasks,
+
 };
 use {
   super::input::InputSession,
@@ -81,7 +81,7 @@ async fn stop_revokes_task_creation_while_control_is_held() -> Result<()> {
     receipt.into_result(),
     Some(Err(CommandError::Task(TaskCommandError::CommandStopped)))
   ));
-  assert!(fixture.handle.get::<SessionTasks>().current()?.is_none());
+  assert!(fixture.handle.context.view.session.task()?.is_none());
   assert!(fixture.exchanges()?.is_empty());
   drop(gate);
   fixture.finish().await
@@ -196,6 +196,7 @@ async fn write_scope_leaves_old_policy_on_commit_failure() -> Result<()> {
       .view
       .snapshot()?
       .session
+      .details
       .access
       .write_access,
     crate::session::WriteScope::Workspace

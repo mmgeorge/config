@@ -4,7 +4,7 @@ use super::*;
 
 /// Prepare the final updates and any source revisions the reply references.
 pub(super) fn prepare_reply(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   finishing: &mut Finishing<'_>,
 ) -> Result<(PendingUpdates, Option<Box<crate::session::timeline::linked_diff::Capture>>)> {
   let mut events = std::mem::take(&mut finishing.input.events);
@@ -44,7 +44,7 @@ pub(super) fn prepare_reply(
 /// Preserve the distinction between a refused send, a pause and user
 /// cancellation.
 pub(super) fn turn_reply(
-  session: &Session,
+  session: &SessionRuntime,
   finishing: &Finishing<'_>,
 ) -> Result<(), PromptFailure> {
   match &finishing.finished.outcome {
@@ -60,7 +60,7 @@ pub(super) fn turn_reply(
   }
 }
 
-fn finish_input(session: &mut Session, input: &mut Input) -> Result<()> {
+fn finish_input(session: &mut SessionRuntime, input: &mut Input) -> Result<()> {
   if let Some(discussion) = input.question_discussion.take() {
     crate::session::exchange::start::question::finish_question_discussion(session, discussion)?;
   }
@@ -68,7 +68,7 @@ fn finish_input(session: &mut Session, input: &mut Input) -> Result<()> {
 }
 
 fn prepare_linked_diff(
-  session: &Session,
+  session: &SessionRuntime,
   exchange: &Exchange,
 ) -> Option<Box<crate::session::timeline::linked_diff::Capture>> {
   let crate::workspace::WorkspaceKind::Git(workspace) = &session.runtime.workspace_kind
@@ -89,7 +89,7 @@ fn prepare_linked_diff(
 /// Stop accepting input, then return unsent steering before acknowledging the
 /// turn.
 pub(super) fn prepare_acknowledgment(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   finishing: &mut Finishing<'_>,
 ) -> Result<TurnAcknowledgment> {
   let running = &mut *finishing.running;
@@ -104,7 +104,7 @@ pub(super) fn prepare_acknowledgment(
 }
 
 fn settlement_requirement(
-  session: &Session,
+  session: &SessionRuntime,
   finished: &FinishedTurn,
   running: &RunningTurn,
 ) -> Result<SettlementRequirement> {

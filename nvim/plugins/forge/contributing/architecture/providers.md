@@ -50,6 +50,8 @@ An interrupted open may already have created a native thread. Harness retains th
 
 ## Provider events
 
+Forge gives each session a root thread identity and lets providers derive child identities in that session's namespace. The provider API owns the identity encoding and primary-agent derivation. When saving native turn evidence, History checks that both the event scope and the turn address belong to the session's root thread and identify the same turn. [Thread identity encoding](../../rust/crates/forge-provider-api/src/identity.rs) · [Turn ownership](../../rust/crates/forge-history/src/turn.rs)
+
 Each binding delivers typed events to Harness over an unbounded in-process channel. The producer numbers and validates each event before queuing it, and Harness takes ownership without encoding the value. Text and tool output merge for up to 16 ms so a fast stream cannot flood the session. When a binding fails, Harness reads every event accepted before the failure and then receives the first recorded cause. Later failures cannot replace it. [Event stream](../../rust/crates/forge-provider-api/src/events.rs)
 
 Adapters filter routine messages before Harness receives a diagnostic. The [Codex ignore list](../../rust/crates/forge-provider-codex/src/events/notice.rs) matches notification methods before the unknown-event warning. The [Copilot ignore list](../../rust/crates/forge-provider-copilot/src/events/notice.rs) matches message prefixes only within `session.info`, so it cannot suppress MCP failures or policy warnings.

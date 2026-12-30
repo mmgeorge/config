@@ -7,10 +7,9 @@ use {
     session::{
       input::SessionInputQueue,
       provider::SessionProvider,
-      questions::{QuestionEvent, SessionQuestions},
       provider_lifecycle::ProviderLifecycleError,
       question_event::{QuestionEventError, QuestionRequest, QuestionTool},
-      tasks::SessionTasks,
+      questions::{QuestionEvent, QuestionToolAdmission, SessionQuestions},
     },
   },
 };
@@ -194,11 +193,7 @@ fn handle_question_request(
         runner.queue.commands.retention_failed(session, step);
         env.provider_slot.close();
       }
-      let result = match change.replay(questions) {
-        Ok(Some(snapshot)) => Ok(snapshot),
-        Ok(None) => change.apply_new(questions, env.get::<SessionTasks>()),
-        Err(error) => Err(error),
-      };
+      let result = change.apply(env, QuestionToolAdmission::Closed);
       if result.is_ok() {
         runner.questions.inputs.request();
         view.get::<SessionInputQueue>().changed.notify_one();
@@ -227,7 +222,7 @@ fn answer_plan_question(
   let session_id = env.session_id();
   let mut store =
     crate::history::writer::HistoryWriter::lease_for(&view.data_root).map_err(|error| {
-      QuestionEventError::PlanAnswer(PlanQuestionAnswerError::State(error.into()))
+      QuestionEventError::PlanAnswer(PlanQuestionAnswerError::State(error))
     })?;
   let result = env
     .output

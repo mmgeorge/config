@@ -14,9 +14,9 @@ The [editor](../../lua/forge/init.lua) connects to the [host](../../rust/crates/
 
 Harness runs sessions and controls permissions and tool access. Providers own native delegation. Harness links child events to the parent exchange and reports [main-only tool isolation](child-agents.md#provider-boundaries) separately from spawning. Tree-sitter supplies syntax for captured source, while Neovim's language servers answer semantic questions about a live project.
 
-The host server owns request tasks and runs one editor connection. Transport and embedded clients reach Harness through the same service. Harness looks up the selected session in its registry and sends live work to that session's queue. [Server](../../rust/crates/forge-host/src/server.rs) · [Harness host](../../rust/crates/forge-harness/src/harness/sessions.rs)
+The host server owns request tasks and runs one editor connection. The production router and embedded test client install the same Harness command registrations. Harness looks up the selected session in its registry and sends live work to that session's queue. The host composes features that need sibling services, such as opening a saved session diff in the shared source document registry. [Server](../../rust/crates/forge-host/src/server.rs) · [Harness host](../../rust/crates/forge-harness/src/harness/sessions.rs) · [Host composition](../../rust/crates/forge-host/src/host.rs)
 
-Each open session runs one `SessionLoop` and owns its active exchange. The loop schedules input, applies provider events and sends editor updates. The timeline orders the session's records and the transcript renders live records, saved rows and detail pages into a revisioned document. Saved previews read through History without opening a live session. [Harness](harness.md#process-and-session-ownership) · [Timeline](timeline.md)
+Each open session runs one `SessionLoop` and owns its active exchange. The loop schedules input, applies provider events and sends editor updates. The timeline orders the session's records and the transcript renders live records, saved rows and detail pages into a revisioned document. Harness coordinates history writes with live input delivery. Saved previews read the same stored records without opening a live session. [Harness](harness.md#process-and-session-ownership) · [Timeline](timeline.md)
 
 ## Subsystem documents
 

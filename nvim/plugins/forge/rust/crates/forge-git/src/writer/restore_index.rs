@@ -177,7 +177,7 @@ pub(super) fn run(
   let after = after.write()?.detach().to_string();
   let scratch = tempfile::tempdir()?;
   let checkout = |args: &[&str], check: &mut dyn FnMut() -> Result<()>| -> Result<()> {
-    let mut command = super::git_command(repository)?;
+    let mut command = repository.git_command()?;
     let mut hooks = std::ffi::OsString::from("core.hooksPath=");
     hooks.push(scratch.path().join("no-hooks"));
     command

@@ -5,7 +5,7 @@
 
 use {
   super::{
-    ConfigurationCatalogResult, ProviderSettingsUpdate, ProviderSettingsWrite, Session,
+    ConfigurationCatalogResult, ProviderSettingsUpdate, ProviderSettingsWrite, SessionRuntime,
     SettingsActivation, SettingsDraft, ValidatedSettings,
     command::{ConfigurationError, SessionConfigurationPatch},
     error::OperationError,
@@ -22,7 +22,7 @@ use {
 /// Check host-only patches immediately. Load the catalog only for model
 /// changes.
 pub(super) fn check_settings(
-  live: &Session,
+  live: &SessionRuntime,
   patch: &SessionConfigurationPatch,
   deadline: Option<Instant>,
 ) -> Result<SettingsCheck, OperationError> {
@@ -59,7 +59,7 @@ impl ModelList {
 
   pub(super) fn validate(
     mut self,
-    live: &Session,
+    live: &SessionRuntime,
   ) -> Result<Box<ValidatedSettings>, OperationError> {
     let models = Pin::new(&mut self.models)
       .take_output()
@@ -69,7 +69,7 @@ impl ModelList {
 }
 
 fn validate(
-  live: &Session,
+  live: &SessionRuntime,
   draft: Box<SettingsDraft>,
   models: Option<ConfigurationCatalogResult>,
 ) -> Result<Box<ValidatedSettings>, OperationError> {
@@ -108,7 +108,7 @@ pub(super) fn required_stop(settings: &ValidatedSettings) -> Option<StopPurpose>
 /// Apply local settings immediately. Keep a native write until its outcome is
 /// known.
 pub(super) fn send_settings(
-  live: &mut Session,
+  live: &mut SessionRuntime,
   validated: Box<ValidatedSettings>,
   deadline: Option<Instant>,
 ) -> Result<Option<SettingsWrite>, OperationError> {
@@ -140,7 +140,7 @@ impl SettingsWrite {
 
   pub(super) fn save(
     mut self,
-    live: &mut Session,
+    live: &mut SessionRuntime,
     deadline: Option<Instant>,
   ) -> Result<(), OperationError> {
     let result = Pin::new(&mut self.work)
@@ -182,7 +182,7 @@ impl SettingsWrite {
 }
 
 fn save_settings(
-  live: &mut Session,
+  live: &mut SessionRuntime,
   mut validated: Box<ValidatedSettings>,
   deadline: Option<Instant>,
 ) -> Result<(), OperationError> {

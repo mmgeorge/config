@@ -6,7 +6,7 @@ use {
     error::{Context, Result, ensure},
     history::ReadStore,
     session::provider::{Provider, ProviderSessionSettings, mcp},
-    session_info::ContextUsage,
+    session::record::ContextUsage,
   },
   forge_history::exchange::read::ContextRead,
   forge_protocol::{CommandOutput, message::Request},

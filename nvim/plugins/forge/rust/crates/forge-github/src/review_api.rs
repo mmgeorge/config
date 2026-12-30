@@ -5,13 +5,13 @@ use {
 
 mod record;
 use crate::model::GithubRepositoryId;
-pub use record::*;
+pub(crate) use record::*;
 
 pub(crate) const REVIEW_PAGE_SIZE: usize = 100;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "section", rename_all = "snake_case", deny_unknown_fields)]
-pub enum ReviewSection {
+pub(crate) enum ReviewSection {
   Overview,
   /// Initial editable PR fields queried by repository and number.
   EditableFields,
@@ -24,24 +24,24 @@ pub enum ReviewSection {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct ReviewReadRequest {
-  pub repository: GithubRepositoryId,
-  pub number: u64,
-  pub view: ReviewSection,
-  pub cursor: Option<String>,
+pub(crate) struct ReviewReadRequest {
+  pub(crate) repository: GithubRepositoryId,
+  pub(crate) number: u64,
+  pub(crate) view: ReviewSection,
+  pub(crate) cursor: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
-pub struct ReviewPage {
-  pub records: Vec<ReviewRecord>,
-  pub next_cursor: Option<String>,
-  pub complete: bool,
+pub(crate) struct ReviewPage {
+  pub(crate) records: Vec<ReviewRecord>,
+  pub(crate) next_cursor: Option<String>,
+  pub(crate) complete: bool,
 }
 
 impl ReviewPage {
   /// Decode the single complete field observation required to open a pull
   /// request.
-  pub fn into_editable_fields(self) -> Result<crate::pull_request::PullRequestState> {
+  pub(crate) fn into_editable_fields(self) -> Result<crate::pull_request::PullRequestState> {
     ensure!(self.complete && self.records.len() == 1, "PR discovery omitted editable fields");
     match self.records.into_iter().next() {
       Some(ReviewRecord::EditableFields(fields)) => Ok(fields),
@@ -51,7 +51,7 @@ impl ReviewPage {
 }
 
 impl ReviewReadRequest {
-  pub fn validate(&self) -> Result<()> {
+  pub(crate) fn validate(&self) -> Result<()> {
     ensure!(
       self.number > 0 && self.number <= i32::MAX as u64,
       "invalid GitHub document number"

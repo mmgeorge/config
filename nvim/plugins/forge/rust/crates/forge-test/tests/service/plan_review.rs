@@ -440,7 +440,7 @@ async fn amendment_write_survives_settings_refresh_under_deny() -> Result<()> {
 
   // Change the persisted session layer while the live session still has its old
   // revision.
-  let saved = store.load_session(&session)?.context("missing session")?;
+  let saved = store.load_session(&session)?.context("missing session")?.details;
   let mut settings = SettingsStore::open(storage.path())?;
   let revision = settings.get(&saved.workspace, &session, "mock")?.revision;
   let mut layer = settings.layer_settings(SettingScope::Session, &saved.workspace, &session)?;

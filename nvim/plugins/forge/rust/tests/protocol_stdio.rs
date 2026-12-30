@@ -8,8 +8,9 @@ use {
     width::WidthProfile,
   },
   forge_harness::session::provider::mock_response::{MockReply, MockResponseCommand},
-  forge_host::rpc::{
-    HandshakeRequest, HandshakeResponse, PreviewRequest, SourceStyleRequest, VersionMismatch,
+  forge_host::{
+    handshake::{HandshakeRequest, HandshakeResponse, VersionMismatch},
+    markdown::{PreviewRequest, SourceStyleRequest},
   },
   forge_protocol::{message::Response, outbound},
   forge_test::protocol::input::GetState,
@@ -95,7 +96,7 @@ impl HostProcess {
       .send(routed(2, None, initialize(workspace, data, "eof-test")))
       .await;
     let opened: SessionOpening = result(&self.response(2).await);
-    let session = opened.session.unwrap();
+    let session = opened.session.unwrap().details;
     let owner = Some(session.id.as_str());
     self
       .send(routed(4, owner, MockResponseCommand::Hold {
@@ -143,7 +144,7 @@ async fn closing_input_before_handshake_fails_without_a_reply() {
 
 #[tokio::test]
 async fn prune_preserves_a_live_session_and_works_before_harness_opens() {
-  use {forge_harness::history::PruneReport, forge_host::rpc::PruneHistory};
+  use forge_harness::history::{PruneHistory, PruneReport};
 
   let data = tempfile::tempdir().unwrap();
   let workspace = tempfile::tempdir().unwrap();
@@ -159,7 +160,7 @@ async fn prune_preserves_a_live_session_and_works_before_harness_opens() {
     .send(routed(3, None, initialize(workspace.path(), data.path(), "orchard")))
     .await;
   let opened: SessionOpening = result(&host.response(3).await);
-  let session = opened.session.unwrap();
+  let session = opened.session.unwrap().details;
   host.send(routed(4, None, PruneHistory {})).await;
   let live: PruneReport = result(&host.response(4).await);
   assert!(live.current_failure.is_none());
@@ -173,7 +174,7 @@ async fn prune_preserves_a_live_session_and_works_before_harness_opens() {
 async fn diagram_render_uses_only_the_host_handshake() {
   use {
     base64::{Engine, engine::general_purpose::STANDARD},
-    forge_host::rpc::{RenderRequest, RenderResult},
+    forge_host::diagram::{RenderRequest, RenderResult},
   };
 
   let mut host = HostProcess::start().await;
@@ -209,9 +210,9 @@ async fn malformed_revision_request_gets_one_correlated_error_and_keeps_the_host
   assert_eq!(rejected.error().unwrap().code, "request_failed");
 
   let cache = tempfile::tempdir().unwrap();
-  let request = forge_host::rpc::InitializeGit { cache_path: cache.path().join("location.json") };
+  let request = forge_git::rpc::InitializeGit { cache_path: cache.path().join("location.json") };
   host.send(routed(38, None, request)).await;
-  let _: forge_host::rpc::CacheStatus = result(&host.response(38).await);
+  let _: forge_git::rpc::CacheStatus = result(&host.response(38).await);
   let (messages, status) = host.finish().await;
   assert!(messages.is_empty());
   assert!(status.success());
@@ -226,7 +227,7 @@ async fn stdio_and_embedded_configuration_preserve_the_request_id_and_update_ses
     },
     forge_protocol::RpcRequest,
     forge_test::{
-      SessionFixture, client::dispatch_request,
+      SessionFixture,
       protocol::{input::ActiveState, settings::ConfigureSession},
     },
   };
@@ -237,8 +238,7 @@ async fn stdio_and_embedded_configuration_preserve_the_request_id_and_update_ses
     .session_policy();
   let mut embedded = SessionFixture::builder().open().await.unwrap();
   let client = &mut embedded.client;
-  dispatch_request(
-    &client.service,
+  client.reserve_request(
     Some(&embedded.session),
     configure().into_request(id).unwrap(),
     &client.sink,
@@ -246,7 +246,7 @@ async fn stdio_and_embedded_configuration_preserve_the_request_id_and_update_ses
   let response = client.response(id).await.unwrap();
   assert_eq!(response.id, id);
   let embedded_reply: ConfigurationReceipt = result(&response);
-  let embedded_policy = client.state(&embedded.session).await.unwrap().session.approval_mode;
+  let embedded_policy = client.state(&embedded.session).await.unwrap().session.details.approval_mode;
   embedded.shutdown().await.unwrap();
 
   let workspace = tempfile::tempdir().unwrap();
@@ -254,7 +254,7 @@ async fn stdio_and_embedded_configuration_preserve_the_request_id_and_update_ses
   let mut host = HostProcess::start().await;
   host.send(routed(2, None, initialize(workspace.path(), data.path(), "policy-test"))).await;
   let opened: SessionOpening = result(&host.response(2).await);
-  let session = opened.session.unwrap().id;
+  let session = opened.session.unwrap().details.id;
   host.send(routed(id, Some(&session), configure())).await;
   let stdio_reply: ConfigurationReceipt = result(&host.response(id).await);
   host.send(routed(44, Some(&session), GetState {})).await;
@@ -262,7 +262,7 @@ async fn stdio_and_embedded_configuration_preserve_the_request_id_and_update_ses
   assert_eq!(embedded_reply.state, ConfigurationState::Completed);
   assert_eq!(stdio_reply.state, embedded_reply.state);
   assert_eq!(embedded_policy, ApprovalMode::Allow);
-  assert_eq!(stdio_state.session.approval_mode, embedded_policy);
+  assert_eq!(stdio_state.session.details.approval_mode, embedded_policy);
   assert!(host.finish().await.1.success());
 }
 
@@ -367,7 +367,7 @@ async fn repository_preferences_are_available_before_session_initialization() {
 
 #[tokio::test]
 async fn git_cache_initialization_is_a_separate_host_request() {
-  use forge_host::rpc::{CacheStatus, InitializeGit};
+  use forge_git::rpc::{CacheStatus, InitializeGit};
 
   let mut host = HostProcess::start().await;
   host.send(routed(8, None, InitializeGit { cache_path: "relative".into() })).await;

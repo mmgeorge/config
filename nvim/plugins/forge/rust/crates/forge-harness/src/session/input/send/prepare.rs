@@ -3,7 +3,7 @@
 use {
   super::queued_input::QueuedInput,
   crate::session::{
-    OutputUpdate, InputRequest, Session,
+    OutputUpdate, InputRequest, SessionRuntime,
     command::SessionConfigurationPatch,
     error::OperationError,
     input::{InputKind, submissions::InputAbandonment},
@@ -67,7 +67,7 @@ impl Preparation {
     input: &QueuedInput,
     event: StopEvent,
     status: TurnStatus,
-    live: &mut Session,
+    live: &mut SessionRuntime,
     services: &SessionContext,
     events: &mut Vec<OutputUpdate>,
     closing: bool,
@@ -96,7 +96,7 @@ impl Preparation {
   fn after_settings(
     &mut self,
     input: &QueuedInput,
-    live: &mut Session,
+    live: &mut SessionRuntime,
   ) -> Result<(), OperationError> {
     self.change.stop.remove_limit();
     let mut updates = Vec::new();
@@ -120,7 +120,7 @@ impl Preparation {
 
   fn continue_exchange(
     &mut self,
-    live: &mut Session,
+    live: &mut SessionRuntime,
     closing: bool,
   ) -> Result<PreparedInput, OperationError> {
     let exchange = self.change.exchange.as_ref();

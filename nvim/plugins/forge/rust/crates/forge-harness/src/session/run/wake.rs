@@ -3,7 +3,7 @@
 use {
   super::{editor_updates::send_updates, messages::next_steering, *},
   crate::{
-    history::session_cache::SessionCache,
+
     session::{input::SessionInputQueue, provider::approval::Approvals},
   },
 };
@@ -139,7 +139,7 @@ pub(super) async fn wait(
         }, if call_pending && tracing::enabled!(tracing::Level::WARN) => wake,
         _ = std::future::ready(()), if ready_now => Wake::Recheck,
         () = env.get::<SessionInputQueue>().changed.notified() => Wake::InputChanged,
-        () = env.get::<SessionCache>().changed.notified() => Wake::InputChanged,
+        () = env.view.session.changed.notified() => Wake::InputChanged,
         Ok(_) = env.provider_slot.acquire(), if runner.inputs.delivery == InputDelivery::WaitForTurn => Wake::InputChanged,
         // A fork can release the provider without sending any session event.
         Ok(_) = env.provider_slot.acquire(), if timeout_waiting_for_slot => Wake::Recheck,

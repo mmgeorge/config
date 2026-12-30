@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 /// Bind one running loop to its live state and operation handles.
 pub(crate) struct SessionContext {
-  pub(crate) live: Arc<tokio::sync::Mutex<super::Session>>,
+  pub(crate) live: Arc<tokio::sync::Mutex<super::SessionRuntime>>,
   /// Report a shutdown failure that requires an explicit retry.
   pub(crate) shutdown_failure: tokio::sync::watch::Sender<Option<String>>,
   /// Send ordered session events through the editor connection.
@@ -20,7 +20,7 @@ pub(crate) struct SessionContext {
 
 impl SessionContext {
   /// Prepare the loop before the host publishes its handle.
-  pub(crate) fn new(session: super::Session) -> Self {
+  pub(crate) fn new(session: super::SessionRuntime) -> Self {
     let view = session.view();
     Self {
       view,

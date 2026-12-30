@@ -2,7 +2,7 @@
 //! commit.
 
 use {
-  super::{HistoryStore, session_cache::SessionCacheRegistry},
+  super::{HistoryStore, writer::HistoryRoot},
   crate::error::{Context, Result, ensure},
   forge_exchange::question::{
     QuestionCounts, QuestionId, QuestionRecord, QuestionResolution, QuestionSnapshot,
@@ -36,11 +36,11 @@ pub(crate) fn open_questions(
   if !snapshot.questions.is_empty() {
     cancelled_exchanges = question::stopped_sources(connection, session_id)?;
   }
-  if let Some(cache) = store.session_caches.question_cache(session_id)? {
+  if let Some(cache) = store.root.question_cache(session_id)? {
     cache.refresh_on_open(snapshot);
     return Ok((cache, cancelled_exchanges));
   }
-  let cache = QuestionCache::open(connection, &store.session_caches, session_id, snapshot)?;
+  let cache = QuestionCache::open(connection, &store.root, session_id, snapshot)?;
   Ok((cache, cancelled_exchanges))
 }
 
@@ -121,7 +121,7 @@ pub(crate) struct QuestionCache {
 impl QuestionCache {
   fn open(
     connection: &Connection,
-    registry: &SessionCacheRegistry,
+    registry: &HistoryRoot,
     session_id: &str,
     mut snapshot: QuestionSnapshot,
   ) -> Result<Arc<Self>> {
@@ -150,12 +150,12 @@ impl QuestionCache {
 
 /// Read workflow counts while the caller holds the history writer's close
 /// transaction.
-pub(crate) fn workflow_summary_counts(
-  session_caches: &SessionCacheRegistry,
+pub(super) fn workflow_summary_counts(
+  root: &HistoryRoot,
   session: &str,
   exchange: &str,
 ) -> Result<Option<QuestionCounts>> {
-  let Some(cache) = session_caches.question_cache(session)?
+  let Some(cache) = root.question_cache(session)?
   else {
     return Ok(None);
   };
@@ -177,13 +177,13 @@ pub(crate) fn workflow_summary_counts(
 }
 
 /// Resolve a prepared answer against this session's committed questions.
-pub(crate) fn answer_opening_source(
-  session_caches: &SessionCacheRegistry,
+pub(super) fn answer_opening_source(
+  root: &HistoryRoot,
   session: &str,
   question_id: &QuestionId,
   message_id: &str,
 ) -> Result<String> {
-  let cache = session_caches
+  let cache = root
     .question_cache(session)?
     .context("answer opening requires a live session")?;
   let questions = cache
@@ -223,12 +223,12 @@ impl PreparedQuestionSnapshot {
 }
 
 /// Load updated questions inside the transaction that changes them.
-pub(crate) fn prepare_snapshot_refresh(
-  session_caches: &SessionCacheRegistry,
+pub(super) fn prepare_snapshot_refresh(
+  root: &HistoryRoot,
   session: &str,
   connection: &Connection,
 ) -> Result<Option<PreparedQuestionSnapshot>> {
-  session_caches
+  root
     .question_cache(session)?
     .map(|cache| {
       let mut snapshot = question::snapshot(connection, session)?;
@@ -243,13 +243,13 @@ pub(crate) fn prepare_snapshot_refresh(
 
 /// Stage changes to the question snapshot that match the committed task
 /// retirement rows.
-pub(crate) fn prepare_task_retirement_snapshot(
-  session_caches: &SessionCacheRegistry,
+pub(super) fn prepare_task_retirement_snapshot(
+  root: &HistoryRoot,
   session: &str,
   task_id: &str,
   exchanges: &BTreeSet<String>,
 ) -> Result<Option<PreparedQuestionSnapshot>> {
-  let Some(cache) = session_caches.question_cache(session)?
+  let Some(cache) = root.question_cache(session)?
   else {
     return Ok(None);
   };

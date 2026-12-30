@@ -54,7 +54,7 @@ async fn compaction_updates_context_only_after_commit_and_keeps_one_row() -> Res
   let root = ThreadIdentity::root(&live.info.id);
   let mut exchange = crate::history::test::running_exchange("request");
   exchange.session_id.clone_from(&live.info.id);
-  exchange.agent_id = forge_thread_identity::primary_agent_id(&live.info.id);
+  exchange.agent_id = forge_provider_api::identity::primary_agent_id(&live.info.id);
   live
     .store
     .save_allocated_exchange_opening(&mut exchange, None, None)?;
@@ -78,7 +78,7 @@ async fn compaction_updates_context_only_after_commit_and_keeps_one_row() -> Res
     None,
     ContextSample::Measured(500),
   );
-  let measure = |exchange: &mut Exchange, live: &mut Session, used| {
+  let measure = |exchange: &mut Exchange, live: &mut SessionRuntime, used| {
     exchange.record_context_sample(
       &address.scope,
       &address.thread_id,

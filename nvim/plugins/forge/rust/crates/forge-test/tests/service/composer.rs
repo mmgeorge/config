@@ -32,7 +32,7 @@ async fn composer_recall_seeks_one_draft_across_sessions() -> Result<()> {
   let initial = opened
     .decode_result::<SessionSnapshot>()?
     .context("session result missing")?;
-  let session = initial.session.id.as_str();
+  let session = initial.session.details.id.as_str();
   let composer = opened
     .decode_result::<ComposerStartup>()?
     .context("session result missing")?;
@@ -44,7 +44,7 @@ async fn composer_recall_seeks_one_draft_across_sessions() -> Result<()> {
     ..NewSessionRequest::default()
   };
   let created = client.rpc(Some(session), request).await?;
-  let other = created.session.id.as_str();
+  let other = created.session.details.id.as_str();
   assert_ne!(session, other);
   let source = fixture.path().join("recalled.png");
   std::fs::write(&source, b"\x89PNG\r\n\x1a\nrecalled image")?;
@@ -108,7 +108,7 @@ async fn transformed_composer_admission_retains_one_original_draft() -> Result<(
   let initial = opened
     .decode_result::<SessionSnapshot>()?
     .context("session missing")?;
-  let session = initial.session.id.as_str();
+  let session = initial.session.details.id.as_str();
   let mut client = Client::new(&host);
   let source = fixture.path().join("prompt.png");
   std::fs::write(&source, b"\x89PNG\r\n\x1a\nrecalled image")?;
@@ -168,7 +168,7 @@ async fn transformed_composer_admission_retains_one_original_draft() -> Result<(
   let resumed = startup
     .decode_result::<SessionSnapshot>()?
     .context("reopen failed")?;
-  assert_eq!(resumed.session.id, session);
+  assert_eq!(resumed.session.details.id, session);
   let mut client = Client::new(&reopened);
   let queue = client.rpc(owner, GetInput {}).await?;
   assert!(queue.messages.is_empty());

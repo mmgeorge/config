@@ -4,7 +4,7 @@ use {
     ReviewResponse, ReviewSubmission, WalkthroughResponse, edit, navigation,
   },
   crate::{
-    error::{Context, Result, ensure},
+    error::{Context, PlanReviewError, Result, ensure},
     review_annotation::ReviewAnnotation,
     review_source::PlanReviewSource,
   },
@@ -17,13 +17,29 @@ use {
   },
   forge_syntax::source::SourceSide,
   std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
+    future::Future,
     sync::{Arc, Mutex, MutexGuard},
   },
 };
 
-type OpenReviews = HashMap<DocumentId, (ReadOnlyPlanReview, DocumentAdmission)>;
+type OpenReviews = HashMap<DocumentId, (ReadOnlyPlanReview, Arc<DocumentAdmission>)>;
 
+/// The review document and display state requested by the editor.
+pub struct ReviewOpen<'request> {
+  /// New document identity.
+  pub id: DocumentId,
+  /// Initial view identity.
+  pub view: ViewId,
+  /// Width of the initial view.
+  pub width: WidthProfile,
+  /// Bodies already expanded in the editor.
+  pub expanded_files: &'request BTreeSet<String>,
+  /// Saved source digest required when recovering annotations.
+  pub saved_source_digest: Option<&'request str>,
+}
+
+/// Own active plan review documents and their admission.
 #[derive(Default)]
 pub struct PlanReviewStore {
   admission: Arc<DocumentAdmissionStore>,
@@ -31,9 +47,88 @@ pub struct PlanReviewStore {
 }
 
 impl PlanReviewStore {
+  /// Admit a document before loading its source and keep it admitted until it closes.
+  pub async fn open<E: From<PlanReviewError>>(
+    &self,
+    request: ReviewOpen<'_>,
+    syntax: &Arc<forge_syntax::syntax::SourceAnalysis>,
+    capture: impl Future<Output = Result<PlanReviewSource, E>>,
+  ) -> Result<Box<OpenedReview>, E> {
+    let ReviewOpen {
+      id,
+      view,
+      width,
+      expanded_files,
+      saved_source_digest,
+    } = request;
+    let admission = self.admission.admit(id.clone()).map_err(PlanReviewError::from)?;
+    let mut source = capture.await?;
+    admission.check().map_err(PlanReviewError::from)?;
+    if saved_source_digest.is_some_and(|expected| expected != source.saved_digest.as_str()) {
+      return Err(PlanReviewError::Rejected(
+        "saved plan source changed before recovering annotations".into(),
+      )
+      .into());
+    }
+    source.open_files(expanded_files)?;
+    source.analyze(syntax, || Ok(admission.check()?)).await?;
+    admission.check().map_err(PlanReviewError::from)?;
+    let review = ReadOnlyPlanReview::new(id, view, source, width)?;
+    self.insert(review, admission).map_err(E::from)
+  }
+
+  /// Analyze a replacement without holding the review lock, then publish it
+  /// only while both the source selection and the displayed version are current.
+  pub async fn refresh(
+    &self,
+    id: &DocumentId,
+    mut source: PlanReviewSource,
+    syntax: &Arc<forge_syntax::syntax::SourceAnalysis>,
+    validate: impl Fn() -> Result<()> + Send + Sync,
+  ) -> Result<ReviewResponse> {
+    let (expected_version, expected_admission) = {
+      let store = self.lock_documents()?;
+      let (document, admission) = store.get(id).context("plan review document is closed")?;
+      admission.check()?;
+      (
+        edit::prepare_update(document, &mut source)?,
+        Arc::downgrade(admission),
+      )
+    };
+    source.analyze(syntax, &validate).await?;
+    validate()?;
+    let mut store = self.lock_documents()?;
+    let (document, admission) = store.get_mut(id).context("plan review document is closed")?;
+    admission.check()?;
+    // A reopened document can reuse the same version and ID.
+    ensure!(
+      std::ptr::eq(expected_admission.as_ptr(), Arc::as_ptr(admission))
+        && document.source.document.version == expected_version,
+      "plan changed while rendering the review"
+    );
+    edit::update(document, source)
+  }
+
+  /// Apply the selected review action or navigate the authored walkthrough.
+  pub async fn action(
+    &self,
+    input: DocumentInput,
+    selected_blocks: Option<&[BlockId]>,
+    syntax: &Arc<forge_syntax::syntax::SourceAnalysis>,
+  ) -> Result<ReviewResponse> {
+    if matches!(input.action.as_str(), "walkthrough_next" | "walkthrough_previous") {
+      return Ok(ReviewResponse::Walkthrough(Box::new(
+        self.walkthrough(&input, syntax).await?,
+      )));
+    }
+    self.with_document(&input.document, |document| {
+      Self::apply_action(document, &input, selected_blocks)
+    })
+  }
+
   /// Step in authored order and load the destination file before publishing its
   /// jump.
-  pub async fn walkthrough(
+  async fn walkthrough(
     &self,
     input: &DocumentInput,
     syntax: &Arc<forge_syntax::syntax::SourceAnalysis>,
@@ -190,6 +285,7 @@ impl PlanReviewStore {
     document.materialize_file(file)
   }
 
+  /// Save annotation edits against the displayed source digest.
   pub fn save_annotations(
     &self,
     id: &DocumentId,
@@ -199,23 +295,32 @@ impl PlanReviewStore {
     self.with_document(id, |document| document.save_annotations(digest, annotation))
   }
 
-  pub fn submission(&self, input: DocumentInput) -> Result<ReviewSubmission> {
-    self.with_document(&input.document, |document| edit::submission(document, &input))
+  /// Save supplied annotations before capturing the plan and comments on display.
+  pub fn capture_submission(
+    &self,
+    input: DocumentInput,
+    draft: Option<Vec<ReviewAnnotation>>,
+    draft_source_digest: Option<&str>,
+  ) -> Result<ReviewSubmission> {
+    self.with_document(&input.document, |document| {
+      if let Some(annotation) = draft {
+        let digest =
+          draft_source_digest.context("plan annotation capture requires its saved source digest")?;
+        document.save_annotations(digest, annotation)?;
+      }
+      edit::submission(document, &input)
+    })
   }
 
-  pub fn admit(&self, id: DocumentId) -> Result<DocumentAdmission> {
-    self.admission.admit(id).map_err(Into::into)
-  }
-
-  pub fn insert(
+  fn insert(
     &self,
     mut document: ReadOnlyPlanReview,
     admission: DocumentAdmission,
-  ) -> Result<ReviewResponse> {
+  ) -> Result<Box<OpenedReview>> {
     let mut store = self.lock_documents()?;
     admission.check()?;
     let source_edit = super::source_rows::changes(&mut document);
-    let opened = ReviewResponse::OpenedReview(Box::new(OpenedReview {
+    let opened = Box::new(OpenedReview {
       snapshot: document.snapshot(),
       plan_id: document.source.document.plan_id.clone(),
       path: document.source.path.clone(),
@@ -223,33 +328,10 @@ impl PlanReviewStore {
       annotation: document.annotation.annotation().to_vec(),
       source_edit,
       state: document.review_state()?,
-    }));
+    });
 
-    store.insert(document.id.clone(), (document, admission));
+    store.insert(document.id.clone(), (document, Arc::new(admission)));
     Ok(opened)
-  }
-
-  /// Reuse analysis for unchanged file sides before preparing a newer plan
-  /// revision.
-  pub fn prepare_update(&self, id: &DocumentId, source: &mut PlanReviewSource) -> Result<u64> {
-    self.with_document(id, |document| edit::prepare_update(document, source))
-  }
-
-  /// Publish a prepared revision while retaining the document identity and
-  /// current view choices.
-  pub fn update(
-    &self,
-    id: &DocumentId,
-    source: PlanReviewSource,
-    expected_version: u64,
-  ) -> Result<ReviewResponse> {
-    self.with_document(id, |document| {
-      ensure!(
-        document.source.document.version == expected_version,
-        "plan changed while rendering the review"
-      );
-      edit::update(document, source)
-    })
   }
 
   /// Accept a definition only while its original action and source remain
@@ -361,16 +443,6 @@ impl PlanReviewStore {
     })))
   }
 
-  pub fn action(
-    &self,
-    input: DocumentInput,
-    selected_blocks: Option<&[BlockId]>,
-  ) -> Result<ReviewResponse> {
-    self.with_document(&input.document, |document| {
-      Self::apply_action(document, &input, selected_blocks)
-    })
-  }
-
   fn apply_action(
     document: &mut ReadOnlyPlanReview,
     input: &DocumentInput,
@@ -452,6 +524,7 @@ impl PlanReviewStore {
     navigation::describe(document, anchor, action, &row, column)
   }
 
+  /// Change the view size and return the resulting review rows.
   pub fn view(
     &self,
     id: &DocumentId,
@@ -461,6 +534,7 @@ impl PlanReviewStore {
     self.with_document(id, |document| document.update_view(view, width))
   }
 
+  /// Cancel a review and wait for its document admission to release.
   pub async fn close(&self, id: &DocumentId) -> Result<()> {
     self.admission.cancel(id);
     self.lock_documents()?.remove(id);
@@ -468,6 +542,7 @@ impl PlanReviewStore {
     Ok(())
   }
 
+  /// Revoke all admissions and clear the open documents during shutdown.
   pub fn close_all(&self) -> Result<()> {
     self.admission.cancel_all();
     self.lock_documents()?.clear();

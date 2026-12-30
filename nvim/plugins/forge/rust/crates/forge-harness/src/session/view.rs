@@ -10,7 +10,7 @@ use {
     *,
   },
   crate::{
-    history::session_cache::SessionCache,
+
     plan::PlanFileStore,
     session::{
       checks::CheckSupervisor,
@@ -47,6 +47,8 @@ pub(super) struct TimelineSnapshot {
 /// Build current session and timeline views without locking the session update
 /// loop.
 pub(crate) struct SessionView {
+  /// Shared with history writers even while the provider holds the runtime lock.
+  pub(crate) session: Arc<crate::history::live_session::Session>,
   /// Services installed when this session opened.
   pub(super) services: super::service::ServiceRegistry,
   pub(crate) activity: RwLock<crate::session::ActivitySnapshot>,
@@ -60,7 +62,7 @@ pub(crate) struct SessionView {
   pub(super) snapshot_revision: AtomicU64,
   pub(super) metadata: RwLock<SessionMetadata>,
   pub(super) opening_state: RwLock<Option<Arc<OpeningState>>>,
-  pub(super) reserved_session: RwLock<Option<SessionInfo>>,
+  pub(super) reserved_session: RwLock<Option<SessionDetails>>,
 }
 
 impl SessionView {
@@ -175,12 +177,9 @@ impl SessionView {
   }
 
   pub(crate) fn input_readiness(&self) -> Result<InputReadiness> {
-    let session_cache = self.get::<SessionCache>();
-    let awaiting_answer = session_cache.awaiting_answer()?;
-    let mut has_approval = false;
-    for id in self.get::<Approvals>().pending_exchange_ids()? {
-      has_approval |= session_cache.owns_exchange(&id)?;
-    }
+    let pending_approvals = self.get::<Approvals>().pending_exchange_ids()?;
+    let (awaiting_answer, has_approval) =
+      self.session.input_waiting(&pending_approvals)?;
     Ok(InputReadiness {
       awaiting_answer,
       has_approval,
@@ -245,7 +244,7 @@ impl SessionView {
       task,
       questions,
       gates,
-      |turn| self.get::<SessionCache>().task_source_complete(turn),
+      |turn| self.session.task_source_complete(turn),
     )?;
     if task_successor || crate::session::input::successor_turn_pending(&input, gates) {
       return Ok(hand_off());
@@ -254,7 +253,7 @@ impl SessionView {
   }
 
   pub(crate) fn session_id(&self) -> &str {
-    self.get::<SessionCache>().session_id()
+    self.session.session_id()
   }
 
   /// Reflect a committed TUI setting in the opening snapshot.
@@ -294,7 +293,7 @@ impl SessionView {
     store.read_snapshot(|| {
       let mut session = store
         .load_session(self.session_id())?
-        .context("session is missing")?;
+        .context("session is missing")?.details;
       let metadata = metadata()?;
       session.context_usage = metadata.context_usage.clone();
       self.build_snapshot(&store, session, &metadata, revision, SnapshotSource::ClientState)
@@ -309,14 +308,14 @@ impl SessionView {
   pub(super) fn reconcile(
     &self,
     store: &HistoryStore,
-    session: &SessionInfo,
+    session: &SessionDetails,
     metadata: SessionMetadata,
     retained: &[String],
   ) -> Result<TimelineSnapshot> {
     let status_thoughts = self.status_thoughts.load(Ordering::Relaxed);
     let (settings, ask_model) = self.snapshot_settings(session, None)?;
-    let session_cache = self.get::<SessionCache>();
-    let runtime = session_cache.runtime()?;
+    let live_session = &self.session;
+    let runtime = live_session.runtime()?;
     let questions = self.get::<SessionQuestions>().snapshot();
     let checks = self.get::<CheckSupervisor>().snapshot(true)?;
     let timeline = self.get::<SharedTimeline>();
@@ -329,7 +328,7 @@ impl SessionView {
       metadata.compaction_started_at_ms,
       questions.required_question(),
     )?;
-    let notices = session_cache
+    let notices = live_session
       .task_notices(exchanges.iter().map(|exchange| exchange.id.as_str()))?;
     let retired_notices = Arc::clone(&notices.retired);
     let children = self.children()?;
@@ -444,7 +443,7 @@ impl SessionView {
   pub(super) fn build_snapshot(
     &self,
     store: &HistoryStore,
-    mut session: SessionInfo,
+    mut session: SessionDetails,
     metadata: &SessionMetadata,
     revision: u64,
     source: SnapshotSource<'_>,
@@ -452,10 +451,10 @@ impl SessionView {
     let opening_state = self.opening_settings(source)?;
     let status_thoughts = self.status_thoughts.load(Ordering::Relaxed);
     let (settings, ask_model) = self.snapshot_settings(&session, opening_state.as_deref())?;
-    session.approval_timeout = self.get::<Approvals>().approval_timeout(&session.id)?;
+    session.approval_timeout = self.get::<Approvals>().approval_timeout()?;
     // A replacement session can pause a saved task before its next durable
     // change.
-    let runtime = self.get::<SessionCache>().runtime()?;
+    let runtime = self.session.runtime()?;
     let questions = self.get::<SessionQuestions>().snapshot();
     let checks = self.get::<CheckSupervisor>().snapshot(false)?;
     let (root, plan_list) = if source.uses_opening_settings() {
@@ -485,10 +484,10 @@ impl SessionView {
     else {
       self.children()?
     };
-    session.active_task.clone_from(&runtime.active_task);
+    let task = runtime.task.clone();
     let active_plan = runtime.active_plan().cloned();
     drop(runtime);
-    let active_elicitation = self.snapshot_elicitation(&session, active_plan.as_ref());
+    let active_elicitation = self.snapshot_elicitation(task.as_ref(), active_plan.as_ref());
     let artifact = self.snapshot_artifacts(opening_state.as_deref(), &plan_list)?;
     if opening_state.is_none() {
       self.cache_opening_settings(revision, || OpeningState {
@@ -560,7 +559,7 @@ impl SessionView {
         runtime_epoch: self.runtime_epoch.clone(),
       },
       approval,
-      session,
+      session: session.with_task(task),
     })
   }
 
@@ -570,7 +569,7 @@ impl SessionView {
     &self,
     exchange: Option<&Exchange>,
   ) -> Result<phase::SessionPhase> {
-    let runtime = self.get::<SessionCache>().runtime()?;
+    let runtime = self.session.runtime()?;
     let status = ExchangeStatus::of(runtime.active_plan(), exchange);
     self.session_phase(status, &runtime, None, None)
   }
@@ -580,18 +579,22 @@ impl SessionView {
   fn session_phase(
     &self,
     exchange: ExchangeStatus,
-    runtime: &crate::history::session_cache::RuntimeSnapshot,
+    runtime: &crate::history::live_session::RuntimeSnapshot,
     compaction_started_at_ms: Option<i64>,
     required: Option<&questions::QuestionRecord>,
   ) -> Result<phase::SessionPhase> {
-    let task = runtime.active_task.as_ref();
+    let task = runtime.task.as_ref();
+    let checks_pending = match exchange.waiting_exchange() {
+      Some(id) => self.get::<CheckSupervisor>().has_pending_checks(id)?,
+      None => false,
+    };
     let phase = exchange.phase(
-      self.get::<CheckSupervisor>(),
+      checks_pending,
       task,
       compaction_started_at_ms,
       runtime.active_plan(),
       required,
-    )?;
+    );
     Ok(self.hand_off_phase(task, phase)?.blocked_by(task))
   }
 
@@ -612,7 +615,7 @@ impl SessionView {
 
   fn snapshot_settings<'a>(
     &self,
-    session: &SessionInfo,
+    session: &SessionDetails,
     opening: Option<&'a OpeningState>,
   ) -> Result<(Cow<'a, crate::settings::PortableSettings>, crate::settings::AskModel)> {
     if let Some(state) = opening {
@@ -626,15 +629,12 @@ impl SessionView {
 
   fn snapshot_elicitation(
     &self,
-    session: &SessionInfo,
+    task: Option<&crate::task::Task>,
     plan: Option<&PlanRecord>,
   ) -> Option<ActiveElicitation> {
     use crate::task::TaskStatus;
 
-    let task_paused = session
-      .active_task
-      .as_ref()
-      .is_some_and(|task| task.status() == TaskStatus::Paused);
+    let task_paused = task.is_some_and(|task| task.status() == TaskStatus::Paused);
     let plan = plan.filter(|_| !task_paused)?;
     Some(ActiveElicitation {
       plan_id: plan.id.clone(),
@@ -687,7 +687,7 @@ impl SessionView {
   ) -> Result<Vec<ArtifactSummary>> {
     if let Some(state) = opening {
       let mut artifacts = state.artifacts.clone();
-      self.get::<SessionCache>().include_plan_artifacts(&mut artifacts)?;
+      self.session.include_plan_artifacts(&mut artifacts)?;
       return Ok(artifacts);
     }
     Ok(
@@ -730,7 +730,7 @@ pub(super) struct SessionMetadata {
 impl SessionMetadata {
   fn permission_state(
     &self,
-    session: &SessionInfo,
+    session: &SessionDetails,
     saved: &crate::settings::PortableSettings,
     subagent_tools: bool,
     lsp_tools: bool,

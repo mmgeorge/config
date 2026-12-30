@@ -2,7 +2,6 @@
 
 pub mod activity;
 pub mod artifact;
-pub mod backend;
 pub mod check;
 pub mod checkpoint;
 pub mod compaction;
@@ -26,7 +25,6 @@ pub mod model_jumplist;
 pub mod model_pin;
 pub mod notice;
 pub mod objects;
-pub mod pending_messages;
 pub mod performance;
 pub mod plan;
 pub mod preferences;
@@ -47,58 +45,20 @@ pub mod tool;
 pub mod transcript;
 pub mod turn;
 pub mod usage;
-pub mod writer;
 
 pub use error::{Context, Result, StorageError};
 
-/// Recognize database and writer failures even when a higher-level error wraps
+/// Recognize database and storage failures even when a higher-level error wraps
 /// the cause.
 pub fn is_storage_error(cause: &(dyn std::error::Error + 'static)) -> bool {
   cause.is::<rusqlite::Error>()
     || cause.is::<StorageError>()
     || cause.is::<database::DatabaseError>()
-    || cause.is::<writer::HistoryWriteError>()
 }
 
 #[cfg(test)]
 mod tests {
-  use {
-    super::{backend::HistoryBackend, database::HistoryConnection, writer::WriterRegistry},
-    crate::Result,
-    rusqlite::Connection,
-    std::{path::Path, sync::LazyLock},
-  };
-
-  pub(super) struct FixtureBackend;
-
-  impl HistoryBackend for FixtureBackend {
-    type Store = HistoryConnection;
-
-    fn registry() -> &'static WriterRegistry<Self> {
-      static WRITERS: LazyLock<WriterRegistry<FixtureBackend>> = LazyLock::new(Default::default);
-      &WRITERS
-    }
-
-    #[expect(
-      clippy::disallowed_methods,
-      reason = "the test writer and reader pool own this disposable history"
-    )]
-    fn open(root: &Path) -> Result<Self::Store> {
-      Ok(HistoryConnection::open(root)?)
-    }
-
-    #[expect(
-      clippy::disallowed_methods,
-      reason = "the test writer and reader pool own this disposable history"
-    )]
-    fn read_only(root: &Path) -> Result<Self::Store> {
-      Ok(HistoryConnection::read_only(root)?)
-    }
-
-    fn connection(store: &Self::Store) -> &Connection {
-      store
-    }
-  }
+  use {crate::Result, rusqlite::Connection};
 
   /// Isolate SQLite codec checks and schema fixtures from the history writer.
   pub(super) fn empty_database() -> Result<Connection> {

@@ -6,7 +6,7 @@ use {
     input::DocumentInput,
   },
   forge_harness::{
-    plan::{PlanFileStore, PlanRecord, PlanState},
+    plan::{PlanRecord, PlanState, fixtures},
     protocol::{
       configuration::{PermissionChange, SetPermission},
       plan::{ExecuteSelection, PlanReviewRequest},
@@ -450,8 +450,9 @@ async fn planner_submits_an_uncaptured_workspace_with_wildcard_exports() -> Resu
   {
     tokio::task::yield_now().await;
   }
-  let files = PlanFileStore::new(test.state.path().join("data"), test.state.path())?;
-  let document = files.read_submitted_document(session, &plan.id, 2)?;
+  let document = fixtures::read_submitted(
+    &test.state.path().join("data"), test.state.path(), session, &plan.id, 2,
+  )?;
   let design = document.design;
   assert!(design.proposed_source["engine/src/lib.rs"].contains("executor::*"));
   test.shutdown().await
@@ -653,7 +654,7 @@ async fn revised_plan(automatic: bool) -> Result<()> {
   let revised = store.load_plan(&plan.id)?.context("plan missing")?;
   assert!(revised.review_questions().is_none());
   assert_eq!(revised.accepted_revision, Some(2));
-  assert_eq!(store.load_session(session)?.unwrap().approval_mode, mode);
+  assert_eq!(store.load_session(session)?.unwrap().details.approval_mode, mode);
   client.provider(session).cancel_hold(&hold).await?;
   test.shutdown().await
 }
@@ -917,8 +918,9 @@ async fn resubmission_refreshes_changed_sources_without_reviving_deleted_proposa
   let exchanges = test.store.list_exchange(session)?;
   assert_eq!(exchanges.len(), 2);
   assert!(exchanges.iter().all(|exchange| exchange.is_finished()));
-  let files = PlanFileStore::new(test.state.path().join("data"), test.state.path())?;
-  let design = files.read_submitted_document(session, &plan.id, 2)?.design;
+  let design = fixtures::read_submitted(
+    &test.state.path().join("data"), test.state.path(), session, &plan.id, 2,
+  )?.design;
   assert_eq!(design.proposed_source["existing.rs"], proposed);
   assert!(!proposals.join("settings.toml").exists());
   assert!(!design.proposed_source.contains_key("settings.toml"));
@@ -1104,7 +1106,7 @@ async fn restart_plan_turn(revision: bool) -> Result<()> {
     assert!(resumed.contains(feedback), "{resumed}");
   }
   else {
-    assert_eq!(client.state(session).await?.session.effort, "high");
+    assert_eq!(client.state(session).await?.session.details.effort, "high");
   }
   test.shutdown().await
 }

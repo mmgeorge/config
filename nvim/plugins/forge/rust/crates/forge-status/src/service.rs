@@ -9,6 +9,10 @@ use {
       CountTarget, FileMatch, StatusDelta, StatusInput, StatusLocation, StatusSelection,
       StatusSnapshot, file_target,
     },
+    rpc::{
+      self, DiscussionReply, DiscussionRequest, StatusContextReply, StatusContextRequest,
+      StatusDocumentReply, StatusRequest,
+    },
     selection::{resolve_position, validate_input},
     source::{LoadedBody, load_body, load_content, source_syntax},
     stash::{StashAction, StashResult},
@@ -33,6 +37,7 @@ use {
     store::RepositoryStore,
     writer::{GitWriteAction, GitWriteTicket, WriteOutcome, WriteTargetState},
   },
+  forge_protocol::RequestContext,
   forge_syntax::{
     source::{SourceSide, SourceVersion},
     syntax::SourceAnalysis,
@@ -58,25 +63,29 @@ const OPEN_STAGE_DEADLINE: Duration = Duration::from_secs(8);
 const FILE_QUERY_PAGE_LIMIT: usize = 100;
 
 /// Loaded source from the displayed side of a Status file.
-pub struct DiscussionSource {
+pub(crate) struct DiscussionSource {
   /// Selected side after applying the empty-source fallback.
-  pub side: SourceSide,
+  pub(crate) side: SourceSide,
   /// Immutable bytes from the loaded comparison.
-  pub version: SourceVersion,
+  pub(crate) version: SourceVersion,
 }
 
 /// Original discussion ranges translated to the current source.
 #[derive(Debug, Serialize)]
-pub struct DiscussionPlacement {
+pub(crate) struct DiscussionPlacement {
   pub(crate) side: SourceSide,
-  pub unchanged: bool,
-  pub ranges: Vec<Option<[u64; 2]>>,
+  pub(crate) unchanged: bool,
+  pub(crate) ranges: Vec<Option<[u64; 2]>>,
 }
 
 impl DiscussionSource {
   /// Translate one-based original ranges and omit ranges without a valid
   /// placement.
-  pub fn translate(&self, original: &[u8], ranges: Vec<[u64; 2]>) -> Result<DiscussionPlacement> {
+  pub(crate) fn translate(
+    &self,
+    original: &[u8],
+    ranges: Vec<[u64; 2]>,
+  ) -> Result<DiscussionPlacement> {
     let unchanged = original == self.version.bytes();
     let ranges = if unchanged {
       let lines = self.version.newline().line_count as u64;
@@ -156,15 +165,23 @@ pub struct StatusService {
   pub(crate) document: Arc<Mutex<HashMap<DocumentId, Arc<tokio::sync::Mutex<StatusDocument>>>>>,
   pub(crate) admitted: Arc<DocumentAdmissionStore>,
   pub(crate) closed: Arc<AtomicBool>,
-  pub(crate) ignored_directory: Arc<Mutex<Option<PathBuf>>>,
+  pub(crate) ignored_directory: Option<Arc<Path>>,
   pub(crate) mutation: Arc<crate::mutation::MutationStore>,
 }
 
 #[commands]
 impl StatusService {
-  /// Share the host's repository and analysis resources with Status documents.
-  pub fn new(store: Arc<RepositoryStore>, diff: Arc<DiffEngine>, syntax: Arc<SourceAnalysis>) -> Self {
-    Self {
+  /// Share the host's repository and analysis resources and validate the optional ignored directory.
+  pub fn new(
+    store: Arc<RepositoryStore>,
+    diff: Arc<DiffEngine>,
+    syntax: Arc<SourceAnalysis>,
+    ignored_directory: Option<PathBuf>,
+  ) -> Result<Self> {
+    if let Some(directory) = &ignored_directory {
+      ensure!(directory.is_absolute(), "ignored store directory must be absolute");
+    }
+    Ok(Self {
       store,
       diff,
       syntax,
@@ -172,26 +189,9 @@ impl StatusService {
       document: Arc::new(Mutex::new(HashMap::new())),
       admitted: Arc::new(DocumentAdmissionStore::default()),
       closed: Arc::new(AtomicBool::new(false)),
-      ignored_directory: Arc::new(Mutex::new(None)),
+      ignored_directory: ignored_directory.map(Arc::from),
       mutation: Arc::new(crate::mutation::MutationStore::default()),
-    }
-  }
-
-  /// Execute a Status document operation or resolve a source for history storage.
-  pub async fn document_operation(
-    &self,
-    request: crate::rpc::StatusRequest,
-    context: &forge_protocol::RequestContext,
-  ) -> Result<crate::rpc::StatusDocumentOutcome> {
-    crate::rpc::document(self, request, context).await
-  }
-
-  /// Execute a repository context operation or describe the source to open.
-  pub async fn context_operation(
-    &self,
-    request: crate::rpc::StatusContextRequest,
-  ) -> Result<crate::rpc::StatusContextOutcome> {
-    crate::rpc::context(self, request).await
+    })
   }
 
   /// List the current Git stash stack for the owning Status repository.
@@ -339,7 +339,9 @@ impl StatusService {
 
   /// Stop new writes and retain Git reservations for accepted Status operations.
   pub async fn close_for_exit(&self) -> Vec<(OperationId, StatusOperationTicket)> {
-    self.close_all();
+    self.closed.store(true, Ordering::Release);
+    self.admitted.cancel_all();
+    self.document.lock().expect("status document lock").clear();
     let tickets = self.mutation.outstanding().await;
     let retained = tickets.iter().map(|(id, _)| *id).collect::<Vec<_>>();
     self.store.writes.close_except(&retained);
@@ -448,40 +450,11 @@ impl StatusService {
     Ok(Arc::clone(&document.repository))
   }
 
-  pub fn configure_ignored_directory(&self, directory: PathBuf) -> Result<()> {
-    ensure!(directory.is_absolute(), "ignored store directory must be absolute");
-    let mut configured = self
-      .ignored_directory
-      .lock()
-      .expect("ignored directory lock");
-    if let Some(current) = configured.as_ref() {
-      ensure!(
-        current == &directory,
-        "ignored store directory is immutable after initialization"
-      );
-      return Ok(());
-    }
-    ensure!(
-      self
-        .document
-        .lock()
-        .expect("status document lock")
-        .is_empty(),
-      "ignored store must be configured before documents open"
-    );
-    *configured = Some(directory);
-    Ok(())
-  }
-
   async fn load_ignored(
     &self,
     repository: &forge_git::repository::RepositoryState,
   ) -> Result<crate::ignored::IgnoredPathSet> {
-    let directory = self
-      .ignored_directory
-      .lock()
-      .expect("ignored directory lock")
-      .clone();
+    let directory = self.ignored_directory.clone();
     let root = repository
       .identity
       .worktree_root
@@ -1200,10 +1173,6 @@ impl StatusService {
       .context("context target is unavailable")
   }
 
-  pub(crate) async fn context_commit_message(&self, workspace: PathBuf, oid: String) -> Result<String> {
-    crate::context::commit_message(&self.store, workspace, oid).await
-  }
-
   pub(crate) async fn context_issues(&self, input: StatusInput, text: &str) -> Result<GitWriteTicket> {
     let document_handle = self.get(&input.document)?;
     let (repository, action) = {
@@ -1227,6 +1196,25 @@ impl StatusService {
       .reserve_with_preconditions(repository, action)
       .await?;
     Ok(intent.submit()?)
+  }
+
+  #[command("repository.status.context")]
+  async fn status_context(&self, request: StatusContextRequest) -> Result<StatusContextReply> {
+    rpc::context(self, request).await
+  }
+
+  #[command("repository.status.document")]
+  async fn status_document(
+    &self,
+    request: StatusRequest,
+    context: &RequestContext,
+  ) -> Result<StatusDocumentReply> {
+    rpc::document(self, request, context).await
+  }
+
+  #[command("repository.status.discussion")]
+  async fn discussion(&self, request: DiscussionRequest) -> Result<DiscussionReply> {
+    rpc::discussion(self, request).await
   }
 
   #[command("repository.status.navigate")]
@@ -1606,12 +1594,6 @@ impl StatusService {
     let closed = self.close(id);
     self.admitted.wait_closed(id).await;
     closed
-  }
-
-  pub fn close_all(&self) {
-    self.closed.store(true, Ordering::Release);
-    self.admitted.cancel_all();
-    self.document.lock().expect("status document lock").clear();
   }
 
   pub(crate) async fn close_view(

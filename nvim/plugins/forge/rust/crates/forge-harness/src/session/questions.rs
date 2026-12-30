@@ -3,6 +3,7 @@
 use crate::history::question as question_history;
 mod ask;
 pub(crate) mod batch;
+mod callback;
 mod decisions;
 mod pending_replies;
 mod reply;
@@ -10,13 +11,16 @@ mod rows;
 mod wait;
 
 pub(super) use wait::QuestionWaits;
+pub(super) use callback::QuestionToolAdmission;
+#[cfg(test)]
+pub(crate) use callback::QuestionOperationId;
 #[cfg(test)]
 use wait::{QuestionWaitEnd, QuestionWaitPolicy};
 use {
   crate::{
     error::{Context, Result, ensure},
     history::{
-      pending_messages::{PendingInputs, PendingMessage, PendingSource},
+      pending::{PendingInputs, PendingMessage, PendingSource, ToolResolution},
       question_cache::{QuestionCache, QuestionIndex},
       writer::HistoryWriter,
     },
@@ -34,6 +38,7 @@ use {
 pub(crate) use {
   ask::{QuestionDraft, QuestionOrigin},
   batch::QuestionBatch,
+  callback::{QuestionChange, QuestionCreation, QuestionCreationOrigin, QuestionToolCall},
   forge_exchange::question::{
     QuestionAnswer, QuestionContent, QuestionId, QuestionMessage, QuestionMessageKind,
     QuestionOption, QuestionRecord, QuestionRequirement, QuestionResolution, QuestionSnapshot,
@@ -371,7 +376,7 @@ impl SessionQuestions {
     if self.runtime().cancelled_exchanges.contains(exchange_id) {
       return Ok(false);
     }
-    for message in self.pending_inputs.question_replies() {
+    for message in self.pending_inputs.snapshot(|message| matches!(message.source, PendingSource::Question(_))) {
       let PendingSource::Question(source) = &message.source
       else {
         continue;
@@ -400,7 +405,7 @@ impl SessionQuestions {
   #[cfg(test)]
   pub(crate) fn pending_replies(&self) -> Result<Vec<PendingQuestionReply>> {
     let mut replies = Vec::new();
-    for message in self.pending_inputs.question_replies() {
+    for message in self.pending_inputs.snapshot(|message| matches!(message.source, PendingSource::Question(_))) {
       let PendingSource::Question(source) = &message.source
       else {
         continue;
@@ -471,7 +476,7 @@ impl SessionQuestions {
       );
       return Ok(());
     }
-    let pending = crate::history::pending_messages::PendingMessage::prepare_clarification(
+    let pending = crate::history::pending::PendingMessage::prepare_clarification(
       self.session_id.clone(),
       message,
     )?;
@@ -499,7 +504,7 @@ impl SessionQuestions {
     if self.snapshot().required_pending() {
       return Ok(true);
     }
-    for message in self.pending_inputs.question_replies() {
+    for message in self.pending_inputs.snapshot(|message| matches!(message.source, PendingSource::Question(_))) {
       let PendingSource::Question(source) = &message.source
       else {
         continue;
@@ -561,14 +566,14 @@ impl SessionQuestions {
     for tool in released {
       self
         .pending_inputs
-        .release_tool_confirmation(&tool.turn_id, &tool.item_id);
+        .resolve_tool(&tool.turn_id, &tool.item_id, ToolResolution::Released);
     }
     Ok(unanswered)
   }
 
   /// Replay a committed question mutation without requiring the originating
   /// invocation to remain live.
-  pub(crate) fn replay_mutation(
+  fn replay_mutation(
     &self,
     command: &QuestionCommand,
   ) -> std::result::Result<Option<QuestionSnapshot>, QuestionReplayError> {
@@ -576,7 +581,7 @@ impl SessionQuestions {
   }
 
   /// Replay a committed batch before validating a new decision.
-  pub(crate) fn replay_batch(
+  fn replay_batch(
     &self,
     batch: &QuestionBatch,
   ) -> std::result::Result<Option<QuestionSnapshot>, QuestionReplayError> {
@@ -597,7 +602,7 @@ impl SessionQuestions {
 
   /// Commit all decisions together; a failed entry discards every staged
   /// mutation.
-  pub(crate) fn apply_batch(&self, batch: QuestionBatch) -> Result<QuestionSnapshot> {
+  fn apply_batch(&self, batch: QuestionBatch) -> Result<QuestionSnapshot> {
     let digest = forge_plan::digest_serialized(&batch)?;
     let operation_id = batch.operation_id().to_owned();
     self.apply_commands(
@@ -609,7 +614,7 @@ impl SessionQuestions {
   }
 
   /// Register a wait before publishing the tool's questions.
-  pub(crate) fn prepare_tool_wait(
+  fn prepare_tool_wait(
     self: &Arc<Self>,
     operation_id: &str,
     exchange_id: &str,
@@ -645,7 +650,7 @@ impl SessionQuestions {
 
   /// Save the new questions before exposing them to the waiting tool and
   /// editor.
-  pub(crate) fn ask_with_tool(
+  fn ask_with_tool(
     &self,
     operation_id: &str,
     exchange_id: &str,
@@ -721,7 +726,7 @@ impl SessionQuestions {
 
   /// Replay a creation without requiring the original invocation to remain
   /// live.
-  pub(crate) fn replay_creation(
+  fn replay_creation(
     &self,
     operation_id: &str,
     exchange_id: &str,

@@ -9,7 +9,7 @@ use {
   crate::{
     error::{HarnessError, Result},
     session::{
-      OutputUpdate, Session,
+      OutputUpdate, SessionRuntime,
       active_command::ActiveCommand,
       command::{
         CancellationOutcome, CancelledInputPolicy, Command, CommandError, CommandId,
@@ -19,7 +19,6 @@ use {
       error::{OperationError, StopError},
       input::{InputMatch, InputUpdate, SessionInputQueue},
       provider::{InvocationScope, ThreadIdentity, approval::Approvals},
-      tasks::SessionTasks,
       timeline::SharedTimeline,
       turn_interrupt::{InterruptFailure, TurnInterrupt},
     },
@@ -194,7 +193,7 @@ pub(super) async fn stop(
 
 fn apply_stop(
   runner: &mut SessionLoop,
-  live: &mut Session,
+  live: &mut SessionRuntime,
   env: &SessionContext,
   command: &CommandRequest,
   provider_work: bool,
@@ -235,7 +234,7 @@ fn apply_stop(
   .map(Box::new);
   let provider_work = provider_work || background_scope.is_some();
 
-  let task = env.get::<SessionTasks>().current();
+  let task = env.view.session.task();
   if let Some(pause) = pause {
     let task = task
       .as_ref()
@@ -336,7 +335,7 @@ fn apply_stop(
 /// Suspend the queue when Stop follows an interrupted steering send.
 fn stop_after_steering(
   runner: &SessionLoop,
-  live: &mut Session,
+  live: &mut SessionRuntime,
   queue: &SessionInputQueue,
   id: &str,
 ) -> Result<Option<StopReply>> {
@@ -360,7 +359,7 @@ fn stop_after_steering(
     }) {
         return Ok(None);
     }
-  let input = queue.suspend(true, Some(id))?;
+  let input = queue.suspend(Some(id))?;
   let (prior, events) = crate::session::stop::cancel_pending_work(live, None)?;
   debug_assert!(prior.is_none());
   Ok(Some(StopReply::stopped(events, input)))
@@ -370,7 +369,7 @@ fn stop_after_steering(
 /// exchange.
 fn restore_unsent_prompt(
   runner: &SessionLoop,
-  live: &Session,
+  live: &SessionRuntime,
   queue: &SessionInputQueue,
   id: &str,
   input: &mut Vec<InputUpdate>,

@@ -369,14 +369,8 @@ pub(super) fn apply<'a>(
     | ViewRequest::SessionName { .. } => {
       crate::error::bail!("provider operation requires the provider owner")
     },
-    ViewRequest::Open {
-      document,
-      view,
-      width,
-    } => Ok(ViewReply::Open(Box::new(session.open(document, view, width)?))),
-    ViewRequest::Sync { document, revision }
-    | ViewRequest::HistoryBefore { document, revision } => {
-      Ok(ViewReply::Sync(Box::new(session.sync(&document, revision)?)))
+    ViewRequest::Open { .. } | ViewRequest::Sync { .. } | ViewRequest::HistoryBefore { .. } => {
+      crate::error::bail!("transcript opening and sync require the session service")
     },
     ViewRequest::Snapshot { document } => {
       let snapshot = Box::new(session.snapshot(&document)?);

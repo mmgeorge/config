@@ -37,7 +37,6 @@ pub mod session;
 
 pub mod plan;
 pub(crate) mod plan_answer;
-pub(crate) mod session_info;
 pub mod task;
 pub(crate) mod task_selection;
 

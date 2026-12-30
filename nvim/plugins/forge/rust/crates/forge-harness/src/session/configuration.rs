@@ -9,7 +9,7 @@ use super::{
 /// ownership.
 pub(super) fn apply_configuration(
   command: &QueuedCommand,
-  live: &mut crate::session::Session,
+  live: &mut crate::session::SessionRuntime,
 ) -> Result<ConfigurationOutcome, ConfigurationCommitError> {
   let outcome = commit_configuration(command, live)?;
   let snapshot = live
@@ -35,7 +35,7 @@ pub(super) fn apply_configuration(
 /// Apply the local policy before sending the updated view.
 fn commit_configuration(
   command: &QueuedCommand,
-  live: &mut crate::session::Session,
+  live: &mut crate::session::SessionRuntime,
 ) -> Result<ConfigurationOutcome, ConfigurationCommitError> {
   let change = match &command.request.command {
     Command::ConfigureSession(change) => change,
@@ -73,7 +73,8 @@ fn toggle_tui_test(view: &super::SessionView) -> crate::error::Result<bool> {
   use crate::error::Context;
   let session = crate::history::ReadStore::current(&view.data_root)?
     .load_session(view.session_id())?
-    .context("session is missing")?;
+    .context("session is missing")?
+    .details;
   let mut settings = crate::settings::SettingsStore::open(&view.data_root)?;
   let enabled = !settings
     .get(&session.workspace, &session.id, &session.provider)?

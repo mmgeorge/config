@@ -466,11 +466,6 @@
       "readiness": "host",
       "admission": "control"
     },
-    "cache.usage": {
-      "session_context": "none",
-      "readiness": "host",
-      "admission": "ordinary"
-    },
     "markdown.preview": {
       "session_context": "none",
       "readiness": "host",
@@ -532,6 +527,11 @@
       "admission": "ordinary"
     },
     "repository.status.document": {
+      "session_context": "none",
+      "readiness": "host",
+      "admission": "ordinary"
+    },
+    "repository.status.discussion": {
       "session_context": "none",
       "readiness": "host",
       "admission": "ordinary"
@@ -608,6 +608,11 @@
       "admission": "ordinary"
     },
     "session.active.document": {
+      "session_context": "required",
+      "readiness": "runtime",
+      "admission": "ordinary"
+    },
+    "session.diff.open": {
       "session_context": "required",
       "readiness": "runtime",
       "admission": "ordinary"

@@ -3,7 +3,6 @@
 //! The provider gets one native interrupt. Forge warns after five seconds
 //! without an answer, and retires the provider thread after twenty.
 
-use crate::session::provider::SessionProvider;
 use {
   super::{
     TurnCancellationSignal,
@@ -108,12 +107,12 @@ impl TurnInterrupt {
   pub(super) fn select(
     target: Option<InterruptTarget<'_>>,
     background: Option<Box<InvocationScope>>,
-    live: &super::Session,
+    live: &super::SessionRuntime,
     services: &SessionContext,
   ) -> Result<Option<Self>, InterruptFailure> {
     Self::find(target, background, live, services).map_err(|error| {
       report_interrupt(
-        services.get::<SessionProvider>(),
+        &services.output,
         "stop_scope_unavailable",
         &format!("Forge could not establish which invocation to stop. {error:#}"),
         Some(Severity::Error),
@@ -125,7 +124,7 @@ impl TurnInterrupt {
   fn find(
     target: Option<InterruptTarget<'_>>,
     background: Option<Box<InvocationScope>>,
-    live: &super::Session,
+    live: &super::SessionRuntime,
     services: &SessionContext,
   ) -> Result<Option<Self>, ProviderError> {
     let session = ThreadIdentity::root(services.view.session_id());
@@ -426,20 +425,20 @@ impl TurnInterrupt {
 
   fn notify(&self, code: &'static str, message: &str, severity: Option<Severity>) {
     if let Some(resources) = &self.resources {
-      report_interrupt(&resources.provider, code, message, severity);
+      report_interrupt(&resources.output, code, message, severity);
     }
   }
 }
 
 /// Report interrupt failures independently of the Stop reply.
 pub(super) fn report_interrupt(
-  provider: &super::provider::SessionProvider,
+  output: &super::SessionOutput,
   code: &'static str,
   message: &str,
   severity: Option<Severity>,
 ) {
   let diagnostic = super::event::ProviderDiagnostic { code: Some(code), text: message, data: severity };
-  if let Err(error) = provider.output.provider_diagnostic(&diagnostic) {
+  if let Err(error) = output.provider_diagnostic(&diagnostic) {
     tracing::warn!(code, %error, "could not send Stop diagnostic");
   }
 }

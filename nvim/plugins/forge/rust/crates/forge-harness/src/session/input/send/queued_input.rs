@@ -1,15 +1,16 @@
 //! Decide whether a claimed input can still be sent.
 
 use {
-  crate::history::session_cache::SessionCache,
+
   crate::session::input::SessionInputQueue,
   crate::{
-    history::pending_messages::PendingMessage,
+    history::pending::PendingMessage,
     session::{
       command::InputRevision,
       error::OperationError,
       input::{
-        InputKind, InputKindExt as _, InputMatch, InputMessage, InputStatus, InputUpdate, can_send,
+        InputKind, InputKindExt as _, InputMatch, InputMessage, InputStatus, InputTransition,
+        InputUpdate, can_send,
         submissions::{
           self, InputAbandonment, InputOutcome, InputSendResult, InputSubmissionError,
           InputSubmissions,
@@ -69,12 +70,14 @@ impl QueuedInput {
       );
     }
     let update = services.get::<SessionInputQueue>()
-      .set_status_if_current(
+      .transition(
         self.input.id.as_str(),
         InputMatch::Claimed(self.input.revision),
-        Some(InputStatus::Failed),
-        None,
-        Some(reason),
+        InputTransition::Status {
+          status: InputStatus::Failed,
+          submission_id: None,
+          error: Some(reason),
+        },
       )
       .map_err(InputSubmissionError::Queue)?;
     if self.direct_source() {
@@ -138,7 +141,7 @@ impl QueuedInput {
     Ok(
       (suspended
         || *services.cancellation.subscribe().borrow()
-        || services.view.get::<SessionCache>().configuration_is_uncertain())
+        || services.view.session.configuration_is_uncertain())
       .then_some(InputAbandonment::ReturnToQueue),
     )
   }

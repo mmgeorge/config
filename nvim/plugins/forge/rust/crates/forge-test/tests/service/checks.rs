@@ -1002,7 +1002,7 @@ async fn write_scope_restart_does_not_wait_for_check_collection() -> Result<()> 
   let replay = client.wait(session, &replacement).await?;
   assert!(replay.contains("Inspect startup"), "{replay}");
   let snapshot = client.state(session).await?;
-  assert_eq!(snapshot.session.access.write_access, forge_harness::session::WriteScope::Off);
+  assert_eq!(snapshot.session.details.access.write_access, forge_harness::session::WriteScope::Off);
   check.exit(0)?;
   client.cancel_turn(session).await?;
   test.shutdown().await
@@ -1034,7 +1034,7 @@ setting = true
   let service = service();
   let opened = forge_test::open_session(&service, initialize(&fixture)?).await?;
   let snapshot: SessionSnapshot = opened.decode_result()?.context("session result missing")?;
-  let session_id = &snapshot.session.id;
+  let session_id = &snapshot.session.details.id;
   let mut client = Client::new(&service);
   for (check_id, expected_revision, error) in [
     ("remove", "stale", Some(".forge/checks.toml configuration changed")),

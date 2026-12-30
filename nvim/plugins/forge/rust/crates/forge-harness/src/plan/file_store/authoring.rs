@@ -555,9 +555,8 @@ mod tests {
     fs::write(directory.join("docs/tests.md"), tests)?;
     files.authoring_require_current("session", &document)?;
     assert_eq!(files.authoring_progress("session", &document)?, (false, false));
-    let edit = files.update_checks("session", &document, crate::plan::PlanCheckSelection {
-      invocations: None,
-      removed_tests: &[super::super::PlanTestSelection {
+    let (edit, _) = files.edit_review("session", &document, &crate::plan::PlanEditChange::DeleteTests {
+      tests: vec![super::super::PlanTestSelection {
         file: "tests.rs".into(),
         name: "checks_state".into(),
       }],

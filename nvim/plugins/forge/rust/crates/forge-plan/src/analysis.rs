@@ -91,24 +91,6 @@ impl SourceProvider for PlanAnalysisCache {
 }
 
 impl PlanAnalysisCache {
-  /// Add the entries retained by this plan analysis cache.
-  pub fn account(&self, counts: &mut PlanCacheCounts) {
-    counts.presentations += self.presentations.entry_count();
-    counts.resolvers += self.resolution.entry_count();
-    counts.analyses += self
-      .analysis
-      .lock()
-      .expect("analysis cache poisoned")
-      .order
-      .len();
-    counts.inputs += self
-      .inputs
-      .lock()
-      .expect("input cache poisoned")
-      .values
-      .len();
-  }
-
   pub fn new(runtime: Option<Arc<forge_syntax::syntax::SourceAnalysis>>) -> Self {
     Self {
       runtime,
@@ -327,15 +309,5 @@ fn analyze<T>(
   result.map_err(Into::into)
 }
 
-/// Cached plan entries across live sessions.
-#[derive(Default, serde::Serialize)]
-pub struct PlanCacheCounts {
-  pub(crate) presentations: usize,
-  pub(crate) resolvers: usize,
-  pub(crate) analyses: usize,
-  pub(crate) inputs: usize,
-  pub drafts: usize,
-  pub objects: usize,
-}
 #[cfg(test)]
 mod tests;

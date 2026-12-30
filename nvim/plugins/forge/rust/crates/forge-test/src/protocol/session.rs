@@ -2,7 +2,7 @@
 use {
   forge_harness::{
     protocol::session::{ListSessions, SessionPreview, SessionScope, StoppedSession},
-    session::SessionInfo,
+    session::SessionRecord,
   },
   forge_protocol::RpcRequest,
   serde::{Deserialize, Serialize},
@@ -67,7 +67,7 @@ impl RenameSession {
 }
 
 impl RpcRequest for RenameSession {
-  type Response = SessionInfo;
+  type Response = SessionRecord;
 
   const METHOD: &'static str = "session.active.rename";
 }

@@ -22,7 +22,7 @@ use {
 /// at that moment, and a commit that depends on a decision re-evaluates that
 /// request under the writer lock.
 #[derive(Debug)]
-pub struct PermissionStore {
+pub(crate) struct PermissionStore {
   path: PathBuf,
   workspace: PathBuf,
   source: String,
@@ -31,7 +31,7 @@ pub struct PermissionStore {
 
 impl PermissionStore {
   /// Open the TOML policy, creating the default policy if the file is missing.
-  pub fn load(path: impl Into<PathBuf>, workspace: impl Into<PathBuf>) -> Result<Self> {
+  pub(crate) fn load(path: impl Into<PathBuf>, workspace: impl Into<PathBuf>) -> Result<Self> {
     let path = path.into();
     let workspace = workspace.into();
     if let Some(parent) = path.parent() {
@@ -59,8 +59,14 @@ impl PermissionStore {
     })
   }
 
-  pub fn open(&self) -> (String, String) {
+  /// Read the editable permission document and its path.
+  pub(crate) fn open(&self) -> (String, String) {
     (self.path.to_string_lossy().into_owned(), self.source.clone())
+  }
+
+  /// Borrow the path without copying the editable document.
+  pub(crate) fn path(&self) -> &Path {
+    &self.path
   }
 
   /// Replace the whole document with an edited source, as `:ForgePermissions`
@@ -149,7 +155,8 @@ impl PermissionStore {
     self.source = source;
   }
 
-  pub fn compiled(&self) -> Arc<CompiledPermissionDocument> {
+  /// Share the evaluator for the installed document.
+  pub(crate) fn compiled(&self) -> Arc<CompiledPermissionDocument> {
     Arc::clone(&self.compiled)
   }
 

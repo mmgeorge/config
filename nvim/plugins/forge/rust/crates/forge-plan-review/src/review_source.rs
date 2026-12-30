@@ -187,7 +187,7 @@ impl PlanReviewSource {
   }
 
   /// Reject edits to submitted revisions and execution reports.
-  pub fn require_working(&self) -> Result<()> {
+  pub(crate) fn require_working(&self) -> Result<()> {
     crate::error::ensure!(
       self.access == ReviewAccess::Working,
       "historical plan revisions and execution reports are read-only"
@@ -204,7 +204,7 @@ impl PlanReviewSource {
   }
 
   /// Index file headings and select which bodies need syntax analysis.
-  pub fn open_files(&mut self, expanded: &BTreeSet<String>) -> Result<()> {
+  pub(crate) fn open_files(&mut self, expanded: &BTreeSet<String>) -> Result<()> {
     self.files = Some(self.analysis.clone().run(|| {
       crate::review_files::ReviewFiles::new(&self.document.design, &self.rendered, expanded)
     })?);
@@ -213,7 +213,7 @@ impl PlanReviewSource {
 
   /// Analyze visible files and narrative code, rechecking the view between
   /// parser requests.
-  pub async fn analyze(
+  pub(crate) async fn analyze(
     &mut self,
     engine: &Arc<SourceAnalysis>,
     check: impl Fn() -> Result<()> + Send + Sync,

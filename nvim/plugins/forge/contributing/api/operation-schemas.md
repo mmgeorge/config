@@ -105,18 +105,20 @@ Select `operation = "body_snapshot"`. The native declaration is in [StatusReques
 
 Producer: [nvim/plugins/forge/lua/forge/views/status/init.lua:670](../../lua/forge/views/status/init.lua).
 
-## repository.status.document / StatusRequest / capture_discussion
+## repository.status.discussion / capture_discussion
 
-Supply `source` with the absolute Harness `data_root`, Status `document`,
-base commit `base`, numeric `file` and `generation`, and `side` (`old` or `new`).
-The [host](../../rust/crates/forge-host/src/router/status_anchor.rs) verifies the
-loaded comparison and returns the private Git `blob` ID and actual `side`.
-An empty side falls back to its counterpart.
+Set `operation` to `capture_discussion`. Supply `source` with the absolute
+Harness `data_root`, Status `document`, base commit `base`, numeric `file` and
+`generation`, and `side` (`old` or `new`). Use `checkout` when the comparison
+resolves against that checkout. Status verifies the loaded comparison and
+returns the private Git `blob` ID and actual `side`. An empty side falls back
+to its counterpart. [Status handler](../../rust/crates/forge-status/src/service.rs) · [Source fields](../../rust/crates/forge-status/src/rpc.rs)
 
-## repository.status.document / StatusRequest / map_discussion
+## repository.status.discussion / map_discussion
 
-Supply the same `source` for the current comparison, the saved `blob` and
-`ranges` as pairs of one-based inclusive line numbers. The host returns
+Set `operation` to `map_discussion`. Supply the same `source` fields for the
+current comparison, the saved `blob`, and `ranges` as pairs of one-based
+inclusive line numbers. The host returns
 `side`, `unchanged` and translated `ranges` in input order with null for
 unmappable ranges. When the selected side matches the saved bytes exactly,
 `unchanged` is true and valid ranges keep their original coordinates.
@@ -400,9 +402,9 @@ Select `operation = "issues"`. The native declaration is in [StatusContextReques
 
 Producer: [nvim/plugins/forge/lua/forge/views/status/status_context.lua:399](../../lua/forge/views/status/status_context.lua).
 
-## repository.status.context / StatusContextRequest / commit_message
+## repository.source.document / SourceRequest / commit_message
 
-Select `operation = "commit_message"`. The native declaration is in [StatusContextRequest](../../rust/crates/forge-host/src/router.rs).
+Select `operation = "commit_message"`. [SourceRequest](../../rust/crates/forge-source-view/src/source_document.rs)
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
@@ -413,9 +415,9 @@ Select `operation = "commit_message"`. The native declaration is in [StatusConte
 
 Producer: [nvim/plugins/forge/lua/forge/source_document.lua:186](../../lua/forge/source_document.lua).
 
-## repository.status.context / StatusContextRequest / about_message
+## repository.source.document / SourceRequest / about_message
 
-Select `operation = "about_message"`. The native declaration is in [StatusContextRequest](../../rust/crates/forge-host/src/router.rs).
+Select `operation = "about_message"`. [SourceRequest](../../rust/crates/forge-source-view/src/source_document.rs)
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
@@ -425,17 +427,16 @@ Select `operation = "about_message"`. The native declaration is in [StatusContex
 
 Producer: [nvim/plugins/forge/lua/forge/source_document.lua:187](../../lua/forge/source_document.lua).
 
-## session.active.document / SessionSourceRequest / open_diff
+## session.diff.open
 
-Select `operation = "open_diff"`. The native declaration is in [SessionSourceRequest](../../rust/crates/forge-host/src/router.rs).
+Send this request with the session ID in the request envelope.
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
-| `operation` | `"open_diff"` | Required discriminator |
-| `document` | `DocumentId` | Required |
-| `input` | `forge_buffer::input::DocumentInput` | Required |
+| `document` | `DocumentId` for the destination source document | Required |
+| `input` | [DocumentInput](repository-schemas.md#documentinput) captured from the transcript | Required |
 
-Producer: [nvim/plugins/forge/lua/forge/source_document.lua:185](../../lua/forge/source_document.lua).
+[OpenSavedDiff](../../rust/crates/forge-host/src/host.rs) · [Lua producer](../../lua/forge/source_document.lua)
 
 ## github.issue.document / IssueRequest / upload_image
 

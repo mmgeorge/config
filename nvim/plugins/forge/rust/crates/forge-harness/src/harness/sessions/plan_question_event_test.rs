@@ -1,4 +1,4 @@
-use crate::session::tasks::SessionTasks;
+
 use {
   super::*,
   crate::{
@@ -54,8 +54,7 @@ async fn fixture() -> Result<(tempfile::TempDir, Arc<SessionHandle>, AnswerPlanQ
     updated_at_ms: 1,
   };
   let mut store = HistoryStore::open(&handle.context.view.data_root)?;
-  handle
-    .get::<SessionTasks>()
+  handle.context.view.session
     .start_test_task(&mut store, crate::task::Task::plan(plan, 1)?, 1)?;
   Ok((root, handle, request))
 }
@@ -168,7 +167,7 @@ async fn plan_answer_receipt_failure_rolls_back_decision_and_task() -> Result<()
     .load_plan("sample-plan")?
     .unwrap();
   assert!(plan.review.unwrap().elicitation.answer.is_empty());
-  let current = handle.get::<SessionTasks>().current()?.unwrap();
+  let current = handle.context.view.session.task()?.unwrap();
   let crate::task::WorkflowSnapshot::Plan { plan } = &current.workflow
   else {
     crate::error::bail!("planning task was displaced")

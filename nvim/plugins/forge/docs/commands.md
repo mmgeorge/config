@@ -134,8 +134,8 @@ shows the tool outcome and structured file changes.
 exchange `history: rolled_back`. A task's opening, such as `Goal started: …`, has
 the role `harness` rather than `user`, because Harness wrote it.
 
-`:ForgePrune` runs through the Forge host while the editor stays open. It removes
-older state versions only when it can acquire exclusive access to each version.
+`:ForgePrune` asks Harness to reclaim history while the editor stays open. Harness
+removes older state versions only when it can acquire exclusive access to each version.
 This removes all sessions, plans, and checkpoints in the obsolete directories
 it reclaims. The command reports which versions it removed or skipped.
 
@@ -3528,7 +3528,6 @@ case removes its empty file group without deleting project source files.
 | `:ForgeBuild` | None | Build the debug executable with optimized external dependencies |
 | `:ForgeBuildRelease` | None | Explicitly build the release executable |
 | `:ForgeStartupLog` | None | Open startup diagnostics for the current editor and its host |
-| `:ForgeCache` | None | Show resident Tree-sitter, diff, Git, and plan cache counts across the current host. Press `r` to refresh or `q` to close. |
 | `:ForgeGitConfigCacheReset` | None | Clear the cached Git configuration location |
 | `:ForgeDebugCommitPromptPreview [comparison]` | Optional `status` (default), `head`, `staged`, or `latest_commit` | Inspect the exact system instructions and compact commit context without calling a model |
 

@@ -410,6 +410,7 @@ async fn stop_supersedes_a_write_scope_change_before_the_replacement_turn() -> R
       .store
       .load_session(session)?
       .context("missing session")?
+      .details
       .access
       .write_access,
     WriteScope::Workspace
@@ -557,6 +558,7 @@ async fn write_scope_replay_preserves_the_attachment_and_retires_the_original_re
       .store
       .load_session(session)?
       .context("session missing")?
+      .details
       .provider_session_id
       .context("provider missing")
   };
@@ -667,8 +669,8 @@ async fn stopping_yolo_during_collection_preserves_the_other_session() -> Result
   let sibling = client
     .rpc(Some(first), NewSessionRequest::default())
     .await?;
-  let second = sibling.session.id.as_str();
-  let policy = client.state(second).await?.session;
+  let second = sibling.session.details.id.as_str();
+  let policy = client.state(second).await?.session.details;
   client.submit(second, "notes", "Review notes").await?;
   let notes = turns.recv().await.context("missing sibling turn")?;
   client.submit(first, "index", "Build the index").await?;
@@ -706,7 +708,7 @@ async fn stopping_yolo_during_collection_preserves_the_other_session() -> Result
   let history = settled(&test.store, first, 1).await?;
   assert_eq!(history[0].state(), ExchangeState::Cancelled);
   assert_eq!(history[0].turn.len(), 1);
-  let current = client.state(second).await?.session;
+  let current = client.state(second).await?.session.details;
   assert_eq!(current.approval_mode, policy.approval_mode);
   assert_eq!(current.access, policy.access);
   notes.finish(normal_turn_outcome())?;
@@ -727,7 +729,7 @@ async fn stopping_yolo_during_collection_preserves_the_other_session() -> Result
 async fn permission_replays_are_idempotent() -> Result<()> {
   let mut test = SessionFixture::builder().open().await?;
   let before = test.client.state(&test.session).await?;
-  let initial = before.session.access.write_access;
+  let initial = before.session.details.access.write_access;
   for (operation, changed) in [("first", true), ("second", false), ("first", false)] {
     test
       .client
@@ -737,7 +739,7 @@ async fn permission_replays_are_idempotent() -> Result<()> {
       )
       .await?;
     let current = test.client.state(&test.session).await?;
-    let write = current.session.access.write_access;
+    let write = current.session.details.access.write_access;
     assert_eq!(write != initial, changed, "operation {operation}");
   }
   test.shutdown().await

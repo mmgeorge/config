@@ -1,13 +1,13 @@
 //! Choose the exchange and provider input for a queued message.
 
 use {
-  crate::history::session_cache::SessionCache,
+
   super::{Opening, PreparedPrompt},
   crate::{
     error::{Context, Result},
     plan::{PlanPrompt, PlanState},
     session::{
-      ExchangeAdmission, Session, TurnTarget,
+      ExchangeAdmission, SessionRuntime, TurnTarget,
       input::InputKind,
       provider::{ExchangeId, PromptMode, ProviderInput},
     },
@@ -18,7 +18,7 @@ use {
 
 /// Route a queued message to its exact continuation or stage a new exchange.
 pub(super) fn stage_queued_input(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   opening: &mut Opening<'_>,
 ) -> Result<PreparedPrompt> {
   #[cfg(test)]
@@ -86,13 +86,13 @@ pub(super) fn stage_queued_input(
 }
 
 fn resume_queued_input(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   opening: &mut Opening<'_>,
   exchange: &ExchangeId,
   input: ProviderInput,
 ) -> Result<PreparedPrompt> {
   let mode = session.task_prompt_mode()?;
-  if let Some(task) = session.view.get::<crate::session::tasks::SessionTasks>().current()? {
+  if let Some(task) = session.view.session.task()? {
     opening.input.planning = super::task::planning_context(session, &task, mode)?;
   }
   super::stage_turn(
@@ -105,11 +105,11 @@ fn resume_queued_input(
   )
 }
 
-fn stage_user_input(session: &mut Session, opening: &mut Opening<'_>) -> Result<PreparedPrompt> {
+fn stage_user_input(session: &mut SessionRuntime, opening: &mut Opening<'_>) -> Result<PreparedPrompt> {
   // Read the task and its plan from the same snapshot. A tool can replace the
   // artifact between reads of live state.
-  let runtime = session.view.get::<SessionCache>().runtime()?;
-  let task = runtime.active_task.as_ref();
+  let runtime = session.view.session.runtime()?;
+  let task = runtime.task.as_ref();
   let mut admission = ExchangeAdmission::chat(opening.draft.text.clone());
   let mode = match task {
     // During implementation, discussion carries the task context even when work

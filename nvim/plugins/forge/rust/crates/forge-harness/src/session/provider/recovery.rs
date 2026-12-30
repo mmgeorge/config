@@ -6,9 +6,9 @@ use {
     threads::{EventQueue, ProviderRuntime, RegistryError},
   },
   crate::{
-    history::session_cache::SessionCache,
+
     session::{
-      Session, context::SessionContext,
+      SessionRuntime, context::SessionContext,
       provider_lifecycle::{ProviderInitialization, ProviderLifecycleError},
     },
   },
@@ -159,7 +159,7 @@ impl ProviderRecovery {
   pub(in crate::session) fn advance(
     &mut self,
     quiescent: bool,
-    live: &mut Session,
+    live: &mut SessionRuntime,
     services: &SessionContext,
   ) -> Result<bool, ProviderLifecycleError> {
     if self.blocked {
@@ -177,7 +177,7 @@ impl ProviderRecovery {
         self.finish(Err(ProviderLifecycleError::ProviderChanged));
         return Ok(true);
       }
-      let cache = services.view.get::<SessionCache>();
+      let cache = &services.view.session;
       if self.failed_step.is_none()
         && !target.is_closed()
         && !cache.configuration_is_uncertain()
@@ -380,7 +380,7 @@ impl ProviderRecovery {
   pub(in crate::session) fn apply(
     &mut self,
     event: RecoveryEvent,
-    live: &mut Session,
+    live: &mut SessionRuntime,
     reopen: &crate::session::provider_lifecycle::OpenProviderThread,
   ) -> Result<bool, ProviderLifecycleError> {
     if matches!(event, RecoveryEvent::Deadline) {
@@ -428,8 +428,7 @@ impl ProviderRecovery {
           return Err(ProviderLifecycleError::ProviderChanged);
         }
         live
-          .view
-          .get::<SessionCache>()
+          .view.session
           .clear_configuration_uncertainty();
         crate::session::provider_events::clear_effective_capabilities(live)
           .map_err(|_| ProviderLifecycleError::StateUnavailable)?;

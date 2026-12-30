@@ -2,9 +2,9 @@ use {
   super::{SettingsActivation, SettingsBaseline, ValidatedSettings},
   crate::{
     error::{HarnessError, Result},
-    history::{session::repository as session_history, session_cache::SessionCache},
+    history::{session::repository as session_history},
     session::{
-      Session,
+      SessionRuntime,
       provider::{
         ProviderError, ProviderRuntime, SessionId, SettingsChange, ThreadConfiguration,
         ThreadIdentity, ThreadSettings, threads::RetainedWorkError,
@@ -24,7 +24,7 @@ pub(crate) struct ProviderSettingsUpdate {
   baseline: Arc<SettingsBaseline>,
   runtime: Arc<ProviderRuntime>,
   thread: ThreadIdentity,
-  session_cache: Arc<SessionCache>,
+  live_session: Arc<crate::history::live_session::Session>,
 }
 
 /// Keep an ordered provider result fenced until the host commit succeeds.
@@ -50,7 +50,7 @@ impl ProviderSettingsWrite {
 struct ProviderSettingsFence {
   runtime: Arc<ProviderRuntime>,
   session: SessionId,
-  session_cache: Arc<SessionCache>,
+  live_session: Arc<crate::history::live_session::Session>,
   armed: bool,
 }
 
@@ -63,7 +63,7 @@ impl ProviderSettingsFence {
 impl Drop for ProviderSettingsFence {
   fn drop(&mut self) {
     if self.armed {
-      retain_settings_fence(&self.runtime, &self.session_cache, self.session.clone());
+      retain_settings_fence(&self.runtime, &self.live_session, self.session.clone());
     }
   }
 }
@@ -110,12 +110,12 @@ impl ProviderSettingsUpdate {
 
   /// Retain the write through cancellation and return its ordered result.
   pub(crate) async fn run(self) -> Result<ProviderSettingsWrite> {
-    let lane = self.session_cache.configuration_lane().lock_owned().await;
-    self.session_cache.ensure_configuration_certain()?;
+    let lane = self.live_session.configuration_lane().lock_owned().await;
+    self.live_session.ensure_configuration_certain()?;
     let guard = ProviderSettingsFence {
       runtime: self.runtime,
       session: self.thread.session_id().clone(),
-      session_cache: self.session_cache,
+      live_session: self.live_session,
       armed: true,
     };
     let provider = Arc::clone(&guard.runtime.provider);
@@ -156,7 +156,7 @@ impl ProviderSettingsUpdate {
 
 /// Capture provider work when the validated change affects the native binding.
 pub(crate) fn provider_settings_update(
-  session: &Session,
+  session: &SessionRuntime,
   validated: &ValidatedSettings,
 ) -> Result<Option<ProviderSettingsUpdate>> {
   validated.baseline.validate(session)?;
@@ -177,8 +177,8 @@ pub(crate) fn provider_settings_update(
         .desired
     },
   };
-  let session_cache = session.view.get::<SessionCache>();
-  session_cache.ensure_configuration_certain()?;
+  let live_session = &session.view.session;
+  live_session.ensure_configuration_certain()?;
   Ok(Some(ProviderSettingsUpdate {
     deadline: None,
     configuration: configured.into(),
@@ -186,14 +186,14 @@ pub(crate) fn provider_settings_update(
     baseline: Arc::clone(&validated.baseline),
     runtime: Arc::clone(&session.provider_runtime),
     thread: ThreadIdentity::root(&session.info.id),
-    session_cache: Arc::clone(session_cache),
+    live_session: Arc::clone(live_session),
   }))
 }
 
 /// Hold a successful provider write fenced until the corresponding host commit
 /// succeeds.
 pub(crate) fn record_provider_settings(
-  session: &Session,
+  session: &SessionRuntime,
   validated: &mut ValidatedSettings,
   result: ProviderSettingsWrite,
 ) -> Result<()> {
@@ -212,7 +212,7 @@ pub(crate) fn record_provider_settings(
 
 /// Reject provider session changes outside this write's ordered event stream.
 pub(super) fn validate_thread_settings(
-  session: &Session,
+  session: &SessionRuntime,
   baseline: &SettingsBaseline,
   settings: &ThreadSettings,
 ) -> Result<()> {
@@ -242,7 +242,7 @@ pub(super) fn validate_thread_settings(
 
 /// Ignore older identities reported before the latest settings change.
 pub(in crate::session) fn retain_session_identity(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   thread: &crate::session::provider::ThreadIdentity,
   identity: &forge_provider_api::ProviderSessionId,
 ) -> Result<()> {
@@ -272,7 +272,7 @@ pub(in crate::session) fn retain_session_identity(
     let mut updated = session.info.clone();
     updated.provider_session_id = Some(identity.as_str().to_owned());
     updated.updated_at_ms = now_ms;
-    session_history::save_leased_session(&mut session.store, &updated, &session.client_id)?;
+    session_history::save_configured_session(&mut session.store, &updated, &session.client_id, None)?;
   }
   else {
     session_history::bind_initial_native_session(
@@ -290,10 +290,10 @@ pub(in crate::session) fn retain_session_identity(
 
 fn retain_settings_fence(
   runtime: &Arc<ProviderRuntime>,
-  session_cache: &SessionCache,
+  live_session: &crate::history::live_session::Session,
   session: SessionId,
 ) {
-  session_cache.mark_configuration_uncertain();
+  live_session.mark_configuration_uncertain();
   let generation = Arc::clone(runtime);
   if let Err(error) = runtime.retain_work(async move {
     generation

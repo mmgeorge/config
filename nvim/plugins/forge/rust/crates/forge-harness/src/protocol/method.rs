@@ -144,7 +144,7 @@ mod tests {
     let expected = METHODS.iter().map(|(name, _)| *name).filter(|name| {
       let (prefix, _) = name.split_once('.').expect("qualified method name");
       match prefix {
-        "session" => !matches!(*name, "session.initialize" | "session.active.document"),
+        "session" => !matches!(*name, "session.initialize" | "session.active.document" | "session.diff.open"),
         "agent" | "permissions" | "provider" | "review" | "settings" | "thread" => true,
         "host" => name.starts_with("host.trace."),
         _ => false,

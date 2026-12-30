@@ -66,8 +66,7 @@ async fn removed_prompt_id_cannot_requeue_before_reopen() -> Result<()> {
     Ok(request)
   };
   let (sink, unread) = forge_protocol::outbound::channel();
-  forge_test::client::dispatch_request(
-    &client.service,
+  client.reserve_request(
     Some(&session),
     submit("first-send")?.into_request(1)?,
     &sink,

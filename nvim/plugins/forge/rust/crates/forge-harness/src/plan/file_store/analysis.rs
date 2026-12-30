@@ -1,6 +1,5 @@
 //! Cache plan drafts and captured objects by file stamp or immutable object ID.
 
-pub use forge_plan::analysis::PlanCacheCounts;
 use {
   crate::error::Result,
   forge_checkpoint::{FileStamp, source_stamp},
@@ -21,22 +20,6 @@ pub struct PlanAnalysisCache {
   objects: Mutex<Entries<String, Arc<CachedSource>>>,
 }
 impl PlanAnalysisCache {
-  pub(crate) fn account(&self, counts: &mut PlanCacheCounts) {
-    self.declarations.account(counts);
-    counts.drafts += self
-      .drafts
-      .lock()
-      .expect("draft cache poisoned")
-      .values
-      .len();
-    counts.objects += self
-      .objects
-      .lock()
-      .expect("object cache poisoned")
-      .values
-      .len();
-  }
-
   pub(crate) fn new(runtime: Option<Arc<forge_syntax::syntax::SourceAnalysis>>) -> Self {
     Self {
       declarations: Arc::new(DeclarationCache::new(runtime)),

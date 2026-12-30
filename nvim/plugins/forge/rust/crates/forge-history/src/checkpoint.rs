@@ -301,7 +301,7 @@ fn validate_exchange<'exchange>(
   ensure!(!connection.is_autocommit(), "checkpoint capture requires a transaction");
   ensure!(
     checkpoint.session_id == exchange.session_id
-      && exchange.agent_id == forge_thread_identity::primary_agent_id(&exchange.session_id),
+      && exchange.agent_id == forge_provider_api::identity::primary_agent_id(&exchange.session_id),
     "checkpoint crosses exchange ownership"
   );
   Ok(ExchangeKey {

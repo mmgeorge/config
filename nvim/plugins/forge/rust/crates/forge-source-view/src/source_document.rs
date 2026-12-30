@@ -53,6 +53,15 @@ enum SourceRequest {
     revision: String,
     path: String,
   },
+  CommitMessage {
+    document: DocumentId,
+    workspace: PathBuf,
+    oid: String,
+  },
+  AboutMessage {
+    document: DocumentId,
+    text: String,
+  },
   Demand {
     input: DocumentInput,
   },
@@ -168,7 +177,7 @@ impl SourceDocumentService {
   }
 
   /// Publish immutable literal text under a new document identity.
-  pub fn open_text(&self, id: DocumentId, title: String, text: Vec<u8>) -> Result<SourceOpen> {
+  fn open_text(&self, id: DocumentId, title: String, text: Vec<u8>) -> Result<SourceOpen> {
     self.open_literal(id, title, text, "text")
   }
 
@@ -179,13 +188,17 @@ impl SourceDocumentService {
     text: Vec<u8>,
     kind: &str,
   ) -> Result<SourceOpen> {
-    id.validate()?;
-    ensure!(!title.contains(['\0', '\n', '\r']), "invalid source title");
-    ensure!(!self.closed.load(Ordering::Acquire), "source document service is closed");
-    let admission = self.admitted.admit(id.clone())?;
+    let admission = self.admit_literal(&id, &title)?;
     let source = SourceVersion::new(text, forge_syntax::source::Representation::Raw)
       .context("invalid literal source")?;
     self.adopt_version(id, title, source, None, kind, admission)
+  }
+
+  fn admit_literal(&self, id: &DocumentId, title: &str) -> Result<DocumentAdmission> {
+    id.validate()?;
+    ensure!(!title.contains(['\0', '\n', '\r']), "invalid source title");
+    ensure!(!self.closed.load(Ordering::Acquire), "source document service is closed");
+    Ok(self.admitted.admit(id.clone())?)
   }
 
   fn adopt_version(
@@ -367,18 +380,7 @@ impl SourceDocumentService {
       document.buffer.revision() == input.revision,
       "source document input revision is stale"
     );
-    let block = document
-      .buffer
-      .block(&input.block)
-      .context("source input block disappeared")?;
-    let row = block
-      .text
-      .row(input.position.row)
-      .context("source input row is outside block")?;
-    ensure!(
-      input.position.column <= row.len() && row.is_char_boundary(input.position.column),
-      "source input column is invalid"
-    );
+    document.input_block(&input)?;
     ensure!(
       document
         .input
@@ -443,6 +445,15 @@ impl SourceDocumentService {
         let path = STANDARD.decode(path)?;
         SourceReply::Open(self.open(document, workspace, revision, path).await?)
       },
+      SourceRequest::CommitMessage { document, workspace, oid } => {
+        let title = format!("Commit {oid}");
+        let mut text = forge_git::history::commit_message(&self.store, workspace, oid).await?;
+        text.push_str("\n\n");
+        SourceReply::Open(self.open_text(document, title, text.into_bytes())?)
+      },
+      SourceRequest::AboutMessage { document, text } => {
+        SourceReply::Open(self.open_text(document, "About".into(), text.into_bytes())?)
+      },
       SourceRequest::Demand { input } => SourceReply::Update(self.demand(input).await?),
       SourceRequest::Snapshot { document } => {
         SourceReply::Snapshot(self.snapshot_state(&document).await?)
@@ -483,6 +494,28 @@ struct SourceDocument {
 }
 
 impl SourceDocument {
+  fn input_block(&self, input: &DocumentInput) -> Result<&BufferBlock> {
+    let saved = self.saved.is_some();
+    let prefix = if saved { "saved source" } else { "source" };
+    let block = self
+      .buffer
+      .block(&input.block)
+      .with_context(|| format!("{prefix} input block disappeared"))?;
+    let row = block.text.row(input.position.row).with_context(|| {
+      if saved {
+        "saved source input row is outside its block"
+      }
+      else {
+        "source input row is outside block"
+      }
+    })?;
+    ensure!(
+      input.position.column <= row.len() && row.is_char_boundary(input.position.column),
+      "{prefix} input column is invalid"
+    );
+    Ok(block)
+  }
+
   fn change_diff_view(
     &mut self,
     action: forge_diff_view::view::DiffViewAction,

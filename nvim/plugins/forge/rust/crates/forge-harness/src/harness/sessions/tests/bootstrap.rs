@@ -1,26 +1,29 @@
 use crate::session::input::SessionInputQueue;
 use {
   super::super::{HarnessHost, InitializationMode, InitializeRequest, Initialized, SessionHandle},
-  crate::{error::{Context, Result}, protocol::input::ApplyInput},
+  crate::{error::{Context, HarnessError, Result}, protocol::input::ApplyInput},
   forge_diff::engine::DiffEngine,
   forge_git::store::RepositoryStore,
   forge_protocol::{
-    RequestContext,
+    Commands, Handler, RequestContext,
     message::{Request, Response},
     outbound,
   },
   forge_syntax::syntax::SourceAnalysis,
-  std::sync::Arc,
+  std::{collections::HashMap, sync::Arc},
 };
 
 /// Drive sessions directly without an editor connection.
-pub(crate) struct SessionFixture(Arc<HarnessHost>);
+pub(crate) struct SessionFixture {
+  host: Arc<HarnessHost>,
+  handlers: HashMap<&'static str, Handler<HarnessError>>,
+}
 
 impl std::ops::Deref for SessionFixture {
   type Target = HarnessHost;
 
   fn deref(&self) -> &HarnessHost {
-    &self.0
+    &self.host
   }
 }
 
@@ -31,7 +34,12 @@ impl SessionFixture {
     diff: Arc<DiffEngine>,
     syntax: Arc<SourceAnalysis>,
   ) -> Self {
-    Self(Arc::new(HarnessHost::new(providers, repository, diff, syntax)))
+    let host = Arc::new(HarnessHost::new(providers, repository, diff, syntax, None, None));
+    let mut handlers = HashMap::new();
+    host.clone().register(|method, handler| {
+      assert!(handlers.insert(method, handler).is_none(), "duplicate Forge command: {method}");
+    });
+    Self { host, handlers }
   }
 
   pub(crate) async fn open_session(
@@ -40,7 +48,7 @@ impl SessionFixture {
     initialize: InitializeRequest,
   ) -> Result<Response> {
     let started = self
-      .0
+      .host
       .initialize(initialize, InitializationMode::Session)
       .await?;
     let Initialized::Session(started) = started
@@ -56,7 +64,7 @@ impl SessionFixture {
     request: crate::session::timeline::ViewRequest,
     _sink: &outbound::Sender,
   ) -> Result<super::super::SessionViewReply> {
-    self.0.view(session, request).await
+    self.host.view(session, request).await
   }
 
   pub(crate) async fn handle_request(
@@ -65,11 +73,9 @@ impl SessionFixture {
     request: Request,
     sink: &outbound::Sender,
   ) -> Result<()> {
-    let method = crate::protocol::RuntimeMethod::decode(&request.method)?;
-    let policy = forge_protocol::contract::method_policy(&request.method)
-      .context("unknown Forge method")?;
+    let handler = self.handlers.get(request.method.as_str()).context("unknown Forge method")?;
     let context = RequestContext::new(request.id, session, sink.clone());
-    self.0.clone().dispatch(context, method, policy, request)?.await
+    handler(context, request)?.await
   }
 }
 

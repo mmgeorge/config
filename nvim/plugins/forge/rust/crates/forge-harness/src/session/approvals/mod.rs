@@ -4,6 +4,6 @@ pub use {
   forge_permissions::{document, matcher},
   forge_shell::shell,
 };
-pub mod store;
+pub(crate) mod store;
 
 pub mod provider;

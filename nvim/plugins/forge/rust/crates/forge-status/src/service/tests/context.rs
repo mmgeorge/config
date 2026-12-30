@@ -38,7 +38,7 @@ async fn head_and_tracking_subjects_align_by_reference_display_width() -> Result
   set_config(root, r#"remote "origin""#, "fetch", "+refs/heads/*:refs/remotes/origin/*");
   set_config(root, r#"branch "main""#, "remote", "origin");
   set_config(root, r#"branch "main""#, "merge", "refs/heads/界");
-  let (service, ..) = status_service();
+  let (service, ..) = status_service(None);
   let document = open_status(&service, "tracking", root).await?;
   set_reference(root, "refs/remotes/origin/界", oid);
   let context = refreshed_context(&service, &document).await?;
@@ -71,7 +71,7 @@ async fn merge_preview_belongs_to_the_linked_worktree_until_merge_head_disappear
     .map_err(forge_git::GitError::from)?
     .git_dir()
     .to_owned();
-  let (service, ..) = status_service();
+  let (service, ..) = status_service(None);
   let main = open_status(&service, "main", root).await?;
   let document = open_status(&service, "linked", &linked).await?;
   std::fs::write(root.join(".git/MERGE_MSG"), "unrelated main-worktree draft")?;
@@ -113,7 +113,7 @@ async fn context_preserves_exact_commit_targets_and_repository_config() -> Resul
   init_repository(directory.path());
   set_identity(directory.path());
   commit_index(directory.path(), "feat: exact subject");
-  let (service, ..) = status_service();
+  let (service, ..) = status_service(None);
   let document = open_status(&service, "context", directory.path()).await?;
   let source = b"issues = [12, 3, 3] # tracked\n[worktree]\nbranch_prefix = 'work/'\n";
   std::fs::create_dir(directory.path().join(".forge"))?;
@@ -127,18 +127,6 @@ async fn context_preserves_exact_commit_targets_and_repository_config() -> Resul
   };
   assert_eq!(oid, context.head.as_ref().unwrap().oid);
   assert_ne!(oid, "HEAD");
-  assert_eq!(
-    service
-      .context_commit_message(directory.path().to_owned(), oid)
-      .await?,
-    "feat: exact subject"
-  );
-  assert!(
-    service
-      .context_commit_message(directory.path().to_owned(), "HEAD".into())
-      .await
-      .is_err()
-  );
   assert!(matches!(
     context.action(&TargetId(format!("status:context:recent:{}", context.recent[0].oid))),
     Some(ContextAction::Commit { .. })

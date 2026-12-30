@@ -24,7 +24,7 @@ pub(crate) struct RepositoryUser {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct RepositoryMetadata {
+pub(crate) struct RepositoryMetadata {
   pub(crate) repo: String,
   pub(crate) hostname: String,
   pub(crate) fetched_at: u64,
@@ -35,14 +35,14 @@ pub struct RepositoryMetadata {
 }
 
 #[derive(Clone, Debug)]
-pub struct RepositoryUsers {
+pub(crate) struct RepositoryUsers {
   pub(crate) contributors: Vec<RepositoryUser>,
   pub(crate) failure: Vec<RemoteError>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct MetadataRequest {
+pub(crate) struct MetadataRequest {
   pub(crate) repository: GithubRepositoryId,
   #[serde(default = "default_ttl")]
   pub(crate) ttl_seconds: u64,

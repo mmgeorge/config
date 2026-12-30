@@ -34,7 +34,7 @@ pub(in crate::session::timeline) fn admit_root_exchange(
     return None;
   }
   if exchange.session_id != records.session_id
-    || exchange.agent_id != forge_thread_identity::primary_agent_id(&records.session_id)
+    || exchange.agent_id != forge_provider_api::identity::primary_agent_id(&records.session_id)
     || exchange.state() != ExchangeState::Running
     || exchange.disposition() != HistoryDisposition::Current
     || !matches!(exchange.opening, ExchangeOpening::User {
@@ -473,7 +473,7 @@ pub(in crate::session::timeline) fn hide_exchange(
   ensure!(
     exchange.is_finished()
       && exchange.session_id == records.session_id
-      && exchange.agent_id == forge_thread_identity::primary_agent_id(&records.session_id),
+      && exchange.agent_id == forge_provider_api::identity::primary_agent_id(&records.session_id),
     "saved settlement requires a completed root exchange"
   );
   let position = records.entry_position(&exchange.id);

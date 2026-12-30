@@ -8,6 +8,7 @@ use {
     store::RepositoryStore,
   },
   std::{
+    process::Command,
     sync::{
       Arc, Mutex,
       atomic::{AtomicU64, Ordering},
@@ -63,6 +64,22 @@ pub struct RepositoryState {
 }
 
 impl RepositoryState {
+  /// Build a native Git command scoped to this checkout's worktree.
+  pub(crate) fn git_command(&self) -> Result<Command> {
+    let root = self.identity.worktree_root.as_ref().context("write requires worktree root")?;
+    let mut command = Command::new("git");
+    command
+      .args([
+        "--no-pager",
+        "--no-optional-locks",
+        "--literal-pathspecs",
+        "-C",
+      ])
+      .arg(root)
+      .args(["-c", "core.fsmonitor=false"]);
+    Ok(command)
+  }
+
   /// Refresh the branch list on the shared read pool.
   ///
   /// Two equal complete enumerations fence detected ref changes. A newer

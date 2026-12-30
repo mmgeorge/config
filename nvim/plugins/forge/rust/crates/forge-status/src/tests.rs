@@ -11,10 +11,16 @@ use {
     store::RepositoryStore,
     test_support::{init_repository, set_config, set_identity, stage_and_commit},
   },
-  std::{sync::Arc, time::Duration},
+  std::{path::PathBuf, sync::Arc, time::Duration},
 };
 
 pub(crate) async fn fixture() -> (tempfile::TempDir, StatusService) {
+  fixture_with_ignored_directory(None).await
+}
+
+async fn fixture_with_ignored_directory(
+  ignored_directory: Option<PathBuf>,
+) -> (tempfile::TempDir, StatusService) {
   let directory = tempfile::tempdir().unwrap();
   init_repository(directory.path());
   set_identity(directory.path());
@@ -41,7 +47,7 @@ pub(crate) async fn fixture() -> (tempfile::TempDir, StatusService) {
   ));
   let diff =
     forge_diff::engine::DiffEngine::new(Arc::clone(&store.analysis), syntax.clone(), syntax.pool());
-  let service = StatusService::new(store, diff, syntax);
+  let service = StatusService::new(store, diff, syntax, ignored_directory).unwrap();
   (directory, service)
 }
 
@@ -182,17 +188,14 @@ async fn symlinked_worktree_preserves_local_deleted_files_and_ignored_identity()
 
 #[tokio::test]
 async fn ignored_changes_preserve_git_file_labels() {
-  let (directory, service, ..) = fixture().await;
+  let storage = tempfile::tempdir().unwrap();
+  let (directory, service) = fixture_with_ignored_directory(Some(storage.path().into())).await;
   let root = directory.path();
   std::fs::remove_file(root.join("sample.txt")).unwrap();
   std::fs::write(root.join("new.txt"), "added\n").unwrap();
-  let storage = tempfile::tempdir().unwrap();
   let paths = ["sample.txt", "new.txt"]
     .map(|path| forge_git::RepositoryPath::new(path.as_bytes().to_vec()).unwrap());
   crate::ignored::update(storage.path(), root, &Default::default(), &paths, true).unwrap();
-  service
-    .configure_ignored_directory(storage.path().to_owned())
-    .unwrap();
   let (snapshot, _) = service
     .open_with_view(DocumentId("ignored-labels".into()), root.to_owned(), Default::default())
     .await
@@ -209,11 +212,8 @@ async fn ignored_changes_preserve_git_file_labels() {
 
 #[tokio::test]
 async fn stale_ignore_rejects_changed_sources_and_does_not_relax_discard() {
-  let (directory, service, ..) = fixture().await;
   let storage = tempfile::tempdir().unwrap();
-  service
-    .configure_ignored_directory(storage.path().to_owned())
-    .unwrap();
+  let (directory, service) = fixture_with_ignored_directory(Some(storage.path().into())).await;
   let (opened, _) = service
     .open_with_view(
       DocumentId("changed-ignore".into()),

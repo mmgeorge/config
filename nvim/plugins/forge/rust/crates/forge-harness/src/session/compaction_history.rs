@@ -110,7 +110,7 @@ enum CompactionRow {
 /// Mark the root compaction unconfirmed after the provider result could not be
 /// read.
 pub(super) fn mark_compaction_unconfirmed(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   id: &str,
 ) -> Result<PendingUpdates> {
   let thread = crate::session::provider::ThreadIdentity::root(&session.info.id).thread_id();
@@ -134,7 +134,7 @@ pub(super) fn mark_compaction_unconfirmed(
 /// Native progress can reach the timeline under an identity other than the host
 /// attempt, and `SessionPhase::Compacting` follows any Running record, so
 /// settling only the host attempt would leave the status counting indefinitely.
-fn unconfirm_running_compactions(session: &mut Session) -> Result<()> {
+fn unconfirm_running_compactions(session: &mut SessionRuntime) -> Result<()> {
   let root_thread = crate::session::provider::ThreadIdentity::root(&session.info.id).thread_id();
   let now_ms = session.clock.now_ms();
   saved_compaction::unconfirm_indexed_roots(
@@ -149,7 +149,7 @@ fn unconfirm_running_compactions(session: &mut Session) -> Result<()> {
 
 /// Update the status clock for the newest standalone root compaction.
 fn update_standalone_clock(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   thread: &str,
   next: StandaloneCompaction,
 ) -> Result<()> {
@@ -170,7 +170,7 @@ fn update_standalone_clock(
 }
 
 fn standalone_record(
-  session: &Session,
+  session: &SessionRuntime,
   id: String,
   display_at_ms: i64,
   compaction: Compaction,
@@ -187,12 +187,12 @@ fn standalone_record(
 }
 
 /// Read the standalone root compaction's clock without querying saved history.
-pub(super) fn standalone_compaction_start(session: &Session) -> Option<i64> {
+pub(super) fn standalone_compaction_start(session: &SessionRuntime) -> Option<i64> {
   session.compactions.standalone_start()
 }
 
 /// Find the exchange whose timeline holds the root-thread attempt `id`.
-fn attempt_exchange(session: &Session, id: &str) -> Result<Option<String>> {
+fn attempt_exchange(session: &SessionRuntime, id: &str) -> Result<Option<String>> {
   saved_compaction::exchange_id(
     &session.store,
     &session.info.id,
@@ -205,7 +205,7 @@ fn attempt_exchange(session: &Session, id: &str) -> Result<Option<String>> {
 
 /// Check whether the update belongs to the current manual request.
 fn matches_manual_compaction(
-  session: &Session,
+  session: &SessionRuntime,
   update: &crate::session::provider::Compaction,
 ) -> bool {
   session
@@ -216,7 +216,7 @@ fn matches_manual_compaction(
 
 /// Save a progress update for the current manual compaction.
 fn save_manual_compaction_update(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   update: &crate::session::provider::Compaction,
   now: i64,
 ) -> Result<Option<SavedCompaction>> {
@@ -252,7 +252,7 @@ fn save_manual_compaction_update(
 }
 
 fn update_standalone_compaction(
-  session: &Session,
+  session: &SessionRuntime,
   thread_id: &str,
   operation_id: &str,
 ) -> Result<Option<(LiveSessionSnapshot, TimelineChange)>> {
@@ -284,7 +284,7 @@ fn update_standalone_compaction(
 /// Record a compaction received between turns and update its saved and visible
 /// rows.
 pub(super) fn apply_idle_compaction(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   event: HarnessEvent,
   now_ms: i64,
 ) -> Result<Vec<OutputUpdate>> {
@@ -327,7 +327,7 @@ pub(super) fn apply_idle_compaction(
 }
 
 pub(super) fn apply_running_compaction(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   active: &mut ActiveExchange,
   provider_event: HarnessEvent,
 ) -> Result<Option<TimelineChange>> {
@@ -401,7 +401,7 @@ pub(super) fn apply_running_compaction(
   }
   let interaction = active.record();
   if interaction.state() == ExchangeState::Running
-    && interaction.agent_id == forge_thread_identity::primary_agent_id(&session.info.id)
+    && interaction.agent_id == forge_provider_api::identity::primary_agent_id(&session.info.id)
     && let SavedCompaction::Exchange(edit) = &saved
     && edit.exchange_id != interaction.id
   {
@@ -437,7 +437,7 @@ pub(super) fn apply_running_compaction(
 /// Save an update first so a native identity collision cannot alter the live
 /// turn.
 fn record_root_compaction(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   active: &mut ActiveExchange,
   compaction: &Compaction,
   now_ms: i64,
@@ -469,7 +469,7 @@ fn record_root_compaction(
 
 /// Refresh the restarting exchange’s compaction row.
 fn refresh_restart_compaction(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   exchange_id: &str,
   active_exchange: Option<&mut ActiveExchange>,
 ) -> Result<Option<TimelineChange>> {
@@ -492,7 +492,7 @@ fn refresh_restart_compaction(
 }
 
 fn update_restart_compaction(
-  session: &Session,
+  session: &SessionRuntime,
   active: &mut ActiveExchange,
   compaction: Compaction,
   clear_collection: bool,
@@ -616,7 +616,7 @@ fn fill_context_before(compaction: &mut Compaction, root: &ThreadIdentity, measu
 /// Apply reported total context usage without replacing unrelated capability or
 /// runtime state.
 fn apply_compaction_context(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   compaction: &crate::session::provider::Compaction,
 ) -> Result<()> {
   if compaction.state != crate::session::provider::CompactionState::Completed {
@@ -669,7 +669,7 @@ impl SavedCompaction {
 
 /// Find the exchange for a primary or child thread compaction.
 fn compaction_exchange_id(
-  session: &Session,
+  session: &SessionRuntime,
   compaction: &crate::session::provider::Compaction,
 ) -> Result<Option<String>> {
   saved_compaction::exchange_id(
@@ -682,7 +682,7 @@ fn compaction_exchange_id(
 
 /// Save a provider update in the exchange or standalone timeline row.
 fn save_compaction_update(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   compaction: crate::session::provider::Compaction,
   address: Option<&crate::session::provider::TurnAddress>,
   now_ms: i64,
@@ -792,7 +792,7 @@ fn save_compaction_update(
 }
 
 fn render_standalone_compaction(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   thread_id: &str,
   operation_id: &str,
 ) -> Result<TimelineChange> {
@@ -811,7 +811,7 @@ fn render_standalone_compaction(
 }
 
 fn update_idle_compaction(
-  session: &Session,
+  session: &SessionRuntime,
   edit: &crate::history::RetainedCompaction,
 ) -> Result<Option<TimelineChange>> {
   let Some((root, state)) = saved_compaction::status_root(&session.store, &session.info.id)?

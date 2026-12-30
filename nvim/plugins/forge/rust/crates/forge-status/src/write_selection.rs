@@ -265,11 +265,7 @@ pub(crate) async fn write_selection(
     .worktree_root
     .clone()
     .context("ignored paths require worktree")?;
-  let directory = service
-    .ignored_directory
-    .lock()
-    .expect("ignored directory lock")
-    .clone();
+  let directory = service.ignored_directory.clone();
   if !private_path.is_empty() {
     ensure!(directory.is_some(), "Forge ignored-path persistence is unavailable");
   }

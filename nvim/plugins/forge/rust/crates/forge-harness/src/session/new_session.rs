@@ -3,7 +3,7 @@ use {
     error::{Context, Result, ensure},
     protocol::session::NewSessionRequest,
     session::{
-      ApprovalMode, SessionInfo,
+      ApprovalMode, SessionDetails,
       provider::{Provider, ProviderModel, ServiceTier},
     },
   },
@@ -78,7 +78,7 @@ impl NewSessionModel {
 
   /// Apply the verified selection after inheriting defaults, without saving it
   /// as a preference.
-  pub(super) fn apply(self, session: &mut SessionInfo) {
+  pub(super) fn apply(self, session: &mut SessionDetails) {
     // Inherited context and speed can name controls from another model.
     session.context_window = None;
     session.service_tier = ServiceTier::Standard;
@@ -90,13 +90,13 @@ impl NewSessionModel {
 /// Create the independent conversation from the already selected source and
 /// workspace policy.
 pub(super) fn from_source(
-  source: SessionInfo,
+  source: SessionDetails,
   preference: Option<&crate::session::HarnessPreference>,
   client_id: &str,
   name: Option<&str>,
   now_ms: i64,
   native_compact: bool,
-) -> SessionInfo {
+) -> SessionDetails {
   let inherited_model =
     preference.map_or_else(|| source.model.clone(), |value| value.model.clone());
   let same_model = inherited_model == source.model;
@@ -108,11 +108,11 @@ pub(super) fn from_source(
     .and_then(|setting| setting.label.clone())
     .or_else(|| same_model.then(|| source.model_label.clone()).flatten());
   let session_id = Uuid::new_v4().to_string();
-  SessionInfo {
+  SessionDetails {
     aside: None,
     git_checkpoints_disabled: false,
     purpose: crate::session::SessionPurpose::Chat,
-    primary_agent_id: forge_thread_identity::primary_agent_id(&session_id),
+    primary_agent_id: forge_provider_api::identity::primary_agent_id(&session_id),
     id: session_id,
     name: name
       .map(str::trim)
@@ -141,7 +141,6 @@ pub(super) fn from_source(
     access: Default::default(),
     shell: preference.map_or(source.shell, |value| value.shell),
     approval_mode: ApprovalMode::Ask,
-    active_task: None,
     created_at_ms: now_ms,
     updated_at_ms: now_ms,
     lease_owner: Some(client_id.to_owned()),

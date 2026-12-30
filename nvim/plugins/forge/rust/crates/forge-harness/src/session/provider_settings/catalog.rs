@@ -4,7 +4,7 @@ use {
     error::{Context, Result},
     history::session::repository as session_history,
     session::{
-      OutputUpdate, Session, SessionInfo,
+      OutputUpdate, SessionRuntime, SessionDetails,
       provider::{Provider, ProviderModel, ProviderSessionSettings},
       updates::SessionUpdate,
     },
@@ -60,7 +60,7 @@ pub(crate) struct InheritedModelSettings {
 }
 
 impl InheritedModelSettings {
-  fn of(session: &SessionInfo) -> Self {
+  fn of(session: &SessionDetails) -> Self {
     Self {
       model: session.model.clone(),
       effort: session.effort.clone(),
@@ -103,7 +103,7 @@ impl InheritedModelCatalog {
 }
 
 /// Capture the settings to use for the catalog query.
-pub(crate) fn configuration_catalog(session: &Session) -> Result<SettingsModelQuery> {
+pub(crate) fn configuration_catalog(session: &SessionRuntime) -> Result<SettingsModelQuery> {
   Ok(SettingsModelQuery {
     deadline: None,
     request: session.provider_session_settings()?,
@@ -114,7 +114,7 @@ pub(crate) fn configuration_catalog(session: &Session) -> Result<SettingsModelQu
 /// Reject a catalog result if its session, provider, task, or selected model
 /// changed.
 pub(crate) fn validate_configuration_catalog(
-  session: &Session,
+  session: &SessionRuntime,
   result: ConfigurationCatalogResult,
 ) -> Result<Vec<crate::session::provider::ProviderModel>> {
   result.baseline.validate(session)?;
@@ -124,7 +124,7 @@ pub(crate) fn validate_configuration_catalog(
 /// Capture the catalog query that validates inherited tuning, so discovery runs
 /// without the session state: a provider whose model list answers late must not
 /// hold the session's open.
-pub(crate) fn inherited_model_catalog(session: &Session) -> Result<Option<InheritedModelCatalog>> {
+pub(crate) fn inherited_model_catalog(session: &SessionRuntime) -> Result<Option<InheritedModelCatalog>> {
   if session.new_session_model_verified {
     return Ok(None);
   }
@@ -133,7 +133,7 @@ pub(crate) fn inherited_model_catalog(session: &Session) -> Result<Option<Inheri
 
 /// Capture a model catalog read for request admission or startup.
 pub(in crate::session) fn prepare_model_catalog(
-  session: &Session,
+  session: &SessionRuntime,
 ) -> Result<InheritedModelCatalog> {
   Ok(InheritedModelCatalog {
     provider: Arc::clone(&session.provider_runtime.provider),
@@ -146,7 +146,7 @@ pub(in crate::session) fn prepare_model_catalog(
 /// session state lock because another edit can start while the catalog task
 /// wakes.
 pub(crate) async fn apply_startup_catalog(
-  live: &tokio::sync::Mutex<Session>,
+  live: &tokio::sync::Mutex<SessionRuntime>,
   catalog: ModelCatalogResult,
 ) -> Result<Option<OutputUpdate>> {
   loop {
@@ -170,7 +170,7 @@ pub(crate) async fn apply_startup_catalog(
 /// began. Returns the event that publishes a correction, or none when the
 /// settings stand.
 pub(crate) fn apply_inherited_model_settings(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   inherited: &InheritedModelSettings,
   models: Option<&[ProviderModel]>,
 ) -> Result<Option<OutputUpdate>> {
@@ -252,7 +252,8 @@ pub(crate) fn apply_inherited_model_settings(
       .store
       .save_preference(&selected.workspace, &selected.provider, &preference)?;
   }
-  session_history::save_leased_session(&mut session.store, &selected, &session.client_id)?;
+  selected.name =
+    session_history::save_configured_session(&mut session.store, &selected, &session.client_id, None)?;
   session.new_session_model_verified = true;
   session.info = selected;
   session

@@ -1,5 +1,5 @@
 use {
-  super::{StatusContextOutcome, StatusContextReply, StatusContextRequest},
+  super::{StatusContextReply, StatusContextRequest},
   crate::{StatusService, error::Result},
   forge_git::{rpc::write::receipt, worktree},
 };
@@ -8,8 +8,8 @@ use {
 pub(crate) async fn context(
   status: &StatusService,
   request: StatusContextRequest,
-) -> Result<StatusContextOutcome> {
-  let reply = match request {
+) -> Result<StatusContextReply> {
+  Ok(match request {
     StatusContextRequest::WorktreeBranches { workspace } => {
       StatusContextReply::Worktrees(worktree::branches(&status.store, workspace).await?)
     },
@@ -44,27 +44,5 @@ pub(crate) async fn context(
       let outcome = ticket.finish().await?;
       StatusContextReply::Receipt(receipt(&outcome))
     },
-    StatusContextRequest::CommitMessage {
-      document,
-      workspace,
-      oid,
-    } => {
-      let title = format!("Commit {oid}");
-      let mut text = status.context_commit_message(workspace, oid).await?;
-      text.push_str("\n\n");
-      return Ok(StatusContextOutcome::Text {
-        document,
-        title,
-        contents: text.into_bytes(),
-      });
-    },
-    StatusContextRequest::AboutMessage { document, text } => {
-      return Ok(StatusContextOutcome::Text {
-        document,
-        title: "About".into(),
-        contents: text.into_bytes(),
-      });
-    },
-  };
-  Ok(StatusContextOutcome::Reply(reply))
+  })
 }

@@ -13,14 +13,14 @@ use {
 /// transition.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
-pub struct PullRequestTarget {
-  pub repository: GithubRepositoryId,
-  pub number: u64,
-  pub node_id: String,
+pub(crate) struct PullRequestTarget {
+  pub(crate) repository: GithubRepositoryId,
+  pub(crate) number: u64,
+  pub(crate) node_id: String,
 }
 
 impl PullRequestTarget {
-  pub fn validate(&self) -> Result<()> {
+  pub(crate) fn validate(&self) -> Result<()> {
     ensure!(
       self.number > 0 && self.number <= i32::MAX as u64,
       "invalid GitHub pull request number"
@@ -37,7 +37,7 @@ impl PullRequestTarget {
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(rename_all = "UPPERCASE")]
-pub enum PullRequestLifecycle {
+pub(crate) enum PullRequestLifecycle {
   Open,
   Closed,
   Merged,
@@ -45,7 +45,7 @@ pub enum PullRequestLifecycle {
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(rename_all = "UPPERCASE")]
-pub enum DesiredPullRequestState {
+pub(crate) enum DesiredPullRequestState {
   Open,
   Closed,
   Draft,
@@ -53,37 +53,37 @@ pub enum DesiredPullRequestState {
 
 /// Remote lifecycle observation bound to one node and repository number.
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
-pub struct PullRequestState {
+pub(crate) struct PullRequestState {
   #[serde(rename = "id")]
-  pub node_id: String,
-  pub number: u64,
-  pub state: PullRequestLifecycle,
+  pub(crate) node_id: String,
+  pub(crate) number: u64,
+  pub(crate) state: PullRequestLifecycle,
   #[serde(rename = "isDraft")]
-  pub is_draft: bool,
+  pub(crate) is_draft: bool,
   /// Title selected by edit or reconciliation reads, absent from lifecycle-only
   /// observations.
   #[serde(skip_serializing_if = "Option::is_none")]
-  pub title: Option<String>,
+  pub(crate) title: Option<String>,
   /// Raw body selected by edit or reconciliation reads, without Markdown
   /// normalization.
   #[serde(skip_serializing_if = "Option::is_none")]
-  pub body: Option<String>,
+  pub(crate) body: Option<String>,
 }
 
 /// Submitted fields. None leaves a field unchanged, while an empty body clears
 /// it.
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
-pub struct PullRequestEdit {
+pub(crate) struct PullRequestEdit {
   #[serde(skip_serializing_if = "Option::is_none")]
-  pub title: Option<String>,
+  pub(crate) title: Option<String>,
   #[serde(skip_serializing_if = "Option::is_none")]
-  pub body: Option<String>,
+  pub(crate) body: Option<String>,
 }
 
 impl PullRequestEdit {
   /// Prepare the title and optional template for a new pull request.
-  pub async fn prepare(
+  pub(crate) async fn prepare(
     repositories: &RepositoryStore,
     directory: PathBuf,
     base_commit: String,
@@ -126,7 +126,7 @@ impl PullRequestEdit {
   }
 
   /// Validate submitted PR fields without changing their text.
-  pub fn validate(&self) -> Result<()> {
+  pub(crate) fn validate(&self) -> Result<()> {
     ensure!(
       self.title.is_some() || self.body.is_some(),
       "GitHub PR edit has no submitted fields"
@@ -145,7 +145,7 @@ impl PullRequestEdit {
 }
 
 impl PullRequestState {
-  pub fn validate(&self, target: &PullRequestTarget) -> Result<()> {
+  pub(crate) fn validate(&self, target: &PullRequestTarget) -> Result<()> {
     ensure!(
       self.node_id == target.node_id && self.number == target.number,
       "GitHub returned a different pull request identity"
@@ -157,7 +157,7 @@ impl PullRequestState {
 /// Reject a write only when the implementation can prove the request made no
 /// change.
 #[derive(Debug)]
-pub enum PullRequestMutationOutcome {
+pub(crate) enum PullRequestMutationOutcome {
   Confirmed(PullRequestState),
   Rejected(RemoteError),
   Uncertain(RemoteError),
@@ -165,7 +165,7 @@ pub enum PullRequestMutationOutcome {
 
 #[derive(Clone, Copy, Debug, Serialize, Eq, PartialEq)]
 #[serde(rename_all = "snake_case")]
-pub enum PullRequestOutcome {
+pub(crate) enum PullRequestOutcome {
   Confirmed,
   Rejected,
   OutcomeUnknown,
@@ -174,15 +174,15 @@ pub enum PullRequestOutcome {
 /// Outcome of one submitted field edit, with its diagnostic when GitHub did not
 /// confirm it.
 #[derive(Debug, Serialize)]
-pub struct PullRequestResult {
-  pub outcome: PullRequestOutcome,
+pub(crate) struct PullRequestResult {
+  pub(crate) outcome: PullRequestOutcome,
   #[serde(skip_serializing_if = "Option::is_none")]
-  pub message: Option<String>,
+  pub(crate) message: Option<String>,
 }
 
 impl PullRequestResult {
   /// Get the review document’s save outcome from an edit or reviewer receipt.
-  pub fn from_field_receipt(phase: &crate::recovery::RecoveryPhase) -> Self {
+  pub(crate) fn from_field_receipt(phase: &crate::recovery::RecoveryPhase) -> Self {
     use crate::recovery::RecoveryPhase;
     let (outcome, message) = match phase {
       RecoveryPhase::Confirmed { .. } => (PullRequestOutcome::Confirmed, None),

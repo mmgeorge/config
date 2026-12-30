@@ -709,12 +709,13 @@ async fn native_child_picker_reopens_only_the_inherited_prefix() -> Result<()> {
     })
     .await?
     .session
-    .id;
+    .details.id;
   assert!(
     test
       .store
       .load_session(&fork)?
       .context("missing branch")?
+      .details
       .provider_session_id
       .is_some()
   );

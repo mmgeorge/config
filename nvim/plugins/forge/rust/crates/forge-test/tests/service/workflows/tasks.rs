@@ -129,12 +129,13 @@ async fn reopened_goal_reports_a_new_paused_revision() -> Result<()> {
     .context("missing session")?;
   template.shutdown().await?;
   let goal = Task::goal("Survey the orchard".into(), TurnBudget::default(), 1);
-  saved.id = "orchard".into();
-  saved.primary_agent_id = forge_thread_identity::primary_agent_id(&saved.id);
-  saved.provider_session_id = Some("orchard-conversation".into());
+  saved.details.id = "orchard".into();
+  saved.details.primary_agent_id = forge_provider_api::identity::primary_agent_id(&saved.details.id);
+  saved.details.provider_session_id = Some("orchard-conversation".into());
   saved.active_task = Some(goal.clone());
+  let session = &saved.details.id;
   let mut options = initialize(&fixture)?;
-  options.session_id = Some(saved.id.clone());
+  options.session_id = Some(session.clone());
   #[expect(
     clippy::disallowed_methods,
     reason = "seed a detached session with a running task"
@@ -148,12 +149,9 @@ async fn reopened_goal_reports_a_new_paused_revision() -> Result<()> {
     .decode_result()?
     .context("session did not reopen")?;
   let mut client = Client::new(&host);
-  let snapshot_task = client
-    .state(&saved.id)
-    .await?
-    .session
-    .active_task
-    .context("missing task")?;
+  let state = client.state(session).await?;
+  assert!(!state.input.suspended);
+  let snapshot_task = state.session.active_task.context("missing task")?;
   let opened_task = opened.session.active_task.context("missing initial task")?;
   let revision = opened_task.revision.clone();
   assert_ne!(revision, goal.revision);
@@ -163,11 +161,27 @@ async fn reopened_goal_reports_a_new_paused_revision() -> Result<()> {
     assert_eq!(task.revision, revision);
   }
   let stored = history
-    .load_session(&saved.id)?
+    .load_session(session)?
     .and_then(|saved| saved.active_task)
     .context("missing saved task")?;
   assert_eq!(stored.status(), TaskStatus::Running);
   assert_eq!(stored.revision, goal.revision);
+
+  let hold = client.hold(session).await?;
+  let prompt = "List the stored baskets";
+  client.submit(session, "list-baskets", prompt).await?;
+  assert!(client.wait(session, &hold).await?.contains(prompt));
+  let task = client
+    .state(session)
+    .await?
+    .session
+    .active_task
+    .context("missing paused task")?;
+  assert_eq!(task.status(), TaskStatus::Paused);
+  assert_eq!(task.revision, revision);
+
+  client.stop(session, "stop-basket-list").await?;
+  assert!(client.state(session).await?.input.suspended);
   host.shutdown(Duration::from_secs(5)).await
 }
 

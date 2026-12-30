@@ -1,7 +1,7 @@
 use {
   crate::{
     error::Result,
-    session::{PendingUpdates, Session, provider::approval::Approvals, updates::SessionUpdate},
+    session::{PendingUpdates, SessionRuntime, provider::approval::Approvals, updates::SessionUpdate},
   },
   std::sync::{Arc, atomic::Ordering},
 };
@@ -49,7 +49,7 @@ impl PolicyBaseline {
 
 /// Capture a permission change without mutating provider or session state.
 pub(crate) fn prepare_permission_configuration(
-  session: &Session,
+  session: &SessionRuntime,
   change: crate::session::command::ExecutionPolicyChange,
 ) -> Result<PermissionConfiguration> {
   let mut access = session.info.access.clone();
@@ -77,7 +77,7 @@ pub(crate) fn prepare_permission_configuration(
     provider_session_id: session.info.provider_session_id.clone(),
     expected_access: session.info.access.clone(),
     expected_approval: session.info.approval_mode,
-    expected_task: session.view.get::<crate::session::tasks::SessionTasks>().current()?,
+    expected_task: session.view.session.task()?,
     selected_access,
     selected_approval: approval,
   })
@@ -85,7 +85,7 @@ pub(crate) fn prepare_permission_configuration(
 
 /// Capture the committed execution policy before a permission change replaces
 /// it.
-pub(crate) fn permission_baseline(session: &Session) -> PolicyBaseline {
+pub(crate) fn permission_baseline(session: &SessionRuntime) -> PolicyBaseline {
   PolicyBaseline {
     access: session.info.access.abbreviation().to_owned(),
     approval: session.info.approval_mode,
@@ -93,7 +93,7 @@ pub(crate) fn permission_baseline(session: &Session) -> PolicyBaseline {
 }
 
 /// Persist check editing before the next invocation captures its tools.
-pub(crate) fn set_check_editing(session: &Session, enabled: bool) -> Result<()> {
+pub(crate) fn set_check_editing(session: &SessionRuntime, enabled: bool) -> Result<()> {
   let mut settings = crate::settings::SettingsStore::open(&session.view.data_root)?;
   settings.patch(
     crate::settings::SettingTarget {
@@ -113,7 +113,7 @@ pub(crate) fn set_check_editing(session: &Session, enabled: bool) -> Result<()> 
 /// Resolve caller policy intent inside the owner before choosing affected
 /// execution.
 pub(crate) fn permission_settings_patch(
-  session: &Session,
+  session: &SessionRuntime,
   change: crate::session::command::ExecutionPolicyChange,
 ) -> Result<crate::session::command::SessionConfigurationPatch> {
   let captured = prepare_permission_configuration(session, change)?;
@@ -126,11 +126,11 @@ pub(crate) fn permission_settings_patch(
 /// Commit the captured permission change under the still-current task
 /// authority.
 pub(crate) fn commit_permission_configuration(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   captured: PermissionConfiguration,
 ) -> Result<PendingUpdates> {
-  let tasks = session.view.get::<crate::session::tasks::SessionTasks>().clone();
-  tasks.with_task_snapshot(|current| {
+  let live_session = session.view.session.clone();
+  live_session.with_task_snapshot(|current| {
     crate::error::ensure!(
       crate::task::Task::matches_snapshot(current.as_ref(), captured.expected_task.as_ref())
         && session.info.id == captured.session_id
@@ -144,14 +144,14 @@ pub(crate) fn commit_permission_configuration(
     let previous = session.info.clone();
     let mut configured = previous.clone();
     configured.approval_mode = captured.selected_approval;
-    configured.approval_timeout = approvals.approval_timeout(&configured.id)?;
+    configured.approval_timeout = approvals.approval_timeout()?;
     if let Some(access) = &captured.selected_access {
       configured.access = access.clone();
     }
     session.info = configured;
-    approvals.configure_timeout(&session.info.id, session.info.approval_timeout)?;
+    approvals.configure_timeout(session.info.approval_timeout)?;
     if let Err(error) = session.save_session() {
-      approvals.configure_timeout(&previous.id, previous.approval_timeout)?;
+      approvals.configure_timeout(previous.approval_timeout)?;
       session.info = previous;
       return Err(error);
     }
@@ -179,7 +179,7 @@ pub(crate) fn commit_permission_configuration(
       )?;
     }
     if captured.selected_access.is_some() {
-      approvals.apply_write_scope(&session.info.id, session.info.access.write_access);
+      approvals.apply_write_scope(session.info.access.write_access);
     }
     let update = SessionUpdate::Configuration {
       snapshot: Box::new(session.snapshot()?),

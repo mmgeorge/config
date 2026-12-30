@@ -1,7 +1,7 @@
 use {
   crate::{
     error::Result,
-    history::{HistoryStore, session_cache::TaskNoticeSnapshot},
+    history::{HistoryStore, live_session::TaskNoticeSnapshot},
     session::{
       Exchange, ExchangeState, HistoryDisposition, PlanFileStore, PlanRecord, SessionTimeline,
       TimelineEntry,

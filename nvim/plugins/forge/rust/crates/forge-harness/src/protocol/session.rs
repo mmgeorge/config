@@ -2,7 +2,7 @@
 //! settings.
 
 use {
-  crate::session_info::SessionInfo,
+  crate::session::record::SessionRecord,
   forge_buffer::{
     identity::{DocumentId, ViewId},
     width::WidthProfile,
@@ -128,7 +128,7 @@ pub struct PermissionStatus {
 #[derive(Debug, Deserialize)]
 pub struct SessionSnapshot {
   /// Persisted session created by the session state.
-  pub session: SessionInfo,
+  pub session: SessionRecord,
   /// Identity of the live session owner.
   pub runtime_epoch: String,
   /// Access choices before applying provider limits.

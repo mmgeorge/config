@@ -18,7 +18,7 @@ fn indexed_compaction_turn(
 
   let mut exchange = super::super::test::running_exchange(exchange_id);
   exchange.session_id = session_id.into();
-  exchange.agent_id = forge_thread_identity::primary_agent_id(session_id);
+  exchange.agent_id = forge_provider_api::identity::primary_agent_id(session_id);
   exchange.ordinal = ordinal;
   store.save_allocated_exchange_opening(&mut exchange, None, None)?;
   let address = crate::history::test::next_indexed_turn_address(store, &exchange)?;

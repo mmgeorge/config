@@ -8,7 +8,7 @@ use {
   },
   crate::{
     error::{Result, ensure},
-    history::{HistoryStore, PromptId},
+    history::{HistoryStore, PromptId, pending::PendingRemoval},
   },
   forge_exchange::{
     Exchange, ExchangeOpening, ExchangeOutcome, ExchangeState, HistoryDisposition,
@@ -36,7 +36,7 @@ pub(crate) fn save_stop_cause(
 ) -> Result<()> {
   let writer = store.writer()?;
   writer
-    .commit_session(session_id, |transaction| {
+    .commit(Some(session_id), |transaction| {
       let exchange_key = ExchangeKey {
         session_id,
         exchange_id,
@@ -44,7 +44,6 @@ pub(crate) fn save_stop_cause(
       write_close_cause(transaction, exchange_key, InterruptionCause::Stopped)?;
       save_elapsed_time(transaction, exchange_key, elapsed_ms)
     })
-    .map_err(crate::HarnessError::from)
 }
 
 /// Keep a collected exchange open and retain the interruption before resuming
@@ -64,7 +63,7 @@ pub(crate) fn save_restart_pause(
   let payload =
     crate::history::PendingSettlement::payload(store.pending_settlements.get(&exchange.id), &[]);
   writer
-    .commit_session(&exchange.session_id, |transaction| {
+    .commit(Some(&exchange.session_id), |transaction| {
       super::super::settlement::write_settled_exchange_contents(
         transaction,
         &store.objects,
@@ -80,8 +79,7 @@ pub(crate) fn save_restart_pause(
       };
       lifecycle::clear_restart_intent(transaction, exchange_key)?;
       save_elapsed_time(transaction, exchange_key, exchange.elapsed(now_ms))
-    })
-    .map_err(crate::HarnessError::from)?;
+    })?;
   store.pending_settlements.remove(&exchange.id);
   Ok(())
 }
@@ -89,7 +87,7 @@ pub(crate) fn save_restart_pause(
 /// Commit a task-owned close, leaving transient wait state on the exchange.
 pub(in crate::history) fn write_task_exchange(
   connection: &Connection,
-  session_caches: &crate::history::session_cache::SessionCacheRegistry,
+  root: &crate::history::writer::HistoryRoot,
   objects: &crate::history::objects::ObjectStore,
   session: &str,
   exchange: &Exchange,
@@ -97,12 +95,12 @@ pub(in crate::history) fn write_task_exchange(
 ) -> Result<()> {
   ensure!(
     exchange.session_id == session
-      && exchange.agent_id == forge_thread_identity::primary_agent_id(session)
+      && exchange.agent_id == forge_provider_api::identity::primary_agent_id(session)
       && exchange.disposition() == HistoryDisposition::Current,
     "task exchange belongs to another owner or was retired"
   );
   if exchange.is_finished() {
-    write_exchange(connection, session_caches, objects, exchange, payload)?;
+    write_exchange(connection, root, objects, exchange, payload)?;
   }
   Ok(())
 }
@@ -124,7 +122,7 @@ pub(in crate::history) fn allocate_opening(
     .map(InputId::new)
     .transpose()?;
   let pending_inputs = input_id.as_ref().and_then(|_| {
-    super::super::writer::HistoryWriter::started(&store.data_root)
+    store.root.started()
       .and_then(|writer| writer.pending(&exchange.session_id))
   });
   let opening = opening_facts(exchange, prompt_id)?;
@@ -132,7 +130,7 @@ pub(in crate::history) fn allocate_opening(
     .into_iter()
     .map(|(id, message)| {
       let source = question_cache::answer_opening_source(
-        &store.session_caches,
+        &store.root,
         &exchange.session_id,
         &id,
         message,
@@ -188,7 +186,7 @@ pub(in crate::history) fn allocate_opening(
     return Err(error);
   }
   if let (Some(pending_inputs), Some(input)) = (pending_inputs, input_id.as_ref()) {
-    pending_inputs.remove_view(input.as_str());
+    pending_inputs.remove(input.as_str(), PendingRemoval::Reservation);
   }
   if let Some((session_id, origin)) = &mut store.exchange_origin
     && session_id == &exchange.session_id
@@ -208,17 +206,16 @@ pub(crate) fn begin_exchange_close(
   store.verify_committed_exchange(exchange)?;
   let writer = store.writer()?;
   writer
-    .commit_session(&exchange.session_id, |transaction| {
+    .commit(Some(&exchange.session_id), |transaction| {
       write_finalization(transaction, exchange, now_ms)
     })
-    .map_err(crate::HarnessError::from)
 }
 
 /// Close an exchange inside the same transaction that records its contents and
 /// closing checkpoint.
 pub(in crate::history) fn write_exchange(
   connection: &Connection,
-  session_caches: &crate::history::session_cache::SessionCacheRegistry,
+  root: &crate::history::writer::HistoryRoot,
   objects: &crate::history::objects::ObjectStore,
   exchange: &Exchange,
   payload: &super::super::SettlementPayload<'_>,
@@ -231,14 +228,14 @@ pub(in crate::history) fn write_exchange(
   {
     settle_unfinished_turn_tools(connection, &exchange.id, closed_at_ms)?;
   }
-  finish_exchange(connection, session_caches, exchange)
+  finish_exchange(connection, root, exchange)
 }
 
 /// Close an exchange after its root and child entity rows are already written
 /// in `connection`.
 pub(in crate::history) fn finish_exchange(
   connection: &Connection,
-  session_caches: &crate::history::session_cache::SessionCacheRegistry,
+  root: &crate::history::writer::HistoryRoot,
   exchange: &Exchange,
 ) -> Result<()> {
   let outcome = ExchangeOutcome::try_from(exchange.state())?;
@@ -265,7 +262,7 @@ pub(in crate::history) fn finish_exchange(
     return Ok(());
   }
   let workflow =
-    question_cache::workflow_summary_counts(session_caches, &exchange.session_id, &exchange.id)?;
+    question_cache::workflow_summary_counts(root, &exchange.session_id, &exchange.id)?;
   let edits = exchange
     .checkpoint_diff_text
     .as_deref()

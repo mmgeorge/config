@@ -142,7 +142,7 @@ fn command_activity(commands: &[CommandCheck]) -> (usize, usize, Vec<CheckComman
 /// Check rows visible for the session, in execution order followed by admission
 /// order.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-pub struct CheckStatus {
+pub(crate) struct CheckStatus {
   /// Active runs in start order.
   pub(crate) running: Vec<CheckActivity>,
   /// Requests waiting for admission in arrival order.

@@ -122,7 +122,7 @@ impl EndStep {
 /// Stop the provider, save the exchange, then report the failure before
 /// acknowledgment.
 pub(super) fn continue_input_end(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   request: &mut InputRequest,
   step: EndStep,
 ) -> Result<ExchangeAction> {
@@ -139,7 +139,7 @@ pub(super) fn continue_input_end(
 }
 
 fn advance_input_end(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   request: &mut InputRequest,
   step: EndStep,
 ) -> Result<Option<ExchangeAction>> {
@@ -193,7 +193,7 @@ fn advance_input_end(
 /// Close at once when tools were still waiting for the checkpoint. Otherwise
 /// keep it.
 fn resolve_opening_checkpoint(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   ending: &mut EndingInput<'_>,
 ) -> Result<ExchangeAction> {
   let opening = ending.running.is_none();
@@ -239,7 +239,7 @@ fn resolve_opening_checkpoint(
 }
 
 fn save_opening_on_exit(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   ending: &mut EndingInput<'_>,
   checkpoint: Result<CheckpointRecord>,
 ) -> Result<()> {
@@ -266,14 +266,14 @@ fn save_opening_on_exit(
   Ok(())
 }
 
-fn close_on_exit(session: &mut Session, ending: &mut EndingInput<'_>) -> Result<ExchangeAction> {
+fn close_on_exit(session: &mut SessionRuntime, ending: &mut EndingInput<'_>) -> Result<ExchangeAction> {
   if let Some(capture) = begin_input_close(session, ending)? {
     return Ok(EndStep::collect(async move { EndStep::Checkpoint(capture.run().await) }));
   }
   report_input_end(session, ending)
 }
 
-fn report_input_end(session: &mut Session, ending: &mut EndingInput<'_>) -> Result<ExchangeAction> {
+fn report_input_end(session: &mut SessionRuntime, ending: &mut EndingInput<'_>) -> Result<ExchangeAction> {
   let (events, updates) = prepare_end_report(session, ending)?;
   if events.is_empty() {
     return Ok(publish_input_end(updates));
@@ -355,9 +355,9 @@ impl EndingInput<'_> {
 ///
 /// Return `None` when the input failed before it had an exchange.
 fn with_input_exchange<T>(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   ending: &mut EndingInput<'_>,
-  change: impl FnOnce(&mut Session, &mut Arc<Exchange>, &mut EndingInput<'_>) -> Result<T>,
+  change: impl FnOnce(&mut SessionRuntime, &mut Arc<Exchange>, &mut EndingInput<'_>) -> Result<T>,
 ) -> Result<Option<T>> {
   if ending.running.is_some() {
     let mut active = session
@@ -449,7 +449,7 @@ pub(super) fn end_input_with(
 /// Choose what to end once any Stop that ended an opening has reported its
 /// result.
 fn provider_work_to_end(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   ending: &mut EndingInput<'_>,
   resources: Option<&StopResources>,
 ) -> Result<Option<ProviderWork>> {
@@ -512,7 +512,7 @@ fn provider_work_to_end(
 }
 
 fn record_provider_end(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   ending: &mut EndingInput<'_>,
   ended: Result<(), ProviderError>,
 ) -> Result<()> {
@@ -530,7 +530,7 @@ fn record_provider_end(
 /// Finish the exchange's turns, then capture its workspace or close without a
 /// capture.
 fn begin_input_close(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   ending: &mut EndingInput<'_>,
 ) -> Result<Option<FinalCheckpointJob>> {
   let capture = with_input_exchange(session, ending, |session, exchange, ending| {
@@ -552,7 +552,7 @@ fn begin_input_close(
 }
 
 fn close_input_exchange(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   exchange: &mut Arc<Exchange>,
   ending: &mut EndingInput<'_>,
 ) -> Result<Option<FinalCheckpointJob>> {
@@ -582,7 +582,7 @@ fn close_input_exchange(
 /// Save and show the closed exchange together, so no reader sees a saved
 /// failure still running.
 fn save_input_exchange(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   exchange: &mut Arc<Exchange>,
   ending: &mut EndingInput<'_>,
   checkpoint: Option<Result<FinalCheckpointResult>>,
@@ -603,7 +603,7 @@ fn save_input_exchange(
 }
 
 fn save_input_close(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   ending: &mut EndingInput<'_>,
   checkpoint: Result<FinalCheckpointResult>,
 ) -> Result<()> {
@@ -617,7 +617,7 @@ fn save_input_close(
 
 /// Show the closed exchange and, unless the user cancelled it, the error.
 fn prepare_end_report(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   ending: &mut EndingInput<'_>,
 ) -> Result<(Vec<OutputUpdate>, Option<PendingUpdates>)> {
   let mut updates = Vec::new();
@@ -642,7 +642,7 @@ fn prepare_end_report(
 }
 
 fn show_input_exchange(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   ending: &mut EndingInput<'_>,
 ) -> Result<Option<TimelineChange>> {
   let shown = with_input_exchange(session, ending, |session, exchange, ending| {
@@ -658,7 +658,7 @@ fn show_input_exchange(
   shown
 }
 
-fn failure_diagnostic(session: &Session, error: &crate::HarnessError) -> SessionUpdate {
+fn failure_diagnostic(session: &SessionRuntime, error: &crate::HarnessError) -> SessionUpdate {
   SessionUpdate::Diagnostic {
     diagnostic: updates::DiagnosticView {
       kind: forge_provider_api::ProviderErrorKind::Unknown,
@@ -676,7 +676,7 @@ fn failure_diagnostic(session: &Session, error: &crate::HarnessError) -> Session
 
 /// Record the task's failure and leave the reply for the caller.
 fn reply_to_ended_input(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   request: &mut InputRequest,
 ) -> Result<ExchangeAction> {
   let mut failure = request.reason.take().context("input end reason missing")?;
@@ -725,15 +725,13 @@ fn reply_to_ended_input(
   Ok(ExchangeAction::Stopped(error, action))
 }
 
-fn record_task_failure(session: &mut Session, request: &InputRequest) -> Result<()> {
+fn record_task_failure(session: &mut SessionRuntime, request: &InputRequest) -> Result<()> {
   use crate::session::input::InputKind;
   let permit = match (request.running(), &request.input.kind) {
     (Some(running), _) => running.plan.task.as_ref().map(|task| task.permit.clone()),
     (None, InputKind::TaskEntry { revision, .. } | InputKind::TaskFollowUp { revision, .. }) => {
       session
-        .view
-        .get::<crate::session::tasks::SessionTasks>()
-        .current()?
+        .view.session.task()?
         .filter(|task| &task.revision == revision)
         .map(|task| task.permit())
     },
@@ -742,8 +740,7 @@ fn record_task_failure(session: &mut Session, request: &InputRequest) -> Result<
   if let Some(permit) = permit {
     let _ =
       session
-        .view
-        .get::<crate::session::tasks::SessionTasks>()
+        .view.session
         .record_exchange_failure(&mut session.store, &permit, session.clock.now_ms())?;
   }
   Ok(())

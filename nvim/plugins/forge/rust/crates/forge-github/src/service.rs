@@ -1,9 +1,9 @@
-pub use crate::remote::ProjectEditOutcome;
+pub(crate) use crate::remote::ProjectEditOutcome;
 use {
   forge_rpc_macros::commands,
   crate::{
     comment::{CommentResult, CommentTarget},
-    draft::{DraftFields, DraftStore, ReviewPartition, validate_patch},
+    draft::{DraftFields, DraftStore, validate_patch},
     error::{Context, GithubError, Result, bail, ensure},
     issue_store::IssueStore,
     lease::RepositoryLease,
@@ -18,7 +18,7 @@ use {
       MAX_REMOTE_OPERATIONS, RemoteIntent, RemoteOperation, RemoteQueue, RemoteResource,
       RemoteScope,
     },
-    recovery::{RecoveryRecord, RecoveryResource, RecoveryResourceKind},
+    recovery::{RecoveryRecord, RecoveryResource, RecoveryResourceKind, RecoveryStore},
     remote::{
       GithubClient, GithubRemote, IssueDetailRequest, ProjectChange,
       projects::{FieldValue, Projects},
@@ -44,7 +44,7 @@ use {
 
 /// Classifies a failure only when the caller proves no remote mutation was
 /// dispatched.
-pub fn not_started(failure: GithubError) -> GithubError {
+pub(crate) fn not_started(failure: GithubError) -> GithubError {
   failure.not_started()
 }
 
@@ -54,7 +54,7 @@ const MAX_REMOTE_JOBS: usize = 16;
 /// Select a guarded write or a read-only reconciliation.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "snake_case")]
-pub enum ProjectEditMode {
+pub(crate) enum ProjectEditMode {
   /// Apply the edit after checking its baseline.
   #[default]
   Apply,
@@ -63,20 +63,20 @@ pub enum ProjectEditMode {
 }
 
 /// One desired project membership or field edit and its original value.
-pub struct ProjectEdit {
+pub(crate) struct ProjectEdit {
   /// Validated target and desired change.
-  pub change: ProjectChange,
+  pub(crate) change: ProjectChange,
   /// Original field value, absent for unset fields and membership changes.
-  pub baseline: Option<FieldValue>,
+  pub(crate) baseline: Option<FieldValue>,
   /// Whether the caller authorizes a write.
-  pub mode: ProjectEditMode,
+  pub(crate) mode: ProjectEditMode,
 }
 
 /// Issue storage operation with owned inputs retained for the blocking worker's
 /// lifetime.
 #[derive(Debug, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
-pub enum IssueOperation {
+pub(crate) enum IssueOperation {
   /// Query one page of open issues, without loading descriptions.
   Search {
     search: Box<crate::issue_store::IssueSearch>,
@@ -91,7 +91,7 @@ pub enum IssueOperation {
 /// Result of one issue storage operation.
 #[derive(Debug, Serialize)]
 #[serde(untagged)]
-pub enum IssueResult {
+pub(crate) enum IssueResult {
   Search(crate::issue_store::SearchOutput),
   /// Open issues, most recently updated first.
   OpenIssues {
@@ -112,6 +112,22 @@ struct IssueListParams {
   request: IssueOperation,
 }
 
+/// Workspace and repository inbox or archive selection.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NotificationPageParams {
+  directory: PathBuf,
+  request: NotificationReadRequest,
+}
+
+/// Repository metadata selection and its cache directory.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MetadataParams {
+  cache_directory: PathBuf,
+  request: MetadataRequest,
+}
+
 /// Resource whose recovery record the editor requests.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -129,29 +145,28 @@ struct RecoveryAcknowledgeParams {
 
 /// Receipt confirming that a recovered operation was acknowledged.
 #[derive(Serialize)]
-pub struct RecoveryAcknowledged {
+pub(crate) struct RecoveryAcknowledged {
   /// Whether acknowledgement succeeded.
-  pub acknowledged: bool,
+  pub(crate) acknowledged: bool,
 }
 
 /// Retains issue storage work independently of callers and closes admission
 /// during shutdown.
 ///
-/// Construction opens no files and needs no executor. At most eight admitted
-/// blocking storage jobs and two async remote read jobs exist, plus 64 queued
-/// or running remote mutation jobs. Bounds include completed-but-uncollected
-/// jobs. Dropping a request receiver does not cancel its admitted work. Remote
-/// implementations retain native process ownership independently of the read
-/// futures supplied to the sync lifecycle.
-#[derive(Clone, Default)]
-pub struct GithubService {
+/// Construction opens no files and needs no executor. Storage, remote reads,
+/// and mutations have separate admission limits that include completed jobs
+/// awaiting collection. Dropping a receiver leaves the admitted job owned.
+pub(crate) struct GithubService {
   storage: Arc<StorageTaskStore>,
   mutation: RemoteQueue,
-  recovery: Arc<std::sync::OnceLock<crate::recovery::RecoveryStore>>,
+  recovery: Option<RecoveryStore>,
+  client: Arc<GithubClient>,
+  remote: Arc<dyn GithubRemote>,
+  notification: Arc<dyn GithubNotificationRemote>,
 }
 
 #[derive(Default)]
-struct StorageTaskStore {
+pub(crate) struct StorageTaskStore {
   state: Mutex<StorageTaskState>,
   // Keep the sets here across timed-out or cancelled shutdown attempts.
   draining: tokio::sync::Mutex<Option<StorageJobs>>,
@@ -227,74 +242,78 @@ impl StorageJobs {
 
 #[commands]
 impl GithubService {
-  pub fn recovery_configured(&self) -> bool {
-    self.recovery.get().is_some()
-  }
-
-  /// Fixes the durable recovery root for this service lifetime without
-  /// filesystem IO.
-  pub fn configure_recovery(&self, directory: PathBuf) -> Result<()> {
-    let configured = crate::recovery::RecoveryStore::new(directory)?;
-    if let Some(current) = self.recovery.get() {
-      ensure!(
-        current.directory() == configured.directory(),
-        "GitHub recovery directory cannot change during a service lifetime"
-      );
-      return Ok(());
+  /// Bind the native client and configure durable recovery for this lifetime.
+  pub(crate) fn new(client: Arc<GithubClient>, recovery: Option<RecoveryStore>) -> Self {
+    Self {
+      storage: Arc::default(),
+      mutation: RemoteQueue::default(),
+      recovery,
+      remote: client.clone(),
+      notification: client.clone(),
+      client,
     }
-    self.recovery.set(configured).map_err(|_| {
-      GithubError::Invalid("GitHub recovery directory was configured concurrently".to_owned())
-    })
   }
 
-  pub(crate) fn recovery_store(&self) -> Result<crate::recovery::RecoveryStore> {
+  /// Check whether operations can record durable recovery.
+  pub(crate) fn recovery_configured(&self) -> bool {
+    self.recovery.is_some()
+  }
+
+  /// Borrow the remote for document observations.
+  pub(crate) fn remote(&self) -> &dyn GithubRemote {
+    self.remote.as_ref()
+  }
+
+  /// Borrow the native client for operations that depend on its specific API.
+  pub(crate) fn client(&self) -> &GithubClient {
+    &self.client
+  }
+
+  fn recovery_store(&self) -> Result<RecoveryStore> {
     self
       .recovery
-      .get()
-      .cloned()
+      .clone()
       .context("GitHub writes require a configured durable recovery directory")
   }
 
   /// Reads durable uncertainty through the existing bounded storage owner
   /// without issuing a write.
-  pub async fn recovery_inspect(
+  pub(crate) async fn recovery_inspect(
     &self,
     resource: RecoveryResource,
   ) -> Result<Option<RecoveryRecord>> {
     let store = self.recovery_store()?;
     self
+      .storage
       .submit(move || store.inspect(&resource))?
       .await
       .context("GitHub recovery read ended without collection")?
   }
 
-  /// Retires a terminal operation only after its matching durable draft
-  /// acknowledgement.
-  pub async fn recovery_acknowledge(
+  /// Retire a terminal operation after its matching durable acknowledgement.
+  pub(crate) async fn recovery_acknowledge(
     &self,
     resource: RecoveryResource,
     operation_id: String,
   ) -> Result<()> {
-    let store = self.recovery_store()?;
-    self
-      .submit(move || {
-        store.acknowledge(&resource, &operation_id, |record| {
-          ensure!(
-            record.capture.edit_sequence.is_none(),
-            "editable mutations require durable draft settlement before acknowledgement"
-          );
-          Ok(())
-        })
-      })?
-      .await
-      .context("GitHub recovery acknowledgement ended without collection")?
+    self.storage.recovery_acknowledge(self.recovery_store()?, resource, operation_id).await
   }
 
-  pub async fn recovery_settle_draft<Review: ReviewPartition>(
+  /// Write settled draft fields and retire the matching recovery record.
+  pub(crate) async fn recovery_settle_draft_update<Settled: Send + 'static>(
     &self,
     resource: RecoveryResource,
     operation_id: String,
-    draft: DraftFields<Review>,
+    apply: impl FnOnce(&mut DraftFields) -> Result<Settled> + Send + 'static,
+  ) -> Result<Settled> {
+    self.storage.recovery_settle_draft_update(self.recovery_store()?, resource, operation_id, apply).await
+  }
+
+  pub(crate) async fn recovery_settle_draft(
+    &self,
+    resource: RecoveryResource,
+    operation_id: String,
+    draft: DraftFields,
   ) -> Result<()> {
     validate_patch(&resource, &draft)?;
     self
@@ -302,35 +321,14 @@ impl GithubService {
       .await
   }
 
-  /// Write the settled fields, then retire the recovery record and get what
-  /// `apply` returned.
-  pub async fn recovery_settle_draft_update<Review: ReviewPartition, Settled: Send + 'static>(
-    &self,
-    resource: RecoveryResource,
-    operation_id: String,
-    apply: impl FnOnce(&mut DraftFields<Review>) -> Result<Settled> + Send + 'static,
-  ) -> Result<Settled> {
-    let store = self.recovery_store()?;
-    let draft = DraftStore::new(&store, &resource)?;
-    self
-      .submit(move || {
-        store.acknowledge(&resource, &operation_id, |record| {
-          ensure!(record.state.is_terminal(), "uncertain operation cannot settle a draft");
-          draft.update(apply)
-        })
-      })?
-      .await
-      .context("durable draft settlement ended without collection")?
-  }
-
   /// Serialize project edits with other writes to the same issue or PR.
-  pub async fn project_edit(
+  pub(crate) async fn project_edit(
     &self,
-    remote: Arc<GithubClient>,
     repository: GithubRepositoryId,
     number: Option<u64>,
     request: ProjectEdit,
   ) -> Result<ProjectEditOutcome> {
+    let remote = self.client.clone();
     let guard_baseline = number.is_some();
     let number = match number {
       Some(number) => number,
@@ -360,12 +358,12 @@ impl GithubService {
 
   /// Read projects and reconcile an uncertain project write for this issue or
   /// PR.
-  pub async fn projects(
+  pub(crate) async fn projects(
     &self,
-    remote: Arc<GithubClient>,
     repository: GithubRepositoryId,
     number: u64,
   ) -> Result<Projects> {
+    let remote = self.client.clone();
     let resource = RemoteResource::new(repository.clone(), number)?;
     self
       .run_mutation(
@@ -379,7 +377,7 @@ impl GithubService {
 
   /// Retains queued and active remote ownership independently of the response
   /// receiver.
-  pub(crate) async fn run_mutation<Output, Run, Work>(
+  async fn run_mutation<Output, Run, Work>(
     &self,
     resource: RemoteResource,
     scope: RemoteScope,
@@ -411,12 +409,12 @@ impl GithubService {
           state.jobs.mutation_task.len() < MAX_REMOTE_OPERATIONS,
           "GitHub mutation task admission is full"
         );
-        let service = self.clone();
+        let storage = self.storage.clone();
         state.jobs.mutation_task.spawn(async move {
           let outcome = async {
             let operation = tokio::select! {
                 biased;
-                _ = service.closed() => bail!("GitHub mutation admission is closed"),
+                _ = storage.closed() => bail!("GitHub mutation admission is closed"),
                 ready = operation.ready() => ready?,
             };
             run(operation).await
@@ -449,16 +447,14 @@ impl GithubService {
   /// Dropping the caller does not cancel admitted work. Shutdown interrupts
   /// remote waits and drains any blocking publication before releasing
   /// repository ownership.
-  pub async fn metadata(
-    &self,
-    remote: Arc<dyn GithubRemote>,
-    directory: PathBuf,
-    request: MetadataRequest,
-  ) -> Result<RepositoryMetadata> {
-    let store = MetadataStore::new(directory, request.repository.clone())?;
-    self.run_remote(store.directory().to_owned(), "metadata", move |service| async move {
+  #[command("github.repository.metadata")]
+  async fn repository_metadata(&self, params: MetadataParams) -> Result<RepositoryMetadata> {
+    let MetadataParams { cache_directory, request } = params;
+    let remote = self.remote.clone();
+    let store = MetadataStore::new(cache_directory, request.repository.clone())?;
+    self.storage.run_remote(store.directory().to_owned(), "metadata", move |storage| async move {
             let cache = store.clone();
-            let read = service.submit(move || {
+            let read = storage.submit(move || {
                 let lease = RepositoryLease::metadata(cache.directory())?;
                 Ok((lease, cache.read()?))
             })?;
@@ -469,7 +465,7 @@ impl GithubService {
             }
             let users = tokio::select! {
                 biased;
-                _ = service.closed() => bail!("GitHub metadata admission is closed"),
+                _ = storage.closed() => bail!("GitHub metadata admission is closed"),
                 result = tokio::time::timeout(Duration::from_secs(120), remote.read_repository_users(request.repository.clone())) => result.context("GitHub repository metadata deadline exceeded")??,
             };
             let metadata = RepositoryMetadata {
@@ -477,7 +473,7 @@ impl GithubService {
                 fetched_at: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
                 contributors: users.contributors, failure: users.failure,
             };
-            service.submit(move || {
+            storage.submit(move || {
                 let _lease = lease;
                 store.publish(&metadata)?;
                 Ok(metadata)
@@ -485,25 +481,26 @@ impl GithubService {
         }).await
   }
 
-  /// Runs an owned issue refresh with at most two concurrent sync jobs.
+  /// Run an owned issue refresh within the shared remote admission limit.
   ///
   /// Remote waits retain the repository operation and sync leases but no
   /// database handle. Dropping the caller does not abort publication. Closing
   /// the service stops remote reads and retry timers, while admitted blocking
   /// storage retains its own ownership until the operation ends.
-  pub async fn sync(
+  pub(crate) async fn sync(
     &self,
-    remote: Arc<dyn GithubRemote>,
     store: IssueStore,
     request: SyncRequest,
     progress: Option<tokio::sync::watch::Sender<SyncProgress>>,
   ) -> Result<SyncOutcome> {
     store.validate_repository(&request.repository)?;
     let directory = store.repository_directory()?;
+    let remote = self.remote.clone();
     self
-      .run_remote(directory.clone(), "sync", move |service| async move {
+      .storage
+      .run_remote(directory.clone(), "sync", move |storage| async move {
         let state_store = store.clone();
-        let opening = service.submit(move || {
+        let opening = storage.submit(move || {
           let lease = RepositoryLease::sync(&directory)?;
           let state = state_store.read_state()?;
           Ok((lease, state))
@@ -511,7 +508,7 @@ impl GithubService {
         let (_lease, state) = opening
           .await
           .context("GitHub issue sync state read ended without a result")??;
-        crate::sync::run(service, remote, store, request, state, progress).await
+        crate::sync::run(storage, &*remote, store, request, state, progress).await
       })
       .await
   }
@@ -522,9 +519,8 @@ impl GithubService {
   /// Shares the sixteen-job remote admission bound with sync and review reads.
   /// Remote waits hold a repository lease but no database handle. Caller
   /// cancellation retains the owned job through persistence.
-  pub async fn fetch_detail(
+  pub(crate) async fn fetch_detail(
     &self,
-    remote: Arc<dyn GithubRemote>,
     store: IssueStore,
     request: IssueDetailRequest,
   ) -> Result<IssueDetail> {
@@ -534,17 +530,18 @@ impl GithubService {
       "invalid GitHub issue number"
     );
     let directory = store.repository_directory()?;
-    self.run_remote(directory.clone(), "detail", move |service| async move {
-            let lease = service.submit(move || RepositoryLease::operation(&directory))?;
+    let remote = self.remote.clone();
+    self.storage.run_remote(directory.clone(), "detail", move |storage| async move {
+            let lease = storage.submit(move || RepositoryLease::operation(&directory))?;
             let _lease = lease.await.context("GitHub issue detail lease ended without a result")??;
             let detail = tokio::select! {
                 biased;
-                _ = service.closed() => bail!("GitHub detail admission is closed"),
+                _ = storage.closed() => bail!("GitHub detail admission is closed"),
                 result = tokio::time::timeout(Duration::from_secs(120), remote.read_issue_detail(request.clone())) => result.context("GitHub issue detail deadline exceeded")??,
             };
             ensure!(detail.repo == request.repository.repository_name() && detail.number == request.number,
                 "GitHub remote returned a different issue detail");
-            service
+            storage
                 .with_store(store, false, move |store| {
                     store.upsert_detail(request.number, &detail)?;
                     Ok(detail)
@@ -553,55 +550,16 @@ impl GithubService {
         }).await
   }
 
-  pub(crate) async fn run_remote<Response, Work>(
-    &self,
-    directory: PathBuf,
-    operation: &'static str,
-    work: impl FnOnce(GithubService) -> Work + Send + 'static,
-  ) -> Result<Response>
-  where
-    Response: Send + 'static,
-    Work: Future<Output = Result<Response>> + Send + 'static,
-  {
-    tokio::runtime::Handle::try_current()
-      .context("GitHub remote work requires a Tokio executor")?;
-    let admission = self.admit_repository(directory, false)?;
-    let (sender, receiver) = oneshot::channel();
-    {
-      let mut state = self
-        .storage
-        .state
-        .lock()
-        .expect("GitHub storage state poisoned");
-      ensure!(!state.closed, "GitHub {operation} admission is closed");
-      while let Some(outcome) = state.jobs.remote_task.try_join_next() {
-        state.jobs.record(outcome);
-      }
-      ensure!(
-        state.jobs.remote_task.len() < MAX_REMOTE_JOBS,
-        "GitHub {operation} admission is full"
-      );
-      let service = self.clone();
-      state.jobs.remote_task.spawn(async move {
-        let outcome = work(service).await;
-        drop(admission);
-        let _ = sender.send(outcome);
-      });
-    }
-    receiver
-      .await
-      .with_context(|| format!("GitHub {operation} ended without a result"))?
-  }
-
   /// Executes a typed operation on a retained blocking worker.
   ///
   /// Requires a Tokio executor. Closed or saturated admission fails before
   /// spawning work. Store errors and panic payloads reach the caller.
   /// Cancellation of this future leaves admitted work owned until it completes,
   /// so callers must reload when the write result is unknown.
-  pub async fn execute(&self, store: IssueStore, operation: IssueOperation) -> Result<IssueResult> {
+  pub(crate) async fn execute(&self, store: IssueStore, operation: IssueOperation) -> Result<IssueResult> {
     let deletion = matches!(operation, IssueOperation::DeleteCache {});
     self
+      .storage
       .with_store(store, deletion, move |store| match operation {
         IssueOperation::Search { search } => Ok(IssueResult::Search(store.search(*search)?)),
         IssueOperation::DeleteCache {} => Ok(IssueResult::Deleted {
@@ -615,64 +573,15 @@ impl GithubService {
   }
 
   /// Get one indexed issue without contacting GitHub.
-  pub async fn cached_detail(&self, store: IssueStore, number: u64) -> Result<Option<IssueDetail>> {
+  pub(crate) async fn cached_detail(&self, store: IssueStore, number: u64) -> Result<Option<IssueDetail>> {
     self
+      .storage
       .with_store(store, false, move |store| store.read_detail(number))
       .await
   }
 
-  /// Run store work on a blocking worker while its repository admits the
-  /// operation.
-  pub(crate) async fn with_store<Output: Send + 'static>(
-    &self,
-    store: IssueStore,
-    deletion: bool,
-    work: impl FnOnce(&IssueStore) -> Result<Output> + Send + 'static,
-  ) -> Result<Output> {
-    let admission = self.admit_repository(store.repository_directory()?, deletion)?;
-    self
-      .submit(move || {
-        let _admission = admission;
-        work(&store)
-      })?
-      .await
-      .context("GitHub storage worker ended without a result")?
-  }
-
-  fn admit_repository(&self, directory: PathBuf, deletion: bool) -> Result<RepositoryAdmission> {
-    let mut state = self
-      .storage
-      .state
-      .lock()
-      .expect("GitHub storage state poisoned");
-    ensure!(!state.closed, "GitHub storage admission is closed");
-    match state.repository.get_mut(&directory) {
-      Some(RepositoryActivity::Operation(count)) if !deletion => *count += 1,
-      Some(_) => {
-        return Err(GithubError::Invalid(
-          "Busy: repository has admitted issue storage work".to_owned(),
-        ));
-      },
-      None => {
-        state.repository.insert(
-          directory.clone(),
-          if deletion {
-            RepositoryActivity::Deletion
-          }
-          else {
-            RepositoryActivity::Operation(1)
-          },
-        );
-      },
-    }
-    Ok(RepositoryAdmission {
-      storage: Arc::clone(&self.storage),
-      directory,
-    })
-  }
-
   /// Rejects subsequent storage admission without aborting admitted work.
-  pub fn close(&self) {
+  pub(crate) fn close(&self) {
     self
       .storage
       .state
@@ -683,28 +592,12 @@ impl GithubService {
     self.storage.closed.notify_waiters();
   }
 
-  pub(crate) async fn closed(&self) {
-    let notification = self.storage.closed.notified();
-    tokio::pin!(notification);
-    notification.as_mut().enable();
-    if self
-      .storage
-      .state
-      .lock()
-      .expect("GitHub storage state poisoned")
-      .closed
-    {
-      return;
-    }
-    notification.await;
-  }
-
   /// Close admission and report unfinished jobs and join failures at the deadline.
   ///
   /// A timeout retains queued and running jobs for a later attempt. Concurrent
   /// shutdown calls serialize collection within their own deadlines. Native
   /// calls are not forcibly interrupted.
-  pub async fn shutdown(&self, deadline: Duration) -> Result<()> {
+  pub(crate) async fn shutdown(&self, deadline: Duration) -> Result<()> {
     self.close();
     let end = tokio::time::Instant::now() + deadline;
     let mut draining = tokio::time::timeout_at(end, self.storage.draining.lock()).await?;
@@ -725,48 +618,17 @@ impl GithubService {
     Ok(())
   }
 
-  pub(crate) fn submit<Output: Send + 'static>(
-    &self,
-    operation: impl FnOnce() -> Result<Output> + Send + 'static,
-  ) -> Result<oneshot::Receiver<Result<Output>>> {
-    tokio::runtime::Handle::try_current().context("GitHub storage requires a Tokio executor")?;
-    let mut state = self
-      .storage
-      .state
-      .lock()
-      .expect("GitHub storage state poisoned");
-    ensure!(!state.closed, "GitHub storage admission is closed");
-    while let Some(outcome) = state.jobs.task.try_join_next() {
-      state.jobs.record(outcome);
-    }
-    ensure!(state.jobs.task.len() < MAX_STORAGE_JOBS, "GitHub storage admission is full");
-    let (sender, receiver) = oneshot::channel();
-    let ownership = Arc::clone(&self.storage);
-    state.jobs.task.spawn_blocking(move || {
-      let _ownership = ownership;
-      let result = catch_unwind(AssertUnwindSafe(operation)).unwrap_or_else(|payload| {
-        let message = payload
-          .downcast_ref::<String>()
-          .map(String::as_str)
-          .or_else(|| payload.downcast_ref::<&str>().copied())
-          .unwrap_or("unknown panic payload");
-        Err(GithubError::Invalid(format!("GitHub storage operation panicked: {message}")))
-      });
-      let _ = sender.send(result);
-    });
-    Ok(receiver)
-  }
-
   /// Reads one bounded native page. Failed reads never become empty successful
   /// documents.
-  pub async fn review_page(
+  pub(crate) async fn review_page(
     &self,
     directory: std::path::PathBuf,
-    remote: Arc<dyn GithubRemote>,
     request: ReviewReadRequest,
   ) -> Result<ReviewPage> {
     request.validate()?;
+    let remote = self.remote.clone();
     self
+      .storage
       .run_remote(directory, "review read", move |_| async move {
         remote.read_review(request).await.map_err(GithubError::from)
       })
@@ -774,9 +636,8 @@ impl GithubService {
   }
 
   /// Read one comment after earlier writes to its pull request settle.
-  pub async fn reconcile_comment(
+  pub(crate) async fn reconcile_comment(
     &self,
-    remote: Arc<dyn GithubRemote>,
     target: CommentTarget,
   ) -> Result<CommentResult> {
     target.validate().map_err(not_started)?;
@@ -784,6 +645,7 @@ impl GithubService {
       RemoteResource::new(target.pull_request.repository.clone(), target.pull_request.number)
         .map_err(not_started)?;
     let scope = RemoteScope::Comment(target.node_id.clone().into_boxed_str());
+    let remote = self.remote.clone();
     self
       .run_mutation(resource, scope, RemoteIntent::Reconcile, move |operation| async move {
         let state = remote.read_comment(target.clone()).await?;
@@ -798,9 +660,9 @@ impl GithubService {
 
   /// Read a comment count or change one thread. Every action is safe to repeat
   /// after a failure.
-  pub async fn notification_action(
+  #[command("github.notification.action")]
+  pub(crate) async fn notification_action(
     &self,
-    remote: Arc<dyn GithubNotificationRemote>,
     params: NotificationActionParams,
   ) -> Result<NotificationActionResult> {
     let NotificationActionParams {
@@ -811,10 +673,12 @@ impl GithubService {
       number,
     } = params;
     let thread = thread_id(&id)?;
+    let remote = self.notification.clone();
     let change = match action {
       NotificationAction::Count => {
         let number = number.context("notification count requires a subject number")?;
         let comments = self
+          .storage
           .run_remote(directory, "notification count", move |_| async move {
             remote
               .notification_count(repository, number)
@@ -832,6 +696,7 @@ impl GithubService {
     };
     ensure!(number.is_none(), "notification writes use only the thread ID");
     self
+      .storage
       .run_remote(directory, "notification change", move |_| async move {
         remote
           .change_notification(repository, thread, change)
@@ -843,13 +708,12 @@ impl GithubService {
   }
 
   /// Read one participating page with shared remote job admission.
-  pub async fn notification_page(
-    &self,
-    directory: PathBuf,
-    remote: Arc<dyn GithubNotificationRemote>,
-    request: NotificationReadRequest,
-  ) -> Result<NotificationPage> {
+  #[command("github.notification.list")]
+  async fn notification_list(&self, params: NotificationPageParams) -> Result<NotificationPage> {
+    let NotificationPageParams { directory, request } = params;
+    let remote = self.notification.clone();
     self
+      .storage
       .run_remote(directory, "notification read", move |_| async move {
         remote
           .notification_page(request)
@@ -859,25 +723,27 @@ impl GithubService {
       .await
   }
 
-  pub async fn review_draft<Review: ReviewPartition>(
+  pub(crate) async fn review_draft(
     &self,
     resource: RecoveryResource,
-  ) -> Result<Option<DraftFields<Review>>> {
+  ) -> Result<Option<DraftFields>> {
     let store = DraftStore::new(&self.recovery_store()?, &resource)?;
     self
+      .storage
       .submit(move || store.read())?
       .await
       .context("review draft read ended without collection")?
   }
 
-  pub async fn review_draft_write<Review: ReviewPartition>(
+  pub(crate) async fn review_draft_write(
     &self,
     resource: RecoveryResource,
-    draft: DraftFields<Review>,
+    draft: DraftFields,
   ) -> Result<()> {
     validate_patch(&resource, &draft)?;
     let store = DraftStore::new(&self.recovery_store()?, &resource)?;
     self
+      .storage
       .submit(move || store.merge(draft))?
       .await
       .context("review draft publication ended without collection")?
@@ -886,14 +752,15 @@ impl GithubService {
   /// Run one owner-scoped read-validate-write of a review draft on the bounded
   /// storage pool. `apply` sees the stored fields under the draft-file lock and
   /// changes only the fields its caller owns.
-  pub async fn review_draft_update<Review: ReviewPartition, T: Send + 'static>(
+  pub(crate) async fn review_draft_update<T: Send + 'static>(
     &self,
     resource: RecoveryResource,
-    apply: impl FnOnce(&mut DraftFields<Review>) -> Result<T> + Send + 'static,
+    apply: impl FnOnce(&mut DraftFields) -> Result<T> + Send + 'static,
   ) -> Result<T> {
     resource.validate()?;
     let store = DraftStore::new(&self.recovery_store()?, &resource)?;
     self
+      .storage
       .submit(move || store.update(apply))?
       .await
       .context("review draft update ended without collection")?
@@ -902,9 +769,8 @@ impl GithubService {
   /// Save a new form, capture the actor and dispatch once. Keep a prior
   /// operation distinct from this submission, even when the two forms have
   /// identical content.
-  pub async fn create_review_item<Review: ReviewPartition>(
+  pub(crate) async fn create_review_item(
     &self,
-    remote: Arc<dyn GithubRemote>,
     intent: ReviewCreationRequest,
   ) -> Result<ReviewCreationResult> {
     let ReviewCreationRequest {
@@ -927,7 +793,7 @@ impl GithubService {
         let form = mutation.clone();
         Some(
           self
-            .review_draft_update(resource.clone(), move |fields: &mut DraftFields<Review>| {
+            .review_draft_update(resource.clone(), move |fields: &mut DraftFields| {
               fields.save_creation(&repository, form)
             })
             .await?,
@@ -951,7 +817,8 @@ impl GithubService {
       );
       return Ok(ReviewCreationResult::RecoveryRequired { record });
     }
-    let service = self.clone();
+    let storage = self.storage.clone();
+    let remote = self.remote.clone();
     self
       .run_mutation(
         queue,
@@ -970,10 +837,10 @@ impl GithubService {
           };
           request.validate()?;
           let record =
-            review_mutation::write_review(&service, remote, store, operation, request).await?;
+            review_mutation::write_review(&storage, &*remote, store.clone(), operation, request).await?;
           if record.state.is_terminal()
             && let Err(failure) =
-              review_mutation::settle_creation::<Review>(&service, &record).await
+              review_mutation::settle_creation(&storage, store, &record).await
           {
             return Ok(ReviewCreationResult::SettlementFailed {
               record,
@@ -988,9 +855,8 @@ impl GithubService {
 
   /// Resolve or retry settlement of an existing creation. Never dispatch its
   /// captured write.
-  pub async fn recover_review_creation<Review: ReviewPartition>(
+  pub(crate) async fn recover_review_creation(
     &self,
-    remote: Arc<dyn GithubRemote>,
     resource: RecoveryResource,
     operation_id: String,
     decision: Option<RecoveryResolution>,
@@ -998,7 +864,8 @@ impl GithubService {
     let store = self.recovery_store()?;
     resource.validate()?;
     let queue = review_mutation::queue_resource(&resource)?;
-    let service = self.clone();
+    let storage = self.storage.clone();
+    let remote = self.remote.clone();
     self
       .run_mutation(
         queue,
@@ -1006,18 +873,18 @@ impl GithubService {
         RemoteIntent::Reconcile,
         move |operation| async move {
           let lease =
-            review_mutation::resume_review(&service, store, resource, operation_id).await?;
+            review_mutation::resume_review(&storage, store.clone(), resource, operation_id).await?;
           ensure!(
             review_mutation::is_creation(lease.record()),
             "recovery is not a PR creation or conversation comment"
           );
           let record = match decision {
             Some(resolution) => {
-              review_mutation::resolve_review(&service, remote, lease, resolution).await?
+              review_mutation::resolve_review(&storage, &*remote, lease, resolution).await?
             },
             None => lease.into_record(),
           };
-          review_mutation::settle_creation::<Review>(&service, &record).await?;
+          review_mutation::settle_creation(&storage, store, &record).await?;
           operation.reconcile()?;
           Ok(record)
         },
@@ -1026,9 +893,8 @@ impl GithubService {
   }
 
   /// Resolve a captured mutation for a document that owns its draft settlement.
-  pub async fn recovery_resolve(
+  pub(crate) async fn recovery_resolve(
     &self,
-    remote: Arc<dyn GithubRemote>,
     resource: RecoveryResource,
     operation_id: String,
     resolution: RecoveryResolution,
@@ -1036,7 +902,8 @@ impl GithubService {
     let store = self.recovery_store()?;
     resource.validate()?;
     let queue = review_mutation::queue_resource(&resource)?;
-    let service = self.clone();
+    let storage = self.storage.clone();
+    let remote = self.remote.clone();
     self
       .run_mutation(
         queue,
@@ -1044,8 +911,8 @@ impl GithubService {
         RemoteIntent::Reconcile,
         move |operation| async move {
           let lease =
-            review_mutation::resume_review(&service, store, resource, operation_id).await?;
-          let record = review_mutation::resolve_review(&service, remote, lease, resolution).await?;
+            review_mutation::resume_review(&storage, store, resource, operation_id).await?;
+          let record = review_mutation::resolve_review(&storage, &*remote, lease, resolution).await?;
           operation.reconcile()?;
           Ok(record)
         },
@@ -1055,22 +922,22 @@ impl GithubService {
 
   /// Retains immutable intent and resource ownership through durable outcome
   /// publication.
-  pub async fn review_mutation(
+  pub(crate) async fn review_mutation(
     &self,
-    remote: Arc<dyn GithubRemote>,
     request: ReviewMutationRequest,
   ) -> Result<RecoveryRecord> {
     request.validate()?;
     let store = self.recovery_store()?;
     let resource = review_mutation::queue_resource(&request.resource)?;
-    let service = self.clone();
+    let storage = self.storage.clone();
+    let remote = self.remote.clone();
     self
       .run_mutation(
         resource,
         RemoteScope::PullRequest,
         RemoteIntent::Mutation,
         move |operation| async move {
-          review_mutation::write_review(&service, remote, store, operation, request).await
+          review_mutation::write_review(&storage, &*remote, store, operation, request).await
         },
       )
       .await
@@ -1096,6 +963,186 @@ impl GithubService {
   ) -> Result<RecoveryAcknowledged> {
     self.recovery_acknowledge(params.resource, params.operation_id).await?;
     Ok(RecoveryAcknowledged { acknowledged: true })
+  }
+
+}
+
+impl StorageTaskStore {
+  pub(crate) async fn run_remote<Response, Work>(
+    self: &Arc<Self>,
+    directory: PathBuf,
+    operation: &'static str,
+    work: impl FnOnce(Arc<Self>) -> Work + Send + 'static,
+  ) -> Result<Response>
+  where
+    Response: Send + 'static,
+    Work: Future<Output = Result<Response>> + Send + 'static,
+  {
+    tokio::runtime::Handle::try_current()
+      .context("GitHub remote work requires a Tokio executor")?;
+    let admission = self.admit_repository(directory, false)?;
+    let (sender, receiver) = oneshot::channel();
+    {
+      let mut state = self
+        .state
+        .lock()
+        .expect("GitHub storage state poisoned");
+      ensure!(!state.closed, "GitHub {operation} admission is closed");
+      while let Some(outcome) = state.jobs.remote_task.try_join_next() {
+        state.jobs.record(outcome);
+      }
+      ensure!(
+        state.jobs.remote_task.len() < MAX_REMOTE_JOBS,
+        "GitHub {operation} admission is full"
+      );
+      let storage = self.clone();
+      state.jobs.remote_task.spawn(async move {
+        let outcome = work(storage).await;
+        drop(admission);
+        let _ = sender.send(outcome);
+      });
+    }
+    receiver
+      .await
+      .with_context(|| format!("GitHub {operation} ended without a result"))?
+  }
+
+  /// Run store work on a blocking worker while its repository admits the
+  /// operation.
+  pub(crate) async fn with_store<Output: Send + 'static>(
+    self: &Arc<Self>,
+    store: IssueStore,
+    deletion: bool,
+    work: impl FnOnce(&IssueStore) -> Result<Output> + Send + 'static,
+  ) -> Result<Output> {
+    let admission = self.admit_repository(store.repository_directory()?, deletion)?;
+    self
+      .submit(move || {
+        let _admission = admission;
+        work(&store)
+      })?
+      .await
+      .context("GitHub storage worker ended without a result")?
+  }
+
+  fn admit_repository(self: &Arc<Self>, directory: PathBuf, deletion: bool) -> Result<RepositoryAdmission> {
+    let mut state = self
+      .state
+      .lock()
+      .expect("GitHub storage state poisoned");
+    ensure!(!state.closed, "GitHub storage admission is closed");
+    match state.repository.get_mut(&directory) {
+      Some(RepositoryActivity::Operation(count)) if !deletion => *count += 1,
+      Some(_) => {
+        return Err(GithubError::Invalid(
+          "Busy: repository has admitted issue storage work".to_owned(),
+        ));
+      },
+      None => {
+        state.repository.insert(
+          directory.clone(),
+          if deletion {
+            RepositoryActivity::Deletion
+          }
+          else {
+            RepositoryActivity::Operation(1)
+          },
+        );
+      },
+    }
+    Ok(RepositoryAdmission {
+      storage: Arc::clone(self),
+      directory,
+    })
+  }
+
+  pub(crate) async fn closed(&self) {
+    let notification = self.closed.notified();
+    tokio::pin!(notification);
+    notification.as_mut().enable();
+    if self
+      .state
+      .lock()
+      .expect("GitHub storage state poisoned")
+      .closed
+    {
+      return;
+    }
+    notification.await;
+  }
+
+  pub(crate) fn submit<Output: Send + 'static>(
+    self: &Arc<Self>,
+    operation: impl FnOnce() -> Result<Output> + Send + 'static,
+  ) -> Result<oneshot::Receiver<Result<Output>>> {
+    tokio::runtime::Handle::try_current().context("GitHub storage requires a Tokio executor")?;
+    let mut state = self
+      .state
+      .lock()
+      .expect("GitHub storage state poisoned");
+    ensure!(!state.closed, "GitHub storage admission is closed");
+    while let Some(outcome) = state.jobs.task.try_join_next() {
+      state.jobs.record(outcome);
+    }
+    ensure!(state.jobs.task.len() < MAX_STORAGE_JOBS, "GitHub storage admission is full");
+    let (sender, receiver) = oneshot::channel();
+    let ownership = Arc::clone(self);
+    state.jobs.task.spawn_blocking(move || {
+      let _ownership = ownership;
+      let result = catch_unwind(AssertUnwindSafe(operation)).unwrap_or_else(|payload| {
+        let message = payload
+          .downcast_ref::<String>()
+          .map(String::as_str)
+          .or_else(|| payload.downcast_ref::<&str>().copied())
+          .unwrap_or("unknown panic payload");
+        Err(GithubError::Invalid(format!("GitHub storage operation panicked: {message}")))
+      });
+      let _ = sender.send(result);
+    });
+    Ok(receiver)
+  }
+
+  /// Retires a terminal operation only after its matching durable draft
+  /// acknowledgement.
+  pub(crate) async fn recovery_acknowledge(
+    self: &Arc<Self>,
+    store: RecoveryStore,
+    resource: RecoveryResource,
+    operation_id: String,
+  ) -> Result<()> {
+    self
+      .submit(move || {
+        store.acknowledge(&resource, &operation_id, |record| {
+          ensure!(
+            record.capture.edit_sequence.is_none(),
+            "editable mutations require durable draft settlement before acknowledgement"
+          );
+          Ok(())
+        })
+      })?
+      .await
+      .context("GitHub recovery acknowledgement ended without collection")?
+  }
+
+  /// Write the settled fields, then retire the recovery record and get what
+  /// `apply` returned.
+  pub(crate) async fn recovery_settle_draft_update<Settled: Send + 'static>(
+    self: &Arc<Self>,
+    store: RecoveryStore,
+    resource: RecoveryResource,
+    operation_id: String,
+    apply: impl FnOnce(&mut DraftFields) -> Result<Settled> + Send + 'static,
+  ) -> Result<Settled> {
+    let draft = DraftStore::new(&store, &resource)?;
+    self
+      .submit(move || {
+        store.acknowledge(&resource, &operation_id, |record| {
+          ensure!(record.state.is_terminal(), "uncertain operation cannot settle a draft");
+          draft.update(apply)
+        })
+      })?
+      .await
+      .context("durable draft settlement ended without collection")?
   }
 }
 
@@ -1150,15 +1197,35 @@ async fn refresh_project_scope(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
   use super::*;
+
+  pub(crate) fn with_remote(
+    remote: Arc<dyn GithubRemote>,
+    recovery_directory: Option<PathBuf>,
+  ) -> GithubService {
+    let client = Arc::new(GithubClient::new("gh".into()).unwrap());
+    let recovery = recovery_directory.map(|path| RecoveryStore::new(path).unwrap());
+    let mut service = GithubService::new(client, recovery);
+    service.remote = remote;
+    service
+  }
+
+  pub(crate) fn with_notifications(
+    mut service: GithubService,
+    notification: Arc<dyn GithubNotificationRemote>,
+  ) -> GithubService {
+    service.notification = notification;
+    service
+  }
 
   #[tokio::test(start_paused = true)]
   async fn timed_out_shutdown_keeps_remote_work_for_retry() {
-    let service = GithubService::default();
+    let client = Arc::new(GithubClient::new("gh".into()).unwrap());
+    let service = GithubService::new(client, None);
     let (started, ready) = oneshot::channel();
     let (release, released) = oneshot::channel();
-    let worker = service.clone();
+    let worker = service.storage.clone();
     let request = tokio::spawn(async move {
       worker.run_remote(PathBuf::from("orchard"), "harvest", |_| async move {
         started.send(()).unwrap();

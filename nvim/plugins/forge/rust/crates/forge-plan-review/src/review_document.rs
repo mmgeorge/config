@@ -25,7 +25,7 @@ mod source_rows;
 mod store;
 
 use source_rows::TestChangeCounts;
-pub use store::PlanReviewStore;
+pub use store::{PlanReviewStore, ReviewOpen};
 
 /// An owned editor response that can leave the review lock before encoding.
 #[derive(serde::Serialize)]
@@ -41,6 +41,7 @@ pub enum ReviewResponse {
   ReviewAction(Box<ReviewAction>),
   DefinitionResult(Box<DefinitionResult>),
   ReferenceList(Box<ReferenceList>),
+  Walkthrough(Box<WalkthroughResponse>),
 }
 
 #[derive(serde::Serialize)]
@@ -258,7 +259,8 @@ impl WalkthroughStep {
   }
 }
 
-pub struct ReadOnlyPlanReview {
+/// The rendered review and its active views, comments and navigation targets.
+pub(crate) struct ReadOnlyPlanReview {
   reference: HashMap<bool, super::references::PlanReferenceIndex>,
   annotation: Box<dyn AnnotationSession>,
   width: WidthProfile,
@@ -274,7 +276,8 @@ pub struct ReadOnlyPlanReview {
 }
 
 impl ReadOnlyPlanReview {
-  pub fn new(
+  /// Construct a review from its captured and analyzed source.
+  pub(crate) fn new(
     id: DocumentId,
     view: ViewId,
     mut source: PlanReviewSource,
@@ -333,7 +336,8 @@ impl ReadOnlyPlanReview {
     })
   }
 
-  pub fn snapshot(&self) -> BufferSnapshot {
+  /// Capture the current review rows.
+  pub(crate) fn snapshot(&self) -> BufferSnapshot {
     self.document.snapshot()
   }
 

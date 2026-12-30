@@ -6,7 +6,7 @@ pub(crate) use compaction::{
   ContextCompactionError, ContextCompactionOutcome, ContextCompactionRequest,
 };
 mod plan_edit;
-pub(crate) use plan_edit::{PlanEdit, PlanEditChange, PlanEditRequest};
+pub(crate) use plan_edit::{PlanEdit, PlanEditRequest};
 mod settings;
 pub(crate) use {
   crate::task_selection::{

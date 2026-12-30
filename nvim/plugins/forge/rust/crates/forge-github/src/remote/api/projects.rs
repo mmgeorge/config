@@ -38,7 +38,7 @@ const MULTI_VALUE: &str = "... on ProjectV2ItemFieldMultiSelectValue { options {
 /// picker.
 #[derive(Debug, Deserialize, Serialize, PartialEq)]
 #[serde(untagged)]
-pub enum FieldValue {
+pub(crate) enum FieldValue {
   /// Text, formatted number, date, or single choice ID.
   Scalar(String),
   /// IDs of all selected choices in GitHub's order.
@@ -47,7 +47,7 @@ pub enum FieldValue {
 
 /// Visible memberships followed by open projects available for assignment.
 #[derive(Debug, Serialize)]
-pub struct Projects {
+pub(crate) struct Projects {
   /// Issue or PR node used for adding an item.
   pub(crate) content_id: String,
   /// Unique projects in membership, repository and owner order.

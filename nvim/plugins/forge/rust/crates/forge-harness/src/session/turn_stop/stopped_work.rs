@@ -190,7 +190,7 @@ impl StoppedWork {
   /// Clear the stop label that the failed owner can no longer clear.
   pub(in crate::session) fn finish_collection(
     &self,
-    live: &mut Session,
+    live: &mut SessionRuntime,
   ) -> Result<Vec<OutputUpdate>, StopError> {
     crate::session::stop::finish_turn_collection(
       live,
@@ -204,7 +204,7 @@ impl StoppedWork {
   /// can retry it.
   pub(in crate::session) fn record_unfinished_close(
     &mut self,
-    live: &mut Session,
+    live: &mut SessionRuntime,
   ) -> crate::error::Result<()> {
     self.selected.record_close_error(
       live,
@@ -217,7 +217,7 @@ impl StoppedWork {
   /// Save the results that arrived after the caller had its answer.
   pub(in crate::session) fn save_results(
     &mut self,
-    live: &mut Session,
+    live: &mut SessionRuntime,
     services: &SessionContext,
   ) -> Result<Vec<SessionUpdate>, StopError> {
     match self.change.take() {

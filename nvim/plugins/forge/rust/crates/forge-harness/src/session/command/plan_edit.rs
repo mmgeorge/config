@@ -3,28 +3,11 @@
 
 use {
   super::{PlanId, PlanSelection, TaskCommandError, TaskSelection},
-  crate::{plan::PlanRecord, task::Task},
+  crate::{
+    plan::{PlanEditChange, PlanRecord},
+    task::Task,
+  },
 };
-
-/// Change one coherent section of the reviewed plan document.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum PlanEditChange {
-  /// Rename plan declarations and their internal references.
-  RenameSymbol {
-    /// Identity supplied by the plan review.
-    symbol: String,
-    name: String,
-  },
-  /// Remove selected planned tests without deleting source files.
-  DeleteTests {
-    tests: Vec<crate::plan::PlanTestSelection>,
-  },
-  /// Replace the plan's check invocations and remove selected planned tests.
-  UpdateChecks {
-    invocations: Option<Vec<forge_protocol::checks::Invocation>>,
-    tests: Vec<crate::plan::PlanTestSelection>,
-  },
-}
 
 /// Retain explicit caller guards separately from captured source authority for
 /// retry comparison.

@@ -125,7 +125,6 @@ impl SessionEvents {
 pub(crate) struct SessionProvider {
   pub(crate) current: std::sync::RwLock<Arc<crate::session::provider::Provider>>,
   pub(crate) events: SessionEvents,
-  pub(super) output: Arc<super::SessionOutput>,
   pub(crate) lane: Arc<tokio::sync::RwLock<()>>,
   pub(crate) catalog: tokio::sync::RwLock<crate::session::provider::ProviderSessionSettings>,
   pub(crate) revision: AtomicU64,
@@ -135,15 +134,13 @@ impl SessionProvider {
   /// Bind the provider runtime and event queue to this session.
   pub(super) fn new(
     runtime: &ProviderRuntime,
-    session: &super::SessionInfo,
-    output: Arc<super::SessionOutput>,
+    session: &super::SessionDetails,
   ) -> crate::error::Result<Self> {
     let events = runtime.event_queue(&SessionId::from(session.id.as_str()))?;
     let catalog = ProviderSessionSettings::from_session(session)?;
     Ok(Self {
       current: std::sync::RwLock::new(runtime.provider.clone()),
       events: SessionEvents::new(events),
-      output,
       lane: Arc::new(tokio::sync::RwLock::new(())),
       catalog: tokio::sync::RwLock::new(catalog),
       revision: AtomicU64::new(0),
@@ -167,11 +164,11 @@ impl SessionProvider {
   }
 
   /// Check whether the current binding has lost native admission.
-  pub(crate) fn binding_lost(&self) -> bool {
+  pub(super) fn binding_lost(&self) -> bool {
     self.snapshot().session_lost()
   }
 
-  pub(crate) fn replace(&self, provider: Arc<crate::session::provider::Provider>) {
+  pub(super) fn replace(&self, provider: Arc<crate::session::provider::Provider>) {
     let mut current = self
       .current
       .write()
@@ -180,7 +177,7 @@ impl SessionProvider {
     self.revision.fetch_add(1, Ordering::AcqRel);
   }
 
-  pub(crate) async fn publish(&self, catalog: crate::session::provider::ProviderSessionSettings) {
+  pub(super) async fn publish(&self, catalog: crate::session::provider::ProviderSessionSettings) {
     let mut current = self.catalog.write().await;
     *current = catalog;
     self.revision.fetch_add(1, Ordering::AcqRel);

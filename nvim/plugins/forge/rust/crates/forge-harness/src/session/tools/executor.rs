@@ -52,7 +52,7 @@ impl ToolExecutor {
       .transpose()?
       .flatten();
     invocation.validate_task_access(
-      callback_permit.map(|permit| permit.tasks()),
+      callback_permit.map(|permit| permit.session()),
       permit.as_ref(),
       self.mode,
     )?;
@@ -165,7 +165,7 @@ impl ToolExecutor {
     if matches!(error.kind(), crate::error::HarnessError::StaleTaskError(_))
       && let Some(callback) = &self.callback_permit
       && let Some(permit) = callback.captured_permit()
-      && let Err(replaced) = super::invocation::TaskReplacedError::check(callback.tasks(), permit)
+      && let Err(replaced) = super::invocation::TaskReplacedError::check(callback.session(), permit)
     {
       return replaced;
     }
@@ -215,9 +215,10 @@ mod test {
 
   #[tokio::test]
   async fn task_replacement_invalidates_running_and_queued_goal_requests() -> Result<()> {
-    let (_root, mut store, tasks) = crate::session::tasks::SessionTasks::test_goal();
+    let (_root, mut store, session) = crate::history::live_session::Session::test_goal();
+    let opening = std::sync::Arc::default();
     let mut context = ToolContext::inactive(PromptMode::Chat);
-    context.bind_test_tasks(tasks.clone());
+    context.bind_test_session(session.clone(), &opening);
     let checkpoint = crate::session::checkpoints::ToolGate::new();
     context.checkpoint = Some(checkpoint.clone());
     let executor = ToolExecutor::new(context);
@@ -237,7 +238,7 @@ mod test {
     let mut queued = Box::pin(executor.execute(call("queued")?));
     assert!(futures_util::poll!(running.as_mut()).is_pending());
     assert!(futures_util::poll!(queued.as_mut()).is_pending());
-    let replacement = tasks.start_test_task(
+    let replacement = session.start_test_task(
       &mut store,
       crate::task::Task::goal("Replacement".into(), Default::default(), 2),
       2,
@@ -261,7 +262,7 @@ mod test {
         .any(|cause| cause.is::<crate::session::tools::invocation::TaskReplacedError>()),
       "{queued}"
     );
-    assert_eq!(tasks.current()?.unwrap().revision, replacement.revision);
+    assert_eq!(session.task()?.unwrap().revision, replacement.revision);
     // A call admitted after it is refused by name, as an ordinary tool answer
     // the turn survives.
     let refused = executor
@@ -284,7 +285,7 @@ mod test {
       Err(crate::session::checkpoints::CheckpointGateError::Persistence)
     );
     let mut fresh = ToolContext::inactive(PromptMode::Chat);
-    fresh.bind_test_tasks(tasks.clone());
+    fresh.bind_test_session(session, &opening);
     let fresh_executor = ToolExecutor::new(fresh);
     let accepted = fresh_executor.execute(call("fresh")?).await?.result?;
     let mut report = crate::session::provider::TurnReport::default();

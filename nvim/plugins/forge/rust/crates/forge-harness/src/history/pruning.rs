@@ -12,12 +12,24 @@ use {
     retention::{objects, objects::WorkflowObjects, sweep},
     state::{self, IdleVersion},
   },
+  forge_protocol::RpcRequest,
   std::{
     collections::BTreeSet,
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
   },
 };
+
+/// Prune the history root configured by the editor handshake.
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PruneHistory {}
+
+impl RpcRequest for PruneHistory {
+  type Response = PruneReport;
+
+  const METHOD: &'static str = "history.prune";
+}
 
 /// Report the outcome of current and obsolete history reclamation.
 #[derive(Debug, serde::Deserialize, serde::Serialize)]

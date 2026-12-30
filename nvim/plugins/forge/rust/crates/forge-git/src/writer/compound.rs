@@ -1,7 +1,7 @@
 use super::*;
 
 pub(super) fn discard(
-  intent: &WriteExecution<'_>,
+  intent: &GitWriteIntent,
   staged: &PatchTarget,
   unstaged: &PatchTarget,
   check: &mut dyn FnMut() -> Result<()>,

@@ -329,12 +329,12 @@ async fn session_catalog_filters_background_work_and_reports_visible_activity() 
   let rows = listed
     .iter()
     .map(|row| &row.listed)
-    .filter(|row| row.session.id != test.session)
+    .filter(|row| row.session.details.id != test.session)
     .collect::<Vec<_>>();
   assert_eq!(
     rows
       .iter()
-      .map(|row| row.session.id.as_str())
+      .map(|row| row.session.details.id.as_str())
       .collect::<Vec<_>>(),
     ["inherited", "newer", "older"]
   );

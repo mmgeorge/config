@@ -20,7 +20,7 @@ pub(crate) const MAX_RECOVERY_RECORDS: usize = 64;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum RecoveryResourceKind {
+pub(crate) enum RecoveryResourceKind {
   Repository,
   PullRequest,
   Issue,
@@ -28,15 +28,15 @@ pub enum RecoveryResourceKind {
 
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct RecoveryResource {
-  pub repository: GithubRepositoryId,
-  pub kind: RecoveryResourceKind,
-  pub number: u64,
+pub(crate) struct RecoveryResource {
+  pub(crate) repository: GithubRepositoryId,
+  pub(crate) kind: RecoveryResourceKind,
+  pub(crate) number: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum RecoveryOperation {
+pub(crate) enum RecoveryOperation {
   PullRequestCreate,
   ConversationCreate,
   ReviewSubmit,
@@ -49,17 +49,17 @@ pub enum RecoveryOperation {
 
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
-pub struct RecoveryCapture {
-  pub operation_id: String,
+pub(crate) struct RecoveryCapture {
+  pub(crate) operation_id: String,
   pub(crate) actor: String,
-  pub operation: RecoveryOperation,
-  pub edit_sequence: Option<u64>,
-  pub submitted: crate::review_mutation::ReviewMutationRequest,
+  pub(crate) operation: RecoveryOperation,
+  pub(crate) edit_sequence: Option<u64>,
+  pub(crate) submitted: crate::review_mutation::ReviewMutationRequest,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(tag = "phase", rename_all = "snake_case", deny_unknown_fields)]
-pub enum RecoveryPhase {
+pub(crate) enum RecoveryPhase {
   Prepared,
   DispatchPossible,
   Confirmed {
@@ -82,20 +82,20 @@ pub enum RecoveryPhase {
 
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
-pub struct RecoveryRecord {
-  pub version: u32,
-  pub resource: RecoveryResource,
-  pub capture: RecoveryCapture,
-  pub state: RecoveryPhase,
-  pub confirmed_steps: Vec<ReviewReceipt>,
+pub(crate) struct RecoveryRecord {
+  pub(crate) version: u32,
+  pub(crate) resource: RecoveryResource,
+  pub(crate) capture: RecoveryCapture,
+  pub(crate) state: RecoveryPhase,
+  pub(crate) confirmed_steps: Vec<ReviewReceipt>,
 }
 
 #[derive(Clone, Debug)]
-pub struct RecoveryStore {
+pub(crate) struct RecoveryStore {
   directory: PathBuf,
 }
 
-pub struct RecoveryLease {
+pub(crate) struct RecoveryLease {
   store: RecoveryStore,
   path: PathBuf,
   record: RecoveryRecord,
@@ -105,13 +105,13 @@ pub struct RecoveryLease {
 impl RecoveryStore {
   /// Records an absolute recovery root without filesystem IO or accepting
   /// repository cache roots.
-  pub fn new(directory: PathBuf) -> Result<Self> {
+  pub(crate) fn new(directory: PathBuf) -> Result<Self> {
     Self::validate_directory(&directory)?;
     Ok(Self { directory })
   }
 
   /// Check the recovery location without opening the store.
-  pub fn validate_directory(directory: &Path) -> Result<()> {
+  pub(crate) fn validate_directory(directory: &Path) -> Result<()> {
     ensure!(directory.is_absolute(), "GitHub recovery directory must be absolute");
     ensure!(
       directory.ends_with(Path::new("forge/recovery/github/v1")),
@@ -136,7 +136,7 @@ impl RecoveryStore {
     Ok(())
   }
 
-  pub fn directory(&self) -> &Path {
+  pub(crate) fn directory(&self) -> &Path {
     &self.directory
   }
 
@@ -145,7 +145,7 @@ impl RecoveryStore {
   ///
   /// Preserve unsettled records independently of host lifetime and submitted
   /// text size.
-  pub fn prepare(
+  pub(crate) fn prepare(
     &self,
     resource: RecoveryResource,
     capture: RecoveryCapture,
@@ -187,7 +187,7 @@ impl RecoveryStore {
 
   /// Reads the current record without dispatching, rewriting, or treating
   /// uncertain work as retryable.
-  pub fn inspect(&self, resource: &RecoveryResource) -> Result<Option<RecoveryRecord>> {
+  pub(crate) fn inspect(&self, resource: &RecoveryResource) -> Result<Option<RecoveryRecord>> {
     resource.validate()?;
     let path = self.path(resource);
     if !path.try_exists()? {
@@ -200,7 +200,7 @@ impl RecoveryStore {
 
   /// Acquires an existing attempt for verified read-only resolution or
   /// settlement acknowledgement.
-  pub fn resume(&self, resource: &RecoveryResource, operation_id: &str) -> Result<RecoveryLease> {
+  pub(crate) fn resume(&self, resource: &RecoveryResource, operation_id: &str) -> Result<RecoveryLease> {
     resource.validate()?;
     let path = self.path(resource);
     let ownership = acquire(&self.lease_path(resource))?;
@@ -219,7 +219,7 @@ impl RecoveryStore {
 
   /// Hold the matching operation while checking or writing its draft, then
   /// retire its record.
-  pub fn acknowledge<Settled>(
+  pub(crate) fn acknowledge<Settled>(
     &self,
     resource: &RecoveryResource,
     operation_id: &str,
@@ -324,7 +324,7 @@ impl RecoveryLease {
     Ok(())
   }
 
-  pub fn record(&self) -> &RecoveryRecord {
+  pub(crate) fn record(&self) -> &RecoveryRecord {
     &self.record
   }
 
@@ -344,7 +344,7 @@ impl RecoveryLease {
 
   /// Persists a validated remote settlement while preserving captured text and
   /// operation identity.
-  pub fn settle(&mut self, outcome: RecoveryPhase) -> Result<()> {
+  pub(crate) fn settle(&mut self, outcome: RecoveryPhase) -> Result<()> {
     ensure!(
       matches!(
         outcome,
@@ -379,7 +379,7 @@ impl RecoveryLease {
 
   /// Removes only a terminal record whose matching draft settlement has been
   /// durably acknowledged.
-  pub fn acknowledge(self, operation_id: &str) -> Result<()> {
+  pub(crate) fn acknowledge(self, operation_id: &str) -> Result<()> {
     ensure!(
       self.record.capture.operation_id == operation_id,
       "stale recovery acknowledgement"
@@ -430,7 +430,7 @@ impl RecoveryLease {
 }
 
 impl RecoveryResource {
-  pub fn validate(&self) -> Result<()> {
+  pub(crate) fn validate(&self) -> Result<()> {
     ensure!(
       if self.kind == RecoveryResourceKind::Repository {
         self.number == 0
@@ -516,16 +516,16 @@ fn read_record(path: &Path) -> Result<RecoveryRecord> {
 /// Fields required to restore an authored comment after a confirmed GitHub
 /// write.
 #[derive(Deserialize)]
-pub struct ConfirmedComment {
-  pub node_id: String,
-  pub id: u64,
-  pub body: String,
-  pub html_url: String,
+pub(crate) struct ConfirmedComment {
+  pub(crate) node_id: String,
+  pub(crate) id: u64,
+  pub(crate) body: String,
+  pub(crate) html_url: String,
 }
 
 impl RecoveryPhase {
   /// Report whether a resolved operation can be acknowledged.
-  pub fn is_terminal(&self) -> bool {
+  pub(crate) fn is_terminal(&self) -> bool {
     matches!(
       self,
       Self::Confirmed { .. }
@@ -537,7 +537,7 @@ impl RecoveryPhase {
 
   /// Interpret the retained remote body only for operations that return a
   /// comment.
-  pub fn confirmed_comment(&self) -> Result<ConfirmedComment> {
+  pub(crate) fn confirmed_comment(&self) -> Result<ConfirmedComment> {
     match self {
       Self::Confirmed { result } | Self::UserLinked { result, .. } => result
         .confirmed_comment()

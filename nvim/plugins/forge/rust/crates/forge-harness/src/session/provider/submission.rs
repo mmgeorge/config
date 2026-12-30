@@ -165,9 +165,16 @@ struct SteeringTarget {
 
 /// Specify how the native attempt relates to the admitted input.
 pub(crate) enum SubmissionPolicy {
+  /// Track a composer input across delivery attempts under its input ID.
   Editable(crate::session::command::InputId),
+  /// Track workflow input under its stable input ID.
   Immutable(crate::session::command::InputId),
+  /// Track input that expires with the active provider turn.
   Transient(crate::session::command::InputId),
+  /// Keep a prompt's retention without indexing it by input ID.
+  UnkeyedPrompt,
+  /// Journal a recovery instruction separately from the original input.
+  Recovery,
 }
 
 /// Keep the original prompt identity only for inputs owned by the composer.
@@ -213,15 +220,6 @@ impl SubmissionIndex {
 }
 
 impl SubmissionStore {
-  /// Journal a newly authored recovery instruction separately from the original
-  /// user input.
-  pub(crate) fn prepare_recovery_input(
-    &self,
-    request: &ProviderRequest,
-  ) -> Result<Arc<Submission>> {
-    self.prepare_record(request, None, InputRetention::Workflow)
-  }
-
   /// Recover the original submission when a native event carries its ID.
   pub(crate) fn submission(&self, id: &str) -> Result<Arc<Submission>> {
     self
@@ -259,9 +257,20 @@ impl SubmissionStore {
       .map_err(|_| crate::error::HarnessError::Poisoned("send-attempt store lock poisoned"))
   }
 
-  /// Saves the original input before host admission or provider preparation.
-  pub(crate) fn prepare(&self, request: &ProviderRequest) -> Result<Arc<Submission>> {
-    self.prepare_record(request, None, InputRetention::queued(request))
+  /// Save a native attempt with the input's retention and lookup policy.
+  pub(crate) fn prepare(
+    &self,
+    request: &ProviderRequest,
+    policy: SubmissionPolicy,
+  ) -> Result<Arc<Submission>> {
+    let (id, retention) = match policy {
+      SubmissionPolicy::Editable(id) => (Some(id), InputRetention::queued(request)),
+      SubmissionPolicy::Immutable(id) => (Some(id), InputRetention::Workflow),
+      SubmissionPolicy::Transient(id) => (Some(id), InputRetention::Transient),
+      SubmissionPolicy::UnkeyedPrompt => (None, InputRetention::queued(request)),
+      SubmissionPolicy::Recovery => (None, InputRetention::Workflow),
+    };
+    self.prepare_record(request, id.map(|id| id.as_str().to_owned()), retention)
   }
 
   fn prepare_record(
@@ -304,26 +313,7 @@ impl SubmissionStore {
     Ok(submission)
   }
 
-  /// Get the typed input most recently journaled under one input identity of
-  /// one session.
-  ///
-  /// A turn that Harness stopped and runs again replays this input. A logical
-  /// input keeps its identity across delivery attempts, so the newest record
-  /// holds its current content, and a host-authored follow-up, which has no
-  /// input identity, never replaces it.
-  pub(crate) fn latest_input(
-    &self,
-    session_id: &str,
-    input_message_id: &str,
-  ) -> Result<Option<super::ProviderInput>> {
-    Ok(
-      self
-        .latest_input_record(session_id, input_message_id)?
-        .map(|record| record.request.input.clone()),
-    )
-  }
-
-  pub(crate) fn latest_input_record(
+  fn latest_input_record(
     &self,
     session_id: &str,
     input_message_id: &str,
@@ -359,23 +349,6 @@ impl SubmissionStore {
     )
   }
 
-  /// Persist identified input with the actual invocation preferences selected
-  /// by its owner.
-  pub(crate) fn prepare_input_request(
-    &self,
-    request: &ProviderRequest,
-    policy: SubmissionPolicy,
-  ) -> std::result::Result<Arc<Submission>, super::ProviderError> {
-    let (id, retention) = match policy {
-      SubmissionPolicy::Editable(id) => (id, InputRetention::queued(request)),
-      SubmissionPolicy::Immutable(id) => (id, InputRetention::Workflow),
-      SubmissionPolicy::Transient(id) => (id, InputRetention::Transient),
-    };
-    self
-      .prepare_record(request, Some(id.as_str().into()), retention)
-      .map_err(submission_error)
-  }
-
   /// Construct catalog-only input for fixtures that do not select an invocation
   /// profile.
   #[cfg(test)]
@@ -386,7 +359,11 @@ impl SubmissionStore {
     input_message_id: Option<String>,
   ) -> Result<Arc<Submission>> {
     let request = Self::input_request(catalog, input);
-    self.prepare_record(&request, input_message_id, InputRetention::queued(&request))
+    let policy = match input_message_id {
+      Some(id) => SubmissionPolicy::Editable(crate::session::command::InputId::new(id)?),
+      None => SubmissionPolicy::UnkeyedPrompt,
+    };
+    self.prepare(&request, policy)
   }
 
   /// Build a test request without adding invocation choices to discovery
@@ -605,7 +582,7 @@ impl Submission {
     scope: forge_provider_api::InvocationScope,
     attempt: SendAttemptId,
   ) -> Result<()> {
-    use crate::history::{pending_messages::PendingMessage, writer::HistoryWriter};
+    use crate::history::{pending::PendingMessage, writer::HistoryWriter};
 
     let record = self.record()?;
     let thread = scope.thread();

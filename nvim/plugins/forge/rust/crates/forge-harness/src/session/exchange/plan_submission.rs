@@ -1,5 +1,5 @@
 use {
-  crate::history::session_cache::SessionCache,
+
   super::*,
   crate::session::provider::threads::{
     MutationAdmission, SettlementCell, TurnMutationGuard, TurnMutationId,
@@ -105,7 +105,7 @@ impl PlanSubmissionJob {
 
 /// Save the revision and get the event that shows its review.
 pub(in crate::session) fn commit_plan_submission(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   interaction: &mut Exchange,
   scope: &crate::session::provider::InvocationScope,
   permit: &crate::task::TaskPermit,
@@ -113,9 +113,7 @@ pub(in crate::session) fn commit_plan_submission(
   write: Box<PlanSubmissionWrite>,
 ) -> Result<OutputUpdate> {
   let task = session
-    .view
-    .get::<crate::session::tasks::SessionTasks>()
-    .current()?
+    .view.session.task()?
     .context("planning task disappeared")?;
   permit.validate(Some(&task))?;
   let PlanSubmissionWrite {
@@ -150,8 +148,7 @@ pub(in crate::session) fn commit_plan_submission(
   let source_start = interaction.source_node_count();
   let resolution = if lifecycle_kind == PlanLifecycleKind::RevisionCreated {
     session
-      .view
-      .get::<SessionCache>()
+      .view.session
       .runtime()?
       .revision_request
       .as_deref()
@@ -213,7 +210,7 @@ pub(in crate::session) fn commit_plan_submission(
     }
   };
   guard.begin_mutation();
-  if let Err(error) = session.view.get::<crate::session::tasks::SessionTasks>().apply_with_records(
+  if let Err(error) = session.view.session.apply_with_records(
     &mut session.store,
     permit,
     crate::task::TaskEvent::PlanSubmitted {
@@ -243,7 +240,7 @@ pub(in crate::session) fn commit_plan_submission(
 /// Capture a plan tool request as owned work that can run without the session
 /// state lock.
 pub(super) fn start_plan_tool(
-  session: &Session,
+  session: &SessionRuntime,
   active: &ActiveExchange,
   running: &RunningTurn,
   request: crate::session::plan_execution::PlanToolRequest,
@@ -282,7 +279,7 @@ pub(super) fn start_plan_tool(
 
 /// Hold a finish request for exchange close or show the reviewed amendment.
 pub(super) fn finish_plan_tool(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   active: &mut ActiveExchange,
   running: &mut RunningTurn,
   response: tokio::sync::oneshot::Sender<Result<PlanToolReply>>,
@@ -315,7 +312,7 @@ pub(super) fn finish_plan_tool(
       Ok(ExchangeAction::Wait)
     },
     Ok(plan_execution::PlanToolStage::Amendment(reply)) => {
-      if let Some(task) = session.view.get::<crate::session::tasks::SessionTasks>().current()?
+      if let Some(task) = session.view.session.task()?
         && let Some(callback_permit) = &running.tools.permit
       {
         callback_permit.advance(task.permit())?;

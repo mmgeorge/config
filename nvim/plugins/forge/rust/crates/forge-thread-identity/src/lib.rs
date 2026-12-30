@@ -5,14 +5,9 @@
 //! table.
 
 use {
-  forge_provider_api::{AgentId, EventScope, InvocationScope, ThreadId, TurnAddress},
+  forge_provider_api::{AgentId, EventScope, InvocationScope, ThreadId, TurnAddress, identity::primary_agent_id},
   serde::{Deserialize, Serialize},
 };
-
-/// Derive the persisted identity of a session's primary agent.
-pub fn primary_agent_id(session_id: &str) -> String {
-  format!("{session_id}:agent:primary")
-}
 
 /// Identify one visible Harness session shared by its root and child agents.
 #[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]

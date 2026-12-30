@@ -68,9 +68,9 @@ impl TurnCallbacks {
     // child a check lease, task permissions or an endpoint for session changes.
     let child = ToolContext {
       checkpoint: checkpoint.clone(),
-      permission_policy: context.permission_policy.clone(),
       session_permissions: context.session_permissions.clone(),
-      tasks: context.tasks.clone(),
+      session: context.session.clone(),
+      opening: context.opening.clone(),
       task_generation: context.task_generation,
       callback_state: context.callback_state.clone(),
       submission_cancelled: context.submission_cancelled.clone(),

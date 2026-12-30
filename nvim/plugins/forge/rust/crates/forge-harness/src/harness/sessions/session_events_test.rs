@@ -95,7 +95,7 @@ fn session_test_diagnostic(message: impl Into<String>) -> forge_provider_api::Ad
 }
 
 fn install_event_provider(
-  live: &mut Session,
+  live: &mut SessionRuntime,
   native: &Arc<crate::session::provider::test_support::EventFixtureProvider>,
 ) -> Arc<crate::session::provider::Provider> {
   let provider = crate::session::provider::test_support::host_fixture_provider(
@@ -167,7 +167,7 @@ async fn provider_events_do_not_wait_for_session_state() -> Result<()> {
   let fixture = tempfile::tempdir()?;
   let mut live =
     crate::session::test::initialize(mock_session(fixture.path(), "provider-event-fixture"))?;
-  let session_id = live.snapshot()?.session.id.clone();
+  let session_id = live.snapshot()?.session.details.id.clone();
   let thread = ThreadIdentity::root(&session_id);
   let scope = EventScope::SessionOperation {
     thread_id: forge_provider_api::ThreadId::from(thread.clone()),
@@ -375,7 +375,7 @@ async fn shutdown_drains_background_terminal_evidence_before_releasing_lease() -
   let data_root = fixture.path().join("data");
   let mut live =
     crate::session::test::initialize(mock_session(fixture.path(), "shutdown-event-fixture"))?;
-  let session_id = live.snapshot()?.session.id.clone();
+  let session_id = live.snapshot()?.session.details.id.clone();
   let recorded = Arc::new(std::sync::Mutex::new(None));
   let capture = recorded.clone();
   let provider = crate::session::provider::test_support::EventFixtureProvider::new(
@@ -798,9 +798,10 @@ impl BackgroundTerminalFixture {
     }
     let writer =
       crate::history::writer::HistoryWriter::for_root(&self.handle.context.view.data_root)?;
-    let connection = writer.connection()?;
-    install(&connection)?;
-    drop(connection);
+    let lease = writer.lease()?;
+    let connection = crate::history::test::fixture_connection(&lease);
+    install(connection)?;
+    drop(lease);
     let reader = crate::history::ReadStore::current(&self.handle.context.view.data_root)?;
     install(crate::history::test::fixture_connection(&reader))?;
     Ok(())

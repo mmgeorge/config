@@ -3,9 +3,9 @@
 use {
   super::*,
   crate::{
-    history::{pending_messages::PendingInputs, session_cache::SessionCache},
+    history::pending::PendingInputs,
     session::{
-      input::{InputKind, InputMessage, InputRoute, SessionInputQueue, can_send},
+      input::{InputClaimMode, InputKind, InputMessage, SessionInputQueue, can_send},
       provider::{SessionProvider, submission::SubmissionStore},
       provider_slot::ProviderPermit,
     },
@@ -129,8 +129,8 @@ pub(super) async fn schedule_next_message(
     reply
   }
   else if at_task_boundary && after_steers {
-    let runtime = view.get::<SessionCache>().runtime().map_err(ScheduleError::Queue)?;
-    crate::session::task_input::pending(env, runtime.active_task.as_ref())?
+    let runtime = view.session.runtime().map_err(ScheduleError::Queue)?;
+    crate::session::task_input::pending(env, runtime.task.as_ref())?
   }
   else {
     None
@@ -284,21 +284,21 @@ async fn claim_queued_message(
       tracing::warn!(session, step, revision = input.revision, %error, "could not send events before scheduling input");
     }
   }
-  let claim = if check_scope_id.is_some() {
-    queue.claim_steering_turn(input.id.as_str(), input.revision)
+  let mode = if check_scope_id.is_some() {
+    InputClaimMode::TurnWhileChecksWait
   }
   else {
-    queue.claim(input.id.as_str(), input.revision, InputRoute::Turn)
-  }
-  .map_err(ScheduleError::Queue)?;
+    InputClaimMode::Turn
+  };
+  let claim = queue
+    .claim(input.id.as_str(), input.revision, mode)
+    .map_err(ScheduleError::Queue)?;
   let Some(claim) = claim
   else {
     return Ok(None);
   };
-  if let Some(update) = claim.update {
-    if let Err(error) = env.output.input_changed(&update) {
-      tracing::warn!(session, step, %error, "could not send input queue change");
-    }
+  if let Err(error) = env.output.input_changed(&claim.update) {
+    tracing::warn!(session, step, %error, "could not send input queue change");
   }
   Ok(Some((claim.message, check_scope_id)))
 }
@@ -352,11 +352,10 @@ async fn current_direct_message(
       question_input::pending_clarification(env).map_err(ScheduleError::Queue)?
     },
     _ => {
-      let runtime = env
-        .get::<SessionCache>()
+      let runtime = env.view.session
         .runtime()
         .map_err(ScheduleError::Queue)?;
-      crate::session::task_input::pending(env, runtime.active_task.as_ref())?
+      crate::session::task_input::pending(env, runtime.task.as_ref())?
     },
   };
   let Some(current) = current.filter(|current| current.id == selected.id)
@@ -449,12 +448,12 @@ pub(super) async fn steer_turn(
   }
   else {
     let Some(claim) = store
-      .claim(input.id.as_str(), input.revision, InputRoute::Steering)
+      .claim(input.id.as_str(), input.revision, InputClaimMode::Steering)
       .map_err(ScheduleError::Queue)?
     else {
       return Ok(false);
     };
-    (claim.message, claim.update)
+    (claim.message, Some(claim.update))
   };
   runner.inputs.steering.insert(
     input.id,
@@ -475,7 +474,7 @@ pub(super) fn input_blocked(runner: &SessionLoop, env: &SessionContext) -> bool 
     || runner.queue.receiver.is_closed()
     || runner.queue.commands.has_pending()
     || env.get::<SessionProvider>().binding_lost()
-    || env.get::<SessionCache>().configuration_is_uncertain()
+    || env.view.session.configuration_is_uncertain()
     || runner.queue.commands.storage_unavailable()
     || runner
       .inputs
@@ -485,7 +484,7 @@ pub(super) fn input_blocked(runner: &SessionLoop, env: &SessionContext) -> bool 
     || !runner.provider.ready()
 }
 
-fn steering_route(session: &Session, input: &InputKind) -> Option<SteeringRoute> {
+fn steering_route(session: &SessionRuntime, input: &InputKind) -> Option<SteeringRoute> {
   let parent = session
     .parent_input
     .capture()
@@ -533,12 +532,11 @@ fn steering_input_eligible(
       .native_steer_supported()
       .map_err(ScheduleError::Queue)?,
     InputKind::Question { task_id, .. } => {
-      let runtime = env
-        .get::<SessionCache>()
+      let runtime = env.view.session
         .runtime()
         .map_err(ScheduleError::Queue)?;
       outbox_reply && task_id.is_none()
-        || runtime.active_task.as_ref().map(|task| task.id.as_str()) == task_id.as_deref()
+        || runtime.task.as_ref().map(|task| task.id.as_str()) == task_id.as_deref()
     },
     _ => false,
   })

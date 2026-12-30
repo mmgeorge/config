@@ -6,7 +6,7 @@ use {
   forge_harness::{
     error::{Context, Result, ensure},
     history::HistoryStore,
-    session::{SessionInfo, checkpoints::GitCheckpoint},
+    session::{SessionDetails, SessionRecord, checkpoints::GitCheckpoint},
   },
   std::{
     path::PathBuf,
@@ -27,40 +27,42 @@ async fn main() -> Result<()> {
   let mut store = HistoryStore::open(data.path())?;
   let checkpoint = GitCheckpoint::new(&workspace);
   for session in ["first", "second"] {
-    store.save_session(&SessionInfo {
-      id: session.into(),
-      primary_agent_id: forge_thread_identity::primary_agent_id(session),
-      name: "Checkpoint latency".into(),
-      workspace: workspace
-        .to_str()
-        .context("checkpoint workspace must be UTF-8")?
-        .into(),
-      provider: "benchmark".into(),
-      provider_label: String::new(),
-      model: String::new(),
-      effort: String::new(),
-      aside: None,
-      purpose: Default::default(),
-      git_checkpoints_disabled: false,
-      provider_session_id: None,
-      provider_checkpoint_id: None,
-      model_label: None,
-      resolved_model: None,
-      plan_executor: Default::default(),
-      approval_timeout: Default::default(),
-      tool_timeout: Default::default(),
-      context_window: None,
-      service_tier: forge_harness::session::provider::ServiceTier::Standard,
-      access: Default::default(),
-      shell: Default::default(),
-      approval_mode: Default::default(),
+    store.save_session(&SessionRecord {
+      details: SessionDetails {
+        id: session.into(),
+        primary_agent_id: forge_provider_api::identity::primary_agent_id(session),
+        name: "Checkpoint latency".into(),
+        workspace: workspace
+          .to_str()
+          .context("checkpoint workspace must be UTF-8")?
+          .into(),
+        provider: "benchmark".into(),
+        provider_label: String::new(),
+        model: String::new(),
+        effort: String::new(),
+        aside: None,
+        purpose: Default::default(),
+        git_checkpoints_disabled: false,
+        provider_session_id: None,
+        provider_checkpoint_id: None,
+        model_label: None,
+        resolved_model: None,
+        plan_executor: Default::default(),
+        approval_timeout: Default::default(),
+        tool_timeout: Default::default(),
+        context_window: None,
+        service_tier: forge_harness::session::provider::ServiceTier::Standard,
+        access: Default::default(),
+        shell: Default::default(),
+        approval_mode: Default::default(),
+        created_at_ms: 0,
+        updated_at_ms: 0,
+        lease_owner: None,
+        native_fork: false,
+        native_compact: false,
+        context_usage: None,
+      },
       active_task: None,
-      created_at_ms: 0,
-      updated_at_ms: 0,
-      lease_owner: None,
-      native_fork: false,
-      native_compact: false,
-      context_usage: None,
     })?;
   }
   let mut exceeded = false;

@@ -33,7 +33,7 @@ pub struct ExecuteSelection {
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub approval_mode: Option<forge_provider_api::approval::ApprovalMode>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
-  pub plan_executor: Option<crate::session_info::PlanExecutor>,
+  pub plan_executor: Option<crate::session::record::PlanExecutor>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub comment: Option<String>,
   /// Ordered source selections for the overall decision comment.

@@ -8,7 +8,7 @@ use {
   forge_harness::{
     error::{Context, Result},
     history::HistoryStore,
-    plan::{DeclarationDesign, DeclarationFile, FunctionBody, PlanFileStore},
+    plan::{DeclarationDesign, DeclarationFile, FunctionBody, fixtures},
   },
   forge_syntax::syntax::{DeclarationCalls, DeclarationOverview},
   sha2::{Digest, Sha256},
@@ -32,8 +32,7 @@ fn main() -> Result<()> {
     "behavior" | "tests" | "flows" => &["src/change.rs"],
     _ => forge_harness::error::bail!("unsupported fixture language"),
   };
-  let files = PlanFileStore::new(&data, &workspace)?;
-  let mut document = files.read_working_document(session, plan)?;
+  let mut document = fixtures::read_working(&data, &workspace, session, plan)?;
   let mut design = DeclarationDesign::default();
   design.document = document.design.document.clone();
   // Build both sides completely before storing them, because each stored
@@ -150,14 +149,13 @@ fn main() -> Result<()> {
   }
   document.design = design;
   document.version += 1;
-  files.create_working_document(session, plan, &document)?;
   let mut store = HistoryStore::open(&data)?;
   let mut record = store
     .load_plan(plan)?
     .context("mock plan record is missing")?;
   record.model_revision += 1;
-  let (document, _, digest) =
-    files.submit_document_revision(session, plan, record.model_revision, document.version)?;
+  let (document, digest) =
+    fixtures::replace_and_submit(&data, &workspace, session, &document, record.model_revision)?;
   record.document_version = document.version;
   record.submitted_version = Some(document.version);
   record.review_digest = Some(digest);

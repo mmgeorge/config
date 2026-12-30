@@ -33,7 +33,7 @@ pub(super) fn start_input(
 }
 
 pub(super) fn apply_exchange_event(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   active: &mut ActiveExchange,
   input_request: &mut InputRequest,
   event: ExchangeEvent,
@@ -201,7 +201,7 @@ pub(super) fn apply_exchange_event(
 /// A required question leaves the model idle until the user answers, so it
 /// suspends the clock as an approval does.
 fn update_questions(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   exchange: &mut ActiveExchange,
   running: &mut RunningTurn,
 ) -> Result<ExchangeAction> {
@@ -242,7 +242,7 @@ fn update_questions(
 /// Drain retained session events in one batch, stopping early only at
 /// interactive boundaries.
 fn apply_events(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   active: &mut ActiveExchange,
   running: &mut RunningTurn,
 ) -> Result<ExchangeAction> {
@@ -297,7 +297,7 @@ fn apply_events(
 }
 
 fn route_turn_event(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   active: &mut ActiveExchange,
   running: &mut RunningTurn,
   queued: QueueItem,
@@ -356,7 +356,7 @@ fn route_turn_event(
 
 /// Freeze elapsed time while the provider finishes stopping the turn.
 fn record_stop(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   active: &mut ActiveExchange,
   running: &mut RunningTurn,
   collection: crate::session::ExchangeCollection,
@@ -375,7 +375,7 @@ fn record_stop(
 
 /// Show the timeout even when the turn has already left the request.
 pub(in crate::session) fn record_collection_timeout(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   exchange_id: &crate::session::provider::ExchangeId,
 ) -> Result<()> {
   if let Some(exchange) = super::open_exchange::live_exchange(session, exchange_id.as_str())? {

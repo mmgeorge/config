@@ -163,7 +163,7 @@ impl SessionPair {
     let mut host = BrokerProcess::start();
     host.request(routed(1, None, initialize));
     let opened: SessionOpening = result(&host.read_response(1));
-    let nursery = opened.session.unwrap().id;
+    let nursery = opened.session.unwrap().details.id;
     host.request(routed(2, Some(&nursery), NewSessionRequest {
       name: Some("Orchard".into()),
       ..Default::default()
@@ -172,7 +172,7 @@ impl SessionPair {
     Self {
       host,
       nursery,
-      orchard: created.session.id,
+      orchard: created.session.details.id,
       reply: format!("FORGE_SMOKE_REPLY_{provider}"),
       state,
     }

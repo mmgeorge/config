@@ -15,7 +15,7 @@ use {
       timeline::ViewRequest,
     },
   },
-  forge_host::rpc::HandshakeResponse,
+  forge_host::handshake::HandshakeResponse,
   forge_protocol::{message::{Request, Response}, outbound},
   forge_test::protocol::{input::GetInput, task::TaskCommand},
   std::{
@@ -283,7 +283,7 @@ fn closing_input_cancels_all_sessions_before_exit() {
   let mut broker = BrokerProcess::start();
   broker.request(routed(1, None, initialize(workspace.path(), data.path(), "shutdown-test")));
   let opened: SessionOpening = result(&broker.read_response(1));
-  let fixture_session_id = opened.session.unwrap().id;
+  let fixture_session_id = opened.session.unwrap().details.id;
   let first_hold_id = broker.hold_next_prompt(&fixture_session_id);
   broker.request(routed(
     2,
@@ -298,7 +298,7 @@ fn closing_input_cancels_all_sessions_before_exit() {
   };
   broker.request(routed(3, None, request));
   let created: SessionSnapshot = result(&broker.read_response(3));
-  let child = created.session.id.as_str();
+  let child = created.session.details.id.as_str();
   let second_hold_id = broker.hold_next_prompt(child);
   broker.request(routed(
     4,
@@ -341,7 +341,7 @@ fn leased_session_reads_committed_history_and_resumes_after_release() {
   let mut owner = BrokerProcess::start();
   owner.request(start(1, "owner", false, None));
   let opening: SessionOpening = result(&owner.read_response(1));
-  let owner_session_id = opening.session.unwrap().id;
+  let owner_session_id = opening.session.unwrap().details.id;
   let session = Some(owner_session_id.as_str());
   let hold = owner.hold_next_prompt(&owner_session_id);
   owner.request(routed(
@@ -413,7 +413,7 @@ fn leased_session_reads_committed_history_and_resumes_after_release() {
   verify_unowned(&mut blocked, 11);
   blocked.request(resume(14));
   let resumed: SessionSnapshot = result(&blocked.read_response(14));
-  assert_eq!(resumed.session.id, owner_session_id);
+  assert_eq!(resumed.session.details.id, owner_session_id);
   // The saved view stays usable until the editor closes it, even though the
   // session is now live.
   blocked.request(routed(20, session, ViewRequest::Snapshot { document: first() }));
@@ -423,7 +423,7 @@ fn leased_session_reads_committed_history_and_resumes_after_release() {
 
   blocked.request(start(15, "blocked", false, Some("")));
   let replacement: SessionOpening = result(&blocked.read_response(15));
-  let replacement = replacement.session.unwrap();
+  let replacement = replacement.session.unwrap().details;
   assert_ne!(replacement.id, owner_session_id);
   assert!(replacement.name.is_empty());
   blocked.stop();

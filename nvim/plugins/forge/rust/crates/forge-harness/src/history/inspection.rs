@@ -1,7 +1,7 @@
 use {
   crate::{
     error::{Context, Result},
-    session_info::SessionInfo,
+    session::record::{SessionDetails, SessionRecord},
   },
   forge_exchange::Exchange,
   std::path::{Path, PathBuf},
@@ -28,21 +28,21 @@ impl SessionReader {
     })
   }
 
-  pub(crate) fn sessions(&self, mut visit: impl FnMut(SessionInfo) -> Result<()>) -> Result<()> {
+  pub(crate) fn sessions(&self, mut visit: impl FnMut(SessionRecord) -> Result<()>) -> Result<()> {
     for session in super::session::list_saved_sessions(&self.connection)? {
       visit(session)?;
     }
     Ok(())
   }
 
-  pub(crate) fn session(&self, id: &str) -> Result<SessionInfo> {
+  pub(crate) fn session(&self, id: &str) -> Result<SessionRecord> {
     super::session::load(&self.connection, id, None)?.context("session does not exist")
   }
 
   /// Visit each exchange under its durable identity.
   pub(crate) fn exchanges(
     &self,
-    session: &SessionInfo,
+    session: &SessionDetails,
     mut visit: impl FnMut(&Exchange) -> Result<()>,
   ) -> Result<()> {
     forge_history::inspection::exchanges(&self.connection, &self.root, &session.id, |exchange| {

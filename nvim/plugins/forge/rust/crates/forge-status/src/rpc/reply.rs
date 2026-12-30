@@ -15,8 +15,8 @@ pub struct Resync {
 
 #[derive(Serialize)]
 /// Report whether closing a Status document found an admitted document.
-pub struct Closed {
-  pub closed: bool,
+pub(crate) struct Closed {
+  pub(super) closed: bool,
 }
 
 #[derive(Serialize)]
@@ -30,7 +30,7 @@ pub(super) struct OpenProgress {
 #[derive(Serialize)]
 #[serde(untagged)]
 /// Identify an update already published or carry it inline.
-pub enum Acceptance {
+pub(super) enum Acceptance {
   Published {
     operation_id: u64,
     accepted_revision: DocumentRevision,
@@ -41,7 +41,7 @@ pub enum Acceptance {
 
 #[derive(Serialize)]
 /// Carry write acceptance and elapsed serialization time.
-pub struct TimedAcceptance {
+pub(crate) struct TimedAcceptance {
   #[serde(flatten)]
   pub(super) accepted: Acceptance,
   // Sample after serializing the operation itself, including any inline patch.
@@ -58,7 +58,7 @@ fn elapsed<S: serde::Serializer>(
 
 #[derive(Serialize)]
 /// Combine a write receipt with any refresh information.
-pub struct StatusWrite {
+pub(crate) struct StatusWrite {
   #[serde(flatten)]
   pub(super) receipt: WriteReceipt,
   #[serde(flatten)]
@@ -68,14 +68,14 @@ pub struct StatusWrite {
 #[derive(Serialize)]
 #[serde(untagged)]
 /// Report the patch or diagnostic after a committed write.
-pub enum Refresh {
+pub(super) enum Refresh {
   Patch { patch: Option<Box<StatusDelta>> },
   Failure { refresh_error: String },
 }
 
 #[derive(Serialize)]
 /// Report a successful input and its optional patch.
-pub struct StatusPatch {
+pub(crate) struct StatusPatch {
   pub(super) success: bool,
   pub(super) patch: Option<StatusDelta>,
 }

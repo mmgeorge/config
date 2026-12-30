@@ -8,8 +8,6 @@ pub(super) struct SessionRegistry {
   pub(super) reopen: Mutex<()>,
   /// Serialize lookup and creation of a discussion reservation.
   pub(super) thread_open: Mutex<()>,
-  /// Release source-turn waits before shutdown waits for request activity.
-  pub(super) fork_wait_shutdown: tokio::sync::watch::Sender<bool>,
   /// The editor connection, retained from requests so work no request started,
   /// such as a message one session sends another, can publish the events it
   /// causes.
@@ -154,7 +152,6 @@ impl SessionRegistry {
       }),
       reopen: Mutex::new(()),
       thread_open: Mutex::new(()),
-      fork_wait_shutdown: tokio::sync::watch::channel(false).0,
       client_sink: std::sync::Mutex::new(None),
       runtime,
       initialize,
@@ -298,7 +295,7 @@ impl SessionRegistry {
     initialize.session_id = Some(session_id.to_owned());
     initialize.new_session_name = None;
     let runtime = self.runtime.clone();
-    let live = tokio::task::spawn_blocking(move || Session::open(initialize, runtime, opening))
+    let live = tokio::task::spawn_blocking(move || SessionRuntime::open(initialize, runtime, opening))
       .await
       .context("Harness session resume worker failed")??;
     crate::error::ensure!(
@@ -309,11 +306,12 @@ impl SessionRegistry {
   }
 
   /// Read saved session metadata without waiting for live work.
-  pub(super) fn saved_root(&self, session_id: &str) -> Result<crate::session::SessionInfo> {
+  pub(super) fn saved_root(&self, session_id: &str) -> Result<crate::session::SessionDetails> {
     let data_root = Path::new(&self.initialize.data_root);
     let session = crate::history::ReadStore::current(data_root)?
       .load_session(session_id)?
-      .context("source session not found")?;
+      .context("source session not found")?
+      .details;
     let workspace = self.runtime.workspace_kind().path();
     crate::error::ensure!(
       crate::workspace::same(&session.workspace, &workspace.to_string_lossy()),

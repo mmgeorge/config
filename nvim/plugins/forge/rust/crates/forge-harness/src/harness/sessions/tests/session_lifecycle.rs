@@ -56,6 +56,7 @@ async fn failed_deletion_evicts_the_stopping_session()
     .decode_result::<crate::protocol::session::SessionSnapshot>()?
     .expect("expected new session")
     .session
+    .details
     .id;
   let handle = registry.resolve(&target).await?;
   // A session loop that ended in a panic fails deletion after its input is

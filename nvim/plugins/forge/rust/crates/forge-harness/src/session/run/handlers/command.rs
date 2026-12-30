@@ -167,7 +167,7 @@ pub(in crate::session::run) async fn handle(
                 Ok(None)
               }
               else {
-                queue.suspend(true, Some(id.as_str())).map(Some)
+                queue.suspend(Some(id.as_str())).map(Some)
               }
             });
             match suspension {

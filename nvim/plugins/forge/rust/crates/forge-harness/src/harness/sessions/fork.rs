@@ -71,7 +71,7 @@ pub(super) async fn start_session_fork(
         pending,
         source_provider: provider,
       };
-      Session::open(initialize, runtime, SessionOpening::NativeFork(Box::new(fork)))
+      SessionRuntime::open(initialize, runtime, SessionOpening::NativeFork(Box::new(fork)))
     })
     .await
     .context("fork reservation worker failed")??;

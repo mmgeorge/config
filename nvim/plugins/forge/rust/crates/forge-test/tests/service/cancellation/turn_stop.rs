@@ -149,7 +149,7 @@ async fn shared_binding_loss_preserves_partial_history_and_sends_queued_input_on
   let sibling = client
     .rpc(Some(session), NewSessionRequest::default())
     .await?;
-  let sibling = sibling.session.id.as_str();
+  let sibling = sibling.session.details.id.as_str();
   client
     .provider(sibling)
     .turn([commentary("Found two seed trays"), barrier("inventory")])
@@ -212,7 +212,7 @@ async fn idle_sibling_reattaches_when_explicitly_closed_session_cannot_release_b
   let sibling = client
     .rpc(Some(session), NewSessionRequest::default())
     .await?;
-  let sibling = sibling.session.id.as_str();
+  let sibling = sibling.session.details.id.as_str();
   client
     .submit(sibling, "before", "List the spring seeds")
     .await?;
@@ -274,7 +274,7 @@ async fn shared_binding_loss_leaves_interrupted_history_when_replacement_cannot_
   let sibling = client
     .rpc(Some(&test.session), NewSessionRequest::default())
     .await?;
-  let sibling = sibling.session.id.as_str();
+  let sibling = sibling.session.details.id.as_str();
   client.hold_turn(sibling).await?;
   let before = saved_provider_session_id(&test.store, sibling)?;
   client
@@ -364,6 +364,7 @@ fn saved_provider_session_id(
   store
     .load_session(session)?
     .context("missing saved session")?
+    .details
     .provider_session_id
     .context("missing native conversation")
 }
@@ -746,6 +747,7 @@ async fn stopping_a_command_then_an_unanswered_steer_keeps_the_provider_session(
       .store
       .load_session(session)?
       .context("session missing")?
+      .details
       .provider_session_id
       .context("provider missing")
   };
@@ -919,7 +921,7 @@ async fn shared_binding_loss_does_not_resend_a_prompt_without_a_receipt() -> Res
   let sibling = client
     .rpc(Some(&test.session), NewSessionRequest::default())
     .await?;
-  let sibling = sibling.session.id.as_str();
+  let sibling = sibling.session.details.id.as_str();
   client
     .provider(sibling)
     .acknowledge_after_response([barrier("dispatched")])

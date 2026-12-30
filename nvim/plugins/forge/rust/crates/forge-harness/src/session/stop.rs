@@ -1,8 +1,7 @@
 //! Stop provider work and settle the affected exchange and task.
 
-use crate::history::session_cache::SessionCache;
 use crate::session::checks::CheckSupervisor;
-use crate::history::pending_messages::PendingInputs;
+use crate::history::pending::PendingInputs;
 use crate::session::questions::SessionQuestions;
 use {
   super::*,
@@ -20,7 +19,7 @@ use {
 /// Apply positive collection evidence without inventing an additional native
 /// terminal event.
 pub(super) fn finish_turn_collection(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   target: Option<&crate::session::provider::ExchangeId>,
   collection: Option<crate::session::ExchangeCollection>,
 ) -> Result<Vec<OutputUpdate>> {
@@ -38,16 +37,15 @@ pub(super) fn finish_turn_collection(
 /// Cancel pending work unless the provider has already finished the exchange.
 /// Pause a task only if it has a turn to stop. See [`interrupt_pauses`].
 pub(super) fn cancel_pending_work(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   target: Option<&crate::session::provider::ExchangeId>,
 ) -> Result<(Option<Arc<Exchange>>, Vec<OutputUpdate>)> {
   let mut events = super::provider_events::drain_session_events(session)?;
-  if let Some(task) = session.view.get::<crate::session::tasks::SessionTasks>().current()?
+  if let Some(task) = session.view.session.task()?
     && interrupt_pauses(task.status())
   {
     session
-      .view
-      .get::<crate::session::tasks::SessionTasks>()
+      .view.session
       .pause(&mut session.store, &task.revision, session.clock.now_ms())?;
     add_task_pause_events(session, &mut events)?;
   }
@@ -103,7 +101,7 @@ pub(super) fn cancel_pending_work(
 /// Record cancellation before interrupting the provider and collecting its
 /// work.
 pub(super) fn stop_exchange(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   mut request: Option<&mut InputRequest>,
   restored_input: Option<&str>,
 ) -> Result<(CancellationOutcome, Vec<OutputUpdate>)> {
@@ -205,7 +203,7 @@ pub(super) fn stop_exchange(
 /// Apply child events that arrived before Stop freezes their summaries in
 /// history.
 fn drain_agent_events_before_stop(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   running: &mut RunningTurn,
 ) -> Result<Vec<OutputUpdate>> {
   running.turn.drain_events()?;
@@ -232,7 +230,7 @@ fn drain_agent_events_before_stop(
 /// Apply replies and approval cancellations after the provider has stopped
 /// writing. A closed exchange may still need the provider's rewind checkpoint.
 pub(super) fn drain_stopped_events(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   request: Option<&mut InputRequest>,
 ) -> Result<Vec<OutputUpdate>> {
   let Some(running) = request.and_then(InputRequest::running_mut)
@@ -280,7 +278,7 @@ pub(super) fn drain_stopped_events(
   Ok(events)
 }
 
-pub(super) fn hide_exchange(session: &Session, exchange: &Exchange) -> Result<TimelineChange> {
+pub(super) fn hide_exchange(session: &SessionRuntime, exchange: &Exchange) -> Result<TimelineChange> {
   let status = session.view.exchange_status(None)?;
   let patch = session.view.get::<SharedTimeline>().update(|timeline| {
     timeline.hide_exchange(
@@ -290,29 +288,29 @@ pub(super) fn hide_exchange(session: &Session, exchange: &Exchange) -> Result<Ti
     )
   })?;
   session
-    .view
-    .get::<SessionCache>()
+    .view.session
     .release_task_notices(&exchange.id)?;
   Ok(patch)
 }
 
 /// Commit an explicit task pause with the task's existing replay receipt.
 pub(super) fn commit_task_pause(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   id: &crate::session::command::CommandId,
   command: &crate::session::command::TaskCommand,
   task: &crate::task::Task,
   events: &mut Vec<OutputUpdate>,
 ) -> Result<crate::session::command::TaskCommandOutcome> {
-  let checkpoint = session.view.get::<crate::session::tasks::SessionTasks>().save_local_change(
+  use crate::session::tasks::TaskWrite;
+
+  let checkpoint = session.view.session.commit(
+    session.view.get::<crate::session::command_records::CommandRecords>(),
     &mut session.store,
-    crate::session::tasks::TaskCommitContext {
-      id,
-      permit: Some(&task.permit()),
-      now_ms: session.clock.now_ms(),
-      notice_placement: None,
-    },
+    id,
     command,
+    TaskWrite::LocalChange(task.permit()),
+    None,
+    session.clock.now_ms(),
   )?;
   let crate::session::command::TaskCommandCheckpoint::Finished { outcome } = checkpoint
   else {
@@ -322,7 +320,7 @@ pub(super) fn commit_task_pause(
   Ok(*outcome)
 }
 
-fn add_task_pause_events(session: &mut Session, events: &mut Vec<OutputUpdate>) -> Result<()> {
+fn add_task_pause_events(session: &mut SessionRuntime, events: &mut Vec<OutputUpdate>) -> Result<()> {
   events.push(session.event(
     forge_protocol::contract::SessionEventName::SessionChanged,
     crate::session::event::EventDetails::Session {
@@ -338,7 +336,7 @@ fn add_task_pause_events(session: &mut Session, events: &mut Vec<OutputUpdate>) 
 /// Read the selected exchange's committed cancellation result without
 /// retargeting.
 pub(super) fn cancellation_outcome(
-  session: &Session,
+  session: &SessionRuntime,
   target: Option<&crate::session::provider::ExchangeId>,
 ) -> Result<CancellationOutcome> {
   let Some(target) = target
@@ -369,9 +367,9 @@ pub(super) fn cancellation_outcome(
 
 /// Get whether a collected exchange remains finalizing with no task left to
 /// resume it.
-pub(super) fn closing_exchange_without_task(session: &Session) -> Result<bool> {
+pub(super) fn closing_exchange_without_task(session: &SessionRuntime) -> Result<bool> {
   Ok(
-    session.view.get::<crate::session::tasks::SessionTasks>().current()?.is_none()
+    session.view.session.task()?.is_none()
       && super::exchange::open_exchange::current_exchange(session)?
         .is_some_and(|exchange| exchange.state() == ExchangeState::Finalizing),
   )
@@ -379,7 +377,7 @@ pub(super) fn closing_exchange_without_task(session: &Session) -> Result<bool> {
 
 /// Clear the stop label once the command that stopped the waiting exchange
 /// commits.
-fn clear_collection_status(session: &mut Session) -> Result<Vec<OutputUpdate>> {
+fn clear_collection_status(session: &mut SessionRuntime) -> Result<Vec<OutputUpdate>> {
   let Some(exchange) = super::exchange::open_exchange::current_exchange(session)?
     .filter(|exchange| exchange.is_waiting() && exchange.collection.is_some())
   else {
@@ -390,7 +388,7 @@ fn clear_collection_status(session: &mut Session) -> Result<Vec<OutputUpdate>> {
 }
 
 fn update_collection_status(
-  session: &Session,
+  session: &SessionRuntime,
   exchange: Arc<Exchange>,
   collection: Option<crate::session::ExchangeCollection>,
 ) -> Result<crate::session::timeline::TimelineChange> {
@@ -405,8 +403,8 @@ fn update_collection_status(
 
 /// Close the waiting exchange when a task is cleared. A paused task can still
 /// resume it.
-pub(super) fn close_exchange_after_task_change(session: &mut Session) -> Result<Vec<OutputUpdate>> {
-  if session.view.get::<crate::session::tasks::SessionTasks>().current()?.is_some() {
+pub(super) fn close_exchange_after_task_change(session: &mut SessionRuntime) -> Result<Vec<OutputUpdate>> {
+  if session.view.session.task()?.is_some() {
     return clear_collection_status(session);
   }
   let Some(exchange) = super::exchange::open_exchange::current_exchange(session)?
@@ -420,7 +418,7 @@ pub(super) fn close_exchange_after_task_change(session: &mut Session) -> Result<
 /// Record a failed restart once the interrupted turn and its command have both
 /// stopped.
 pub(super) fn fail_waiting_exchange(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   reason: &str,
   target: Option<&crate::session::provider::ExchangeId>,
 ) -> Result<Vec<OutputUpdate>> {
@@ -443,15 +441,14 @@ pub(super) fn fail_waiting_exchange(
 
 /// Save a task or settings change before notifying the editor.
 fn close_waiting_exchange(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   mut exchange: Exchange,
   outcome: ExchangeOutcome,
 ) -> Result<Vec<OutputUpdate>> {
   cancel_exchange_questions(session, &exchange.id)?;
   exchange.set_awaiting_input(false);
   let notices = session
-    .view
-    .get::<SessionCache>()
+    .view.session
     .exchange_task_notices(&exchange.id)?;
   crate::session::timeline::events::insert_task_notices(&mut exchange, notices)?;
   let removed = finish_or_remove_exchange(session, &mut exchange, outcome, session.clock.now_ms())?;
@@ -489,7 +486,7 @@ pub(crate) fn interrupt_pauses(status: crate::task::TaskStatus) -> bool {
 }
 
 /// Carry committed provider cumulative usage forward to the next root exchange.
-pub(super) fn remember_following_usage(session: &mut Session, exchange: &Exchange) {
+pub(super) fn remember_following_usage(session: &mut SessionRuntime, exchange: &Exchange) {
   if exchange.session_id == session.info.id && exchange.is_finished() {
     session.following_usage =
       Some((exchange.id.clone(), exchange.metrics.following_usage_baseline()));
@@ -514,7 +511,7 @@ pub(super) fn remember_following_usage(session: &mut Session, exchange: &Exchang
 /// added no output would leave an empty heading, so remove it along with its
 /// notice.
 pub(super) fn finish_or_remove_exchange(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   exchange: &mut Exchange,
   outcome: ExchangeOutcome,
   now_ms: i64,
@@ -542,7 +539,7 @@ pub(super) fn finish_or_remove_exchange(
 /// Discard only cancelled check results. Checks still running must finish
 /// before new work.
 pub(super) fn retire_superseded_check_results(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   exchange: &Exchange,
 ) -> Result<()> {
   if exchange.collection.is_none() {
@@ -565,7 +562,7 @@ pub(super) fn retire_superseded_check_results(
 }
 
 /// Close required questions whose tools can no longer receive answers.
-pub(super) fn cancel_exchange_questions(session: &mut Session, exchange_id: &str) -> Result<()> {
+pub(super) fn cancel_exchange_questions(session: &mut SessionRuntime, exchange_id: &str) -> Result<()> {
   let lost = session.view.get::<SessionQuestions>().cancel_exchange(exchange_id)?;
   report_lost_questions(session, &lost).map(drop)
 }
@@ -573,7 +570,7 @@ pub(super) fn cancel_exchange_questions(session: &mut Session, exchange_id: &str
 /// Stop live question waits before collecting the provider. A task command must
 /// wait until its task change succeeds before reporting which questions were
 /// lost.
-pub(super) fn cancel_open_questions(session: &Session) -> Result<Vec<QuestionRecord>> {
+pub(super) fn cancel_open_questions(session: &SessionRuntime) -> Result<Vec<QuestionRecord>> {
   if session.is_provisional() {
     return Ok(Vec::new());
   }
@@ -586,10 +583,10 @@ pub(super) fn cancel_open_questions(session: &Session) -> Result<Vec<QuestionRec
 
 /// Record lost questions only for a task the user can still resume.
 pub(super) fn report_lost_questions(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   lost: &[QuestionRecord],
 ) -> Result<Vec<String>> {
-  let Some(task) = session.view.get::<crate::session::tasks::SessionTasks>().current()?
+  let Some(task) = session.view.session.task()?
   else {
     return Ok(Vec::new());
   };

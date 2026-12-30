@@ -35,7 +35,7 @@ pub mod state_machine;
 pub(crate) use {
   forge_plan::PlanElicitation,
   forge_plan_review::RenderedPlan,
-  prompt::{PlanPrompt, removed_test_edits, step as task_step, with_unplaced_comments},
+  prompt::{PlanPrompt, step as task_step, with_unplaced_comments},
 };
 pub use {forge_plan::PlanState, forge_plan_review::PlanNavigationIndex};
 mod record;
@@ -45,11 +45,14 @@ pub(crate) use record::fixture_plan;
 pub(crate) use record::{ArtifactSummary, PlanGeneration, PlanReview};
 
 mod file_store;
+/// Setup and inspection for disposable plan fixtures.
+#[cfg(feature = "test-fixtures")]
+pub mod fixtures;
 pub(crate) mod paths;
 pub(crate) use file_store::{
-  PlanAuthoringScope, PlanCheckSelection, PlanFileWrite, PlanRevisionWrite, WorkspaceDesign,
+  PlanAuthoringScope, PlanEditChange, PlanFileStore, PlanFileWrite, PlanRevisionWrite, WorkspaceDesign,
   capture_store, comparison, implementation_report, remove_session_plan_files,
   remove_unreachable_submitted_revision, resolve_annotations,
   review_comments::saved_review_comments, review_source, workspace_source,
 };
-pub use file_store::{PlanCacheCounts, PlanFileStore, ReviewAnnotation, analysis};
+pub use file_store::{ReviewAnnotation, analysis};

@@ -40,6 +40,8 @@ local M = {}
 
 ---@alias ForgeRepoSourceRequest
 ---| {operation:"open", document:string, workspace:string, revision:string, path:string}
+---| {operation:"commit_message", document:string, workspace:string, oid:string}
+---| {operation:"about_message", document:string, text:string}
 ---| {operation:"before_after", document:string, directory:string, hide_rename_references?:boolean}
 ---| {operation:"demand", input:ForgeDocumentInput}
 ---| {operation:"snapshot"|"close", document:string}
@@ -123,9 +125,12 @@ local M = {}
 ---@field line_range? integer[]
 
 ---@alias ForgeStatusAnchorSource {document:string, base:string, checkout?:string, file:integer, generation:integer, data_root:string, side:"old"|"new"}
----@alias ForgeRepoStatusRequest
+---@alias ForgeRepoStatusDiscussionRequest
 ---| {operation:"capture_discussion", source:ForgeStatusAnchorSource}
 ---| {operation:"map_discussion", source:ForgeStatusAnchorSource, blob:string, ranges:integer[][]}
+---@alias ForgeRepoStatusDiscussionResult ForgeStatusAnchorSnapshot|{side:"old"|"new", unchanged:boolean, ranges:(integer[]|userdata)[]}
+
+---@alias ForgeRepoStatusRequest
 ---| {operation:"commit", document:string, message:string}
 ---| {operation:"line_counts", document:string, files:ForgeRepoCountTarget[]}
 ---| {operation:"filter_files", document:string, revision:integer, files:ForgeRepoCountTarget[], filters:ForgeRepoFileFilters}
@@ -231,8 +236,6 @@ local M = {}
 ---@field refresh_error? string
 
 ---@alias ForgeRepoStatusResult
----| ForgeStatusAnchorSnapshot
----| {side:"old"|"new", unchanged:boolean, ranges:(integer[]|userdata)[]}
 ---| ForgeRepoStatusSnapshot
 ---| ForgeRepoStatusDelta
 ---| ForgeRepoFileCount[]
@@ -263,9 +266,7 @@ local M = {}
 ---| {operation:"worktree_verify", workspace:string, root:string, source:string, checkout:ForgeCheckout}
 ---| {operation:"action", input:ForgeRepoStatusInput}
 ---| {operation:"issues", input:ForgeRepoStatusInput, text:string}
----| {operation:"commit_message", document:string, workspace:string, oid:string}
----| {operation:"about_message", document:string, text:string}
----@alias ForgeRepoContextResult {kind:"commit", oid:string}|{kind:"pull_request"|"about"}|{kind:"issues", text:string}|ForgeRepoWriteReceipt|ForgeRepoSourceOpen|ForgeWorktreeList|ForgeCheckout|ForgeWorktreeRemoval
+---@alias ForgeRepoContextResult {kind:"commit", oid:string}|{kind:"pull_request"|"about"}|{kind:"issues", text:string}|ForgeRepoWriteReceipt|ForgeWorktreeList|ForgeCheckout|ForgeWorktreeRemoval
 ---@alias ForgeRepoNavigation {input:ForgeRepoStatusInput, forward:boolean}
 ---@alias ForgeRepoCursorMove {document:string, revision:integer, view:string, sequence:integer, id:string, kind:string, location:ForgeRepoLocation}
 ---@alias ForgeRepoNavigationResult {effect?:ForgeRepoCursorMove, body?:ForgeRepoBody, more:boolean}
@@ -322,6 +323,9 @@ M.repository_source_document = bind("repository.source.document")
 
 ---@type fun(params: ForgeRepoContextRequest, callback: fun(result: ForgeRepoContextResult?, failure: string?, detail: ForgeRpcError?), progress?: function):integer?
 M.repository_status_context = bind("repository.status.context")
+
+---@type fun(params: ForgeRepoStatusDiscussionRequest, callback: fun(result: ForgeRepoStatusDiscussionResult?, failure: string?, detail: ForgeRpcError?)):integer?
+M.repository_status_discussion = bind("repository.status.discussion")
 
 ---@type fun(params: ForgeRepoStatusRequest, callback: fun(result: ForgeRepoStatusResult?, failure: string?, detail: ForgeRpcError?), progress?: function):integer?
 M.repository_status_document = bind("repository.status.document")

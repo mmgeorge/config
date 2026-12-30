@@ -22,18 +22,21 @@ fn claiming_and_removing_an_input_needs_no_sqlite_transaction() -> Result<()> {
   )?;
   let queued = queue.apply(queued_operation("garden")?)?;
   let writer = crate::history::writer::HistoryWriter::for_root(root.path())?;
-  writer
-    .connection()?
+  crate::history::test::fixture_connection(&*writer.lease()?)
     .authorizer(Some(|request: AuthContext<'_>| match request.action {
       AuthAction::Transaction { .. } | AuthAction::Savepoint { .. } => Authorization::Deny,
       _ => Authorization::Allow,
     }))?;
 
   let claim = queue
-    .claim("garden", queued.upsert[0].revision, InputRoute::Turn)?
+    .claim("garden", queued.upsert[0].revision, InputClaimMode::Turn)?
     .context("queued input was not claimed")?;
   let update = queue
-    .set_status_if_current("garden", InputMatch::Claimed(claim.message.revision), None, None, None)?
+    .transition(
+      "garden",
+      InputMatch::Claimed(claim.message.revision),
+      InputTransition::Remove,
+    )?
     .context("claimed input was not removed")?;
 
   assert_eq!(update.removed, ["garden"]);
@@ -88,20 +91,27 @@ fn accepted_input_never_returns_as_failed_and_retry_preserves_identity() -> Resu
   )?;
   input.apply(submit("message")?)?;
   let claimed = input
-    .claim("message", 1, InputRoute::Turn)?
+    .claim("message", 1, InputClaimMode::Turn)?
     .unwrap()
     .message;
   assert!(
     input
-      .claim("message", claimed.revision, InputRoute::Turn)?
+      .claim("message", claimed.revision, InputClaimMode::Turn)?
       .is_none()
   );
-  let failed = input.set_status(
-    "message",
-    Some(InputStatus::Failed),
-    Some("attempt-one".into()),
-    Some("not sent".into()),
-  )?;
+  let first = forge_provider_api::SubmissionId::try_from("attempt-one".to_owned())?;
+  let second = forge_provider_api::SubmissionId::try_from("attempt-two".to_owned())?;
+  let failed = input
+    .transition(
+      "message",
+      InputMatch::Claimed(claimed.revision),
+      InputTransition::Status {
+        status: InputStatus::Failed,
+        submission_id: Some(first.as_str().into()),
+        error: Some("not sent".into()),
+      },
+    )?
+    .context("claimed input was not marked failed")?;
   let retry = InputOperation {
     id: "retry".into(),
     pause_revision: 0,
@@ -115,21 +125,42 @@ fn accepted_input_never_returns_as_failed_and_retry_preserves_identity() -> Resu
   assert!(retried.error.is_none());
   assert_eq!(retried.upsert[0].id.as_str(), "message");
   assert!(retried.upsert[0].submission_id().is_none());
-  assert!(
-    input
-      .claim("message", retried.upsert[0].revision, InputRoute::Turn)?
-      .is_some()
-  );
-  input.set_status("message", Some(InputStatus::Accepted), Some("attempt-two".into()), None)?;
-  input.set_status(
+  let claimed = input
+    .claim("message", retried.upsert[0].revision, InputClaimMode::Turn)?
+    .context("retried input was not claimed")?;
+  input
+    .transition(
+      "message",
+      InputMatch::Claimed(claimed.message.revision),
+      InputTransition::Status {
+        status: InputStatus::Accepted,
+        submission_id: Some(second.as_str().into()),
+        error: None,
+      },
+    )?
+    .context("retried input was not accepted")?;
+  input.transition(
     "message",
-    Some(InputStatus::Failed),
-    Some("attempt-one".into()),
-    Some("late failure".into()),
+    InputMatch::Receipt(&second),
+    InputTransition::Status {
+      status: InputStatus::Failed,
+      submission_id: Some(second.as_str().into()),
+      error: Some("late failure".into()),
+    },
   )?;
   assert_eq!(input.snapshot()?.messages[0].status(), InputStatus::Accepted);
-  input.set_status("message", None, None, None)?;
-  input.set_status("message", Some(InputStatus::Failed), None, Some("late cancellation".into()))?;
+  input
+    .transition("message", InputMatch::Receipt(&second), InputTransition::Remove)?
+    .context("accepted input was not removed")?;
+  input.transition(
+    "message",
+    InputMatch::Receipt(&second),
+    InputTransition::Status {
+      status: InputStatus::Failed,
+      submission_id: Some(second.as_str().into()),
+      error: Some("late cancellation".into()),
+    },
+  )?;
   assert!(input.snapshot()?.messages.is_empty());
   let replay = input.apply(retry)?;
   assert!(
@@ -216,7 +247,7 @@ async fn provisional_input_replays_the_original_request_after_promotion() -> Res
   assert!(update.upsert[0].attachments.is_empty());
   assert!(
     queue
-      .claim("garden", update.upsert[0].revision, InputRoute::Turn)?
+      .claim("garden", update.upsert[0].revision, InputClaimMode::Turn)?
       .is_none()
   );
   fixture_session(root.path(), "session")?;
@@ -228,7 +259,7 @@ async fn provisional_input_replays_the_original_request_after_promotion() -> Res
   assert!(queue.is_provisional());
   assert!(
     queue
-      .claim("garden", update.upsert[0].revision, InputRoute::Turn)?
+      .claim("garden", update.upsert[0].revision, InputClaimMode::Turn)?
       .is_none()
   );
   queue.commit_provisional(|| Ok(()))?;
@@ -255,7 +286,7 @@ async fn provisional_input_replays_the_original_request_after_promotion() -> Res
   ));
 
   let claimed = queue
-    .claim("garden", update.upsert[0].revision, InputRoute::Turn)?
+    .claim("garden", update.upsert[0].revision, InputClaimMode::Turn)?
     .context("ready draft")?;
   assert!(claimed.message.prompt_id().is_some());
   assert!(claimed.message.attachments.is_empty());
@@ -292,8 +323,8 @@ fn steering_transfers_in_order_until_session_closes() -> Result<()> {
   let selected = [InputId::new("between")?, InputId::new("before")?];
   let update = queue.transfer_restart_steering("interrupt", &mut exchange, &selected)?;
   assert!(update.error.is_none());
-  use crate::history::pending_messages::PendingSource;
-  let saved = queue.pending.snapshot();
+  use crate::history::pending::PendingSource;
+  let saved = queue.pending.snapshot(|_| true);
   let inputs = saved.iter().map(|message| {
         let input = &message.input;
         ensure!(
@@ -317,7 +348,7 @@ fn steering_transfers_in_order_until_session_closes() -> Result<()> {
 fn waiting_exchange_transfers_an_unsent_prompt_and_its_attachment() -> Result<()> {
   use crate::{
     attachment::{InputAttachment, PromptDraft},
-    history::{insert_prompt, pending_messages, test::fixture_connection},
+    history::{insert_prompt, pending, test::fixture_connection},
   };
 
   let directory = tempfile::tempdir()?;
@@ -375,7 +406,7 @@ fn waiting_exchange_transfers_an_unsent_prompt_and_its_attachment() -> Result<()
   assert_eq!(prepared.prompt_id(), Some(prompt_id));
   assert_eq!(prepared.attachments(), attachments);
   assert!(matches!(
-      &pending.source, pending_messages::PendingSource::Steering { exchange_id } if exchange_id == &exchange.id
+      &pending.source, pending::PendingSource::Steering { exchange_id } if exchange_id == &exchange.id
   ));
   drop(queue);
   drop(submissions);

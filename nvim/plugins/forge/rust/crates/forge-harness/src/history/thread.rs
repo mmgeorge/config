@@ -5,15 +5,13 @@ use {
   super::HistoryStore, crate::error::Result, forge_exchange::ExchangeState, forge_history::thread,
 };
 
-fn live_view_inputs(store: &HistoryStore) -> Vec<(String, String)> {
-  super::writer::HistoryWriter::started(&store.data_root)
-    .map(|writer| writer.pending_view_inputs())
-    .unwrap_or_default()
-}
-
 /// Check whether the fork has a confirmed opening queued or in visible history.
 pub(crate) fn has_opening(store: &HistoryStore, fork_session_id: &str) -> Result<bool> {
-  thread::thread_has_opening(&store.connection, fork_session_id, &live_view_inputs(store))
+  let reserved_inputs = store.root.started()
+    .and_then(|writer| writer.pending(fork_session_id))
+    .map(|pending| pending.view_inputs())
+    .unwrap_or_default();
+  thread::thread_has_opening(&store.connection, fork_session_id, &reserved_inputs)
     .map_err(crate::HarnessError::from)
 }
 /// Check that a retried opening addresses the original fork reservation.

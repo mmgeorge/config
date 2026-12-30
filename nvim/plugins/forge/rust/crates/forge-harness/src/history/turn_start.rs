@@ -41,10 +41,9 @@ pub(crate) fn record_provider_follow_up(
   input: &TurnInput,
 ) -> Result<TurnId> {
   HistoryWriter::for_root(root)?
-    .commit(|transaction| {
+    .commit(None, |transaction| {
       allocate_turn(transaction, exchange_id, provider, reasoning_effort, requested_at_ms, input)
     })
-    .map_err(crate::HarnessError::from)
 }
 
 /// Queue the new turn's steering and compaction evidence for settlement.

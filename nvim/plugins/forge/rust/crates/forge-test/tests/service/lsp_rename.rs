@@ -265,7 +265,7 @@ async fn a_pending_rename_returns_busy_to_another_session_on_the_same_editor() -
     .rpc(Some(&rename.test.session), NewSessionRequest::default())
     .await?
     .session
-    .id;
+    .details.id;
   rename
     .test
     .client

@@ -15,7 +15,7 @@ pub(crate) fn status_root(
   store: &HistoryStore,
   session_id: &str,
 ) -> Result<Option<(String, forge_exchange::ExchangeState)>> {
-  let open = match store.existing_session_cache(session_id)? {
+  let open = match store.existing_live_session(session_id)? {
     Some(cache) => cache.open_exchange_ids()?,
     None => Vec::new(),
   };
@@ -66,7 +66,7 @@ pub(crate) fn retain_active_exchange(
     return Err(failure.into());
   }
   ensure!(
-    exchange.agent_id == forge_thread_identity::primary_agent_id(&exchange.session_id)
+    exchange.agent_id == forge_provider_api::identity::primary_agent_id(&exchange.session_id)
       && compaction.thread_id
         == ThreadIdentity::root(&exchange.session_id)
           .thread_id()

@@ -86,7 +86,7 @@ async fn fork(
   mut params: ForkSession,
 ) -> Result<String> {
   params.session_id = Some(source.into());
-  let child = client.rpc(Some(source), params).await?.session.id;
+  let child = client.rpc(Some(source), params).await?.session.details.id;
   assert!(store.load_session(&child)?.is_some());
   Ok(child)
 }
@@ -136,7 +136,7 @@ async fn stopping_a_live_fork_leaves_the_source_running() -> Result<()> {
     .client
     .rpc(Some(&test.session), ForkSession::default())
     .await?;
-  let child = fork.session.id;
+  let child = fork.session.details.id;
   test.client.hold_turn(&child).await?;
   test
     .client
@@ -236,7 +236,7 @@ async fn attached_provider_switch_starts_with_fresh_access() -> Result<()> {
   let source = test
     .store
     .load_session(&test.session)?
-    .context("missing source")?;
+    .context("missing source")?.details;
   let opened = crate::startup::open_attached(&mut test.client, NewSessionRequest {
     source_session_id: Some(test.session.clone()),
     provider: Some("claude".into()),
@@ -257,7 +257,7 @@ async fn attached_provider_switch_starts_with_fresh_access() -> Result<()> {
   let saved = test
     .store
     .load_session(&destination)?
-    .context("missing destination")?;
+    .context("missing destination")?.details;
   assert_eq!(saved.access.write_access, WriteScope::Workspace);
   assert_eq!(saved.approval_mode, ApprovalMode::Ask);
   assert_eq!(saved.provider, "claude");
@@ -280,12 +280,12 @@ async fn fork_starts_with_workspace_access_after_source_elevation() -> Result<()
     )
     .await?;
   let child = fork(&mut test.client, &test.store, &test.session, ForkSession::default()).await?;
-  let child = test.store.load_session(&child)?.context("missing child")?;
+  let child = test.store.load_session(&child)?.context("missing child")?.details;
   assert_eq!(child.access.read_access, DirectoryScope::Workspace);
   assert_eq!(child.access.write_access, WriteScope::Workspace);
   assert_eq!(child.approval_mode, ApprovalMode::Ask);
   let source = test.client.state(&test.session).await?;
-  assert_eq!(source.session.access.write_access, WriteScope::Full);
+  assert_eq!(source.session.details.access.write_access, WriteScope::Full);
   test.shutdown().await
 }
 
@@ -376,7 +376,7 @@ async fn attached_fork_while_copy_pending(warm: bool) -> Result<()> {
       },
     })
     .await?;
-  let child = fork.snapshot.session.id;
+  let child = fork.snapshot.session.details.id;
   assert!(test.store.load_session(&child)?.is_none());
   let marker = format!("fork-notice:{child}");
   assert!(
@@ -505,7 +505,7 @@ async fn standalone_provider_matches_new_chat_and_cannot_change_on_retry() -> Re
       ..NewSessionRequest::default()
     })
     .await?
-    .session;
+    .session.details;
   // Both opens can return before discovery. Compare their committed selections.
   for (session, input) in [(&id, "standalone-opening"), (&new.id, "chat-opening")] {
     test
@@ -517,8 +517,8 @@ async fn standalone_provider_matches_new_chat_and_cannot_change_on_retry() -> Re
   let saved = test
     .store
     .load_session(&id)?
-    .context("missing discussion")?;
-  let new = test.store.load_session(&new.id)?.context("missing chat")?;
+    .context("missing discussion")?.details;
+  let new = test.store.load_session(&new.id)?.context("missing chat")?.details;
   assert_eq!(saved.provider, "claude");
   assert_eq!(saved.model, "alternate-model");
   assert_eq!(saved.provider, new.provider);
@@ -551,7 +551,7 @@ async fn standalone_discussion_reuses_the_read_only_reservation() -> Result<()> 
     reason = "inspect the saved access policy before resuming"
   )]
   let store = HistoryStore::read_only(&root.path().join("data"))?;
-  let saved = store.load_session(id)?.context("discussion not saved")?;
+  let saved = store.load_session(id)?.context("discussion not saved")?.details;
   assert_eq!(saved.access.write_access, WriteScope::Off);
   assert_eq!(saved.purpose, SessionPurpose::InlineDiscussion);
   let mut conflicting = opening.clone();
@@ -570,7 +570,7 @@ async fn standalone_discussion_reuses_the_read_only_reservation() -> Result<()> 
     .await?;
   let writable = store
     .load_session(id)?
-    .context("discussion missing after permission change")?;
+    .context("discussion missing after permission change")?.details;
   assert_eq!(writable.access.write_access, WriteScope::Workspace);
   assert_eq!(writable.approval_mode, saved.approval_mode);
   host.shutdown(Duration::from_secs(5)).await?;
@@ -581,7 +581,7 @@ async fn standalone_discussion_reuses_the_read_only_reservation() -> Result<()> 
       session_id: id.into(),
     })
     .await?;
-  assert_eq!(resumed.session.access.write_access, WriteScope::Workspace);
+  assert_eq!(resumed.session.details.access.write_access, WriteScope::Workspace);
   reopened.shutdown(Duration::from_secs(5)).await
 }
 
@@ -852,7 +852,7 @@ async fn review_thread_archive_leaves_other_requests_in_a_closed_session_visible
   let sessions = test.client.rpc(None, all_sessions()).await?;
   let entry = sessions
     .iter()
-    .find(|entry| entry.listed.session.id == test.session)
+    .find(|entry| entry.listed.session.details.id == test.session)
     .context("missing conversation")?;
   assert!(!entry.listed.archived && !entry.active);
   let remaining = test.client.rpc(None, ListReviewThreads { scope }).await?;
@@ -906,7 +906,7 @@ async fn nested_aside_keeps_its_original_session() -> Result<()> {
     .store
     .load_session(&nested)?
     .context("missing nested aside")?;
-  assert_eq!(saved.aside.context("lost origin")?.session_id, test.session);
+  assert_eq!(saved.details.aside.context("lost origin")?.session_id, test.session);
   test.shutdown().await
 }
 

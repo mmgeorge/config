@@ -2,7 +2,7 @@ use {
   super::{
     directory::{DirectoryOperation, DirectoryPolicy},
     document::PermissionDecision,
-    matcher::{PermissionEvaluation, PermissionRequest},
+    matcher::PermissionRequest,
   },
   crate::{
     error::{HarnessError, Result},
@@ -13,7 +13,6 @@ use {
         ApprovalSource, HarnessEventSink, ProviderError, ThreadIdentity, ThreadScope,
         approval::{
           ApprovalCancellation, ApprovalRequester, ApprovalResolution, Approvals, POLICY_DENIAL,
-          protected_target,
         },
         tool_admission::ToolAdmission,
       },
@@ -320,8 +319,8 @@ impl ProviderPermissionContext {
     if let Some(writer) = shell_writer {
       return refuse(Denial::shell_writer(writer));
     }
-    let protected = match self.approvals.store().read() {
-      Ok(store) => protected_target(&request, &store),
+    let protected = match self.approvals.protects(&request) {
+      Ok(protected) => protected,
       Err(_) => {
         return refuse(Denial::unavailable("Harness permission store is unavailable."));
       },
@@ -337,7 +336,7 @@ impl ProviderPermissionContext {
       {
         return refuse(Denial::policy("Invalid session storage permission request."));
       }
-      return match self.saved_rules(&request) {
+      return match self.approvals.saved_rules(&request) {
         Ok(evaluation) if evaluation.decision == PermissionDecision::Deny => {
           refuse(Denial::policy("Harness permission policy rejects this session file."))
         },
@@ -428,16 +427,6 @@ impl ProviderPermissionContext {
     Ok(recorded.unwrap_or(self.approval_mode))
   }
 
-  /// Evaluate a request against the rules on disk, including those another host
-  /// just saved.
-  fn saved_rules(&self, request: &PermissionRequest) -> Result<PermissionEvaluation> {
-    let store = self.approvals.store();
-    let compiled = store
-      .write()
-      .map_err(|_| HarnessError::Poisoned("permission store lock poisoned"))?
-      .refreshed()?;
-    Ok(compiled.evaluate(request)?)
-  }
 }
 
 #[async_trait]
@@ -793,7 +782,7 @@ mod tests {
   }
 
   async fn terminal_seal_permission_case(approval_wait: bool) -> crate::error::Result<()> {
-    let (root, _store, tasks) = crate::session::tasks::SessionTasks::test_goal();
+    let (root, _store, tasks) = crate::history::live_session::Session::test_goal();
     let approvals = crate::session::provider::test_support::load_approvals(
       root.path().join("permissions.toml"),
       root.path(),
@@ -815,7 +804,7 @@ mod tests {
     let scope = forge_provider_api::InvocationScope::new(thread, "terminal-turn");
     let mut tools =
       crate::session::tools::ToolContext::inactive(crate::session::provider::PromptMode::Chat);
-    tools.bind_test_tasks(tasks);
+    tools.bind_test_session(tasks, &Arc::default());
     let provider_request = crate::session::provider::ProviderRequest {
       send_tracker: forge_provider_api::submission::SendTracker::default(),
       harness_session_id: "session".into(),

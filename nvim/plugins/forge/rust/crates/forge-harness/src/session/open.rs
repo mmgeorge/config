@@ -11,13 +11,12 @@ use {
     provider::submission::SubmissionStore,
     questions::SessionQuestions,
     service::ServiceRegistry,
-    tasks::SessionTasks,
     timeline::SharedTimeline,
     tools::lsp::LspSelection,
   },
   crate::{
     history::{
-      SessionMetadata, pending_messages::PendingInputs,
+      SessionMetadata, pending::PendingInputs,
       session::repository as session_history, writer::HistoryWriter,
     },
     plan::review_document::PlanReviewStore,
@@ -35,7 +34,7 @@ pub(crate) enum SessionOpening<'source> {
   Interactive,
   New {
     /// Inherit this session's settings if it uses the same provider.
-    source: Option<&'source SessionInfo>,
+    source: Option<&'source SessionDetails>,
     model: Option<NewSessionModel>,
     /// Save the session only once an attached editor has its provider thread.
     attached: bool,
@@ -43,7 +42,7 @@ pub(crate) enum SessionOpening<'source> {
   /// Continue on another provider. The first turn carries the source
   /// transcript.
   Continue {
-    source: &'source SessionInfo,
+    source: &'source SessionDetails,
     model: Option<NewSessionModel>,
   },
   /// Discuss a line read-only, with the host's configured provider.
@@ -67,7 +66,7 @@ pub(super) fn open_with_clock(
   runtime: Arc<WorkspaceRuntime>,
   clock: Arc<dyn Clock>,
   mut opening: SessionOpening<'_>,
-) -> Result<Session> {
+) -> Result<SessionRuntime> {
   edit_request(&mut request, &mut opening, &runtime)?;
   let interactive = matches!(
     opening,
@@ -112,7 +111,7 @@ pub(super) fn open_with_clock(
     if let Some(session_id) = request.session_id.as_deref().filter(|_| !force_new_session) {
       let selected =
         session_history::acquire_session_settings(&mut store, session_id, &request.client_id)?;
-      request.provider = runtime.provider_launch(&selected.session.provider)?;
+      request.provider = runtime.provider_launch(&selected.session.details.provider)?;
       Some(selected)
     }
     else {
@@ -129,7 +128,7 @@ pub(super) fn open_with_clock(
   let selected = if let Some(fork) = native_fork {
     created_session = true;
     SessionMetadata::new(
-      fork.pending.child.clone(),
+      fork.pending.child.clone().with_task(None),
       fork.pending.record.child.settings.overrides(),
       false,
     )
@@ -147,7 +146,7 @@ pub(super) fn open_with_clock(
       now_ms,
       provider_descriptor.capability.native_compact,
     );
-    SessionMetadata::new(child, None, true)
+    SessionMetadata::new(child.with_task(None), None, true)
   }
   else {
     let latest_session = if force_new_session {
@@ -163,8 +162,8 @@ pub(super) fn open_with_clock(
     };
     if let Some(selected) = latest_session {
       crate::error::ensure!(
-        selected.session.provider == request.provider.kind.as_str()
-          && selected.session.purpose == crate::session::SessionPurpose::Chat,
+        selected.session.details.provider == request.provider.kind.as_str()
+          && selected.session.details.purpose == crate::session::SessionPurpose::Chat,
         "selected conversation changed before acquisition"
       );
       selected
@@ -178,7 +177,7 @@ pub(super) fn open_with_clock(
         .as_ref()
         .map_or_else(Uuid::new_v4, |(id, _)| *id)
         .to_string();
-      let mut session = SessionInfo {
+      let mut session = SessionDetails {
         aside: None,
         git_checkpoints_disabled: false,
         purpose: if discussion.is_some() {
@@ -187,7 +186,7 @@ pub(super) fn open_with_clock(
         else {
           crate::session::SessionPurpose::Chat
         },
-        primary_agent_id: forge_thread_identity::primary_agent_id(&session_id),
+        primary_agent_id: forge_provider_api::identity::primary_agent_id(&session_id),
         id: session_id,
         name: requested_new_session_name.unwrap_or_default().to_owned(),
         workspace: workspace.clone(),
@@ -211,7 +210,6 @@ pub(super) fn open_with_clock(
           .as_ref()
           .map_or(Default::default(), |preference| preference.shell),
         approval_mode: ApprovalMode::Ask,
-        active_task: None,
         created_at_ms: now_ms,
         updated_at_ms: now_ms,
         lease_owner: None,
@@ -220,11 +218,12 @@ pub(super) fn open_with_clock(
         context_usage: None,
       };
       session.acquire_lease(&request.client_id)?;
-      SessionMetadata::new(session, None, previous_session.is_none())
+      SessionMetadata::new(session.with_task(None), None, previous_session.is_none())
     }
   };
   let SessionMetadata {
-    mut session,
+    session: SessionRecord { details: mut session, mut active_task },
+    mut task_payload,
     mut overrides,
     repository_id,
     root_history,
@@ -243,7 +242,8 @@ pub(super) fn open_with_clock(
     if destination_repository.is_none() || repository_id != destination_repository {
       // The plan history remains readable, but its execution authority is
       // local.
-      session.active_task = None;
+      active_task = None;
+      task_payload = None;
     }
     session.workspace.clone_from(&workspace);
     let preference = workspace_settings.choice.as_ref();
@@ -297,7 +297,7 @@ pub(super) fn open_with_clock(
   let mut registry = ServiceRegistry::default();
   let approvals = registry.register(|| {
     let approvals = Approvals::new(runtime.permission_store.clone());
-    approvals.configure_timeout(&session.id, session.approval_timeout)?;
+    approvals.configure_timeout(session.approval_timeout)?;
     Ok(Arc::new(approvals))
   })?;
   store.lock_session(&session.id, &request.client_id)?;
@@ -310,6 +310,7 @@ pub(super) fn open_with_clock(
       &request.client_id,
       &previous,
       destination_repository.as_deref(),
+      active_task.is_none(),
     )?;
   }
   else if let Some((_, reservation)) = discussion {
@@ -320,10 +321,10 @@ pub(super) fn open_with_clock(
     // parent; the owned save that follows publishes the new session like any
     // other.
     session_history::create_cross_provider_fork(&mut store, &source.id, &session)?;
-    store.save_session(&session)?;
+    store.save_session_details(&session)?;
   }
   else if created_session && !provisional {
-    store.save_session(&session)?;
+    store.save_session_details(&session)?;
   }
   // Opening saved sessions must not turn their models into workspace defaults.
   let seed_preference = created_session
@@ -355,7 +356,7 @@ pub(super) fn open_with_clock(
   let mut capability = provider_descriptor.capability.clone();
   capability.native_fork = session.native_fork || capability.native_fork;
   capability.native_compact = session.native_compact || capability.native_compact;
-  let task_checkpoint = match session.active_task.as_ref().map(|task| &task.workflow) {
+  let task_checkpoint = match active_task.as_ref().map(|task| &task.workflow) {
     Some(crate::task::WorkflowSnapshot::Goal { goal }) => goal.workspace_checkpoint.as_ref(),
     Some(crate::task::WorkflowSnapshot::Implement { execution }) => {
       execution.record.baseline_checkpoint.as_ref()
@@ -371,7 +372,6 @@ pub(super) fn open_with_clock(
       Ok(Arc::new(checkpoint))
     })
     .transpose()?;
-  session.active_task = None;
   let (following_usage, cold_check_setup) = if created_session {
     (None, None)
   }
@@ -381,7 +381,7 @@ pub(super) fn open_with_clock(
       store.follow_up_check_setup(&session.id)?,
     )
   };
-  approvals.apply_write_scope(&session.id, session.access.write_access);
+  approvals.apply_write_scope(session.access.write_access);
   registry.register(|| Ok(LspSelection::new(shared.desired.lsp_tools.unwrap_or(true))))?;
   let timeline = registry.register(|| {
     Ok(Arc::new(SharedTimeline::new(SessionTimeline::with_clock(
@@ -410,7 +410,7 @@ pub(super) fn open_with_clock(
       session.purpose == crate::session::SessionPurpose::InlineDiscussion,
       &submission_store,
       workspace,
-      commands.clone(),
+      commands,
       pending.clone(),
     )?))
   })?;
@@ -449,17 +449,13 @@ pub(super) fn open_with_clock(
     Ok(Arc::new(name::SessionName::new(metadata)))
   })?;
   registry.register(|| {
-    Ok(Arc::new(provider::SessionProvider::new(&provider_runtime, &session, output.clone())?))
+    Ok(Arc::new(provider::SessionProvider::new(&provider_runtime, &session)?))
   })?;
-  let cache = registry.register(|| {
-    if created_session {
-      return store.new_session_cache(&session.id);
-    }
-    store.session_cache(&session.id)
-  })?;
+  let live_session = store.open_session(&session.id, active_task, task_payload)?;
+  live_session.runtime()?;
   registry.register::<PlanReviewStore>(|| Ok(Arc::default()))?;
-  registry.register(|| Ok(Arc::new(SessionTasks::new(cache, commands)?)))?;
   let view = Arc::new(SessionView {
+    session: live_session,
     services: registry,
     activity: RwLock::new(Default::default()),
     status_thoughts: AtomicBool::new(shared.desired.status_thoughts.unwrap_or(true)),
@@ -497,7 +493,7 @@ pub(super) fn open_with_clock(
   else {
     crate::history::fork_handoff::is_cross_provider_fork(&store, &session.id)?
   };
-  let live = Session {
+  let live = SessionRuntime {
     source_locations: request.source_locations,
     runtime,
     provider_fork,

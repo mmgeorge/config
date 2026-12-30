@@ -1,0 +1,114 @@
+//! Negotiate the editor connection before accepting application requests.
+
+pub use crate::host::HostConfig;
+use {
+  crate::{HostError, error::{Context, Result, ensure}},
+  forge_protocol::{RpcRequest, credit::Consumption, message::{ProtocolError, Request, Response}},
+  serde::{Deserialize, Serialize},
+};
+
+pub(crate) fn validate_context(request: &Request) -> Result<()> {
+  forge_protocol::contract::method_policy(&request.method)
+    .context("unknown Forge method")?
+    .validate_session(request.session_id.as_deref())
+    .map_err(|message| match request.method.as_str() {
+      Consumption::METHOD => HostError::Rpc { code: "invalid_request", message },
+      _ => HostError::Rejected(message),
+    })
+}
+
+/// Configure host services before admitting any application requests.
+#[derive(Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct HandshakeRequest {
+  pub protocol_version: u32,
+  #[serde(flatten)]
+  pub config: HostConfig,
+}
+
+impl TryFrom<&Request> for HandshakeRequest {
+  type Error = HostError;
+
+  fn try_from(request: &Request) -> Result<Self> {
+    ensure!(
+      request.method == Self::METHOD,
+      "first Forge request must initialize the host"
+    );
+    validate_context(request)?;
+    // An incompatible editor may send fields the current schema rejects.
+    let version = request
+      .params
+      .get("protocol_version")
+      .and_then(serde_json::Value::as_u64);
+    if version != Some(u64::from(crate::WIRE_VERSION)) {
+      return Err(HostError::ProtocolMismatch);
+    }
+    request
+      .decode_params::<Self>()
+      .context("decode Forge host handshake")?
+      .validate()
+  }
+}
+
+impl HandshakeRequest {
+  fn validate(self) -> Result<Self> {
+    for (path, label) in [
+      (&self.config.recovery_directory, "GitHub recovery directory"),
+      (&self.config.status_ignored_directory, "Status ignored directory"),
+      (&self.config.status_exit_log, "Status exit log"),
+      (&self.config.history_data_root, "Harness data root"),
+    ] {
+      if let Some(path) = path {
+        ensure!(path.is_absolute(), "{label} must be an absolute path");
+      }
+    }
+    if let Some(command) = &self.config.math_converter {
+      forge_harness::markdown_math::MarkdownMath::validate_command(command)?;
+    }
+    if let Some(directory) = &self.config.recovery_directory {
+      forge_github::Github::validate_recovery_directory(directory)?;
+    }
+    Ok(self)
+  }
+}
+
+impl RpcRequest for HandshakeRequest {
+  type Response = HandshakeResponse;
+
+  const METHOD: &'static str = "host.initialize";
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct HandshakeResponse {
+  pub(crate) provider_registry: serde_json::Value,
+  pub protocol_version: u32,
+}
+
+impl HandshakeResponse {
+  pub(crate) fn rejection(id: u64, error: &HostError) -> Result<Response> {
+    let failure = if matches!(error, HostError::ProtocolMismatch) {
+      let details = VersionMismatch { expected_version: crate::WIRE_VERSION };
+      ProtocolError::new("protocol_mismatch", error.to_string()).with_details(details)?
+    } else {
+      ProtocolError::new("invalid_request", error.diagnostic_message())
+    };
+    Ok(Response::failure(id, failure))
+  }
+
+  pub(crate) fn new() -> Self {
+    let providers = forge_providers::catalog();
+    Self {
+      protocol_version: crate::WIRE_VERSION,
+      provider_registry: serde_json::json!({
+        "default_provider": providers.default_id(),
+        "providers": providers.descriptors(),
+      }),
+    }
+  }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VersionMismatch {
+  pub expected_version: u32,
+}

@@ -1,6 +1,6 @@
 use {
   super::*,
-  forge_buffer::patch::BufferSnapshot,
+  forge_buffer::{MAX_COUNTER, identity::DocumentRevision, patch::BufferSnapshot},
   forge_harness::session::timeline::TranscriptSync,
   forge_provider_api::{
     ProviderErrorKind,
@@ -115,6 +115,11 @@ async fn streaming_prose_preserves_completed_fence() -> Result<()> {
   assert_eq!(current.id, fence.id);
   assert_eq!(current.metadata.visible_decoration, fence.metadata.visible_decoration);
   assert_eq!(current.text, fence.text);
+  let future = BufferSnapshot {
+    revision: DocumentRevision(MAX_COUNTER),
+    ..after
+  };
+  assert!(sync_transcript(&test, &future).await.is_err());
   let sync = sync_transcript(&test, &before).await?;
   assert!(sync.snapshot.is_none());
   let edits = sync

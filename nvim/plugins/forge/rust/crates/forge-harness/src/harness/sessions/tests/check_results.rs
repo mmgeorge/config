@@ -1,6 +1,6 @@
 use {
   crate::session::checks::CheckSupervisor,
-  crate::history::pending_messages::PendingInputs,
+  crate::history::pending::PendingInputs,
   crate::session::input::SessionInputQueue,
   crate::session::timeline::SharedTimeline,
 };
@@ -24,11 +24,10 @@ fn retain_completed_check_fixture(
 ) -> Result<()> {
   *run.placement = crate::session::timeline::TimelinePlacement::exchange(exchange);
   crate::history::check::admit(store, &run)?;
-  let message = crate::history::check::finish(store, &run, true)?;
+  let message = crate::history::check::finish(store, &run, true)?
+    .expect("a live exchange receives its check result");
   let writer = crate::history::writer::HistoryWriter::for_root(data_root)?;
-  if let (Some(pending_inputs), Some(message)) =
-    (writer.pending(run.placement.session_id()), message)
-  {
+  if let Some(pending_inputs) = writer.pending(run.placement.session_id()) {
     pending_inputs.publish(message);
   }
   Ok(())
@@ -59,10 +58,10 @@ fn enqueue_check_result(
   handle: &SessionHandle,
   result: forge_provider_api::forge::CheckResult,
 ) -> Result<()> {
-  use {crate::history::pending_messages, forge_provider_api::forge::TurnKind};
+  use {crate::history::pending, forge_provider_api::forge::TurnKind};
   let id = forge_exchange::checks::result::result_message_id(&result.run_id);
   let session_id = handle.context.view.session_id();
-  let message = pending_messages::PendingMessage::prepare(
+  let message = pending::PendingMessage::prepare(
     id,
     session_id.to_owned(),
     &crate::session::provider::ProviderInput::kind(TurnKind::CheckResult { result }),
@@ -78,7 +77,7 @@ async fn failed_stop_keeps_the_check_result_for_the_waiting_exchange() -> Result
 
   let root = tempfile::tempdir()?;
   let handle = start_fixture_session(root.path(), "waiting-check", None)?;
-  let session = handle.context.view.snapshot()?.session;
+  let session = handle.context.view.snapshot()?.session.details;
   let mut exchange = crate::history::test::running_exchange("waiting-for-check");
   exchange.session_id = session.id;
   exchange.agent_id = session.primary_agent_id;

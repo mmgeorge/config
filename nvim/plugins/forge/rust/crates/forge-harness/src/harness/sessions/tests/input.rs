@@ -5,7 +5,7 @@ use {
 };
 use {
   super::{
-    super::{Session, SessionFixture, SessionHandle, mock_session},
+    super::{SessionRuntime, SessionFixture, SessionHandle, mock_session},
     bootstrap::{drain_output, initialize, service},
   },
   crate::{
@@ -246,10 +246,7 @@ async fn queued_input_waits_for_an_editor_to_ask_for_delivery() -> Result<()> {
 
 #[tokio::test(start_paused = true)]
 async fn an_expired_approval_resumes_when_a_fork_releases_the_provider() -> Result<()> {
-  use {
-    crate::session::provider::{InvocationScope, ThreadIdentity, events},
-    forge_provider_api::permissions::{PermissionRequest, PermissionSubject, PermissionTarget},
-  };
+  use crate::session::provider::test_support::ApprovalTimeoutFixture;
 
   let fixture = InputSession::start("pending-approval").await?;
   let handle = &fixture.handle;
@@ -258,47 +255,22 @@ async fn an_expired_approval_resumes_when_a_fork_releases_the_provider() -> Resu
     .provider_slot
     .try_acquire()
     .expect("idle session");
-  let thread = ThreadIdentity::root(&fixture.session);
-  let (sink, _events) = events::channel(InvocationScope::new(thread.clone(), "weather"));
-  let approvals = handle.get::<Approvals>();
-  let request = PermissionRequest {
-    id: "wind".into(),
-    provider: forge_provider_api::ProviderId::new("mock")?,
-    subject: PermissionSubject::Unattached,
-    reason: None,
-    target_list: vec![PermissionTarget::Mcp {
-      target: "weather/forecast".into(),
-    }],
-  };
-  {
-    let decision = approvals.authorize(
-      crate::session::ApprovalMode::Ask,
-      request,
-      std::sync::Arc::new(crate::session::approvals::directory::DirectoryPolicy {
-        access: Default::default(),
-        amendment: None,
-        root_write_scope: None,
-        workspace: handle.context.view.data_root.clone(),
-        session_id: fixture.session.clone(),
-        settings_root: None,
-      }),
-      crate::session::provider::approval::ApprovalRequester::managed(Some(&sink)),
-    );
-    tokio::pin!(decision);
-    assert!(futures_util::poll!(&mut decision).is_pending());
-    // The paused clock advances to the approval deadline.
-    decision.await?;
-  }
+  let timeout = ApprovalTimeoutFixture::expire(
+    handle.get::<Approvals>(),
+    &fixture.session,
+    &handle.context.view.data_root,
+  )
+  .await?;
 
   // The next request confirms the session saw the timeout while the slot was
   // held.
   let seen = crate::session::command::CommandId::new("timeout-seen")?;
   handle.sender.command_status(seen).await?;
-  assert!(approvals.has_timeout_feedback(&thread)?);
+  assert!(timeout.feedback_pending()?);
   drop(blocked);
   let exchanges = fixture.settled_exchanges(1).await?;
   assert_eq!(exchanges.len(), 1);
-  assert!(!approvals.has_timeout_feedback(&thread)?);
+  assert!(!timeout.feedback_pending()?);
   fixture.finish().await
 }
 
@@ -537,7 +509,7 @@ pub(super) fn start_fixture_session(
 /// Reserve the turn in history through the session admission request.
 pub(super) fn admit_fixture_turn(
   store: &mut HistoryStore,
-  live: &Session,
+  live: &SessionRuntime,
   exchange: &crate::session::Exchange,
   requested_at: i64,
 ) -> Result<crate::session::provider::InvocationScope> {

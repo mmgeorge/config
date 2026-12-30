@@ -6,7 +6,7 @@ use {
   crate::{
     error::Result,
     session::{
-      Exchange, ExchangeAdmission, ExchangeOpening, ExchangeState, PendingUpdates, Session,
+      Exchange, ExchangeAdmission, ExchangeOpening, ExchangeState, PendingUpdates, SessionRuntime,
       TurnTarget,
       provider::{PromptMode, ProviderInput, ThreadIdentity},
       tasks::latest_turn_completed_normally,
@@ -26,7 +26,7 @@ use {
 /// answer. The exchange's own transcript keeps the timed-out request beside its
 /// tool row.
 pub(in crate::session::exchange) fn discard_answered_timeout_feedback(
-  session: &Session,
+  session: &SessionRuntime,
   exchange: &Exchange,
 ) -> Result<()> {
   if exchange.state() != ExchangeState::Complete || !latest_turn_completed_normally(exchange) {
@@ -41,7 +41,7 @@ pub(in crate::session::exchange) fn discard_answered_timeout_feedback(
 /// Stage approval-timeout feedback without borrowing session state across
 /// provider work.
 pub(in crate::session) fn begin_timeout_turn(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   sink: SessionUpdateSink,
 ) -> Result<(Option<InputRequest>, PendingUpdates)> {
   let root_thread = ThreadIdentity::root(&session.info.id);
@@ -64,11 +64,11 @@ pub(in crate::session) fn begin_timeout_turn(
     })?;
     let display = display?;
     let feedback = feedback.feedback();
-    if let Some(task) = session.view.get::<crate::session::tasks::SessionTasks>().current()? {
+    if let Some(task) = session.view.session.task()? {
       if let Some(source) = completed_turn
         && matches!(task.status(), TaskStatus::Running | TaskStatus::Waiting)
       {
-        session.view.get::<crate::session::tasks::SessionTasks>().add_timeout_to_follow_up(
+        session.view.session.add_timeout_to_follow_up(
           &mut session.store,
           &task.permit(),
           &source,

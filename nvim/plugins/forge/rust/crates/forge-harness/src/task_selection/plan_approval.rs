@@ -183,8 +183,8 @@ mod tests {
       review: None,
       generation: Default::default(),
     };
-    let (_root, _store, tasks) = crate::session::tasks::SessionTasks::test_goal();
-    let task = tasks.current()?.unwrap();
+    let (_root, _store, tasks) = crate::history::live_session::Session::test_goal();
+    let task = tasks.task()?.unwrap();
     let request = ExecuteSelection::default();
     let existing = PlanExecutionSelection::capture(&plan, Some(&task), request.clone())?;
     assert!(matches!(existing.validate_target(None), Err(TaskCommandError::MissingTask)));

@@ -1,6 +1,9 @@
 pub use forge_exchange::ProviderRetry;
 use {
-  super::{HarnessEventSink, HostEvent, ProviderPrompt, RetryEvent, TurnAddress, TurnReport},
+  super::{
+    HarnessEventSink, HostEvent, ProviderPrompt, RetryEvent, TurnAddress, TurnReport,
+    submission::SubmissionPolicy,
+  },
   crate::error::Result,
   std::time::Duration,
 };
@@ -84,7 +87,8 @@ pub(crate) async fn execute_until_ready(
         reason: reason.as_str().to_owned(),
       });
       replace_input(&mut prompt, super::ProviderInput::new(input));
-      prompt.request.submission = Some(submission_store.prepare_recovery_input(&prompt.request)?);
+      prompt.request.submission =
+        Some(submission_store.prepare(&prompt.request, SubmissionPolicy::Recovery)?);
       state.denial_sent = true;
       continue;
     }
@@ -104,7 +108,8 @@ pub(crate) async fn execute_until_ready(
     };
     state.address = Some(failure.address().clone());
     set_retry_input(&mut prompt);
-    prompt.request.submission = Some(submission_store.prepare_recovery_input(&prompt.request)?);
+    prompt.request.submission =
+      Some(submission_store.prepare(&prompt.request, SubmissionPolicy::Recovery)?);
     state.attempt += 1;
     let retry_at_ms =
       crate::clock::now_ms().saturating_add(i64::try_from(delay.as_millis()).unwrap_or(i64::MAX));

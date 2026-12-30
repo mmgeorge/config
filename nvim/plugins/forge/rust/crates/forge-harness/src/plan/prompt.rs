@@ -163,14 +163,3 @@ fn response_text(response: &super::PlanQuestionResponse) -> String {
     super::PlanQuestionResponse::Skipped => "[skipped]".into(),
   }
 }
-
-/// Record removed planned tests as review edits.
-pub(crate) fn removed_test_edits(tests: &[super::PlanTestSelection]) -> Vec<PlanEdit> {
-  tests
-    .iter()
-    .map(|test| PlanEdit::RemoveTest {
-      file: test.file.clone(),
-      name: test.name.clone(),
-    })
-    .collect()
-}

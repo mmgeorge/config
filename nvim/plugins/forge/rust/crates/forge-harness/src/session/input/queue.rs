@@ -12,7 +12,7 @@ use {
   },
   crate::{
     error::{Context, Result, ensure},
-    history::pending_messages::PendingInputs,
+    history::pending::PendingInputs,
     session::{
       command::{Command, CommandRequest, ExpectedPauseRevision},
       command_records::{CommandRecordError, CommandRecords},
@@ -42,11 +42,40 @@ pub(crate) enum ProvisionalInputUpdate {
   Replay(InputUpdate),
 }
 
+/// Choose the route and ordering for a queued input claim.
+pub(crate) enum InputClaimMode {
+  /// Start a turn in ordinary queue order.
+  Turn,
+  /// Send to an existing turn in steering order.
+  Steering,
+  /// Start a turn in steering order while the previous exchange waits for checks.
+  TurnWhileChecksWait,
+}
+
+/// Change a queued input while its claim or native receipt still matches.
+pub(crate) enum InputTransition {
+  /// Update the send state and its evidence.
+  Status {
+    /// Next delivery state.
+    status: InputStatus,
+    /// Native receipt to bind to the input, if supplied.
+    submission_id: Option<String>,
+    /// Failure detail to show to the caller, if available.
+    error: Option<String>,
+  },
+  /// Restore an unsent steer as an independent follow-up under its input ID.
+  FollowUp,
+  /// Remove a delivered or superseded input.
+  Remove,
+}
+
 /// Carry the claimed message and the editor delta committed at the same
 /// revision.
 pub(crate) struct InputClaim {
+  /// Input at its newly claimed revision.
   pub(crate) message: InputMessage,
-  pub(crate) update: Option<InputUpdate>,
+  /// Editor update committed with the claim.
+  pub(crate) update: InputUpdate,
 }
 
 /// Keep editable drafts and pending provider inputs for a single session.
@@ -385,31 +414,6 @@ impl SessionInputQueue {
         .get(id)
         .map(|record| record.update.replay(&state.snapshot)),
     )
-  }
-
-  /// Check whether the queue resumed from the specified Stop.
-  pub(crate) fn resumed_recovery_hold(&self, hold: &str) -> Result<bool> {
-    let state = self.lock()?;
-    let snapshot = &state.snapshot;
-    if snapshot.suspended || snapshot.pause_operation_id.as_deref() != Some(hold) {
-      return Ok(false);
-    }
-    // Resume advances the revision while preserving the Stop identity used by
-    // delayed Send.
-    for record in state.operation.values() {
-      let InputRecord {
-        operation, update, ..
-      } = record;
-      if update.pause_revision == snapshot.pause_revision
-        && update.error.is_none()
-        && update.error_code.is_none()
-        && matches!(operation.action, InputAction::Resume)
-        && operation.pause_revision.checked_add(1) == Some(snapshot.pause_revision)
-      {
-        return Ok(true);
-      }
-    }
-    Ok(false)
   }
 
   /// A restoring Stop passed this submit before it could mutate the queue.
@@ -805,10 +809,11 @@ impl SessionInputQueue {
     }
   }
 
-  pub(crate) fn suspend(&self, suspended: bool, operation_id: Option<&str>) -> Result<InputUpdate> {
+  /// Suspend delivery and publish the pause revision.
+  pub(crate) fn suspend(&self, operation_id: Option<&str>) -> Result<InputUpdate> {
     let mut retained = self.lock()?;
     let mut mutation = QueueMutation::new(&mut retained.snapshot);
-    mutation.set_suspended(suspended);
+    mutation.set_suspended(true);
     mutation.record_pause_request(operation_id.map(str::to_owned));
     let mut update = InputUpdate::default();
     mutation.advance(&mut update);
@@ -1129,27 +1134,12 @@ impl SessionInputQueue {
     Ok(update)
   }
 
+  /// Claim the selected revision at the front of its delivery order.
   pub(crate) fn claim(
     &self,
     id: &str,
     revision: u64,
-    route: InputRoute,
-  ) -> Result<Option<InputClaim>> {
-    self.claim_with_order(id, revision, route, route == InputRoute::Steering)
-  }
-
-  /// Claim the next steer for a native turn while its exchange waits for
-  /// checks.
-  pub(crate) fn claim_steering_turn(&self, id: &str, revision: u64) -> Result<Option<InputClaim>> {
-    self.claim_with_order(id, revision, InputRoute::Turn, true)
-  }
-
-  fn claim_with_order(
-    &self,
-    id: &str,
-    revision: u64,
-    route: InputRoute,
-    steering_order: bool,
+    mode: InputClaimMode,
   ) -> Result<Option<InputClaim>> {
     let mut retained = self.lock()?;
     let snapshot = &retained.snapshot;
@@ -1172,18 +1162,22 @@ impl SessionInputQueue {
     {
       return Ok(None);
     }
-    let blocked = if steering_order {
-      snapshot.select_steering() != Some(index)
-    }
-    else {
-      snapshot.messages[..index].iter().any(|previous| {
+    let blocked = match mode {
+      InputClaimMode::Turn => snapshot.messages[..index].iter().any(|previous| {
         !(previous.is_stop_return()
           || matches!(previous.status(), InputStatus::Sending | InputStatus::Accepted))
-      })
+      }),
+      InputClaimMode::Steering | InputClaimMode::TurnWhileChecksWait => {
+        snapshot.select_steering() != Some(index)
+      },
     };
     if blocked {
       return Ok(None);
     }
+    let route = match mode {
+      InputClaimMode::Turn | InputClaimMode::TurnWhileChecksWait => InputRoute::Turn,
+      InputClaimMode::Steering => InputRoute::Steering,
+    };
     let mut mutation = QueueMutation::new(&mut retained.snapshot);
     let message = mutation.status_mut(index);
     message.claim(route);
@@ -1196,56 +1190,17 @@ impl SessionInputQueue {
     self.changed.notify_one();
     update.upsert.push(claimed.clone());
     Ok(Some(InputClaim {
-      update: Some(update),
+      update,
       message: claimed,
     }))
   }
 
-  #[cfg(test)]
-  pub(crate) fn set_status(
-    &self,
-    id: &str,
-    status: Option<InputStatus>,
-    submission_id: Option<String>,
-    error: Option<String>,
-  ) -> Result<InputUpdate> {
-    self
-      .update_matching_status(id, None, status, submission_id, error, None)?
-      .context("unconditional input change must produce an update")
-  }
-
-  /// Set the status or remove the input while the original claim or receipt
-  /// still matches.
-  pub(crate) fn set_status_if_current(
+  /// Apply a transition only while its original claim or receipt matches.
+  pub(crate) fn transition(
     &self,
     id: &str,
     guard: InputMatch<'_>,
-    status: Option<InputStatus>,
-    submission_id: Option<String>,
-    error: Option<String>,
-  ) -> Result<Option<InputUpdate>> {
-    self.update_matching_status(id, Some(guard), status, submission_id, error, None)
-  }
-
-  /// Restore an unsent steer as an independent follow-up under its existing
-  /// input identity.
-  pub(crate) fn follow_up_if_current(
-    &self,
-    id: &str,
-    guard: InputMatch<'_>,
-  ) -> Result<Option<InputUpdate>> {
-    self.update_matching_status(id, Some(guard), Some(InputStatus::Queued), None, None, Some(false))
-  }
-
-  /// Check the input match and commit the change under one queue lock.
-  fn update_matching_status(
-    &self,
-    id: &str,
-    guard: Option<InputMatch<'_>>,
-    status: Option<InputStatus>,
-    submission_id: Option<String>,
-    error: Option<String>,
-    can_steer: Option<bool>,
+    transition: InputTransition,
   ) -> Result<Option<InputUpdate>> {
     let mut retained = self.lock()?;
     let Some(index) = retained
@@ -1254,20 +1209,15 @@ impl SessionInputQueue {
       .iter()
       .position(|message| message.id.as_str() == id)
     else {
-      if guard.is_some() {
-        return Ok(None);
-      }
-      return Ok(Some(InputUpdate {
-        revision: retained.snapshot.revision,
-        snapshot: Some(retained.snapshot.clone()),
-        ..Default::default()
-      }));
+      return Ok(None);
     };
-    if guard.is_some_and(|guard| !guard.admits(&retained.snapshot.messages[index])) {
+    if !guard.admits(&retained.snapshot.messages[index]) {
       return Ok(None);
     }
     let mut update = InputUpdate::default();
-    if retained.snapshot.messages[index].status() == InputStatus::Accepted && status.is_some() {
+    if retained.snapshot.messages[index].status() == InputStatus::Accepted
+      && !matches!(transition, InputTransition::Remove)
+    {
       return Ok(Some(InputUpdate {
         revision: retained.snapshot.revision,
         snapshot: Some(retained.snapshot.clone()),
@@ -1275,25 +1225,29 @@ impl SessionInputQueue {
       }));
     }
     let mut mutation = QueueMutation::new(&mut retained.snapshot);
-    if let Some(status) = status {
-      let message = mutation.status_mut(index);
-      if let Some(can_steer) = can_steer {
-        message.can_steer = can_steer;
-      }
-      message.set_status(status, submission_id, error)?;
-      message.revision += 1;
-      update.upsert.push(message.clone());
-      // A failed user prompt stays first and blocks every later follow-up until
-      // it is retried, so the queue is paused and says so, as restart recovery
-      // leaves it. A newer automatic prompt enters ahead of it and resumes the
-      // queue, as after an interrupt.
-      if status == InputStatus::Failed && message.kind.is_composer_input() {
-        mutation.set_suspended(true);
-      }
-    }
-    else {
-      mutation.remove(index);
-      update.removed.push(id.into());
+    match transition {
+      InputTransition::Status { status, submission_id, error } => {
+        let message = mutation.status_mut(index);
+        message.set_status(status, submission_id, error)?;
+        message.revision += 1;
+        update.upsert.push(message.clone());
+        // A failed composer prompt blocks its successors until explicit retry
+        // or a new prompt resumes the queue.
+        if status == InputStatus::Failed && message.kind.is_composer_input() {
+          mutation.set_suspended(true);
+        }
+      },
+      InputTransition::FollowUp => {
+        let message = mutation.status_mut(index);
+        message.set_status(InputStatus::Queued, None, None)?;
+        message.can_steer = false;
+        message.revision += 1;
+        update.upsert.push(message.clone());
+      },
+      InputTransition::Remove => {
+        mutation.remove(index);
+        update.removed.push(id.into());
+      },
     }
     mutation.advance(&mut update);
     self.save_changes(mutation, None, None)?;

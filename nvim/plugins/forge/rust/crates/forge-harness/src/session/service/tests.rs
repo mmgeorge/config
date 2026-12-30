@@ -2,7 +2,7 @@ use {
   super::ServiceRegistry,
   crate::{
     error::{HarnessError, Result},
-    history::{pending_messages::PendingInputs, session_cache::SessionCache},
+    history::pending::PendingInputs,
     session::{
       command_records::CommandRecords,
       provider::submission::SubmissionStore,
@@ -53,7 +53,7 @@ async fn opening_shares_submission_evidence_and_isolates_live_state() -> Result<
   let terrace = terrace.view();
   let orchard = orchard.view();
 
-  assert_ne!(terrace.get::<SessionCache>().session_id(), orchard.get::<SessionCache>().session_id());
+  assert_ne!(terrace.session.session_id(), orchard.session.session_id());
   assert!(Arc::ptr_eq(terrace.get::<SubmissionStore>(), orchard.get::<SubmissionStore>()));
   assert!(!Arc::ptr_eq(terrace.get::<PendingInputs>(), orchard.get::<PendingInputs>()));
   assert!(!Arc::ptr_eq(terrace.get::<CommandRecords>(), orchard.get::<CommandRecords>()));

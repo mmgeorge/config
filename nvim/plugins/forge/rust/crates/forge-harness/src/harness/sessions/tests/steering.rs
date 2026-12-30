@@ -1,6 +1,6 @@
 use crate::session::timeline::SharedTimeline;
 use {
-  crate::history::pending_messages::PendingInputs,
+  crate::history::pending::PendingInputs,
   crate::session::input::SessionInputQueue,
   crate::session::provider::SessionProvider,
   crate::session::provider::submission::SubmissionStore,
@@ -462,7 +462,7 @@ impl SteeringReceiptFixture {
       let session = handle.context.view.session_id();
       let mut exchange = crate::history::test::running_exchange("steering-restart");
       exchange.session_id = session.to_owned();
-      exchange.agent_id = forge_thread_identity::primary_agent_id(session);
+      exchange.agent_id = forge_provider_api::identity::primary_agent_id(session);
       let scope = start_steering_turn(handle, &mut store, &mut exchange).await?;
       let status = crate::session::phase::SessionPhase::Working {
         duration_ms: 0,
@@ -617,12 +617,13 @@ async fn session_loss_after_steering_acceptance_keeps_one_interrupted_turn() -> 
     [&session],
     |row| Ok((row.get(0)?, row.get(1)?)),
   )?;
-  let attempt = handle
-    .get::<SubmissionStore>()
-    .latest_input_record(&session, "recover")?
-    .context("admitted input has no live send attempt")?;
-  assert!(matches!(attempt.send_state, SubmissionStatus::Sending));
-  let submission = handle.get::<SubmissionStore>().submission(&attempt.id)?;
+  let input = handle.get::<SessionInputQueue>().snapshot()?;
+  let receipt = input.messages.iter()
+    .find(|message| message.id.as_str() == "recover")
+    .and_then(|message| message.submission_id())
+    .context("admitted input has no live receipt")?;
+  let submission = handle.get::<SubmissionStore>().submission(receipt)?;
+  assert!(matches!(submission.record()?.send_state, SubmissionStatus::Sending));
   let exchange_id = exchange.to_string();
   loop {
     let started = handle
@@ -695,7 +696,7 @@ async fn session_loss_after_steering_acceptance_keeps_one_interrupted_turn() -> 
 async fn session_loss_drops_uncommitted_steering() -> Result<()> {
   let root = tempfile::tempdir()?;
   let handle = start_fixture_session(root.path(), "steering-restart", None)?;
-  let session = handle.context.live.lock().await.snapshot()?.session;
+  let session = handle.context.live.lock().await.snapshot()?.session.details;
   let mut exchange = crate::history::test::running_exchange("steering-restart");
   exchange.session_id = session.id.clone();
   exchange.agent_id = session.primary_agent_id;
@@ -757,14 +758,14 @@ async fn claim_steering_input(
   Arc<crate::session::provider::submission::Submission>,
 )> {
   use crate::session::{
-    input::{InputRoute, InputStatus},
+    input::{InputClaimMode, InputMatch, InputStatus, InputTransition},
     provider::submission::SubmissionPolicy,
   };
   let scope = start_steering_turn(handle, store, exchange).await?;
   let input = queue_prompt(handle, "accepted-steer", "Keep the accepted prompt")?;
   let queue = handle.get::<SessionInputQueue>();
   let message = queue
-    .claim(input.id.as_str(), input.revision, InputRoute::Steering)?
+    .claim(input.id.as_str(), input.revision, InputClaimMode::Steering)?
     .context("claimed steering input")?
     .message;
   let request = crate::session::provider_request::input_submission_request(
@@ -774,13 +775,16 @@ async fn claim_steering_input(
   )?;
   let submission = handle
     .get::<SubmissionStore>()
-    .prepare_input_request(&request, SubmissionPolicy::Editable(input.id.clone()))?;
-  queue.set_status(
+    .prepare(&request, SubmissionPolicy::Editable(input.id.clone()))?;
+  queue.transition(
     input.id.as_str(),
-    Some(InputStatus::Sending),
-    Some(submission.id().into()),
-    None,
-  )?;
+    InputMatch::Claimed(message.revision),
+    InputTransition::Status {
+      status: InputStatus::Sending,
+      submission_id: Some(submission.id().into()),
+      error: None,
+    },
+  )?.context("claimed input lost its revision")?;
   let attempt = submission.record()?.attempt_id.clone();
   submission.bind_steering_scope(attempt.clone(), scope.clone())?;
   submission

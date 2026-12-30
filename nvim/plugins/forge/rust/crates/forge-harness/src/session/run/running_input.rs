@@ -165,7 +165,7 @@ impl RunningInput {
   /// lock during it.
   async fn apply_update(
     &mut self,
-    live: &Arc<Mutex<Session>>,
+    live: &Arc<Mutex<SessionRuntime>>,
     event: ExchangeEvent,
   ) -> Result<ExchangeAction> {
     let mut live = live.clone().lock_owned().await;
@@ -191,7 +191,7 @@ impl RunningInput {
   /// Apply one tool request after checking whether a command stopped the input.
   pub(super) async fn apply_pending_callback(
     &mut self,
-    live: &Arc<Mutex<Session>>,
+    live: &Arc<Mutex<SessionRuntime>>,
     allow_callbacks: bool,
   ) {
     if !allow_callbacks || self.jobs.finished() {

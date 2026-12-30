@@ -1,6 +1,6 @@
 # Host methods
 
-The native connection owns these methods. None invokes a model, performs a remote mutation, or selects an active session. The shared contract supplies their transport policy.
+These methods configure or maintain the host and its shared services. The shared contract supplies their transport policy.
 
 All calls inherit the [request lifecycle and failure contract](lua-client.md#requestspec-callback-progress). Method failures do not select another session or close an otherwise valid connection.
 
@@ -9,10 +9,10 @@ All calls inherit the [request lifecycle and failure contract](lua-client.md#req
 Negotiate the client/host protocol and initialize host-owned storage paths.
 
 - **Context:** Host connection.
-- **Input:** protocol_version plus optional recovery_directory, status_ignored_directory, and git_config_cache_path.
-- **Result and effects:** Returns the negotiated version and startup/cache information.
+- **Input:** `protocol_version` and optional host settings.
+- **Result and effects:** Returns the negotiated version and provider registry.
 - **Boundary:** A version mismatch prevents feature dispatch.
-- **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-host/src/connection.rs`](../../rust/crates/forge-host/src/connection.rs).
+- **Inspected source:** [Handshake](../../rust/crates/forge-host/src/handshake.rs) and [host setup](../../rust/crates/forge-host/src/host.rs).
 
 **Transport:** Session ID forbidden. Readiness: `host`. Admission: `control`.
 
@@ -23,21 +23,47 @@ The first frame on a new connection must be this request. The decoder rejects un
 | Field | Type and default | Meaning |
 | --- | --- | --- |
 | `protocol_version` | Required unsigned 32-bit integer | Must equal the [wire version](../../forge/protocol-version.txt) embedded when the host was built. |
-| `recovery_directory` | Optional path string, omitted/null means unconfigured | Directory for GitHub mutation recovery records. |
-| `status_ignored_directory` | Optional path string, omitted/null means unconfigured | Directory for persisted Status ignore state. |
-| `git_config_cache_path` | Optional absolute path string, omitted/null disables this initialization step | Git configuration-location cache file. A relative path fails validation. |
+| `history_data_root` | Optional absolute path | History root used by [`history.prune`](#historyprune). |
+| `recovery_directory` | Optional absolute path | Directory for GitHub mutation recovery records. |
+| `status_ignored_directory` | Optional absolute path | Directory for persisted Status ignore state. |
+| `status_exit_log` | Optional absolute path | Log for Status writes that settle while the host shuts down. |
+| `status_delivery_timing` | Boolean, default `false` | Record timing for Status updates sent to the editor. |
+| `log_level` | Optional log level | Default level for Harness tracing. |
+| `diagnostic_skip_line_stats` | Boolean, default `false` | Skip Git line counts for diagnostics. |
+| `math_converter` | Optional array of strings | Executable and arguments for Markdown math conversion. |
 
-Success returns `protocol_version`. When a Git cache path is supplied, `git_config_cache` also reports its initialization `state`. A cache failure returns `state: "error"` and `warning` without failing the handshake. Invalid recovery or ignore configuration returns `invalid_request`. A version mismatch returns `protocol_mismatch` with `data.expected_version`, and the host closes instead of admitting feature work. No progress events accompany the handshake. Wait for its response before sending other requests. Reconnecting starts a new handshake and does not recover unknown mutation outcomes by itself.
+Success returns `protocol_version` and `provider_registry`, which contains the default provider ID and provider descriptors. The host replies with `invalid_request` on invalid settings or `protocol_mismatch` with `data.expected_version` when versions differ. It closes the connection after rejecting the handshake. Wait for a successful response before sending feature requests.
 
-For example, an editor and host using version 77 exchange these frames.
+An editor using version 94 starts with this frame.
 
 ```json
-{"id":1,"method":"host.initialize","params":{"protocol_version":77}}
+{"id":1,"method":"host.initialize","params":{"protocol_version":94}}
 ```
 
-```json
-{"id":1,"result":{"protocol_version":77}}
-```
+## `history.prune`
+
+Reclaim obsolete history versions and unreachable current-version data in the history root configured at handshake. Send an empty object after initialization. Harness can handle this request before opening a session.
+
+**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`.
+
+The response lists `removed_versions`, `skipped_versions`, and `version_failures`. `removed_objects` gives the number of objects removed from the current version when its sweep completes. `current_failure` reports a current-version sweep error when one occurs. Pruning requires exclusive access to a version. An open session or another process holding that version can leave work deferred.
+
+[Pruning request and report](../../rust/crates/forge-harness/src/history/pruning.rs)
+
+## `plan.diagram.render` and `plan.diagram.cancel`
+
+Render Mermaid source as a PNG. Send the render `id`, Mermaid `source`, and
+optional terminal `grid`. The result contains `png_base64`. Keep each ID
+unique among renders still running on the connection.
+
+Send `plan.diagram.cancel` with the same render `id` to request cancellation.
+The empty result acknowledges the cancellation request. Observe the original
+render's response to learn its outcome.
+
+Both methods require host readiness and omit the session ID. Render uses
+ordinary admission and cancel uses control admission.
+
+[Diagram renderer and request types](../../rust/crates/forge-host/src/diagram.rs)
 
 ## `host.shutdown`
 

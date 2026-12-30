@@ -109,7 +109,7 @@ async fn permanent_storage_failure_releases_waiters_and_keeps_provider_cleanup()
     .send(50, &sink)
     .await?;
   invoked.notified().await;
-  let before = handle.context.view.snapshot()?.session.access;
+  let before = handle.context.view.snapshot()?.session.details.access;
   let command = configuration::decode_permission(
     &SetPermission::new("provider-cleanup-timeout", PermissionChange::ToggleWriteEnabled)
       .into_request(51)?,
@@ -150,7 +150,8 @@ async fn permanent_storage_failure_releases_waiters_and_keeps_provider_cleanup()
   let session = handle.context.view.session_id().to_owned();
   {
     {
-      let connection = history.connection()?;
+      let lease = history.lease()?;
+      let connection = crate::history::test::fixture_connection(&lease);
       connection.execute_batch(
         "CREATE TEMP TRIGGER reject_session_write BEFORE INSERT ON notice
                  WHEN NEW.item_id='refused-session-notice'
@@ -177,13 +178,14 @@ async fn permanent_storage_failure_releases_waiters_and_keeps_provider_cleanup()
       },
     };
     let error = history
-      .commit_session(&session, |transaction| {
+      .commit(Some(&session), |transaction| {
         crate::history::test::write_task_notice(transaction, &notice)
           .map_err(forge_history::StorageError::from)
       })
       .expect_err("the failed write must report its cause");
     {
-      let connection = history.connection()?;
+      let lease = history.lease()?;
+      let connection = crate::history::test::fixture_connection(&lease);
       // Restore the fixture connection after the writer reports an unresolved
       // rollback.
       connection.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
@@ -207,7 +209,7 @@ async fn permanent_storage_failure_releases_waiters_and_keeps_provider_cleanup()
     matches!(rejected, Err(crate::session::command::ExecuteCommandError::OutcomeUncommitted)),
     "{rejected:?}"
   );
-  assert_eq!(handle.context.view.snapshot()?.session.access, before);
+  assert_eq!(handle.context.view.snapshot()?.session.details.access, before);
   // Reopening the session replaces the failed handle.
   async {
     loop {

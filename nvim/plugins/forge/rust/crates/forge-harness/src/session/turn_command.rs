@@ -6,7 +6,7 @@ use crate::session::input::SessionInputQueue;
 use crate::session::provider::SessionProvider;
 use {
   super::{
-    OutputUpdate, ExchangeEvent, Session,
+    OutputUpdate, ExchangeEvent, SessionRuntime,
     command::{
       CancellationOutcome, Command, CommandError, CommandId, CommandOutcome, ConfigurationChange,
       ConfigurationOutcome, ContextCompactionOutcome, InputId, InvocationDisposition,
@@ -172,7 +172,7 @@ impl TurnCommandRun {
     event: TurnCommandEvent,
     status: TurnStatus,
     running: Option<uuid::Uuid>,
-    live: &mut Session,
+    live: &mut SessionRuntime,
     services: &SessionContext,
     events: &mut Vec<OutputUpdate>,
   ) -> Progress {
@@ -227,7 +227,7 @@ impl TurnCommandRun {
     }
   }
 
-  fn start_change(&mut self, live: &mut Session) -> Progress {
+  fn start_change(&mut self, live: &mut SessionRuntime) -> Progress {
     let change = match &self.command.request.command {
       Command::ConfigureSession(ConfigurationChange::Settings(patch)) => {
         Change::Settings(patch.clone())
@@ -256,7 +256,7 @@ impl TurnCommandRun {
   /// Release admission only after committing the new configuration. A failure
   /// to restart cannot undo that commit. A declined compaction also lets the
   /// interrupted turn continue.
-  fn apply_change(&mut self, changed: Changed, live: &mut Session) -> Progress {
+  fn apply_change(&mut self, changed: Changed, live: &mut SessionRuntime) -> Progress {
     if self.steering().is_some() {
       if self.change.exchange.is_none() {
         return Ok(Some(Ok(NO_STEERING)));
@@ -308,7 +308,7 @@ impl TurnCommandRun {
     self.resume_provider(live, next)
   }
 
-  fn resume_provider(&mut self, live: &mut Session, next: Resume) -> Progress {
+  fn resume_provider(&mut self, live: &mut SessionRuntime, next: Resume) -> Progress {
     let exchange = self
       .change
       .exchange
@@ -330,7 +330,7 @@ impl TurnCommandRun {
 
   fn resume(
     &mut self,
-    live: &mut Session,
+    live: &mut SessionRuntime,
     next: Resume,
     resumed: Result<(), OperationError>,
   ) -> Progress {
@@ -363,7 +363,7 @@ impl TurnCommandRun {
 
   fn replace_turn(
     &mut self,
-    live: &mut Session,
+    live: &mut SessionRuntime,
     services: &SessionContext,
     events: &mut Vec<OutputUpdate>,
   ) -> Progress {
@@ -454,7 +454,7 @@ impl TurnCommandRun {
     &mut self,
     event: StopEvent,
     status: TurnStatus,
-    live: &mut Session,
+    live: &mut SessionRuntime,
     services: &SessionContext,
     events: &mut Vec<OutputUpdate>,
   ) -> Progress {
@@ -475,7 +475,7 @@ impl TurnCommandRun {
 
   fn start_rollback(
     &mut self,
-    live: &mut Session,
+    live: &mut SessionRuntime,
     provider: Option<OwnedRwLockWriteGuard<()>>,
   ) -> Progress {
     let rollback = self.rollback().expect("rollback command");
@@ -494,7 +494,7 @@ impl TurnCommandRun {
   fn save_rollback(
     &mut self,
     job: RollbackRun,
-    live: &mut Session,
+    live: &mut SessionRuntime,
     services: &SessionContext,
   ) -> Progress {
     let (result, updates) = job
@@ -589,7 +589,7 @@ impl TurnCommandRun {
     &mut self,
     status: &TurnStatus,
     running: Option<uuid::Uuid>,
-    live: &mut Session,
+    live: &mut SessionRuntime,
     services: &SessionContext,
     events: &mut Vec<OutputUpdate>,
   ) -> Result<bool, OperationError> {
@@ -678,7 +678,7 @@ fn busy() -> OperationError {
 }
 
 fn open_turn(
-  live: &mut Session,
+  live: &mut SessionRuntime,
   exchange: &ExchangeId,
   prompt: String,
   steering: Option<&[InputId]>,
@@ -701,7 +701,7 @@ fn open_turn(
 /// Open the turn that carries every steering draft still waiting, or give the
 /// drafts back.
 fn start_steering_turn(
-  live: &mut Session,
+  live: &mut SessionRuntime,
   services: &SessionContext,
   events: &mut Vec<OutputUpdate>,
   exchange: &ExchangeId,

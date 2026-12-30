@@ -7,7 +7,7 @@ use {
     history::session_lease::SessionMetadataWriter,
     protocol::session::RenameSession,
     session::provider::Provider,
-    session_info::SessionInfo,
+    session::record::SessionRecord,
   },
   forge_provider_api::BindingId,
   std::sync::{Arc, Mutex, Weak},
@@ -71,7 +71,7 @@ impl SessionName {
   }
 
   /// Rename the session without waiting for the provider call.
-  pub(crate) fn rename(&self, session_id: &str, request: RenameSession) -> Result<SessionInfo> {
+  pub(crate) fn rename(&self, session_id: &str, request: RenameSession) -> Result<SessionRecord> {
     crate::error::ensure!(
       request.session_id == session_id,
       "session rename must target the owning session"

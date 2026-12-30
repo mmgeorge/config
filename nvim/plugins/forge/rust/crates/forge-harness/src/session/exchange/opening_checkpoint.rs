@@ -30,7 +30,7 @@ pub(crate) struct OpeningCheckpoint {
 
 /// Reuse the exchange's pending capture for the task's first checkpoint.
 pub(super) fn opening_checkpoint(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   opening: &Opening<'_>,
 ) -> Result<Option<OpeningCheckpointJob>> {
   let staged = opening
@@ -48,9 +48,7 @@ pub(super) fn opening_checkpoint(
   );
   let executing = staged.mode == PromptMode::ExecutePlan;
   let task = session
-    .view
-    .get::<crate::session::tasks::SessionTasks>()
-    .current()?
+    .view.session.task()?
     .filter(|task| baseline_event(task, executing).is_some());
   let capture = if (executing || task.is_some())
     && let Some(job) = active.checkpoint.take()
@@ -75,7 +73,7 @@ pub(super) fn opening_checkpoint(
 }
 
 pub(super) fn save_opening_checkpoint(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   opening: &mut Opening<'_>,
   result: OpeningCheckpoint,
 ) -> Result<()> {
@@ -100,7 +98,7 @@ pub(super) fn save_opening_checkpoint(
   super::open_exchange::update_waiting_exchange(session, |session, active| {
     let checkpoint = result.checkpoint.and_then(|checkpoint| {
       if let Some(permit) = &active.task_permit {
-        permit.validate(session.view.get::<crate::session::tasks::SessionTasks>().current()?.as_ref())?;
+        permit.validate(session.view.session.task()?.as_ref())?;
       }
       Ok(checkpoint)
     });
@@ -109,14 +107,12 @@ pub(super) fn save_opening_checkpoint(
 }
 
 fn save_task_checkpoint(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   permit: TaskPermit,
   checkpoint: CheckpointRecord,
 ) -> Result<()> {
   let task = session
-    .view
-    .get::<crate::session::tasks::SessionTasks>()
-    .current()?
+    .view.session.task()?
     .context("workspace task was removed")?;
   permit.validate(Some(&task))?;
   let event = baseline_event(&task, true).context("task baseline changed during capture")?;
@@ -126,7 +122,7 @@ fn save_task_checkpoint(
     id,
     ..checkpoint.clone()
   });
-  session.view.get::<crate::session::tasks::SessionTasks>().apply_with_records(
+  session.view.session.apply_with_records(
     &mut session.store,
     &permit,
     event,
@@ -142,7 +138,7 @@ fn save_task_checkpoint(
 
 /// Release waiting tools on both success and failure.
 pub(in crate::session) fn save_active_checkpoint(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   active: &mut ActiveExchange,
   result: Result<CheckpointRecord>,
 ) -> Result<()> {
@@ -155,7 +151,7 @@ pub(in crate::session) fn save_active_checkpoint(
 }
 
 fn save_exchange_checkpoint(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   exchange: &mut Exchange,
   permit: Option<&TaskPermit>,
   mut checkpoint: CheckpointRecord,
@@ -166,7 +162,7 @@ fn save_exchange_checkpoint(
   );
   // Keep the task's change baseline even while its first input awaits provider
   // acceptance.
-  let task = session.view.get::<crate::session::tasks::SessionTasks>().current()?;
+  let task = session.view.session.task()?;
   let scope = exchange
     .check_scope_id
     .as_deref()
@@ -196,8 +192,7 @@ fn save_exchange_checkpoint(
       .is_some_and(|entry| exchange.input_message_id.as_deref() == Some(entry.id.as_str()));
   if let Some(event) = baseline_event(&task, for_task) {
     session
-      .view
-      .get::<crate::session::tasks::SessionTasks>()
+      .view.session
       .apply(&mut session.store, &task.permit(), event(id), session.clock.now_ms())?;
     session.task_checkpoint = Some(checkpoint);
   }

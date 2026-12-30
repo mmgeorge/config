@@ -48,7 +48,7 @@ pub(crate) fn record_plan_acceptance_request(
   }
   transaction.commit()?;
   if inserted && let Some(event) = event {
-    super::session_cache::cache_task_notice(store, event)?;
+    super::live_session::cache_task_notice(store, event)?;
   }
   Ok(())
 }
@@ -109,7 +109,7 @@ pub(crate) fn reject_terminal_request(
     },
   )?;
   transaction.commit()?;
-  super::session_cache::update_cached_terminal(store, session, id, detail)
+  super::live_session::update_cached_terminal(store, session, id, detail)
 }
 
 /// Commit the terminal receipt inside the task effect transaction.

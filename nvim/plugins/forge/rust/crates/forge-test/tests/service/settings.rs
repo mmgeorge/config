@@ -198,7 +198,7 @@ async fn antigravity_effort_is_selectable_before_the_first_prompt() -> Result<()
   let snapshot: forge_harness::protocol::session::SessionSnapshot = opened
     .decode_result()?
     .context("Antigravity failed to open")?;
-  let id = snapshot.session.id.as_str();
+  let id = snapshot.session.details.id.as_str();
   client
     .rpc(Some(id), ConfigureSession::default().effort("high"))
     .await?;
@@ -209,7 +209,7 @@ async fn antigravity_effort_is_selectable_before_the_first_prompt() -> Result<()
       .is_err()
   );
   let state = client.state(id).await?;
-  assert_eq!(state.session.effort, "high");
+  assert_eq!(state.session.details.effort, "high");
   host.shutdown(Duration::from_secs(5)).await
 }
 
@@ -276,7 +276,7 @@ async fn main_model_is_remembered_by_the_session_command() -> Result<()> {
   let session = test
     .store
     .load_session(&test.session)?
-    .context("missing session")?;
+    .context("missing session")?.details;
   let choice = test
     .store
     .load_preference(&session.workspace, "mock")?
@@ -329,12 +329,12 @@ async fn defaults_configured_before_opening_apply_to_the_first_session() -> Resu
   assert_eq!(initial.show_token_usage, Some(false));
   assert!(!initial.show_sticky_prompt);
   assert!(!initial.auto_scroll_timeline);
-  assert_eq!(initial.session.approval_mode, ApprovalMode::Deny);
-  assert_eq!(initial.session.access.read_access, DirectoryScope::Workspace);
-  assert_eq!(initial.session.access.write_access, WriteScope::Off);
-  assert_eq!(initial.session.model, "mock-model");
-  assert_eq!(initial.session.model, preview.model);
-  assert_eq!(initial.session.effort, preview.effort);
+  assert_eq!(initial.session.details.approval_mode, ApprovalMode::Deny);
+  assert_eq!(initial.session.details.access.read_access, DirectoryScope::Workspace);
+  assert_eq!(initial.session.details.access.write_access, WriteScope::Off);
+  assert_eq!(initial.session.details.model, "mock-model");
+  assert_eq!(initial.session.details.model, preview.model);
+  assert_eq!(initial.session.details.effort, preview.effort);
   host.shutdown(Duration::from_secs(5)).await
 }
 
@@ -610,7 +610,7 @@ async fn session_overrides_survive_permission_changes_without_changing_defaults(
     session_id: id.into(),
   };
   let snapshot = client.rpc(session, resume.clone()).await?;
-  let mut access = snapshot.session.access;
+  let mut access = snapshot.session.details.access;
   access.write_access = WriteScope::Workspace;
   client
     .rpc(
@@ -632,9 +632,9 @@ async fn session_overrides_survive_permission_changes_without_changing_defaults(
     .await?;
   assert_eq!(changed.state, ConfigurationState::Completed, "{changed:?}");
   let current = client.rpc(session, resume).await?;
-  assert_eq!(current.session.access.write_access, WriteScope::Workspace);
+  assert_eq!(current.session.details.access.write_access, WriteScope::Workspace);
   assert_eq!(current.access_preference.write_access, WriteScope::Workspace);
-  assert_eq!(current.session.approval_timeout, timeout);
+  assert_eq!(current.session.details.approval_timeout, timeout);
   assert!(!current.show_transcript_guides);
   assert!(!current.show_exchange_timestamps);
   assert!(!current.show_sticky_prompt);
@@ -654,6 +654,6 @@ async fn session_overrides_survive_permission_changes_without_changing_defaults(
   assert!(sibling.show_transcript_guides);
   assert!(sibling.show_exchange_timestamps);
   assert!(sibling.show_sticky_prompt);
-  assert_eq!(sibling.session.approval_timeout, timeout);
+  assert_eq!(sibling.session.details.approval_timeout, timeout);
   test.shutdown().await
 }

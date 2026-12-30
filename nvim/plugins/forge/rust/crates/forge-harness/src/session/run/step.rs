@@ -197,7 +197,7 @@ pub(super) async fn close_interrupted_turn(
 /// Start the first question tool with capacity, or reject the first callback
 /// after closure.
 pub(super) fn start_question_tools(runner: &mut SessionLoop, env: &SessionContext) {
-  use crate::session::question_tool::QuestionToolAdmission;
+  use crate::session::questions::QuestionToolAdmission;
 
   let open = scheduling::allowed_work(runner, env).open_question_tools;
   let Some(request) = runner.questions.take_tool(open)

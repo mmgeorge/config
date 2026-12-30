@@ -2,7 +2,7 @@ use {
   super::{Connection, Reader, Writer},
   crate::{
     error::{Context, Result},
-    services::SHUTDOWN_DEADLINE,
+    SHUTDOWN_DEADLINE,
   },
   forge_protocol::{
     codec,
@@ -41,9 +41,9 @@ async fn eof_abandons_a_stalled_writer() -> Result<()> {
   let connection = Connection::new(reader, output);
   let run = async {
     let (connection, config) = connection.handshake().await?;
-    let services = crate::services::Services::new(config)?.connect(connection.sender());
-    let router = services.router();
-    crate::Server { connection, services, router }.run().await
+    let host = crate::host::Host::new(config)?.connect(connection.sender());
+    let router = host.router();
+    crate::Server { connection, host, router }.run().await
   };
 
   // Outer guard on the paused clock; it fires only if shutdown never ends.

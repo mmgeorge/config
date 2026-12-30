@@ -44,7 +44,7 @@ pub(in crate::session) struct Opening<'a> {
 }
 
 impl ExchangeDraft {
-  pub(in crate::session) fn new(session: &Session, text: String) -> Result<Self> {
+  pub(in crate::session) fn new(session: &SessionRuntime, text: String) -> Result<Self> {
     crate::session::rollback_job::require_restore_recovered(session)?;
     Ok(Self {
       text,
@@ -74,7 +74,7 @@ impl Opening<'_> {
   }
 
   /// Decide whether question selection needs I/O.
-  pub(crate) fn requires_question_catalog(&self, live: &Session) -> Result<bool> {
+  pub(crate) fn requires_question_catalog(&self, live: &SessionRuntime) -> Result<bool> {
     if !self.is_question_message()
       && !live.view.get::<SessionQuestions>().snapshot().required_pending()
     {
@@ -117,7 +117,7 @@ impl OpeningStep {
 /// Open the exchange in input order. A captured checkpoint still belongs to a
 /// stopped opening.
 pub(super) fn advance_opening(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   request: &mut InputRequest,
   step: OpeningStep,
 ) -> Result<ExchangeAction> {
@@ -185,7 +185,7 @@ pub(super) fn advance_opening(
   close_earlier_exchanges(session, opening)
 }
 
-fn prepare_opening(session: &mut Session, opening: &mut Opening<'_>) -> Result<ExchangeAction> {
+fn prepare_opening(session: &mut SessionRuntime, opening: &mut Opening<'_>) -> Result<ExchangeAction> {
   if skip_finished_check_setup(session, opening)? {
     return Ok(OpeningStep::Skipped(Ok(())).publish(finish_without_turn(session)?));
   }
@@ -195,7 +195,7 @@ fn prepare_opening(session: &mut Session, opening: &mut Opening<'_>) -> Result<E
   task::configure_task_entry(session, opening)
 }
 
-fn admit_prompt(session: &mut Session, opening: &mut Opening<'_>) -> Result<ExchangeAction> {
+fn admit_prompt(session: &mut SessionRuntime, opening: &mut Opening<'_>) -> Result<ExchangeAction> {
   match admit_input(session, opening) {
     Ok(updates) => Ok(OpeningStep::Admitted.publish(updates)),
     Err(error) if matches!(error.kind(), crate::HarnessError::PromptRejectedError(_)) => {
@@ -209,7 +209,7 @@ fn admit_prompt(session: &mut Session, opening: &mut Opening<'_>) -> Result<Exch
 /// Finish each interrupted exchange before the prompt takes ownership of the
 /// workspace.
 fn close_earlier_exchanges(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   opening: &mut Opening<'_>,
 ) -> Result<ExchangeAction> {
   use pending_close::PendingClose;
@@ -237,7 +237,7 @@ fn close_earlier_exchanges(
 }
 
 fn prepare_provider_turn(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   opening: &mut Opening<'_>,
 ) -> Result<ExchangeAction> {
   if let Some(capture) = super::opening_checkpoint::opening_checkpoint(session, opening)? {
@@ -267,7 +267,7 @@ pub(crate) struct PreparedPrompt {
 
 /// Capture validated queued input and its attachments for the next turn.
 pub(in crate::session) fn begin_queued_turn(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   message: crate::session::input::InputMessage,
   submission: Arc<crate::session::provider::submission::Submission>,
   attachments: Vec<crate::attachment::InputAttachment>,
@@ -284,7 +284,7 @@ pub(in crate::session) fn begin_queued_turn(
 }
 
 /// Skip the provider when a prompt only confirms that check setup is finished.
-fn skip_finished_check_setup(session: &mut Session, opening: &Opening<'_>) -> Result<bool> {
+fn skip_finished_check_setup(session: &mut SessionRuntime, opening: &Opening<'_>) -> Result<bool> {
   if opening.is_staged()
     || !matches!(&opening.input.kind, InputKind::User)
     || !crate::session::project_checks::plan_is_configuring_checks(session)?
@@ -301,7 +301,7 @@ fn skip_finished_check_setup(session: &mut Session, opening: &Opening<'_>) -> Re
 /// Load the catalog when the session's or the question's model is still
 /// unverified.
 fn unverified_model_catalog(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   opening: &Opening<'_>,
 ) -> Result<Option<InheritedModelCatalog>> {
   if opening.is_staged()
@@ -313,7 +313,7 @@ fn unverified_model_catalog(
 }
 
 fn apply_model_catalog(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   opening: &mut Opening<'_>,
   catalog: provider_settings::ModelCatalogResult,
 ) -> Result<()> {
@@ -335,7 +335,7 @@ fn apply_model_catalog(
 }
 
 /// Save the input's exchange and collect the updates that show it.
-fn admit_input(session: &mut Session, opening: &mut Opening<'_>) -> Result<PendingUpdates> {
+fn admit_input(session: &mut SessionRuntime, opening: &mut Opening<'_>) -> Result<PendingUpdates> {
   if opening.draft.prepared_prompt.is_none() {
     opening.draft.prepared_prompt = Some(stage_input(session, opening)?);
   }
@@ -348,14 +348,14 @@ fn admit_input(session: &mut Session, opening: &mut Opening<'_>) -> Result<Pendi
 }
 
 /// Release an input that ends without a provider turn.
-fn finish_without_turn(session: &mut Session) -> Result<PendingUpdates> {
+fn finish_without_turn(session: &mut SessionRuntime) -> Result<PendingUpdates> {
   let patch = super::timeline_updates::reconcile_timeline(session)?;
   crate::session::pending_updates::pending_updates(session, vec![SessionUpdate::DocumentChanged(
     patch,
   )])
 }
 
-fn stage_input(session: &mut Session, opening: &mut Opening<'_>) -> Result<PreparedPrompt> {
+fn stage_input(session: &mut SessionRuntime, opening: &mut Opening<'_>) -> Result<PreparedPrompt> {
   let previous = std::mem::replace(
     &mut session.submitted_attachments,
     std::mem::take(&mut opening.draft.attachments),
@@ -374,7 +374,7 @@ fn stage_input(session: &mut Session, opening: &mut Opening<'_>) -> Result<Prepa
 
 /// Advance the oldest unfinished exchange. Return `None` once none remains.
 fn advance_earlier_close(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   opening: &mut Opening<'_>,
 ) -> Result<Option<pending_close::PendingClose>> {
   if opening.draft.closing_exchange.is_none() {
@@ -391,7 +391,7 @@ fn advance_earlier_close(
 
 /// Record a failed close in history so a later prompt can retry it.
 fn finish_earlier_step(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   opening: &mut Opening<'_>,
   step: Result<pending_close::PendingClose>,
 ) -> Result<pending_close::PendingClose> {
@@ -418,7 +418,7 @@ fn finish_earlier_step(
 
 /// Bind one native submission to its exchange before provider setup starts.
 pub(in crate::session) fn stage_turn(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   text: &str,
   mode: PromptMode,
   target: TurnTarget<'_>,
@@ -430,11 +430,10 @@ pub(in crate::session) fn stage_turn(
     None => {
       session
         .view.get::<crate::session::provider::submission::SubmissionStore>()
-        .prepare(&crate::session::provider_request::provider_request(
-          session,
-          input.clone(),
-          mode,
-        )?)?
+        .prepare(
+          &crate::session::provider_request::provider_request(session, input.clone(), mode)?,
+          crate::session::provider::submission::SubmissionPolicy::UnkeyedPrompt,
+        )?
     },
   };
   let opens_exchange = matches!(target, TurnTarget::Open(_));
@@ -454,7 +453,7 @@ pub(in crate::session) fn stage_turn(
 }
 
 /// Open the exchange after the preceding exchange has finished.
-fn start_prepared_exchange(session: &mut Session, opening: &mut Opening<'_>) -> Result<()> {
+fn start_prepared_exchange(session: &mut SessionRuntime, opening: &mut Opening<'_>) -> Result<()> {
   if session
     .turn_cancellation
     .submission_flag()

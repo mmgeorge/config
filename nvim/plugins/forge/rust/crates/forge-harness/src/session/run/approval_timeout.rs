@@ -3,7 +3,7 @@
 
 use {
   super::{editor_updates::send_updates, *},
-  crate::{history::session_cache::SessionCache, session::provider::approval::Approvals},
+  crate::session::provider::approval::Approvals,
 };
 
 /// Check whether an expired approval may start its own turn now.
@@ -57,7 +57,7 @@ pub(super) fn waiting(services: &SessionContext) -> Result<bool> {
   if services.cancellation.is_requested() || !view.get::<Approvals>().has_timeout_feedback(&root)? {
     return Ok(false);
   }
-  let cache = view.get::<SessionCache>().runtime()?;
+  let cache = view.session.runtime()?;
   let plan = cache.active_plan();
   Ok(!plan.is_some_and(|plan| plan.review_questions().is_some()))
 }

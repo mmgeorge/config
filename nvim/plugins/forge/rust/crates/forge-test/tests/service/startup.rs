@@ -191,7 +191,7 @@ async fn resume(provisional: bool) -> Result<()> {
     .submit(&session, "original", "Keep this request")
     .await?;
   settled(&store, &session, 1).await?;
-  let saved = store.load_session(&session)?.context("missing session")?;
+  let saved = store.load_session(&session)?.context("missing session")?.details;
   let retained = saved.provider_session_id.context("missing native thread")?;
   assert!(saved.provider_checkpoint_id.is_some());
   first.shutdown(Duration::from_secs(5)).await?;
@@ -224,7 +224,7 @@ async fn resume(provisional: bool) -> Result<()> {
   );
   let reopened = store
     .load_session(&session)?
-    .context("lost saved history")?;
+    .context("lost saved history")?.details;
   assert_eq!(reopened.provider_session_id.as_deref(), Some(retained.as_str()));
   assert_eq!(reopened.provider_checkpoint_id, saved.provider_checkpoint_id);
   assert_eq!(reopened.name, saved.name);
@@ -269,7 +269,7 @@ async fn deleting_a_session_whose_provider_failed_to_start_succeeds_at_once() ->
     .client
     .rpc(Some(&test.session), NewSessionRequest::default())
     .await?;
-  let session_id = created.session.id;
+  let session_id = created.session.details.id;
   startup_notice(&mut test.client).await?;
 
   let request = DeleteSession {
@@ -285,7 +285,7 @@ async fn deleting_a_session_whose_provider_failed_to_start_succeeds_at_once() ->
 pub(super) async fn saved_session(
   client: &mut Client,
   source: &str,
-) -> Result<forge_harness::session::SessionInfo> {
+) -> Result<forge_harness::session::SessionDetails> {
   use {
     forge_harness::protocol::session::NewSessionRequest, forge_test::protocol::session::StopSession,
   };
@@ -304,7 +304,7 @@ pub(super) async fn saved_session(
 pub(super) async fn open_attached(
   client: &mut Client,
   request: forge_harness::protocol::session::NewSessionRequest,
-) -> Result<forge_harness::session::SessionInfo> {
+) -> Result<forge_harness::session::SessionDetails> {
   use forge_harness::protocol::session::{NewSessionRequest, SessionSnapshot};
   #[derive(serde::Serialize)]
   struct Opening {
@@ -343,7 +343,7 @@ pub(super) async fn open_attached(
       .await?;
     forge_harness::ensure!(ready.execution_ready, "session failed to open: {:?}", ready.error);
   }
-  Ok(opened.snapshot.session)
+  Ok(opened.snapshot.session.details)
 }
 
 /// Attach a new interactive owner while its native binding is still opening.
@@ -371,7 +371,7 @@ async fn attach_interactive(
   let snapshot: SessionSnapshot = opened
     .decode_result()?
     .context("missing provisional session")?;
-  let session = snapshot.session.id;
+  let session = snapshot.session.details.id;
   #[expect(
     clippy::disallowed_methods,
     reason = "observe the provisional session through an independent history reader"
@@ -473,7 +473,7 @@ async fn provisional_input(fail: bool, stop: bool) -> Result<()> {
     assert_eq!(turn.input.label(), "Water seedlings");
     let saved = store
       .load_session(&session)?
-      .context("committed session missing")?;
+      .context("committed session missing")?.details;
     assert!(saved.provider_session_id.is_some());
     assert_eq!(settled(&store, &session, 1).await?[0].prompt, "Water seedlings");
     assert!(turns.try_recv().is_err());

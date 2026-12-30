@@ -4,11 +4,11 @@ use {
   super::{
     SharedTimeline, SessionView, context::SessionContext,
     questions::{QuestionEvent, SessionQuestions},
-    tasks::SessionTasks,
+
   },
   crate::{
     error::Context,
-    history::pending_messages::{PendingInputs, PendingSource, QuestionSource},
+    history::pending::{PendingInputs, PendingSource, QuestionSource},
     session::{
       input::{InputKind, InputMessage, SessionInputQueue, can_send},
       provider::submission::SubmissionStore,
@@ -110,7 +110,7 @@ pub(super) fn pending_reply(
 ) -> crate::error::Result<Option<InputMessage>> {
   let pending = services.get::<PendingInputs>();
   let questions = services.get::<SessionQuestions>();
-  for message in pending.question_replies() {
+  for message in pending.snapshot(|message| matches!(message.source, PendingSource::Question(_))) {
     let PendingSource::Question(QuestionSource {
       operation_id: _,
       exchange_ids: _,
@@ -133,7 +133,7 @@ pub(super) fn pending_reply(
       .replies()
       .and_then(|replies| replies.split_first())
       .context("pending question batch has no replies")?;
-    let task = services.get::<SessionTasks>().current()?;
+    let task = services.view.session.task()?;
     let disposition = questions.reply_disposition(
       task_id.as_deref(),
       std::iter::once(reply).chain(additional_replies),
@@ -171,7 +171,9 @@ pub(super) fn pending_reply(
 pub(super) fn pending_clarification(
   services: &SessionContext,
 ) -> crate::error::Result<Option<InputMessage>> {
-  for pending in services.get::<PendingInputs>().snapshot() {
+  for pending in services
+    .get::<PendingInputs>()
+    .snapshot(|message| matches!(message.source, PendingSource::Clarification { .. })) {
     let PendingSource::Clarification {
       target,
       text,

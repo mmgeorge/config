@@ -1,7 +1,7 @@
 //! Data captured for one editor update.
 use {
   super::{
-    ActiveElicitation, ArtifactSummary, PlanRecord, ProviderCapability, SessionInfo,
+    ActiveElicitation, ArtifactSummary, PlanRecord, ProviderCapability, SessionRecord,
     agents::AgentDestination,
   },
   serde::{Deserialize, Serialize},
@@ -46,7 +46,7 @@ pub struct LiveSessionSnapshot {
   pub(crate) runtime_epoch: String,
   pub(crate) snapshot_revision: u64,
   pub(crate) active_check_run: Option<String>,
-  pub session: SessionInfo,
+  pub session: SessionRecord,
   pub(crate) capability: ProviderCapability,
   pub(crate) no_checkpoint: bool,
   pub(crate) restore_recovery: Option<InterruptedRestore>,

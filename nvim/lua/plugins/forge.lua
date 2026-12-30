@@ -18,7 +18,6 @@ return {
       "ForgeHarness", "ForgeHarnessNew", "ForgeHarnessLog", "ForgeConfig", "ForgePrune", "ForgePermissions", "ForgeStartupLog",
       "ForgeInline", "ForgeAsk",
       "ForgeGitConfigCacheReset",
-      "ForgeCache",
       "ForgeDebugCommitPromptPreview",
     },
     init = function()
@@ -127,9 +126,6 @@ return {
       vim.api.nvim_create_user_command("ForgeWorktreeOpen", function()
         require("forge.views.status.worktree").open_current()
       end, { desc = "Open an existing worktree in WezTerm" })
-      vim.api.nvim_create_user_command("ForgeCache", function()
-        require("forge.views.cache").open()
-      end, { desc = "Inspect Forge analysis cache counts" })
       vim.api.nvim_create_user_command("ForgeDebugCommitPromptPreview", function(command)
         require("forge.views.commit_prompt_preview").open({ comparison = command.args ~= "" and command.args or "status" })
       end, {

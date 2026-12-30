@@ -237,7 +237,7 @@ async fn simultaneous_invocations_keep_distinct_directory_write_policies() -> Re
   assert_eq!(write(&read_only).await?, ApprovalResolution::DenyPolicy);
   assert_eq!(write(&writable).await?, ApprovalResolution::AllowOnce);
 
-  approvals.apply_write_scope(&request.harness_session_id, WriteScope::Off);
+  approvals.apply_write_scope(WriteScope::Off);
   assert_eq!(write(&writable).await?, ApprovalResolution::DenyPolicy);
   Ok(())
 }

@@ -10,7 +10,8 @@ use {
     error::{Context, Result, ensure},
     history::inspection::SessionReader,
     session::{
-      Exchange, ExchangeNode, ExchangeOpening, ExchangeState, HistoryDisposition, SessionInfo,
+      Exchange, ExchangeNode, ExchangeOpening, ExchangeState, HistoryDisposition, SessionDetails,
+      SessionRecord,
       approvals::{
         directory::DirectoryPolicy,
         document::PermissionDecision,
@@ -192,7 +193,7 @@ fn removed_history(disposition: HistoryDisposition) -> Option<HistoryDisposition
 /// root turn.
 pub(crate) struct HarnessInspectionScope {
   source_locations: crate::session::SourceLocations,
-  session: SessionInfo,
+  session: SessionRecord,
   data_root: PathBuf,
   permission_path: String,
   policy: Arc<CompiledPermissionDocument>,
@@ -222,7 +223,7 @@ use forge_tools::session::Inspection;
 
 impl HarnessInspectionScope {
   pub(crate) fn open(
-    session: SessionInfo,
+    session: SessionRecord,
     data_root: PathBuf,
     permission_path: String,
     policy: Arc<CompiledPermissionDocument>,
@@ -232,7 +233,7 @@ impl HarnessInspectionScope {
     source_locations: crate::session::SourceLocations,
     callback_permit: Option<crate::session::tasks::TaskCallbackPermit>,
   ) -> Result<(Arc<Self>, InspectionLease)> {
-    let enabled = Self::session_tools_enabled(&session, &data_root)?;
+    let enabled = Self::session_tools_enabled(&session.details, &data_root)?;
     let scope = Arc::new(Self {
       source_locations,
       session,
@@ -255,7 +256,7 @@ impl HarnessInspectionScope {
     session_id: &str,
     exchange_id: &str,
   ) -> Option<Arc<crate::session::Exchange>> {
-    if session_id != self.session.id {
+    if session_id != self.session.details.id {
       return None;
     }
     let timeline = self.timeline.as_ref()?;
@@ -270,7 +271,7 @@ impl HarnessInspectionScope {
   ///
   /// An aside exists to inspect its origin session, so its tools stay on
   /// whatever `/config` says. Every other session follows the setting.
-  fn session_tools_enabled(session: &SessionInfo, data_root: &Path) -> Result<bool> {
+  fn session_tools_enabled(session: &SessionDetails, data_root: &Path) -> Result<bool> {
     if session.aside.is_some() {
       return Ok(true);
     }
@@ -299,7 +300,7 @@ impl HarnessInspectionScope {
     self.check_active()?;
     if name != "harness_config" {
       ensure!(
-        Self::session_tools_enabled(&self.session, &self.data_root)?,
+        Self::session_tools_enabled(&self.session.details, &self.data_root)?,
         "Harness session tools are disabled in /config"
       );
     }
@@ -311,9 +312,9 @@ impl HarnessInspectionScope {
     let mut policy = DirectoryPolicy {
       amendment: None,
       root_write_scope: None,
-      access: self.session.access.clone(),
-      workspace: self.session.workspace.clone().into(),
-      session_id: self.session.id.clone(),
+      access: self.session.details.access.clone(),
+      workspace: self.session.details.workspace.clone().into(),
+      session_id: self.session.details.id.clone(),
       settings_root: None,
     };
     policy.access = policy.access_from(&SettingsStore::read_only(&self.data_root)?)?;
@@ -417,6 +418,7 @@ impl HarnessInspectionScope {
       }
       let mut unavailable_inputs = false;
       reader.sessions(|session| {
+        let session = &session.details;
         self.check_active()?;
         if !self.allowed(&directories, &session.workspace)? {
           return Ok(());
@@ -467,7 +469,7 @@ impl HarnessInspectionScope {
               excerpt,
             })?;
           }
-          reader.exchanges(&session, |exchange| {
+          reader.exchanges(session, |exchange| {
             self.check_active()?;
             let disposition = exchange.disposition();
             if search.iter().any(|field| field == "messages") {
@@ -495,14 +497,15 @@ impl HarnessInspectionScope {
     }
     else {
       let session = self.selected(&reader, &directories, input.session_id.as_deref())?;
-      page.workspace.push(session.workspace.clone());
+      let details = &session.details;
+      page.workspace.push(details.workspace.clone());
       match name {
         "harness_config" => page.push(self.config(&session)?)?,
         "harness_session_status" => page.push(self.status(&session))?,
         // A rolled-back exchange left the conversation, so the list omits it; a
         // direct read or a search still finds it, marked with its history
         // disposition.
-        "harness_session_exchange_list" => reader.exchanges(&session, |exchange| {
+        "harness_session_exchange_list" => reader.exchanges(details, |exchange| {
           self.check_active()?;
           if exchange.disposition() != HistoryDisposition::Current {
             return Ok(());
@@ -514,9 +517,9 @@ impl HarnessInspectionScope {
             .exchange_id
             .as_deref()
             .context("exchange_id is required")?;
-          let exchange = match self.live_exchange(&session.id, exchange_id) {
+          let exchange = match self.live_exchange(&details.id, exchange_id) {
             Some(live) => live,
-            None => Arc::new(reader.exchange(&session.id, exchange_id)?),
+            None => Arc::new(reader.exchange(&details.id, exchange_id)?),
           };
           page.push(exchange_summary(&exchange))?;
           let response = exchange.response().map(|(_, message)| message);
@@ -584,9 +587,9 @@ impl HarnessInspectionScope {
             .exchange_id
             .as_deref()
             .context("exchange_id is required")?;
-          let exchange = match self.live_exchange(&session.id, exchange_id) {
+          let exchange = match self.live_exchange(&details.id, exchange_id) {
             Some(live) => live,
-            None => Arc::new(reader.exchange(&session.id, exchange_id)?),
+            None => Arc::new(reader.exchange(&details.id, exchange_id)?),
           };
           let tool_id = input
             .tool_call_id
@@ -609,7 +612,7 @@ impl HarnessInspectionScope {
           );
           let (turn, tool) = candidates[0];
           let mut detail = ToolDetail {
-            session_id: &session.id,
+            session_id: &details.id,
             exchange_id: &exchange.id,
             turn_id: turn.id(),
             tool_call_id: &tool.id,
@@ -643,7 +646,7 @@ impl HarnessInspectionScope {
             }
           }
         },
-        "harness_session_log" => self.logs(&reader, &session, &mut page, input)?,
+        "harness_session_log" => self.logs(&reader, details, &mut page, input)?,
         _ => crate::error::bail!("unknown Harness inspection tool"),
       }
     }
@@ -672,34 +675,35 @@ impl HarnessInspectionScope {
     reader: &SessionReader,
     directories: &DirectoryPolicy,
     id: Option<&str>,
-  ) -> Result<SessionInfo> {
-    let id = id.unwrap_or(&self.session.id);
-    let session = if id == self.session.id {
+  ) -> Result<SessionRecord> {
+    let id = id.unwrap_or(&self.session.details.id);
+    let session = if id == self.session.details.id {
       self.session.clone()
     }
     else {
       reader.session(id)?
     };
     ensure!(
-      self.allowed(directories, &session.workspace)?,
+      self.allowed(directories, &session.details.workspace)?,
       "current read policy does not authorize this session workspace"
     );
     Ok(session)
   }
 
-  fn status<'a>(&self, session: &'a SessionInfo) -> InspectionStatus<'a> {
+  fn status<'a>(&self, session: &'a SessionRecord) -> InspectionStatus<'a> {
+    let details = &session.details;
     InspectionStatus {
-      session_id: &session.id,
-      workspace: &session.workspace,
-      approval_mode: session.approval_mode,
-      access: &session.access,
+      session_id: &details.id,
+      workspace: &details.workspace,
+      approval_mode: details.approval_mode,
+      access: &details.access,
       task: session.active_task.as_ref().map(|task| TaskSummary {
         revision: &task.revision,
         kind: task.kind(),
         status: task.status(),
         title: task.title(),
       }),
-      source: if session.id == self.session.id {
+      source: if details.id == self.session.details.id {
         "authenticated_turn_start"
       }
       else {
@@ -708,9 +712,10 @@ impl HarnessInspectionScope {
     }
   }
 
-  fn config<'a>(&'a self, session: &'a SessionInfo) -> Result<SessionConfig<'a>> {
+  fn config<'a>(&'a self, session: &'a SessionRecord) -> Result<SessionConfig<'a>> {
+    let details = &session.details;
     let settings = SettingsStore::read_only(&self.data_root)?;
-    let snapshot = settings.get(&session.workspace, &session.id, &session.provider)?;
+    let snapshot = settings.get(&details.workspace, &details.id, &details.provider)?;
     let root = settings.catalog_root()?;
     let mut settings = snapshot.desired;
     settings.session_tools.get_or_insert(true);
@@ -718,16 +723,16 @@ impl HarnessInspectionScope {
     settings.lsp_tools.get_or_insert(true);
     settings.subagent_tools.get_or_insert(true);
     let input_timeouts = InputTimeouts {
-      approval_timeout: session.approval_timeout,
-      tool_timeout: settings.tool_timeout.unwrap_or(session.tool_timeout),
+      approval_timeout: details.approval_timeout,
+      tool_timeout: settings.tool_timeout.unwrap_or(details.tool_timeout),
     };
     let locations = Locations {
       config_directory: root,
       source_locations: &self.source_locations,
       permissions: &self.permission_path,
       sessions_database: crate::history::state::database(&self.data_root),
-      project_checks: Path::new(&session.workspace).join(crate::session::checks::CHECK_CONFIG_PATH),
-      session_log: self.trace.session_status(&session.id).path,
+      project_checks: Path::new(&details.workspace).join(crate::session::checks::CHECK_CONFIG_PATH),
+      session_log: self.trace.session_status(&details.id).path,
     };
     Ok(SessionConfig {
       status: self.status(session),
@@ -743,7 +748,7 @@ impl HarnessInspectionScope {
   fn logs(
     &self,
     reader: &SessionReader,
-    session: &SessionInfo,
+    session: &SessionDetails,
     page: &mut InspectionPage,
     input: Inspection,
   ) -> Result<()> {

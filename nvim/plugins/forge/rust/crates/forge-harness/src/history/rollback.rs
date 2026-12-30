@@ -1,8 +1,10 @@
 use {
-  super::{HistoryStore, exchange::ExchangeKey, notice, question, session::resume},
+  super::{
+    HistoryStore, exchange::ExchangeKey, notice, pending::PendingRemoval, question, session::resume,
+  },
   crate::{
     error::{Context, Result, ensure},
-    session_info::SessionInfo,
+    session::record::SessionDetails,
   },
   forge_exchange::HistoryDisposition,
   forge_history::exchange::rollback::{
@@ -16,7 +18,7 @@ use {
 /// Freeze the exact history and replacement session for an atomic rollback
 /// commit.
 pub(crate) struct PreparedRollback {
-  replacement: SessionInfo,
+  replacement: SessionDetails,
   evidence: String,
   roots: Vec<String>,
 }
@@ -24,7 +26,7 @@ pub(crate) struct PreparedRollback {
 /// Name a pending provider input removed by a committed rollback.
 pub(in crate::history) struct RemovedRollbackInput {
   /// Exact recipient generation captured during the rollback.
-  pub(in crate::history) pending_inputs: std::sync::Arc<super::pending_messages::PendingInputs>,
+  pub(in crate::history) pending_inputs: std::sync::Arc<super::pending::PendingInputs>,
   /// Identity of the queued input.
   pub(in crate::history) id: String,
 }
@@ -127,7 +129,7 @@ pub(crate) fn require_settled_exchange_tree(
 /// Capture rollback evidence while the session holds its lease.
 pub(crate) fn prepare(
   store: &HistoryStore,
-  session: &SessionInfo,
+  session: &SessionDetails,
   roots: &[String],
 ) -> Result<PreparedRollback> {
   let lease = store
@@ -161,12 +163,12 @@ pub(crate) fn prepare(
 #[cfg(test)]
 pub(crate) fn record(
   store: &mut HistoryStore,
-  session: &SessionInfo,
+  session: &SessionDetails,
   roots: &[String],
 ) -> Result<()> {
   let prepared = prepare(store, session, roots)?;
   prepared.validate_lease(store, &session.id)?;
-  let writer = super::writer::HistoryWriter::started(&store.data_root);
+  let writer = store.root.started();
   let transaction = store
     .connection
     .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -175,7 +177,7 @@ pub(crate) fn record(
     .question_sessions
     .iter()
     .map(|session| {
-      super::question_cache::prepare_snapshot_refresh(&store.session_caches, session, &transaction)
+      super::question_cache::prepare_snapshot_refresh(&store.root, session, &transaction)
     })
     .collect::<Result<Vec<_>>>()?;
   transaction.commit()?;
@@ -201,7 +203,7 @@ pub(crate) fn checkpoint_owner(
 /// Remove inputs from live queues after committing the rollback.
 pub(super) fn remove_queued_inputs(removed: Vec<RemovedRollbackInput>) {
   for input in removed {
-    input.pending_inputs.remove(&input.id);
+    input.pending_inputs.remove(&input.id, PendingRemoval::Input);
   }
 }
 
@@ -230,7 +232,7 @@ fn retire_pending_work(
     else {
       continue;
     };
-    for pending in pending_inputs.snapshot() {
+    for pending in pending_inputs.snapshot(|_| true) {
       if pending.invalidated_by(connection, recipient, &removed_exchanges)? {
         removed.push(RemovedRollbackInput {
           pending_inputs: pending_inputs.clone(),
@@ -266,7 +268,8 @@ mod tests {
       "session",
       "test-owner",
     )?
-    .session;
+    .session
+    .details;
     let transaction = store.connection.transaction()?;
     transaction.execute_batch(
             "SAVEPOINT fixture_exchange;
@@ -285,7 +288,7 @@ mod tests {
     let pending_inputs = std::sync::Arc::default();
     writer.attach_pending("session", &pending_inputs)?;
     for (id, exchange_id) in [("kept-report", "1"), ("removed-report", "2")] {
-      let input = crate::history::pending_messages::PendingMessage::prepare_steering(
+      let input = crate::history::pending::PendingMessage::prepare_steering(
         id.to_owned(),
         "session".to_owned(),
         &ProviderInput::from_user_text("Report"),
@@ -317,10 +320,10 @@ mod tests {
       exchange_id: "2",
     };
     assert_eq!(exchange_key.disposition(&store.connection)?, HistoryDisposition::Current);
-    assert_eq!(pending_inputs.snapshot().len(), 2);
+    assert_eq!(pending_inputs.snapshot(|_| true).len(), 2);
     record(&mut store, &replacement, &roots)?;
     assert_eq!(exchange_key.disposition(&store.connection)?, HistoryDisposition::RolledBack);
-    let pending = pending_inputs.snapshot();
+    let pending = pending_inputs.snapshot(|_| true);
     assert_eq!(
       pending
         .iter()
@@ -333,7 +336,8 @@ mod tests {
       "session",
       "test-owner",
     )?
-    .session;
+    .session
+    .details;
     assert_eq!(loaded.provider_checkpoint_id.as_deref(), Some("rewound"));
     Ok(())
   }

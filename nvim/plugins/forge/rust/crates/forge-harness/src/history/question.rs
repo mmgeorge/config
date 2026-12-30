@@ -192,7 +192,7 @@ pub(crate) fn commit_question_answer(
   prepare: &PreparePlanAnswer<'_>,
 ) -> Result<PlanAnswerReceipt, PlanQuestionAnswerError> {
   let cache = store
-    .session_cache(session_id)
+    .live_session(session_id)
     .map_err(PlanQuestionAnswerError::State)?;
   cache
     .with_task_mutation(|| Ok(commit_question_answer_locked(store, session_id, request, prepare)))
@@ -213,7 +213,7 @@ fn commit_question_answer_locked(
   let result = answer_plan(&transaction, &store.plan_roots, session_id, request, prepare)?;
   transaction.commit()?;
   store
-    .refresh_session_cache(session_id)
+    .refresh_live_session(session_id)
     .map_err(PlanQuestionAnswerError::State)?;
   Ok(result)
 }

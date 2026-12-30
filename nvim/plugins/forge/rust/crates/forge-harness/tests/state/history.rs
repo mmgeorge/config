@@ -10,7 +10,7 @@ use {
   forge_harness::{
     error::Result,
     history::{HistoryStore, prune_history, state},
-    session::SessionInfo,
+    session::SessionRecord,
   },
   forge_history::{objects, schema::REVISION, session::metadata::tombstones},
   rusqlite::Connection,
@@ -170,11 +170,11 @@ fn deleted_session_stays_hidden_until_explicit_prune() -> Result<()> {
 }
 
 /// Create a resumable conversation with an existing native thread.
-fn saved_session() -> Result<SessionInfo> {
+fn saved_session() -> Result<SessionRecord> {
   let mut session = session("session", "workspace")?;
-  session.name = "Session".into();
-  session.provider = "fixture-beta".into();
-  session.provider_session_id = Some("native-history".into());
+  session.details.name = "Session".into();
+  session.details.provider = "fixture-beta".into();
+  session.details.provider_session_id = Some("native-history".into());
   Ok(session)
 }
 
@@ -200,12 +200,12 @@ fn aside_context_uses_current_origin_and_plan_view_clears_it() -> Result<()> {
   }
   database.execute("UPDATE session SET name = 'renamed' WHERE id = 'workspace'", [])?;
   let fork = store.load_session("fork")?.unwrap();
-  let origin = fork.aside.unwrap();
+  let origin = fork.details.aside.unwrap();
   assert_eq!(origin.session_id, "workspace");
   assert_eq!(origin.session_name, "renamed");
   let nested = store.load_session("nested")?.unwrap();
-  assert_eq!(nested.aside.unwrap().session_id, "fork");
+  assert_eq!(nested.details.aside.unwrap().session_id, "fork");
   let review = store.load_session("review")?.unwrap();
-  assert!(review.aside.is_none());
+  assert!(review.details.aside.is_none());
   Ok(())
 }

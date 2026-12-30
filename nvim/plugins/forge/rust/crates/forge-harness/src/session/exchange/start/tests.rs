@@ -3,7 +3,7 @@ use super::*;
 
 /// Preserve the mode, input and exchange selected by the local command.
 pub(in crate::session::exchange) fn begin_local_turn(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   text: String,
   mode: PromptMode,
   display: Option<ExchangeAdmission>,
@@ -15,9 +15,7 @@ pub(in crate::session::exchange) fn begin_local_turn(
   draft.local_interaction = Some((mode, display, input));
   if matches!(mode, PromptMode::Plan | PromptMode::PlanDiscussion) {
     let task = session
-      .view
-      .get::<crate::session::tasks::SessionTasks>()
-      .current()?
+      .view.session.task()?
       .context("planning requires an active task")?;
     input_state.planning = super::task::planning_context(session, &task, mode)?;
   }
@@ -29,7 +27,10 @@ pub(in crate::session::exchange) fn begin_local_turn(
 #[tokio::test]
 async fn indexed_opening_before_turn_request_stays_unchanged_on_restore() -> Result<()> {
   use crate::session::{
-    input::{InputAction, InputDraft, InputKind, InputMessage, InputOperation, InputRoute},
+    input::{
+      InputAction, InputClaimMode, InputDraft, InputKind, InputMatch, InputMessage, InputOperation,
+      InputStatus, InputTransition,
+    },
     provider::submission::{SubmissionPolicy, SubmissionStatus},
   };
 
@@ -65,7 +66,7 @@ async fn indexed_opening_before_turn_request_stays_unchanged_on_restore() -> Res
   })?;
   let revision = admitted.upsert.first().context("admitted input")?.revision;
   let message = queue
-    .claim(input.as_str(), revision, InputRoute::Turn)?
+    .claim(input.as_str(), revision, InputClaimMode::Turn)?
     .context("claimed input")?
     .message;
   let request = crate::session::provider_request::input_submission_request(
@@ -75,13 +76,16 @@ async fn indexed_opening_before_turn_request_stays_unchanged_on_restore() -> Res
   )?;
   let submission = live
     .view.get::<crate::session::provider::submission::SubmissionStore>()
-    .prepare_input_request(&request, SubmissionPolicy::Editable(input.clone()))?;
-  queue.set_status(
+    .prepare(&request, SubmissionPolicy::Editable(input.clone()))?;
+  queue.transition(
     input.as_str(),
-    Some(crate::session::input::InputStatus::Sending),
-    Some(submission.id().into()),
-    None,
-  )?;
+    InputMatch::Claimed(message.revision),
+    InputTransition::Status {
+      status: InputStatus::Sending,
+      submission_id: Some(submission.id().into()),
+      error: None,
+    },
+  )?.context("claimed input lost its revision")?;
 
   let (sink, updates) = updates::channel();
   let mut input_request =

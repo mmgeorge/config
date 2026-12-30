@@ -34,16 +34,16 @@ struct SelectionState {
 pub(crate) struct LspSelection(watch::Sender<SelectionState>);
 
 impl LspSelection {
-  pub(crate) fn new(enabled: bool) -> Arc<Self> {
+  pub(in crate::session) fn new(enabled: bool) -> Arc<Self> {
     Arc::new(Self(watch::channel(SelectionState { enabled, generation: 0 }).0))
   }
 
-  pub(crate) fn enabled(&self) -> bool {
+  pub(in crate::session) fn enabled(&self) -> bool {
     self.0.borrow().enabled
   }
 
   /// Invalidate outstanding scopes even when tools are subsequently re-enabled.
-  pub(crate) fn set_enabled(&self, enabled: bool) {
+  pub(in crate::session) fn set_enabled(&self, enabled: bool) {
     self.0.send_if_modified(|state| {
       if state.enabled == enabled {
         return false;
@@ -55,7 +55,7 @@ impl LspSelection {
     });
   }
 
-  pub(crate) fn revoke(&self) {
+  pub(in crate::session) fn revoke(&self) {
     self.set_enabled(false);
   }
 }
@@ -170,7 +170,7 @@ impl LspService {
 
   /// Create one request authority from the live interaction and its read
   /// policy.
-  pub(crate) fn scope(
+  pub(in crate::session) fn scope(
     self: &Arc<Self>,
     selection: Arc<LspSelection>,
     session: String,

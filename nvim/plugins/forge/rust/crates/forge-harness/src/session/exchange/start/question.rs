@@ -7,7 +7,7 @@ use {
     error::{Context, Result},
     plan::PlanPrompt,
     session::{
-      ContextUsage, Session, TurnTarget,
+      ContextUsage, SessionRuntime, TurnTarget,
       command::InputSubmissionTarget,
       input::InputKind,
       provider::{PromptMode, ProviderInput},
@@ -28,7 +28,7 @@ pub(crate) struct QuestionDiscussion {
 /// Check that the selected question still exists before sending a
 /// clarification.
 pub(super) fn ask_about_choice(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   opening: &mut Opening<'_>,
 ) -> Result<Option<PreparedPrompt>> {
   let InputKind::Clarification { target } = &opening.input.kind
@@ -74,7 +74,7 @@ pub(super) fn ask_about_choice(
 
 /// Select question discussion against the current question and model settings.
 pub(super) fn prepare_question_discussion(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   opening: &Opening<'_>,
 ) -> Result<Option<QuestionDiscussion>> {
   let snapshot = session.view.get::<SessionQuestions>().snapshot();
@@ -125,7 +125,7 @@ pub(super) fn prepare_question_discussion(
 /// Restore requested-model inheritance while leaving actual execution model
 /// unconfirmed.
 pub(in crate::session::exchange) fn finish_question_discussion(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   discussion: QuestionDiscussion,
 ) -> Result<()> {
   session.question_model = None;
@@ -137,7 +137,7 @@ pub(in crate::session::exchange) fn finish_question_discussion(
 /// Continue a detached required tool answer under its original exchange and
 /// task authority.
 pub(super) fn resume_required_answer(
-  session: &mut Session,
+  session: &mut SessionRuntime,
   opening: &mut Opening<'_>,
 ) -> Result<Option<PreparedPrompt>> {
   let InputKind::Question {
@@ -175,7 +175,7 @@ pub(super) fn resume_required_answer(
     exchange_id == question.exchange_id,
     "required answer cannot replace a newer exchange"
   );
-  let task = session.view.get::<crate::session::tasks::SessionTasks>().current()?;
+  let task = session.view.session.task()?;
   crate::error::ensure!(
     task.as_ref().map(|task| task.id.as_str()) == question.task_id.as_deref(),
     "required answer task authority changed"
@@ -209,7 +209,7 @@ pub(super) fn resume_required_answer(
 }
 
 /// Read the current Ask model selection before and after catalog loading.
-pub(super) fn read_question_model(session: &Session) -> Result<AskModel> {
+pub(super) fn read_question_model(session: &SessionRuntime) -> Result<AskModel> {
   SettingsStore::read_only(&session.view.data_root)?
     .get(&session.info.workspace, &session.info.id, &session.info.provider)?
     .ask_model()

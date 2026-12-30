@@ -43,7 +43,7 @@ pub(crate) fn turn_key<'turn>(
   address: &'turn forge_provider_api::TurnAddress,
 ) -> Result<TurnKey<'turn>> {
   let scope = &address.scope;
-  let agent = forge_thread_identity::primary_agent_id(session_id);
+  let agent = forge_provider_api::identity::primary_agent_id(session_id);
   let root_thread = forge_provider_api::ThreadId::host(session_id, &agent)?;
   ensure!(
     scope.thread_id.host_parts()? == (session_id.to_owned(), agent)

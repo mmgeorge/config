@@ -1,10 +1,11 @@
 use {
-  super::SessionTasks,
   crate::{
     error::{Context, HarnessError, Result, ensure},
+    history::live_session::Session,
+    session::command_records::CommandRecords,
     task::{TaskId, TaskPermit},
   },
-  std::sync::{Arc, Mutex, MutexGuard},
+  std::sync::{Arc, Mutex, MutexGuard, Weak},
 };
 
 /// Share the latest task revision and terminal request status across one turn's
@@ -51,7 +52,8 @@ impl TaskCallbackState {
 /// separately on each request.
 #[derive(Clone)]
 pub(crate) struct TaskCallbackPermit {
-  tasks: Arc<SessionTasks>,
+  session: Arc<Session>,
+  opening: Weak<CommandRecords>,
   permit: Option<TaskPermit>,
   state: Option<Arc<TaskCallbackState>>,
   generation: Option<u64>,
@@ -60,13 +62,15 @@ pub(crate) struct TaskCallbackPermit {
 impl TaskCallbackPermit {
   /// Bind the selected task revision to the session that admitted the callback.
   pub(crate) fn capture(
-    tasks: Arc<SessionTasks>,
+    session: Arc<Session>,
+    opening: Weak<CommandRecords>,
     permit: Option<TaskPermit>,
     state: Option<Arc<TaskCallbackState>>,
     generation: Option<u64>,
   ) -> Self {
     Self {
-      tasks,
+      session,
+      opening,
       permit,
       state,
       generation,
@@ -102,9 +106,9 @@ impl TaskCallbackPermit {
     })
   }
 
-  /// Check that the callback still addresses the session that admitted it.
-  pub(crate) fn belongs_to(&self, tasks: &Arc<SessionTasks>) -> bool {
-    Arc::ptr_eq(&self.tasks, tasks)
+  /// Check that the callback still addresses the runtime that admitted it.
+  pub(crate) fn belongs_to(&self, opening: &Arc<CommandRecords>) -> bool {
+    std::ptr::eq(self.opening.as_ptr(), Arc::as_ptr(opening))
   }
 
   /// Get the task originally selected for this callback.
@@ -112,9 +116,9 @@ impl TaskCallbackPermit {
     self.permit.as_ref().map(TaskPermit::task_id)
   }
 
-  /// Borrow the session tasks that admitted this callback.
-  pub(crate) fn tasks(&self) -> &SessionTasks {
-    &self.tasks
+  /// Borrow the session that admitted this callback.
+  pub(crate) fn session(&self) -> &Session {
+    &self.session
   }
 
   /// Borrow the original permit for identifying a replacement task.
@@ -140,7 +144,7 @@ impl TaskCallbackPermit {
     let generation = self
       .generation
       .context("task callback generation was not captured")?;
-    self.tasks.with_task_callback(generation, Some(&next), || {
+    self.session.with_task_callback(generation, Some(&next), || {
       let mut current = state.lock_permit()?;
       ensure!(
         current.same_turn(&next),
@@ -164,7 +168,7 @@ impl TaskCallbackPermit {
       .context("task callback generation was not captured")?;
     let permit = self.current_permit()?;
     self
-      .tasks
+      .session
       .with_task_callback(generation, permit.as_ref(), operation)
   }
 }

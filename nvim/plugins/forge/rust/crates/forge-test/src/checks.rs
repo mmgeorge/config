@@ -145,10 +145,13 @@ pub(crate) fn check_service(
   }
   let names: Arc<[String]> = names.into();
   let (commands, receiver) = mpsc::unbounded_channel();
-  let host = crate::build_service(providers).with_check_commands(Arc::new(Commands {
-    names: names.clone(),
-    started: commands,
-  }));
+  let host = forge_harness::harness::sessions::fixtures::with_check_commands(
+    crate::build_service(providers),
+    Arc::new(Commands {
+      names: names.clone(),
+      started: commands,
+    }),
+  );
   Ok((Arc::new(host), Checks {
     names,
     incoming: receiver,

@@ -46,6 +46,35 @@ fn control(frame: &BufferSnapshot, sequence: u64, action: &str) -> DocumentInput
 }
 
 #[tokio::test]
+async fn commit_message_opens_the_selected_commit_and_rejects_symbolic_refs() -> Result<()> {
+  use {
+    crate::source_document::{SourceReply, SourceRequest},
+    forge_git::test_support::{commit_index, set_identity},
+  };
+
+  let directory = tempfile::tempdir()?;
+  let root = directory.path();
+  init_repository(root);
+  set_identity(root);
+  let selected = commit_index(root, "Plant rosemary").to_string();
+  commit_index(root, "Water seedlings");
+  let (service, ..) = saved_documents();
+  let request = |oid| SourceRequest::CommitMessage {
+    document: DocumentId("garden-log".into()),
+    workspace: root.to_owned(),
+    oid,
+  };
+  assert!(service.source_document(request("HEAD".into())).await.is_err());
+  let SourceReply::Open(opened) = service.source_document(request(selected.clone())).await?
+  else {
+    panic!("expected an open source document");
+  };
+  assert_eq!(opened.title, format!("Commit {selected}"));
+  assert_eq!(opened.snapshot.block[0].text.row(0), Some("Plant rosemary"));
+  Ok(())
+}
+
+#[tokio::test]
 async fn before_after_explains_invisible_final_newline_edits() -> Result<()> {
   for (before, after, note) in [
     ("{}\n", "{}", "Final newline removed"),

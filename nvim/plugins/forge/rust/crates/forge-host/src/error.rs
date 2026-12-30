@@ -69,11 +69,11 @@ pub enum HostError {
   #[error("{0}")]
   Status(#[source] Box<forge_status::StatusError>),
   #[error("{0}")]
-  Github(#[source] Box<forge_github::error::GithubError>),
+  Github(#[source] Box<forge_github::GithubError>),
   #[error("{0}")]
   SourceView(#[source] Box<forge_source_view::SourceViewError>),
   #[error("{0}")]
-  GithubView(#[source] Box<forge_github_view::error::GithubViewError>),
+  GithubView(#[source] Box<forge_github::GithubViewError>),
   #[error("{0}")]
   Contract(#[from] forge_buffer::ContractError),
 }
@@ -99,8 +99,8 @@ impl From<forge_status::StatusError> for HostError {
   }
 }
 
-impl From<forge_github::error::GithubError> for HostError {
-  fn from(source: forge_github::error::GithubError) -> Self {
+impl From<forge_github::GithubError> for HostError {
+  fn from(source: forge_github::GithubError) -> Self {
     Self::Github(Box::new(source))
   }
 }
@@ -111,9 +111,9 @@ impl From<forge_source_view::SourceViewError> for HostError {
   }
 }
 
-impl From<forge_github_view::error::GithubViewError> for HostError {
-  fn from(source: forge_github_view::error::GithubViewError) -> Self {
-    use forge_github_view::error::GithubViewError;
+impl From<forge_github::GithubViewError> for HostError {
+  fn from(source: forge_github::GithubViewError) -> Self {
+    use forge_github::GithubViewError;
     let code = match source {
       GithubViewError::ProjectChangeUnchanged => "project_change_unchanged",
       GithubViewError::ProjectChangeConflict => "project_change_conflict",
@@ -278,8 +278,8 @@ mod tests {
   #[test]
   fn project_failures_preserve_client_recovery_choices() {
     use {
-      forge_github::error::GithubError,
-      forge_github_view::error::GithubViewError::*,
+      forge_github::GithubError,
+      forge_github::GithubViewError::*,
       forge_protocol::message::ProtocolError,
     };
     let failure = GithubError::Invalid("missing column".into());

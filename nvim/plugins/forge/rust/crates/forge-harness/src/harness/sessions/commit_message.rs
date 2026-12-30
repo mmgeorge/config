@@ -50,7 +50,7 @@ pub enum GenerationRequest {
 
 /// Admission registers cancellation before the host schedules asynchronous
 /// work.
-pub struct AdmittedGeneration(GenerationWork);
+pub(super) struct AdmittedGeneration(GenerationWork);
 
 enum GenerationWork {
   WorktreeBranch(BranchInput, GenerationLease),
@@ -324,7 +324,9 @@ mod tests {
       syntax.clone(),
       syntax.pool(),
     );
-    let service = HarnessHost::new(forge_provider_fixtures::catalog(), repositories, diff, syntax);
+    let service = HarnessHost::new(
+      forge_provider_fixtures::catalog(), repositories, diff, syntax, None, None,
+    );
     for id in 1..=2 {
       let request = GenerationRequest::Generate(GenerationInput {
         workspace: workspace.to_string_lossy().into_owned(),
@@ -343,8 +345,8 @@ mod tests {
           service_tier: Default::default(),
         }),
       });
-      let admitted = service.admit_generation(id, request)?;
-      let response = service.generate_commit_message(admitted).await?;
+      let admitted = service.utility.admit(id, request)?;
+      let response = admitted.run(&service).await?;
       assert_eq!(response.state, "ready");
       assert!(response.message.is_some());
       assert!(response.session_id.is_none());

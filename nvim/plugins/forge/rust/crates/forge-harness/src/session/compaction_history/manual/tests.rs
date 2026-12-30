@@ -3,7 +3,7 @@ use {
   forge_exchange::metrics::context::{ContextSample, ContextTurn},
 };
 
-fn measure_successor(live: &mut Session, exchange: &str, used: u64) -> Option<u64> {
+fn measure_successor(live: &mut SessionRuntime, exchange: &str, used: u64) -> Option<u64> {
   live
     .context_growth
     .record_sample(
@@ -61,8 +61,9 @@ async fn compaction_preserves_capabilities_and_rejects_unconfirmed_evidence() ->
   install(crate::history::test::fixture_connection(&live.store))?;
   install(crate::history::test::fixture_connection(&reader))?;
   {
-    let connection = writer.connection()?;
-    install(&connection)?;
+    let lease = writer.lease()?;
+    let connection = crate::history::test::fixture_connection(&lease);
+    install(connection)?;
   }
   let settlement = (|| -> Result<_> {
     let (job, _started) = super::begin_manual_compaction(&mut live, None)?;
@@ -81,8 +82,7 @@ async fn compaction_preserves_capabilities_and_rejects_unconfirmed_evidence() ->
     .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
   crate::history::test::fixture_connection(&reader)
     .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
-  writer
-    .connection()?
+  crate::history::test::fixture_connection(&*writer.lease()?)
     .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
   let (_terminal, failure) = settlement?;
   assert!(failure.is_none());
